@@ -4,6 +4,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <vector>
 
@@ -50,6 +51,11 @@ absl::StatusOr<T> ExecuteFaissOperationWithReturn(F&& operation, const std::stri
 // Provides thread-safe wrapper around Faiss indexes. The wrapper returns the
 // canonical distance of core/distance.h: FAISS computes squared L2 for L2,
 // and the dot product for INNER_PRODUCT and COSINE (on unit vectors).
+//
+// FAISS labels are signed 64-bit, and -1 means "no result". GVDB ids use the
+// full unsigned 64-bit range. So FAISS never sees an id: each vector gets the
+// label of its row (0, 1, 2, ... in add order), and row_ids_ maps the row to
+// the GVDB id.
 class FaissIndexBase : public core::IVectorIndex {
  public:
   // The FAISS metric of a GVDB metric. COSINE is the inner product of unit
@@ -112,15 +118,17 @@ class FaissIndexBase : public core::IVectorIndex {
   // for L2, the smallest dot product for INNER_PRODUCT and COSINE.
   [[nodiscard]] virtual float ToFaissRadius(float radius) const;
 
-  // Convert VectorId to faiss idx_t
-  [[nodiscard]] static faiss::idx_t VectorIdToIdx(core::VectorId id);
+  // Adds vectors to the FAISS index and records their ids under the next
+  // rows. Caller must hold the lock for writing.
+  [[nodiscard]] absl::Status AddRowsUnlocked(const std::vector<float>& float_data, size_t count,
+                                             const std::vector<core::VectorId>& ids,
+                                             const char* operation);
 
-  // Convert faiss idx_t to VectorId
-  [[nodiscard]] static core::VectorId IdxToVectorId(faiss::idx_t idx);
+  // The GVDB id of a FAISS label, or nothing for -1 and other labels that
+  // name no row.
+  [[nodiscard]] std::optional<core::VectorId> RowToId(faiss::idx_t row) const;
 
-  // Derived classes opt into the GPU clone path. Default: CPU only.
-  // FLAT stays CPU even when CUDA is available because faiss::gpu::GpuIndexFlat
-  // does not honor the add_with_ids contract this base class relies on; IVF
+  // Derived classes opt into the GPU clone path. Default: CPU only. The IVF
   // variants override and return true.
   [[nodiscard]] virtual bool SupportsGpu() const { return false; }
 
@@ -139,6 +147,9 @@ class FaissIndexBase : public core::IVectorIndex {
   // Underlying Faiss index. Holds either a CPU or GPU-resident faiss::Index
   // depending on whether MaybeCloneToGpu() ran.
   std::unique_ptr<faiss::Index> index_;
+
+  // The GVDB id of each FAISS row, in add order.
+  std::vector<core::VectorId> row_ids_;
 
   // Metric type
   core::MetricType metric_type_;

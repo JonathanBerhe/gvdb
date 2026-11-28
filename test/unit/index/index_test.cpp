@@ -7,7 +7,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -19,10 +21,12 @@
 #include "core/vector.h"
 #include "index/bm25_index.h"
 #include "index/index_factory.h"
+#include "support/temp_dir.h"
 #include "support/vectors.h"
 
 // Internal headers: test target adds src/index to its include path so we can
 // verify adaptive parameters propagate into the underlying Faiss structures.
+#include "index/faiss/faiss_flat.h"
 #include "index/faiss/faiss_hnsw.h"
 #include "index/faiss/faiss_ivf.h"
 
@@ -423,7 +427,12 @@ TEST_CASE("Every index returns canonical distances, closest first") {
          return IndexFactory().CreateIndex(config);
        },
        true, 1e-4F},
-      {"FAISS FLAT", &IndexFactory::CreateFlatIndex, true, 1e-4F},
+      {"FAISS FLAT",
+       [](core::Dimension dim,
+          core::MetricType metric) -> absl::StatusOr<std::unique_ptr<core::IVectorIndex>> {
+         return std::make_unique<FaissFlatIndex>(dim, metric);
+       },
+       true, 1e-4F},
       {"FAISS IVF_FLAT, every list probed",
        [](core::Dimension dim, core::MetricType metric) {
          return IndexFactory::CreateIVFIndex(dim, metric, 4, IVFQuantizationType::NONE, 8, 8, 4);
@@ -513,6 +522,90 @@ TEST_CASE("Every index returns canonical distances, closest first") {
       }
     }
   }
+}
+
+// ============================================================================
+// Vector ids across the full uint64 range
+// ============================================================================
+
+TEST_CASE("FAISS indexes keep vector ids of 2^63 and above") {
+  constexpr core::Dimension kDim = 4;
+  constexpr uint64_t kHigh = uint64_t{1} << 63U;
+  constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+  // Vector i sits at distance i from the query. The ids include the values
+  // that a signed 64-bit FAISS label cannot hold, and 2^64 - 1, which is -1,
+  // the FAISS "no result" label, as a signed value.
+  const std::vector<uint64_t> raw_ids = {kMax, kHigh, 0, kHigh + 7, 42};
+  std::vector<core::VectorId> ids;
+  std::vector<core::Vector> vectors;
+  for (size_t i = 0; i < raw_ids.size(); ++i) {
+    ids.push_back(core::MakeVectorId(raw_ids[i]));
+    vectors.emplace_back(std::vector<float>{static_cast<float>(i), 0.0F, 0.0F, 0.0F});
+  }
+  const core::Vector query(std::vector<float>{0.0F, 0.0F, 0.0F, 0.0F});
+
+  const std::vector<std::pair<std::string, IndexMaker>> makers = {
+      {"FLAT",
+       [](core::Dimension dim,
+          core::MetricType metric) -> absl::StatusOr<std::unique_ptr<core::IVectorIndex>> {
+         return std::make_unique<FaissFlatIndex>(dim, metric);
+       }},
+      {"HNSW", [](core::Dimension dim,
+                  core::MetricType metric) { return IndexFactory::CreateHNSWIndex(dim, metric); }},
+      {"IVF_FLAT",
+       [](core::Dimension dim, core::MetricType metric) {
+         return IndexFactory::CreateIVFIndex(dim, metric, 1, IVFQuantizationType::NONE, 8, 8, 1);
+       }},
+  };
+
+  test::ScopedTempDir dir("gvdb_index_ids");
+  for (const auto& [name, make] : makers) {
+    CAPTURE(name);
+    auto created = make(kDim, core::MetricType::L2);
+    REQUIRE(created.ok());
+    auto index = std::move(created.value());
+    // Two calls, so the second batch gets rows after the first.
+    REQUIRE(index->Build({vectors[0], vectors[1], vectors[2]}, {ids[0], ids[1], ids[2]}).ok());
+    REQUIRE(index->AddBatch({vectors[3], vectors[4]}, {ids[3], ids[4]}).ok());
+
+    const auto check = [&](core::IVectorIndex& searched) {
+      auto top = searched.Search(query, 5);
+      REQUIRE(top.ok());
+      REQUIRE_EQ(top->entries.size(), raw_ids.size());
+      for (size_t i = 0; i < raw_ids.size(); ++i) {
+        CHECK_EQ(core::ToUInt64(top->entries[i].id), raw_ids[i]);
+      }
+
+      auto ranged = searched.SearchRange(query, 10.0F);
+      REQUIRE(ranged.ok());
+      REQUIRE_EQ(ranged->entries.size(), raw_ids.size());
+      for (size_t i = 0; i < raw_ids.size(); ++i) {
+        CHECK_EQ(core::ToUInt64(ranged->entries[i].id), raw_ids[i]);
+      }
+    };
+    check(*index);
+
+    // The ids survive a save and a load.
+    const std::string path = dir.str() + "/" + name + ".index";
+    REQUIRE(index->Serialize(path).ok());
+    auto reopened = make(kDim, core::MetricType::L2);
+    REQUIRE(reopened.ok());
+    REQUIRE((*reopened)->Deserialize(path).ok());
+    CHECK_EQ((*reopened)->GetVectorCount(), raw_ids.size());
+    check(**reopened);
+  }
+}
+
+TEST_CASE("A FAISS index file without the GVDB header fails to load") {
+  test::ScopedTempDir dir("gvdb_index_header");
+  const std::string path = dir.str() + "/plain.index";
+  {
+    std::ofstream out(path, std::ios::binary);
+    out << "not a gvdb index";
+  }
+  FaissFlatIndex index(4, core::MetricType::L2);
+  auto status = index.Deserialize(path);
+  CHECK_EQ(status.code(), absl::StatusCode::kFailedPrecondition);
 }
 
 // ============================================================================
@@ -781,7 +874,6 @@ TEST_CASE("IndexFactory - adaptive ef_search reaches the Faiss HNSW graph") {
 
   auto* hnsw = dynamic_cast<FaissHNSWIndex*>(result.value().get());
   REQUIRE(hnsw != nullptr);
-  // Must read through the IndexIDMap wrapper down to faiss::IndexHNSW.
   CHECK_EQ(hnsw->GetEfSearch(), core::kSmallHnswEfSearch);
 }
 
