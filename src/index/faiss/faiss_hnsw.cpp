@@ -4,7 +4,6 @@
 #include "index/faiss/faiss_hnsw.h"
 
 #include <faiss/IndexHNSW.h>
-#include <faiss/IndexIDMap.h>
 
 namespace gvdb::index {
 
@@ -20,33 +19,22 @@ std::unique_ptr<faiss::Index> FaissHNSWIndex::CreateHNSWIndex(core::Dimension di
                                                               int ef_construction) {
   faiss::MetricType faiss_metric = ToFaissMetric(metric);
 
-  auto hnsw_index = new faiss::IndexHNSWFlat(dimension, M, faiss_metric);
+  auto hnsw_index = std::make_unique<faiss::IndexHNSWFlat>(dimension, M, faiss_metric);
   hnsw_index->hnsw.efConstruction = ef_construction;
-
-  // Wrap with IDMap to support add_with_ids
-  return std::make_unique<faiss::IndexIDMap>(hnsw_index);
+  return hnsw_index;
 }
 
 void FaissHNSWIndex::SetEfSearch(int ef) {
   std::unique_lock lock(mutex_);
   ef_search_ = ef;
-  // CreateHNSWIndex wraps the HNSW in an IndexIDMap. Unwrap before casting.
-  faiss::Index* inner = index_.get();
-  if (auto* idmap = dynamic_cast<faiss::IndexIDMap*>(inner)) {
-    inner = idmap->index;
-  }
-  if (auto* hnsw_index = dynamic_cast<faiss::IndexHNSW*>(inner)) {
+  if (auto* hnsw_index = dynamic_cast<faiss::IndexHNSW*>(index_.get())) {
     hnsw_index->hnsw.efSearch = ef;
   }
 }
 
 int FaissHNSWIndex::GetEfSearch() const {
   std::shared_lock lock(mutex_);
-  faiss::Index* inner = index_.get();
-  if (auto* idmap = dynamic_cast<faiss::IndexIDMap*>(inner)) {
-    inner = idmap->index;
-  }
-  if (auto* hnsw_index = dynamic_cast<faiss::IndexHNSW*>(inner)) {
+  if (auto* hnsw_index = dynamic_cast<faiss::IndexHNSW*>(index_.get())) {
     return hnsw_index->hnsw.efSearch;
   }
   return -1;

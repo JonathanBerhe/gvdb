@@ -8,8 +8,12 @@
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <iterator>
+#include <string_view>
+#include <utility>
 
 #include <faiss/impl/AuxIndexStructures.h>
+#include <faiss/impl/io.h>
 #include <faiss/index_io.h>
 
 #ifdef GVDB_HAS_CUDA
@@ -21,6 +25,13 @@
 #include "absl/strings/str_cat.h"
 
 namespace gvdb::index {
+
+namespace {
+
+// The first bytes of an index file that FaissIndexBase::Serialize writes.
+constexpr std::string_view kIndexFileMagic = "GVDBFAI1";
+
+}  // namespace
 
 // faiss-gpu's StandardGpuResources is not safe under concurrent search,
 // each search uses the shared scratch state. On CUDA builds we therefore
@@ -76,16 +87,7 @@ absl::Status FaissIndexBase::Build(const std::vector<core::Vector>& vectors,
     }
   }
 
-  // Convert to Faiss format
-  auto float_data = VectorsToFloatArray(vectors);
-  std::vector<faiss::idx_t> faiss_ids(ids.size());
-  for (size_t i = 0; i < ids.size(); ++i) {
-    faiss_ids[i] = VectorIdToIdx(ids[i]);
-  }
-
-  auto add_status = ExecuteFaissOperation(
-      [&]() { index_->add_with_ids(vectors.size(), float_data.data(), faiss_ids.data()); },
-      "Build");
+  auto add_status = AddRowsUnlocked(VectorsToFloatArray(vectors), vectors.size(), ids, "Build");
   if (!add_status.ok()) {
     return add_status;
   }
@@ -101,11 +103,7 @@ absl::Status FaissIndexBase::Add(const core::Vector& vector, core::VectorId id) 
     return absl::FailedPreconditionError("Index must be trained before adding vectors");
   }
 
-  auto float_data = VectorToFloatArray(vector);
-  faiss::idx_t faiss_id = VectorIdToIdx(id);
-
-  return ExecuteFaissOperation([&]() { index_->add_with_ids(1, float_data.data(), &faiss_id); },
-                               "Add");
+  return AddRowsUnlocked(VectorToFloatArray(vector), 1, {id}, "Add");
 }
 
 absl::Status FaissIndexBase::AddBatch(const std::vector<core::Vector>& vectors,
@@ -124,15 +122,7 @@ absl::Status FaissIndexBase::AddBatch(const std::vector<core::Vector>& vectors,
     return absl::FailedPreconditionError("Index must be trained before adding vectors");
   }
 
-  auto float_data = VectorsToFloatArray(vectors);
-  std::vector<faiss::idx_t> faiss_ids(ids.size());
-  for (size_t i = 0; i < ids.size(); ++i) {
-    faiss_ids[i] = VectorIdToIdx(ids[i]);
-  }
-
-  return ExecuteFaissOperation(
-      [&]() { index_->add_with_ids(vectors.size(), float_data.data(), faiss_ids.data()); },
-      "AddBatch");
+  return AddRowsUnlocked(VectorsToFloatArray(vectors), vectors.size(), ids, "AddBatch");
 }
 
 absl::Status FaissIndexBase::Remove(core::VectorId /*id*/) {
@@ -167,8 +157,8 @@ absl::StatusOr<core::SearchResult> FaissIndexBase::Search(const core::Vector& qu
 
         core::SearchResult result(k);
         for (int i = 0; i < k; ++i) {
-          if (labels[i] >= 0) {  // Valid result
-            result.AddEntry(IdxToVectorId(labels[i]), ToCanonical(distances[i]));
+          if (auto id = RowToId(labels[i])) {
+            result.AddEntry(*id, ToCanonical(distances[i]));
           }
         }
         return result;
@@ -194,8 +184,9 @@ absl::StatusOr<core::SearchResult> FaissIndexBase::SearchRange(const core::Vecto
 
         core::SearchResult result;
         for (size_t i = range_result.lims[0]; i < range_result.lims[1]; ++i) {
-          result.AddEntry(IdxToVectorId(range_result.labels[i]),
-                          ToCanonical(range_result.distances[i]));
+          if (auto id = RowToId(range_result.labels[i])) {
+            result.AddEntry(*id, ToCanonical(range_result.distances[i]));
+          }
         }
         std::ranges::sort(result.entries,
                           [](const auto& a, const auto& b) { return a.distance < b.distance; });
@@ -236,8 +227,8 @@ absl::StatusOr<std::vector<core::SearchResult>> FaissIndexBase::SearchBatch(
           results[i] = core::SearchResult(k);
           for (int j = 0; j < k; ++j) {
             size_t idx = i * k + j;
-            if (labels[idx] >= 0) {
-              results[i].AddEntry(IdxToVectorId(labels[idx]), ToCanonical(distances[idx]));
+            if (auto id = RowToId(labels[idx])) {
+              results[i].AddEntry(*id, ToCanonical(distances[idx]));
             }
           }
         }
@@ -249,7 +240,7 @@ absl::StatusOr<std::vector<core::SearchResult>> FaissIndexBase::SearchBatch(
 size_t FaissIndexBase::GetMemoryUsage() const {
   std::shared_lock lock(mutex_);
   // Rough estimation based on index type
-  return index_->ntotal * index_->d * sizeof(float);
+  return (index_->ntotal * index_->d * sizeof(float)) + (row_ids_.size() * sizeof(core::VectorId));
 }
 
 size_t FaissIndexBase::GetVectorCount() const {
@@ -289,41 +280,88 @@ absl::Status FaissIndexBase::Serialize(const std::string& path) const {
   // SearchLock because index_gpu_to_cpu reads the GPU index's scratch state.
   SearchLock lock(mutex_);
 
+  // The FAISS bytes of the index. GPU faiss indices are not serializable
+  // directly, so a GPU index round-trips to a temporary CPU clone.
+  faiss::VectorIOWriter faiss_bytes;
+  auto status = ExecuteFaissOperation(
+      [&]() {
 #ifdef GVDB_HAS_CUDA
-  if (gpu_resident_) {
-    // GPU faiss indices aren't serializable directly, so round-trip to CPU
-    // for the write. The temporary CPU clone is discarded after the write.
-    return ExecuteFaissOperation(
-        [&]() {
+        if (gpu_resident_) {
           std::unique_ptr<faiss::Index> cpu(faiss::gpu::index_gpu_to_cpu(index_.get()));
-          faiss::write_index(cpu.get(), path.c_str());
-        },
-        "Serialize");
-  }
+          faiss::write_index(cpu.get(), &faiss_bytes);
+          return;
+        }
 #endif
-  return ExecuteFaissOperation([&]() { faiss::write_index(index_.get(), path.c_str()); },
-                               "Serialize");
+        faiss::write_index(index_.get(), &faiss_bytes);
+      },
+      "Serialize");
+  if (!status.ok()) return status;
+
+  // File layout: magic, row count, the GVDB id of each row, FAISS bytes.
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  const uint64_t rows = row_ids_.size();
+  out.write(kIndexFileMagic.data(), static_cast<std::streamsize>(kIndexFileMagic.size()));
+  out.write(reinterpret_cast<const char*>(&rows), sizeof(rows));
+  out.write(reinterpret_cast<const char*>(row_ids_.data()),
+            static_cast<std::streamsize>(rows * sizeof(core::VectorId)));
+  out.write(reinterpret_cast<const char*>(faiss_bytes.data.data()),
+            static_cast<std::streamsize>(faiss_bytes.data.size()));
+  if (!out) {
+    return absl::InternalError(absl::StrCat("Serialize: cannot write ", path));
+  }
+  return absl::OkStatus();
 }
 
 absl::Status FaissIndexBase::Deserialize(const std::string& path) {
   std::unique_lock lock(mutex_);
 
-  auto status = ExecuteFaissOperation(
-      [&]() {
-        auto* loaded_index = faiss::read_index(path.c_str());
-        index_.reset(loaded_index);
-      },
-      "Deserialize");
+  std::ifstream in(path, std::ios::binary);
+  std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  if (!in.eof() && in.fail()) {
+    return absl::InternalError(absl::StrCat("Deserialize: cannot read ", path));
+  }
+
+  // Older builds wrote the FAISS bytes alone, with the GVDB ids as FAISS
+  // labels. That cannot hold ids of 2^63 and above, so those files need a
+  // rebuild.
+  const size_t header = kIndexFileMagic.size() + sizeof(uint64_t);
+  if (bytes.size() < header ||
+      !std::equal(kIndexFileMagic.begin(), kIndexFileMagic.end(), bytes.begin())) {
+    return absl::FailedPreconditionError(
+        absl::StrCat("Index at ", path, " is not a GVDB FAISS index file; rebuild it"));
+  }
+  uint64_t rows = 0;
+  std::memcpy(&rows, bytes.data() + kIndexFileMagic.size(), sizeof(rows));
+  if (rows > (bytes.size() - header) / sizeof(core::VectorId)) {
+    return absl::DataLossError(absl::StrCat("Index at ", path, " is truncated"));
+  }
+  std::vector<core::VectorId> row_ids(rows);
+  std::memcpy(row_ids.data(), bytes.data() + header, rows * sizeof(core::VectorId));
+
+  faiss::VectorIOReader faiss_bytes;
+  faiss_bytes.data.assign(
+      bytes.begin() + static_cast<std::ptrdiff_t>(header + (rows * sizeof(core::VectorId))),
+      bytes.end());
+  std::unique_ptr<faiss::Index> loaded;
+  auto status = ExecuteFaissOperation([&]() { loaded.reset(faiss::read_index(&faiss_bytes)); },
+                                      "Deserialize");
   if (!status.ok()) {
     return status;
   }
+  if (std::cmp_not_equal(loaded->ntotal, rows)) {
+    return absl::DataLossError(
+        absl::StrCat("Index at ", path, " has ", loaded->ntotal, " vectors but ", rows, " ids"));
+  }
   // Older builds stored COSINE indexes with METRIC_L2 on raw vectors. Their
   // distances cannot become canonical, so they need a rebuild.
-  if (index_->metric_type != ToFaissMetric(metric_type_)) {
+  if (loaded->metric_type != ToFaissMetric(metric_type_)) {
     return absl::FailedPreconditionError(absl::StrCat(
         "Index at ", path, " uses a different FAISS metric than the collection; rebuild it"));
   }
 
+  index_ = std::move(loaded);
+  row_ids_ = std::move(row_ids);
+  is_trained_ = index_->is_trained;
   MaybeCloneToGpu();
   return absl::OkStatus();
 }
@@ -370,12 +408,24 @@ std::vector<float> FaissIndexBase::VectorsToFloatArray(
   return result;
 }
 
-faiss::idx_t FaissIndexBase::VectorIdToIdx(core::VectorId id) {
-  return static_cast<faiss::idx_t>(core::ToUInt64(id));
+absl::Status FaissIndexBase::AddRowsUnlocked(const std::vector<float>& float_data, size_t count,
+                                             const std::vector<core::VectorId>& ids,
+                                             const char* operation) {
+  // FAISS gives the new vectors the labels ntotal, ntotal + 1, ... in order.
+  if (std::cmp_not_equal(index_->ntotal, row_ids_.size())) {
+    return absl::InternalError(absl::StrCat(operation, ": the index has ", index_->ntotal,
+                                            " rows but ", row_ids_.size(), " ids"));
+  }
+  auto status = ExecuteFaissOperation(
+      [&]() { index_->add(static_cast<faiss::idx_t>(count), float_data.data()); }, operation);
+  if (!status.ok()) return status;
+  row_ids_.insert(row_ids_.end(), ids.begin(), ids.end());
+  return absl::OkStatus();
 }
 
-core::VectorId FaissIndexBase::IdxToVectorId(faiss::idx_t idx) {
-  return core::MakeVectorId(static_cast<uint64_t>(idx));
+std::optional<core::VectorId> FaissIndexBase::RowToId(faiss::idx_t row) const {
+  if (row < 0 || std::cmp_greater_equal(row, row_ids_.size())) return std::nullopt;
+  return row_ids_[static_cast<size_t>(row)];
 }
 
 }  // namespace gvdb::index

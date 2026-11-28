@@ -40,6 +40,8 @@ Every index supports three metrics. Each search result has a `distance`, and a l
 
 Every index type returns the same distance for the same pair of vectors. TurboQuant indexes return an estimate of it.
 
+Every index type accepts the full range of vector ids, from 0 to 2^64 - 1.
+
 A zero vector has no direction, so a `cosine` collection rejects it. An insert, an upsert or a search with a zero vector in a `cosine` collection fails with `INVALID_ARGUMENT`. A vector with a norm below 1e-8 counts as zero.
 
 A range search returns every vector within a limit of the query, closest first. The limit depends on the metric:

@@ -4,7 +4,6 @@
 #include "index/faiss/faiss_flat.h"
 
 #include <faiss/IndexFlat.h>
-#include <faiss/IndexIDMap.h>
 
 namespace gvdb::index {
 
@@ -15,11 +14,7 @@ std::unique_ptr<faiss::Index> FaissFlatIndex::CreateFlatIndex(core::Dimension di
                                                               core::MetricType metric) {
   faiss::MetricType faiss_metric = ToFaissMetric(metric);
 
-  // Create base flat index
-  auto flat_index = new faiss::IndexFlat(dimension, faiss_metric);
-
-  // Wrap with IDMap to support add_with_ids
-  return std::make_unique<faiss::IndexIDMap>(flat_index);
+  return std::make_unique<faiss::IndexFlat>(dimension, faiss_metric);
 }
 
 core::IndexType FaissFlatIndex::GetIndexType() const { return core::IndexType::FLAT; }
