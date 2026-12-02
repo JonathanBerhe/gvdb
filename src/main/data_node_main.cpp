@@ -53,7 +53,7 @@ absl::Status Run(const Args& args) {
   const int metrics_port = 9100 + (args.node_id - 100);
   server::StartMetricsServer(metrics_port);
 
-  const config::GVDBConfig config = server::LoadConfigOrDefault(args.config_file);
+  ASSIGN_OR_RETURN(const config::GVDBConfig config, server::LoadConfig(args.config_file));
   const bool in_cluster = !args.coordinator_addresses.empty();
 
   ASSIGN_OR_RETURN(server::SegmentStoreParts storage,

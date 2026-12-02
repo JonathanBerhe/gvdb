@@ -11,6 +11,7 @@
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/coordinator/internal_client.h"
 #include "common/logger.h"
+#include "core/collection_name.h"
 #include "core/status.h"
 #include "core/type_names.h"
 
@@ -19,6 +20,7 @@ namespace gvdb::cluster {
 absl::StatusOr<core::CollectionId> Coordinator::CreateCollection(
     const std::string& name, core::Dimension dimension, core::MetricType metric_type,
     core::IndexType index_type, size_t replication_factor, size_t num_shards) {
+  RETURN_IF_ERROR(core::CheckCollectionName(name));
   std::unique_lock lock(collection_mutex_);
 
   if (num_shards == 0) num_shards = 1;
