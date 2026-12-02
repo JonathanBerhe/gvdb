@@ -176,6 +176,7 @@ grpc::Status BackupOps::GetBackupStatus(const proto::GetBackupStatusRequest& req
   // The caller needs the permission that starts a backup of the collection.
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::BACKUP, status->collection_name));
   response->set_backup_id(status->backup_id);
+  response->set_collection_name(status->collection_name);
   response->set_state(rpc::ToProto(status->state));
   response->set_shards_total(status->shards_total);
   response->set_shards_completed(status->shards_completed);
@@ -202,6 +203,7 @@ grpc::Status BackupOps::GetRestoreStatus(const proto::GetRestoreStatusRequest& r
   // The caller needs the permission that starts a restore into the collection.
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::RESTORE, status->target_collection_name));
   response->set_restore_id(status->restore_id);
+  response->set_target_collection_name(status->target_collection_name);
   response->set_state(rpc::ToProto(status->state));
   response->set_shards_total(status->shards_total);
   response->set_shards_completed(status->shards_completed);

@@ -3,6 +3,7 @@
 
 #include "service/proxy/proxy_service.h"
 
+#include <algorithm>
 #include <thread>
 #include <utility>
 
@@ -195,8 +196,15 @@ grpc::Status ProxyService::ListCollections(grpc::ServerContext* /*context*/,
                                            const proto::ListCollectionsRequest* request,
                                            proto::ListCollectionsResponse* response) {
   RETURN_IF_ERROR(guard_.Check(auth::Permission::LIST_COLLECTIONS, ""));
-  return Forward(GetCoordinatorClient(), kNoCoordinator,
-                 &proto::VectorDBService::Stub::ListCollections, *request, response);
+  RETURN_IF_ERROR(Forward(GetCoordinatorClient(), kNoCoordinator,
+                          &proto::VectorDBService::Stub::ListCollections, *request, response));
+  // The list holds only the collections that the key reaches.
+  auto* collections = response->mutable_collections();
+  auto hidden = std::ranges::remove_if(*collections, [this](const proto::CollectionInfo& info) {
+    return !guard_.CanSee(info.collection_name());
+  });
+  collections->erase(hidden.begin(), hidden.end());
+  return grpc::Status::OK;
 }
 
 grpc::Status ProxyService::Insert(grpc::ServerContext* /*context*/,
@@ -548,15 +556,20 @@ grpc::Status ProxyService::RestoreCollection(grpc::ServerContext* /*context*/,
 grpc::Status ProxyService::GetBackupStatus(grpc::ServerContext* /*context*/,
                                            const proto::GetBackupStatusRequest* request,
                                            proto::GetBackupStatusResponse* response) {
-  return Forward(GetCoordinatorClient(), kNoCoordinator,
-                 &proto::VectorDBService::Stub::GetBackupStatus, *request, response);
+  RETURN_IF_ERROR(Forward(GetCoordinatorClient(), kNoCoordinator,
+                          &proto::VectorDBService::Stub::GetBackupStatus, *request, response));
+  // The status names the collection of the backup. The caller needs the
+  // permission that starts a backup of it.
+  return guard_.Authorize(auth::Permission::BACKUP, response->collection_name());
 }
 
 grpc::Status ProxyService::GetRestoreStatus(grpc::ServerContext* /*context*/,
                                             const proto::GetRestoreStatusRequest* request,
                                             proto::GetRestoreStatusResponse* response) {
-  return Forward(GetCoordinatorClient(), kNoCoordinator,
-                 &proto::VectorDBService::Stub::GetRestoreStatus, *request, response);
+  RETURN_IF_ERROR(Forward(GetCoordinatorClient(), kNoCoordinator,
+                          &proto::VectorDBService::Stub::GetRestoreStatus, *request, response));
+  // The caller needs the permission that starts a restore into the target.
+  return guard_.Authorize(auth::Permission::RESTORE, response->target_collection_name());
 }
 
 grpc::Status ProxyService::ListBackups(grpc::ServerContext* /*context*/,
@@ -569,7 +582,14 @@ grpc::Status ProxyService::ListBackups(grpc::ServerContext* /*context*/,
 grpc::Status ProxyService::CancelBackup(grpc::ServerContext* /*context*/,
                                         const proto::CancelBackupRequest* request,
                                         proto::CancelBackupResponse* response) {
-  RETURN_IF_ERROR(guard_.Check(auth::Permission::BACKUP, /*collection_name=*/""));
+  // The status of the job names its collection. The caller needs the
+  // permission that starts a backup of it.
+  proto::GetBackupStatusRequest status_request;
+  status_request.set_backup_id(request->backup_id());
+  proto::GetBackupStatusResponse status;
+  RETURN_IF_ERROR(Forward(GetCoordinatorClient(), kNoCoordinator,
+                          &proto::VectorDBService::Stub::GetBackupStatus, status_request, &status));
+  RETURN_IF_ERROR(guard_.Authorize(auth::Permission::BACKUP, status.collection_name()));
   return Forward(GetCoordinatorClient(), kNoCoordinator,
                  &proto::VectorDBService::Stub::CancelBackup, *request, response);
 }
