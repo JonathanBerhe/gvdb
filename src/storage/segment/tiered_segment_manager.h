@@ -125,6 +125,12 @@ class TieredSegmentManager : public ISegmentStore {
   mutable std::mutex upload_mutex_;
   std::unordered_set<uint32_t> uploading_;
   std::unordered_map<uint32_t, FailedUploadState> failed_uploads_;
+  // Segments that DropSegment is dropping. No upload starts for them, a
+  // running upload stops between two files, and DropSegment waits on
+  // upload_done_cv_ until their upload ends, because the upload reads the
+  // segment that the drop frees.
+  std::unordered_set<uint32_t> dropping_;
+  std::condition_variable upload_done_cv_;
 
   // Background retry of failed uploads. The thread sleeps on retry_cv_ until a
   // failed upload becomes eligible for retry (or a new failure is recorded) and
@@ -173,6 +179,9 @@ class TieredSegmentManager : public ISegmentStore {
   // Publish the current pending-failed-upload count to the metrics registry.
   // Caller must hold upload_mutex_.
   void UpdateFailedUploadsMetricLocked() const;
+
+  // True while DropSegment drops the segment with this key.
+  [[nodiscard]] bool IsDropping(uint32_t seg_key) const;
 
   // Download a segment's files from object storage to local cache
   absl::Status DownloadSegmentFromS3(core::SegmentId id) const;

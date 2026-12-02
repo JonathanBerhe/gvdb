@@ -45,8 +45,17 @@ std::vector<core::SegmentId> TieredSegmentManager::GetFailedUploads() const {
 // Internal S3 methods
 // ============================================================================
 
+bool TieredSegmentManager::IsDropping(uint32_t seg_key) const {
+  std::scoped_lock lock(upload_mutex_);
+  return dropping_.contains(seg_key);
+}
+
 absl::Status TieredSegmentManager::UploadSegmentToS3(core::SegmentId id) {
   auto seg_key = core::ToUInt32(id);
+  const auto dropped = [&] {
+    return absl::AbortedError(absl::StrCat("Segment ", seg_key, " is dropped; upload stopped"));
+  };
+  if (IsDropping(seg_key)) return dropped();
   auto* seg = local_->GetSegment(id);
   if (seg == nullptr) {
     return absl::NotFoundError(absl::StrCat("Segment not found for upload: ", seg_key));
@@ -57,12 +66,15 @@ absl::Status TieredSegmentManager::UploadSegmentToS3(core::SegmentId id) {
 
   // Upload each file
   for (const auto& filename : kSegmentFiles) {
+    if (IsDropping(seg_key)) return dropped();
     auto local_file = absl::StrCat(seg_path, "/", filename);
     if (!std::filesystem::exists(local_file)) continue;
 
     auto s3_key = MakeS3Key(col_id, seg_key, filename);
     RETURN_IF_ERROR(object_store_->PutObjectFromFile(s3_key, local_file));
   }
+
+  if (IsDropping(seg_key)) return dropped();
 
   // Update manifest
   ManifestEntry entry;
@@ -103,6 +115,10 @@ void TieredSegmentManager::RunUpload(core::SegmentId id, uint32_t prior_failures
 
   std::scoped_lock lock(upload_mutex_);
   uploading_.erase(seg_key);
+  upload_done_cv_.notify_all();
+
+  // A dropped segment needs no upload and no retry.
+  if (dropping_.contains(seg_key)) return;
 
   if (upload_status.ok()) {
     if (prior_failures > 0) {
@@ -171,6 +187,7 @@ void TieredSegmentManager::RetryLoop() {
         core::SegmentId seg_id = entry.first;
         uint32_t attempts = entry.second;
         failed_uploads_.erase(core::ToUInt32(seg_id));
+        if (dropping_.contains(core::ToUInt32(seg_id))) continue;
         uploading_.insert(core::ToUInt32(seg_id));
         upload_pool_->Enqueue([this, seg_id, attempts]() { RunUpload(seg_id, attempts); });
       }
@@ -217,7 +234,8 @@ void TieredSegmentManager::RedriveUnuploadedSegments() {
     {
       std::scoped_lock lock(upload_mutex_);
       // Skip if already tracked to avoid enqueuing a segment twice.
-      if (uploading_.contains(seg_key) || failed_uploads_.contains(seg_key)) {
+      if (uploading_.contains(seg_key) || failed_uploads_.contains(seg_key) ||
+          dropping_.contains(seg_key)) {
         continue;
       }
       uploading_.insert(seg_key);

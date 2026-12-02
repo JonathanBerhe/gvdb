@@ -17,9 +17,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace gvdb::storage {
@@ -95,6 +98,38 @@ class SegmentRejectingObjectStore : public InMemoryObjectStore {
 
  private:
   std::string rejected_key_part_;
+};
+
+// In-memory object store whose first file upload waits until Release(), so
+// a test can act while an upload runs.
+class BlockingObjectStore : public InMemoryObjectStore {
+ public:
+  // True once the first file upload waits.
+  bool Blocked() const { return blocked_.load(); }
+  void Release() {
+    {
+      std::scoped_lock lock(mutex_);
+      released_ = true;
+    }
+    released_cv_.notify_all();
+  }
+
+  absl::Status PutObjectFromFile(const std::string& key,
+                                 const std::string& local_file_path) override {
+    if (!first_put_done_.exchange(true)) {
+      blocked_.store(true);
+      std::unique_lock lock(mutex_);
+      released_cv_.wait(lock, [this] { return released_; });
+    }
+    return InMemoryObjectStore::PutObjectFromFile(key, local_file_path);
+  }
+
+ private:
+  std::atomic<bool> first_put_done_{false};
+  std::atomic<bool> blocked_{false};
+  std::mutex mutex_;
+  std::condition_variable released_cv_;
+  bool released_ = false;
 };
 
 struct TieredTest {
@@ -283,6 +318,46 @@ TEST_CASE_FIXTURE(TieredTest, "DropUploadedSegmentRemovesRemoteCopy") {
   // Only the marker is left. The dropped segment is not tracked as remote any
   // more, so it is not counted as a remote-only segment.
   CHECK_EQ(tiered->GetSegmentCount(), 1);
+}
+
+// A drop during an upload waits until the upload stops, and the stopped
+// upload leaves nothing behind: no remote copy, no manifest entry, no
+// tracking and no retry. With delete_files false, the local files stay, so
+// an upload that does not stop goes on to read the dropped segment.
+TEST_CASE_FIXTURE(TieredTest, "DropDuringAnUploadWaitsAndLeavesNothing") {
+  bool delete_files = true;
+  SUBCASE("delete the local files") { delete_files = true; }
+  SUBCASE("keep the local files") { delete_files = false; }
+  CAPTURE(delete_files);
+
+  auto parts = MakeTieredOver(std::make_unique<BlockingObjectStore>(), /*upload_threads=*/1,
+                              std::chrono::milliseconds(10));
+  auto& tiered = parts.tiered;
+  auto* store = parts.store;
+
+  auto seg_id = FlushOneSegment(*tiered, 30);
+  REQUIRE(test::WaitFor([&] { return store->Blocked(); }));
+
+  std::atomic<bool> dropped{false};
+  absl::Status drop_status;
+  std::thread dropper([&] {
+    drop_status = tiered->DropSegment(seg_id, delete_files);
+    dropped.store(true);
+  });
+  // The drop waits for the upload, which waits for Release().
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  CHECK_FALSE(dropped.load());
+
+  store->Release();
+  dropper.join();
+  REQUIRE(drop_status.ok());
+
+  auto objects = store->ListObjects(SegmentKeyPrefix(seg_id));
+  REQUIRE(objects.ok());
+  CHECK(objects->empty());
+  CHECK_FALSE(store->GetObject(kManifestKey).ok());
+  CHECK_EQ(tiered->GetSegmentCount(), 0);
+  CHECK(tiered->GetFailedUploads().empty());
 }
 
 TEST_CASE_FIXTURE(TieredTest, "MultipleCollectionsUploadAndSearch") {
