@@ -783,6 +783,7 @@ impl GvdbClient {
             error_message: response.error_message,
             elapsed_seconds: response.elapsed_seconds,
             manifest_uri: response.manifest_uri,
+            collection_name: response.collection_name,
         })
     }
 
@@ -803,6 +804,7 @@ impl GvdbClient {
             shards_completed: response.shards_completed,
             error_message: response.error_message,
             elapsed_seconds: response.elapsed_seconds,
+            target_collection_name: response.target_collection_name,
         })
     }
 

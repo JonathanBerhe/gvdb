@@ -52,6 +52,7 @@ class BackupStatus:
     error_message: str
     elapsed_seconds: float
     manifest_uri: str
+    collection_name: str = ""
 
 
 @dataclass
@@ -64,6 +65,7 @@ class RestoreStatus:
     shards_completed: int
     error_message: str
     elapsed_seconds: float
+    target_collection_name: str = ""
 
 
 @dataclass
@@ -767,6 +769,7 @@ class GVDBClient:
             error_message=resp.error_message,
             elapsed_seconds=resp.elapsed_seconds,
             manifest_uri=resp.manifest_uri,
+            collection_name=resp.collection_name,
         )
 
     def get_restore_status(self, restore_id: str) -> RestoreStatus:
@@ -788,6 +791,7 @@ class GVDBClient:
             shards_completed=resp.shards_completed,
             error_message=resp.error_message,
             elapsed_seconds=resp.elapsed_seconds,
+            target_collection_name=resp.target_collection_name,
         )
 
     def wait_for_backup(
