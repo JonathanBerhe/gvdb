@@ -60,18 +60,19 @@ ServerConfig Config::ParseServerConfig(const YAML::Node& node) {
       }
     }
     if (auth_node["roles"] && auth_node["roles"].IsSequence()) {
+      // Each entry keeps its key and role as written, with no default.
+      // RbacStore::Create refuses an entry with no key or an unknown role, so
+      // a mistake in an entry stops the server at startup.
       for (const auto& role_node : auth_node["roles"]) {
         auth::ApiKeyConfig akc;
         akc.key = GetOrDefault(role_node, "key", std::string{});
-        akc.role = GetOrDefault(role_node, "role", std::string{"admin"});
+        akc.role = GetOrDefault(role_node, "role", std::string{});
         if (role_node["collections"] && role_node["collections"].IsSequence()) {
           for (const auto& c : role_node["collections"]) {
             akc.collections.push_back(c.as<std::string>());
           }
         }
-        if (!akc.key.empty()) {
-          config.auth.roles.push_back(std::move(akc));
-        }
+        config.auth.roles.push_back(std::move(akc));
       }
     }
   }
