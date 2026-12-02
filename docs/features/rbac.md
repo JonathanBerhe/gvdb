@@ -37,6 +37,8 @@ server:
 
 Wildcards (`["*"]`) grant access to every collection.
 
+Each entry must have a `key` and a `role`. A role other than `admin` must also list its `collections`. If an entry breaks one of these rules, the server does not start and logs "Invalid auth config".
+
 ## Connect with an API key
 
 === "Python"

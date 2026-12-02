@@ -3,5 +3,5 @@
 gvdb_add_test(config_tests DISCOVER
   SOURCES
     config_test.cpp
-  DEPS gvdb::config gvdb::core
+  DEPS gvdb::auth gvdb::config gvdb::core
   TIMEOUT 30 LABELS unit)
