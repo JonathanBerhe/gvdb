@@ -119,7 +119,25 @@ grpc::Status WritePath::CheckGate(const rpc::PrimaryTermFromHeader& header,
   return grpc::Status::OK;
 }
 
-grpc::Status WritePath::Insert(const proto::InsertRequest& request, size_t* inserted) {
+grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
+                               const proto::InsertRequest& request, size_t* inserted) {
+  if (request.vectors().empty()) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Cannot insert empty vector batch");
+  }
+  if (static_cast<size_t>(request.vectors().size()) > kMaxInsertBatch) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                        absl::StrCat("Batch size exceeds maximum (", kMaxInsertBatch,
+                                     " vectors). Current batch: ", request.vectors().size()));
+  }
+
+  // The first vector's id is the shard sample: the proxy splits per shard
+  // before it sends, so all vectors in an RPC share a shard. A malformed
+  // client that sends mixed shards still gets the gate of the dominant one.
+  if (auto gate = CheckGate(header, request.collection_name(), request.vectors(0).id());
+      !gate.ok()) {
+    return gate;
+  }
+
   // Get all segment IDs for this collection
   auto segment_ids_result = resolver_.GetSegmentIds(request.collection_name());
   if (!segment_ids_result.ok()) {
@@ -301,88 +319,6 @@ grpc::Status WritePath::Insert(const proto::InsertRequest& request, size_t* inse
 
   common::MetricsRegistry::Instance().RecordInsert(request.collection_name(), true, total_inserted);
   *inserted = total_inserted;
-  return grpc::Status::OK;
-}
-
-grpc::Status WritePath::StreamInsertChunk(const proto::InsertRequest& chunk,
-                                          const std::string& metrics_collection,
-                                          uint64_t* inserted) {
-  auto segment_ids_result = resolver_.GetSegmentIds(chunk.collection_name());
-  if (!segment_ids_result.ok()) {
-    return rpc::ToGrpcStatus(segment_ids_result.status());
-  }
-  const auto& segment_ids = *segment_ids_result;
-  size_t num_shards = segment_ids.size();
-
-  auto* first_segment = segment_store_->GetSegment(segment_ids[0]);
-  if (!first_segment) {
-    return rpc::ToGrpcStatus(absl::NotFoundError("Segment not found"));
-  }
-  uint32_t dimension = first_segment->GetDimension();
-  const core::MetricType metric = first_segment->GetMetric();
-
-  struct ShardBatch {
-    std::vector<core::Vector> vectors;
-    std::vector<core::VectorId> ids;
-    std::vector<core::Metadata> metadata;
-    bool has_metadata = false;
-  };
-  std::vector<ShardBatch> shard_batches(num_shards);
-
-  for (const auto& proto_vec : chunk.vectors()) {
-    auto vec_result = rpc::FromProto(proto_vec);
-    if (!vec_result.ok()) return rpc::ToGrpcStatus(vec_result.status());
-
-    core::VectorId vid = vec_result->first;
-    uint32_t shard_idx =
-        core::ShardIndexForVector(core::ToUInt64(vid), static_cast<uint32_t>(num_shards));
-
-    auto& batch = shard_batches[shard_idx];
-    batch.ids.push_back(vid);
-    batch.vectors.push_back(std::move(vec_result->second));
-
-    if (proto_vec.has_metadata()) {
-      batch.has_metadata = true;
-      auto meta_result = rpc::FromProto(proto_vec.metadata());
-      if (!meta_result.ok()) return rpc::ToGrpcStatus(meta_result.status());
-      batch.metadata.push_back(std::move(*meta_result));
-    } else if (batch.has_metadata) {
-      batch.metadata.emplace_back();
-    }
-  }
-
-  for (const auto& batch : shard_batches) {
-    for (const auto& vec : batch.vectors) {
-      if (static_cast<uint32_t>(vec.dimension()) != dimension) {
-        return rpc::ToGrpcStatus(absl::InvalidArgumentError(absl::StrFormat(
-            "Vector dimension mismatch: expected %d, got %d", dimension, vec.dimension())));
-      }
-      if (auto status = core::CheckVectorForMetric(metric, vec); !status.ok()) {
-        return rpc::ToGrpcStatus(status);
-      }
-    }
-  }
-
-  for (uint32_t i = 0; i < num_shards; ++i) {
-    auto& batch = shard_batches[i];
-    if (batch.ids.empty()) continue;
-
-    auto* segment = segment_store_->GetSegment(segment_ids[i]);
-    if (!segment) continue;
-
-    absl::Status status;
-    if (batch.has_metadata) {
-      status = segment->AddVectorsWithMetadata(batch.vectors, batch.ids, batch.metadata);
-    } else {
-      status = segment->AddVectors(batch.vectors, batch.ids);
-    }
-
-    if (!status.ok()) {
-      common::MetricsRegistry::Instance().RecordInsert(metrics_collection, false, 0);
-      return rpc::ToGrpcStatus(status);
-    }
-    *inserted += batch.ids.size();
-  }
   return grpc::Status::OK;
 }
 

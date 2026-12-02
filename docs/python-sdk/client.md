@@ -94,6 +94,8 @@ total = client.stream_insert(
 )
 ```
 
+The server writes each chunk as one `insert` call, so `batch_size` can be at most 50,000.
+
 ### Delete
 
 ```python
