@@ -23,11 +23,6 @@ absl::StatusOr<config::GVDBConfig> LoadConfig(const std::string& path) {
   return std::move(*loaded);
 }
 
-config::GVDBConfig LoadConfigOrDefault(const std::string& path) {
-  auto loaded = LoadConfig(path);
-  return loaded.ok() ? std::move(*loaded) : config::Config::GetDefault();
-}
-
 absl::StatusOr<SegmentStoreParts> BuildSegmentStore(const config::StorageConfig& storage,
                                                     const std::string& data_dir,
                                                     ObjectStoreFailure on_failure) {
