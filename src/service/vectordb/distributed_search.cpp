@@ -36,6 +36,14 @@ grpc::Status ReadPath::SearchDistributed(const proto::SearchRequest* request,
                         "No shards found for collection: " + request->collection_name());
   }
 
+  // Each data node keeps only the vectors of the asked shard, so it needs the
+  // shard count that routes vectors to shards.
+  auto shard_segments = resolver_.GetSegmentIds(request->collection_name());
+  if (!shard_segments.ok()) {
+    return rpc::ToGrpcStatus(shard_segments.status());
+  }
+  const auto num_shards = static_cast<uint32_t>(shard_segments->size());
+
   common::Logger::Instance().Info("Distributed search: {} shards for '{}'", targets.size(),
                                   request->collection_name());
 
@@ -60,77 +68,79 @@ grpc::Status ReadPath::SearchDistributed(const proto::SearchRequest* request,
   futures.reserve(targets.size());
 
   for (const auto& target : targets) {
-    futures.push_back(std::async(std::launch::async, [&target, &query, &request]() -> ShardResult {
-      ShardResult result;
-      result.shard_id = target.shard_id;
+    futures.push_back(
+        std::async(std::launch::async, [&target, &query, &request, num_shards]() -> ShardResult {
+          ShardResult result;
+          result.shard_id = target.shard_id;
 
-      if (target.options.empty()) {
-        // Coordinator returned no candidates for this shard at all;
-        // surface explicitly rather than silently dropping.
-        result.last_status_code = grpc::StatusCode::FAILED_PRECONDITION;
-        result.last_error = "no routable nodes for shard";
-        return result;
-      }
+          if (target.options.empty()) {
+            // Coordinator returned no candidates for this shard at all;
+            // surface explicitly rather than silently dropping.
+            result.last_status_code = grpc::StatusCode::FAILED_PRECONDITION;
+            result.last_error = "no routable nodes for shard";
+            return result;
+          }
 
-      // Project resolver-side options into the proto type the helper
-      // consumes. Same data, different message: the resolver layer
-      // intentionally keeps internal.pb.h out of its public header.
-      google::protobuf::RepeatedPtrField<proto::internal::RouteQueryNodeOption> proto_options;
-      for (const auto& o : target.options) {
-        auto* p = proto_options.Add();
-        p->set_node_id(o.node_id);
-        p->set_node_address(o.node_address);
-        p->set_is_primary(o.is_primary);
-      }
+          // Project resolver-side options into the proto type the helper
+          // consumes. Same data, different message: the resolver layer
+          // intentionally keeps internal.pb.h out of its public header.
+          google::protobuf::RepeatedPtrField<proto::internal::RouteQueryNodeOption> proto_options;
+          for (const auto& o : target.options) {
+            auto* p = proto_options.Add();
+            p->set_node_id(o.node_id);
+            p->set_node_address(o.node_address);
+            p->set_is_primary(o.is_primary);
+          }
 
-      auto rpc_result = rpc::CallWithReplicaFallback(
-          proto_options, std::chrono::milliseconds(10000), "search",
-          [&](grpc::ClientContext* ctx, const std::string& addr) -> grpc::Status {
-            // Defensive clear: today's helper returns on first OK,
-            // so this lambda runs at most once with a successful
-            // status. If a future maintainer changes the helper's
-            // strategy (e.g. best-of-N) this prevents accumulating
-            // duplicate entries from multiple successful retries.
-            result.entries.clear();
+          auto rpc_result = rpc::CallWithReplicaFallback(
+              proto_options, std::chrono::milliseconds(10000), "search",
+              [&](grpc::ClientContext* ctx, const std::string& addr) -> grpc::Status {
+                // Defensive clear: today's helper returns on first OK,
+                // so this lambda runs at most once with a successful
+                // status. If a future maintainer changes the helper's
+                // strategy (e.g. best-of-N) this prevents accumulating
+                // duplicate entries from multiple successful retries.
+                result.entries.clear();
 
-            auto channel = grpc::CreateChannel(addr, grpc::InsecureChannelCredentials());
-            auto stub = proto::internal::InternalService::NewStub(channel);
+                auto channel = grpc::CreateChannel(addr, grpc::InsecureChannelCredentials());
+                auto stub = proto::internal::InternalService::NewStub(channel);
 
-            proto::internal::ExecuteShardQueryRequest shard_req;
-            shard_req.set_collection_id(target.collection_id);
-            shard_req.set_shard_id(target.shard_id);
-            shard_req.set_top_k(request->top_k());
-            shard_req.set_filter(request->filter());
-            shard_req.set_return_metadata(request->return_metadata());
-            for (int i = 0; i < query.dimension(); ++i) {
-              shard_req.add_query_vector(query.data()[i]);
-            }
-
-            proto::internal::ExecuteShardQueryResponse shard_resp;
-            auto status = stub->ExecuteShardQuery(ctx, shard_req, &shard_resp);
-            if (status.ok()) {
-              for (const auto& r : shard_resp.results()) {
-                ShardEntry entry;
-                entry.id = r.id();
-                entry.distance = r.distance();
-                if (r.metadata().fields_size() > 0) {
-                  entry.metadata = r.metadata();
+                proto::internal::ExecuteShardQueryRequest shard_req;
+                shard_req.set_collection_id(target.collection_id);
+                shard_req.set_shard_id(target.shard_id);
+                shard_req.set_num_shards(num_shards);
+                shard_req.set_top_k(request->top_k());
+                shard_req.set_filter(request->filter());
+                shard_req.set_return_metadata(request->return_metadata());
+                for (int i = 0; i < query.dimension(); ++i) {
+                  shard_req.add_query_vector(query.data()[i]);
                 }
-                result.entries.push_back(std::move(entry));
-              }
-            }
-            return status;
-          });
 
-      result.ok = rpc_result.final_status.ok();
-      result.last_status_code = rpc_result.final_status.error_code();
-      result.last_error = std::string(rpc_result.final_status.error_message());
-      if (!result.ok) {
-        common::Logger::Instance().Warn("Shard {} search exhausted candidates: {}", target.shard_id,
-                                        result.last_error);
-      }
-      return result;
-    }));
+                proto::internal::ExecuteShardQueryResponse shard_resp;
+                auto status = stub->ExecuteShardQuery(ctx, shard_req, &shard_resp);
+                if (status.ok()) {
+                  for (const auto& r : shard_resp.results()) {
+                    ShardEntry entry;
+                    entry.id = r.id();
+                    entry.distance = r.distance();
+                    if (r.metadata().fields_size() > 0) {
+                      entry.metadata = r.metadata();
+                    }
+                    result.entries.push_back(std::move(entry));
+                  }
+                }
+                return status;
+              });
+
+          result.ok = rpc_result.final_status.ok();
+          result.last_status_code = rpc_result.final_status.error_code();
+          result.last_error = std::string(rpc_result.final_status.error_message());
+          if (!result.ok) {
+            common::Logger::Instance().Warn("Shard {} search exhausted candidates: {}",
+                                            target.shard_id, result.last_error);
+          }
+          return result;
+        }));
   }
 
   // Collect and merge results. Surface partial failures explicitly:

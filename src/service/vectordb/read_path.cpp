@@ -205,13 +205,19 @@ grpc::Status ReadPath::Search(const proto::SearchRequest& request,
 
   common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), true);
 
+  // The executor searched every local segment of the collection, so the
+  // metadata comes from the same segments.
+  const auto searched_segments = request.return_metadata()
+                                     ? locator_.LocalCollectionSegments(collection_id)
+                                     : std::vector<storage::Segment*>{};
+
   // Build response with optional metadata enrichment
   for (const auto& entry : search_result->entries) {
     auto* proto_entry = response->add_results();
     rpc::ToProto(entry, proto_entry);
 
     if (request.return_metadata()) {
-      if (auto meta = locator_.FindMetadata(entry.id, segment_ids)) {
+      if (auto meta = SegmentLocator::FindMetadata(entry.id, searched_segments)) {
         rpc::ToProto(*meta, proto_entry->mutable_metadata());
       }
     }
@@ -277,16 +283,18 @@ grpc::Status ReadPath::RangeSearch(const proto::RangeSearchRequest& request,
     }
   }
 
-  const auto& segment_ids = *segment_ids_result;
+  // Every segment of the collection, with the ones that replaced a full
+  // shard segment.
+  auto segments = locator_.CollectionSegments(request.collection_name());
+  if (!segments.ok()) {
+    return rpc::ToGrpcStatus(segments.status());
+  }
 
   int max_results = request.max_results() > 0 ? request.max_results() : 1000;
 
   // Search each segment and merge results
   std::vector<core::SearchResultEntry> all_results;
-  for (auto seg_id : segment_ids) {
-    auto* segment = locator_.GetOrReplicate(seg_id);
-    if (!segment) continue;
-
+  for (auto* segment : *segments) {
     absl::StatusOr<core::SearchResult> seg_result;
     if (!*filter) {
       seg_result = segment->SearchRange(*query_result, *radius, max_results);
@@ -312,7 +320,7 @@ grpc::Status ReadPath::RangeSearch(const proto::RangeSearchRequest& request,
     rpc::ToProto(entry, proto_entry);
 
     if (request.return_metadata()) {
-      if (auto meta = locator_.FindMetadata(entry.id, segment_ids)) {
+      if (auto meta = SegmentLocator::FindMetadata(entry.id, *segments)) {
         rpc::ToProto(*meta, proto_entry->mutable_metadata());
       }
     }
@@ -365,10 +373,11 @@ grpc::Status ReadPath::HybridSearch(const proto::HybridSearchRequest& request,
   }
   float sparse_weight = request.sparse_weight() > 0 ? request.sparse_weight() : 0.0f;
 
-  // Get segments
-  auto segment_ids_result = resolver_.GetSegmentIds(request.collection_name());
-  if (!segment_ids_result.ok()) {
-    return rpc::ToGrpcStatus(segment_ids_result.status());
+  // Every segment of the collection, with the ones that replaced a full
+  // shard segment.
+  auto segments = locator_.CollectionSegments(request.collection_name());
+  if (!segments.ok()) {
+    return rpc::ToGrpcStatus(segments.status());
   }
 
   // Determine weights
@@ -377,10 +386,7 @@ grpc::Status ReadPath::HybridSearch(const proto::HybridSearchRequest& request,
   std::string text_field = request.text_field().empty() ? "text" : request.text_field();
 
   // Build text index on-the-fly for segments that don't have one
-  for (const auto& seg_id : *segment_ids_result) {
-    auto* segment = segment_store_->GetSegment(seg_id);
-    if (!segment) continue;
-
+  for (auto* segment : *segments) {
     // Build text index from metadata if not already built
     auto bm25 = std::make_unique<index::BM25Index>();
     segment->BuildTextIndex(std::move(bm25), text_field).IgnoreError();
@@ -394,10 +400,7 @@ grpc::Status ReadPath::HybridSearch(const proto::HybridSearchRequest& request,
 
   // Search each segment
   std::vector<core::SearchResultEntry> all_entries;
-  for (const auto& seg_id : *segment_ids_result) {
-    auto* segment = segment_store_->GetSegment(seg_id);
-    if (!segment) continue;
-
+  for (const auto* segment : *segments) {
     absl::StatusOr<core::SearchResult> result;
 
     const core::SparseVector* sq_ptr = sparse_query ? &*sparse_query : nullptr;
@@ -431,7 +434,7 @@ grpc::Status ReadPath::HybridSearch(const proto::HybridSearchRequest& request,
     rpc::ToProto(all_entries[i], proto_entry);
 
     if (request.return_metadata()) {
-      if (auto meta = locator_.FindMetadata(all_entries[i].id, *segment_ids_result)) {
+      if (auto meta = SegmentLocator::FindMetadata(all_entries[i].id, *segments)) {
         rpc::ToProto(*meta, proto_entry->mutable_metadata());
       }
     }
