@@ -42,9 +42,4 @@ int FaissHNSWIndex::GetEfSearch() const {
 
 core::IndexType FaissHNSWIndex::GetIndexType() const { return core::IndexType::HNSW; }
 
-float FaissHNSWIndex::ToFaissRadius(float radius) const {
-  const float faiss_radius = FaissIndexBase::ToFaissRadius(radius);
-  return GetMetricType() == core::MetricType::L2 ? faiss_radius : -faiss_radius;
-}
-
 }  // namespace gvdb::index

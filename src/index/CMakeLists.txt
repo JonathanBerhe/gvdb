@@ -19,31 +19,18 @@ gvdb_add_library(index
     OpenMP::OpenMP_CXX
 )
 
+target_link_libraries(gvdb_index PUBLIC faiss)
+
 if(GVDB_WITH_CUDA)
   target_sources(gvdb_index PRIVATE cuda/cuda_compute.cpp)
   target_compile_definitions(gvdb_index PUBLIC GVDB_HAS_CUDA=1)
-  # DO NOT simplify the LINK_GROUP / WHOLE_ARCHIVE expression. It works
-  # around two linker quirks in upstream faiss v1.8.0:
-  #
-  #   1. libfaiss_gpu.a calls back into CPU symbols (faiss::ParameterSpace,
-  #      faiss::IndexShardsIVF, ...). In the natural order `faiss faiss_gpu`
-  #      the linker has already discarded faiss when faiss_gpu's references
-  #      appear. LINK_GROUP RESCAN emits --start-group/--end-group so the
-  #      linker scans the group again.
-  #
-  #   2. Upstream faiss attaches faiss_gpu with $<LINK_LIBRARY:WHOLE_ARCHIVE,...>
-  #      on its own interface. Naming faiss_gpu in the group without the same
-  #      feature makes CMake fail ("specified with the feature
-  #      'WHOLE_ARCHIVE', has already occurred without any feature").
+  # With FAISS_ENABLE_GPU, faiss builds its GPU code as an object library
+  # inside the faiss library itself, so linking faiss is enough.
   target_link_libraries(gvdb_index
-    PUBLIC
-      "$<LINK_GROUP:RESCAN,faiss,$<LINK_LIBRARY:WHOLE_ARCHIVE,faiss_gpu>>"
     PRIVATE
       CUDA::cudart
       CUDA::cublas
   )
-else()
-  target_link_libraries(gvdb_index PUBLIC faiss)
 endif()
 
 if(GVDB_WITH_METAL)

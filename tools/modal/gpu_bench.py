@@ -50,7 +50,7 @@ TOOLCHAIN_FILE = f"{REPO_REMOTE}/cmake/toolchains/linux-clang-libcxx.cmake"
 app = modal.App("gvdb-gpu-bench")
 
 image = (
-    # Ubuntu 24.04 ships cmake >= 3.28, satisfying faiss v1.8.0's requirement.
+    # Ubuntu 24.04 ships cmake >= 3.28, satisfying faiss v1.16.0's requirement (3.24).
     # CUDA 13.4 is the first release that supports libc++ host code.
     modal.Image.from_registry(
         "nvidia/cuda:13.5.0-devel-ubuntu24.04",

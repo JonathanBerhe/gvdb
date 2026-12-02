@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <string>
@@ -606,6 +607,33 @@ TEST_CASE("A FAISS index file without the GVDB header fails to load") {
   FaissFlatIndex index(4, core::MetricType::L2);
   auto status = index.Deserialize(path);
   CHECK_EQ(status.code(), absl::StatusCode::kFailedPrecondition);
+}
+
+// FAISS builds the HNSW graph on several OpenMP threads. The build must give
+// the same graph for the same vectors every time: the older lock-based build
+// let a thread read a neighbor list while another thread wrote it, which gave
+// a different graph on each run and sometimes a neighbor id out of range.
+TEST_CASE("FAISS HNSW builds the same graph for the same vectors") {
+  constexpr core::Dimension kDim = 32;
+  constexpr size_t kCount = 4000;
+  const auto vectors = test::RandomVectors(kCount, kDim, 11);
+  const auto ids = test::SequentialIds(kCount);
+
+  test::ScopedTempDir dir("gvdb_index_hnsw_build");
+  auto build_and_read = [&](const std::string& name) {
+    FaissHNSWIndex index(kDim, core::MetricType::L2, /*M=*/16, /*ef_construction=*/100,
+                         /*ef_search=*/50);
+    REQUIRE(index.Build(vectors, ids).ok());
+    const std::string path = dir.str() + "/" + name + ".index";
+    REQUIRE(index.Serialize(path).ok());
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+
+  const std::string first = build_and_read("first");
+  const std::string second = build_and_read("second");
+  REQUIRE_FALSE(first.empty());
+  CHECK(first == second);
 }
 
 // ============================================================================
