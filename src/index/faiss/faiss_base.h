@@ -116,7 +116,7 @@ class FaissIndexBase : public core::IVectorIndex {
 
   // The FAISS range_search radius of a canonical radius: a squared distance
   // for L2, the smallest dot product for INNER_PRODUCT and COSINE.
-  [[nodiscard]] virtual float ToFaissRadius(float radius) const;
+  [[nodiscard]] float ToFaissRadius(float radius) const;
 
   // Adds vectors to the FAISS index and records their ids under the next
   // rows. Caller must hold the lock for writing.

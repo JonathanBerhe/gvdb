@@ -142,7 +142,7 @@ find_package(OpenMP REQUIRED)
 # ----------------------------------------------------------------------------
 gvdb_fetch(faiss
   GIT_REPOSITORY https://github.com/facebookresearch/faiss.git
-  GIT_TAG        v1.8.0
+  GIT_TAG        v1.16.0
   OPTIONS
     FAISS_ENABLE_GPU=${GVDB_WITH_CUDA}
     FAISS_ENABLE_PYTHON=OFF
