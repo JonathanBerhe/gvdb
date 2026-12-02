@@ -3,12 +3,14 @@
 //
 // ReadPath without a gRPC server. The handler tests in
 // vectordb_service_search_test.cpp and network_test.cpp cover the results;
-// this file covers the query counters that GetStats reports and the paging
-// of ListVectors.
+// this file covers the query counters that GetStats reports, the paging of
+// ListVectors, and the segments that replace a full shard segment.
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "compute/query_executor.h"
@@ -124,6 +126,81 @@ TEST_CASE_FIXTURE(ReadPathFixture, "ReadPath::ListVectors pages through the coll
     CHECK_EQ(response.total_count(), kVectorCount);
     CHECK_EQ(response.vectors_size(), row.expected_count);
     CHECK_EQ(response.has_more(), row.has_more);
+  }
+}
+
+// When the shard segment is full, new writes go to a new segment of the
+// collection. Every search, and the metadata of its results, must include it.
+TEST_CASE_FIXTURE(ReadPathFixture, "ReadPath searches the segment that replaced a full one") {
+  auto shard_segments = resolver_->GetSegmentIds("c");
+  REQUIRE(shard_segments.ok());
+  core::IndexConfig flat;
+  flat.index_type = core::IndexType::FLAT;
+  flat.dimension = kDimension;
+  flat.metric_type = core::MetricType::L2;
+  REQUIRE(segment_store_->SealSegment((*shard_segments)[0], flat).ok());
+
+  auto collection_id = resolver_->GetCollectionId("c");
+  REQUIRE(collection_id.ok());
+  auto* rotated = segment_store_->GetWritableSegment(*collection_id);
+  REQUIRE(rotated != nullptr);
+  REQUIRE(rotated->GetId() != (*shard_segments)[0]);
+
+  // The vectors 101 to 103 are far from the 25 random ones, at distances 0, 2
+  // and 4 from the query.
+  std::vector<core::Vector> vectors;
+  std::vector<core::Metadata> metadata;
+  for (int i = 0; i < 3; ++i) {
+    const auto value = 100.0F + static_cast<float>(i);
+    vectors.emplace_back(std::vector<float>(kDimension, value));
+    metadata.push_back({{"text", std::string("rotated words")}, {"tag", std::string("new")}});
+  }
+  REQUIRE(rotated->AddVectorsWithMetadata(vectors, test::SequentialIds(3, 101), metadata).ok());
+  proto::Vector query;
+  rpc::ToProto(core::Vector(std::vector<float>(kDimension, 100.0F)), &query);
+  const std::vector<uint64_t> expected_ids = {101, 102, 103};
+
+  auto check = [&](const auto& results) {
+    std::vector<uint64_t> ids;
+    for (const auto& result : results) {
+      ids.push_back(result.id());
+      CHECK(result.metadata().fields().contains("tag"));
+    }
+    // Hybrid search ranks by fused rank, so only the set of ids counts.
+    std::ranges::sort(ids);
+    CHECK_EQ(ids, expected_ids);
+  };
+
+  SUBCASE("Search returns the metadata of the new segment") {
+    proto::SearchRequest request;
+    request.set_collection_name("c");
+    *request.mutable_query_vector() = query;
+    request.set_top_k(3);
+    request.set_return_metadata(true);
+    proto::SearchResponse response;
+    REQUIRE(read_path_->Search(request, &response).ok());
+    check(response.results());
+  }
+  SUBCASE("RangeSearch searches the new segment") {
+    proto::RangeSearchRequest request;
+    request.set_collection_name("c");
+    *request.mutable_query_vector() = query;
+    request.set_radius(5.0F);
+    request.set_return_metadata(true);
+    proto::RangeSearchResponse response;
+    REQUIRE(read_path_->RangeSearch(request, &response).ok());
+    check(response.results());
+  }
+  SUBCASE("HybridSearch searches the new segment") {
+    proto::HybridSearchRequest request;
+    request.set_collection_name("c");
+    *request.mutable_query_vector() = query;
+    request.set_text_query("rotated");
+    request.set_top_k(3);
+    request.set_return_metadata(true);
+    proto::HybridSearchResponse response;
+    REQUIRE(read_path_->HybridSearch(request, &response).ok());
+    check(response.results());
   }
 }
 

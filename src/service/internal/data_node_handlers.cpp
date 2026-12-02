@@ -7,7 +7,11 @@
 
 #include "cluster/datanode/primary_term_tracker.h"
 
+#include <algorithm>
+#include <memory>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 #include "cluster/datanode/shard_write_gate.h"
 #include "common/logger.h"
 #include "core/filter.h"
@@ -325,11 +329,25 @@ grpc::Status InternalService::ExecuteShardQuery(
     common::Logger::Instance().Debug("ExecuteShardQuery: collection={}, top_k={}", collection_id,
                                      top_k);
 
-    uint32_t shard_id = request->shard_id();
-    core::SegmentId segment_id =
-        core::ShardSegmentId(core::MakeCollectionId(collection_id), shard_id);
-    auto* segment = segment_store_->GetSegment(segment_id);
-    if (!segment) {
+    const uint32_t shard_id = request->shard_id();
+    const uint32_t num_shards = request->num_shards();
+    if (shard_id >= num_shards) {
+      return grpc::Status(
+          grpc::StatusCode::INVALID_ARGUMENT,
+          absl::StrCat("shard_id ", shard_id, " must be less than num_shards ", num_shards));
+    }
+    const core::ShardScope shard{shard_id, num_shards};
+
+    // A write for the shard can land in any segment of the collection on this
+    // node: the shard segment, or a segment that replaced it when it was full.
+    // So search every segment of the collection, and keep the vectors of the
+    // shard.
+    std::vector<storage::Segment*> segments;
+    for (const auto& segment_id :
+         segment_store_->GetCollectionSegments(core::MakeCollectionId(collection_id))) {
+      if (auto* segment = segment_store_->GetSegment(segment_id)) segments.push_back(segment);
+    }
+    if (segments.empty()) {
       return grpc::Status(grpc::StatusCode::NOT_FOUND,
                           absl::StrCat("Segment not found for collection ", collection_id));
     }
@@ -343,41 +361,58 @@ grpc::Status InternalService::ExecuteShardQuery(
     core::Vector query(query_data);
 
     // Validate dimension
-    if (query.dimension() != segment->GetDimension()) {
+    const auto* first = segments.front();
+    if (query.dimension() != first->GetDimension()) {
       return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
-                          absl::StrCat("Query dimension mismatch: expected ",
-                                       segment->GetDimension(), ", got ", query.dimension()));
+                          absl::StrCat("Query dimension mismatch: expected ", first->GetDimension(),
+                                       ", got ", query.dimension()));
     }
-    if (auto status = core::CheckVectorForMetric(segment->GetMetric(), query); !status.ok()) {
+    if (auto status = core::CheckVectorForMetric(first->GetMetric(), query); !status.ok()) {
       return rpc::ToGrpcStatus(status);
     }
 
-    // Execute search. A bad filter is an INVALID_ARGUMENT error.
-    absl::StatusOr<core::SearchResult> search_result;
-
+    // A bad filter is an INVALID_ARGUMENT error.
+    std::unique_ptr<core::FilterNode> filter;
     if (!request->filter().empty()) {
-      auto filter = core::FilterParser::parse(request->filter());
-      if (!filter.ok()) {
-        return rpc::ToGrpcStatus(filter.status());
+      auto parsed = core::FilterParser::parse(request->filter());
+      if (!parsed.ok()) {
+        return rpc::ToGrpcStatus(parsed.status());
       }
-      search_result = segment->SearchWithFilter(query, top_k, **filter);
-    } else {
-      search_result = segment->Search(query, top_k);
+      filter = std::move(*parsed);
     }
 
-    if (!search_result.ok()) {
-      return grpc::Status(grpc::StatusCode::INTERNAL,
-                          std::string(search_result.status().message()));
+    // Each segment returns its top_k nearest vectors of the shard. The
+    // nearest top_k of all segments are the result. A vector id that two
+    // segments hold counts once, with its nearest distance.
+    struct Hit {
+      core::SearchResultEntry entry;
+      const storage::Segment* segment;
+    };
+    std::vector<Hit> hits;
+    for (const auto* segment : segments) {
+      auto search_result = filter ? segment->SearchWithFilter(query, top_k, *filter, &shard)
+                                  : segment->Search(query, top_k, &shard);
+      if (!search_result.ok()) {
+        return grpc::Status(grpc::StatusCode::INTERNAL,
+                            std::string(search_result.status().message()));
+      }
+      for (const auto& entry : search_result->entries) hits.push_back({entry, segment});
     }
+    std::ranges::stable_sort(
+        hits, [](const Hit& a, const Hit& b) { return a.entry.distance < b.entry.distance; });
 
     // Convert results to proto
-    for (const auto& entry : search_result->entries) {
+    std::unordered_set<uint64_t> seen;
+    for (const auto& hit : hits) {
+      if (std::cmp_greater_equal(response->results_size(), top_k)) break;
+      const uint64_t id = core::ToUInt64(hit.entry.id);
+      if (!seen.insert(id).second) continue;
       auto* result = response->add_results();
-      result->set_id(core::ToUInt64(entry.id));
-      result->set_distance(entry.distance);
+      result->set_id(id);
+      result->set_distance(hit.entry.distance);
 
       if (request->return_metadata()) {
-        auto meta_result = segment->GetMetadata(entry.id);
+        auto meta_result = hit.segment->GetMetadata(hit.entry.id);
         if (meta_result.ok()) {
           rpc::ToProto(*meta_result, result->mutable_metadata());
         }

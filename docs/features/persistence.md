@@ -17,6 +17,8 @@ GROWING  →  SEALING  →  SEALED  →  FLUSHED
 
 A collection has **one growing segment per shard** at a time; auto-seal rotates it when the size threshold is hit.
 
+Search, range search and hybrid search look in every segment of the collection: the sealed segments and the growing segment that replaced them. On a data node, a shard query also looks in every segment of the collection and keeps the vectors of its shard.
+
 ## Write-ahead log
 
 - **16 MB buffer**, fsync every **1 s** by default.
