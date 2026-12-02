@@ -114,11 +114,18 @@ absl::StatusOr<std::vector<storage::Segment*>> SegmentLocator::CollectionSegment
   return segments;
 }
 
+std::vector<storage::Segment*> SegmentLocator::LocalCollectionSegments(
+    core::CollectionId collection_id) const {
+  std::vector<storage::Segment*> segments;
+  for (const auto& seg_id : segment_store_->GetCollectionSegments(collection_id)) {
+    if (auto* segment = segment_store_->GetSegment(seg_id)) segments.push_back(segment);
+  }
+  return segments;
+}
+
 std::optional<core::Metadata> SegmentLocator::FindMetadata(
-    core::VectorId id, const std::vector<core::SegmentId>& segment_ids) const {
-  for (auto seg_id : segment_ids) {
-    auto* segment = segment_store_->GetSegment(seg_id);
-    if (!segment) continue;
+    core::VectorId id, const std::vector<storage::Segment*>& segments) {
+  for (const auto* segment : segments) {
     auto meta = segment->GetMetadata(id);
     if (meta.ok()) return std::move(*meta);
   }

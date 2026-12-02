@@ -1596,8 +1596,12 @@ type ExecuteShardQueryRequest struct {
 	TopK           uint32                 `protobuf:"varint,4,opt,name=top_k,json=topK,proto3" json:"top_k,omitempty"`
 	Filter         string                 `protobuf:"bytes,5,opt,name=filter,proto3" json:"filter,omitempty"`
 	ReturnMetadata bool                   `protobuf:"varint,6,opt,name=return_metadata,json=returnMetadata,proto3" json:"return_metadata,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// The shard count of the collection. The data node searches every segment
+	// of the collection and keeps the vectors that ShardIndexForVector maps to
+	// shard_id. Must be greater than shard_id.
+	NumShards     uint32 `protobuf:"varint,7,opt,name=num_shards,json=numShards,proto3" json:"num_shards,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ExecuteShardQueryRequest) Reset() {
@@ -1670,6 +1674,13 @@ func (x *ExecuteShardQueryRequest) GetReturnMetadata() bool {
 		return x.ReturnMetadata
 	}
 	return false
+}
+
+func (x *ExecuteShardQueryRequest) GetNumShards() uint32 {
+	if x != nil {
+		return x.NumShards
+	}
+	return 0
 }
 
 type SearchResult struct {
@@ -3587,14 +3598,16 @@ const file_internal_proto_rawDesc = "" +
 	"\x0ftarget_node_ids\x18\x02 \x03(\rR\rtargetNodeIds\x122\n" +
 	"\x15target_node_addresses\x18\x03 \x03(\tR\x13targetNodeAddresses\x12#\n" +
 	"\rcollection_id\x18\x04 \x01(\rR\fcollectionId\x12W\n" +
-	"\x11per_shard_options\x18\x05 \x03(\v2+.gvdb.proto.internal.RouteQueryShardOptionsR\x0fperShardOptions\"\xd3\x01\n" +
+	"\x11per_shard_options\x18\x05 \x03(\v2+.gvdb.proto.internal.RouteQueryShardOptionsR\x0fperShardOptions\"\xf2\x01\n" +
 	"\x18ExecuteShardQueryRequest\x12#\n" +
 	"\rcollection_id\x18\x01 \x01(\rR\fcollectionId\x12\x19\n" +
 	"\bshard_id\x18\x02 \x01(\rR\ashardId\x12!\n" +
 	"\fquery_vector\x18\x03 \x03(\x02R\vqueryVector\x12\x13\n" +
 	"\x05top_k\x18\x04 \x01(\rR\x04topK\x12\x16\n" +
 	"\x06filter\x18\x05 \x01(\tR\x06filter\x12'\n" +
-	"\x0freturn_metadata\x18\x06 \x01(\bR\x0ereturnMetadata\"l\n" +
+	"\x0freturn_metadata\x18\x06 \x01(\bR\x0ereturnMetadata\x12\x1d\n" +
+	"\n" +
+	"num_shards\x18\a \x01(\rR\tnumShards\"l\n" +
 	"\fSearchResult\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x04R\x02id\x12\x1a\n" +
 	"\bdistance\x18\x02 \x01(\x02R\bdistance\x120\n" +

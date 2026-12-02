@@ -86,13 +86,17 @@ class Segment {
   [[nodiscard]] absl::Status UpdateMetadata(core::VectorId id, const core::Metadata& metadata,
                                             bool merge);
 
-  // Search for nearest neighbors (requires index to be built)
-  [[nodiscard]] absl::StatusOr<core::SearchResult> Search(const core::Vector& query, int k) const;
+  // Search for nearest neighbors (requires index to be built). A non-null
+  // `shard` keeps only the vectors of that shard.
+  [[nodiscard]] absl::StatusOr<core::SearchResult> Search(
+      const core::Vector& query, int k, const core::ShardScope* shard = nullptr) const;
 
   // Search with metadata filtering (requires index to be built). The caller
-  // parses the filter once per request (core::FilterParser::parse).
+  // parses the filter once per request (core::FilterParser::parse). A
+  // non-null `shard` keeps only the vectors of that shard.
   [[nodiscard]] absl::StatusOr<core::SearchResult> SearchWithFilter(
-      const core::Vector& query, int k, const core::FilterNode& filter) const;
+      const core::Vector& query, int k, const core::FilterNode& filter,
+      const core::ShardScope* shard = nullptr) const;
 
   // Hybrid search combining vector similarity and BM25 text relevance
   // Uses Reciprocal Rank Fusion to combine ranked results. Expired vectors
@@ -287,9 +291,10 @@ class Segment {
   // Compute distance between two vectors using the segment's metric
   [[nodiscard]] float ComputeDistance(const core::Vector& a, const core::Vector& b) const;
 
-  // Brute-force search over in-memory vectors. Caller must hold the lock.
+  // Brute-force search over in-memory vectors. Caller must hold the lock. A
+  // non-null `shard` keeps only the vectors of that shard.
   [[nodiscard]] absl::StatusOr<core::SearchResult> BruteForceSearchUnlocked(
-      const core::Vector& query, int k) const;
+      const core::Vector& query, int k, const core::ShardScope* shard = nullptr) const;
 };
 
 }  // namespace gvdb::storage

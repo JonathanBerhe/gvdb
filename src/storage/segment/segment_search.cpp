@@ -62,8 +62,8 @@ float Segment::ComputeDistance(const core::Vector& a, const core::Vector& b) con
   }
 }
 
-absl::StatusOr<core::SearchResult> Segment::BruteForceSearchUnlocked(const core::Vector& query,
-                                                                     int k) const {
+absl::StatusOr<core::SearchResult> Segment::BruteForceSearchUnlocked(
+    const core::Vector& query, int k, const core::ShardScope* shard) const {
   if (vectors_.empty()) {
     return core::SearchResult{};
   }
@@ -73,7 +73,8 @@ absl::StatusOr<core::SearchResult> Segment::BruteForceSearchUnlocked(const core:
 
   int64_t now = NowEpochSeconds();
   for (size_t i = 0; i < vectors_.size(); ++i) {
-    if (IsExpired(core::ToUInt64(vector_ids_[i]), now)) continue;
+    const uint64_t id = core::ToUInt64(vector_ids_[i]);
+    if (IsExpired(id, now) || (shard && !shard->Contains(id))) continue;
     float distance = ComputeDistance(query, vectors_[i]);
     results.emplace_back(vector_ids_[i], distance);
   }
@@ -90,11 +91,12 @@ absl::StatusOr<core::SearchResult> Segment::BruteForceSearchUnlocked(const core:
   return result;
 }
 
-absl::StatusOr<core::SearchResult> Segment::Search(const core::Vector& query, int k) const {
+absl::StatusOr<core::SearchResult> Segment::Search(const core::Vector& query, int k,
+                                                   const core::ShardScope* shard) const {
   std::shared_lock lock(mutex_);
 
   if (state_ == core::SegmentState::GROWING) {
-    return BruteForceSearchUnlocked(query, k);
+    return BruteForceSearchUnlocked(query, k, shard);
   }
 
   if (state_ != core::SegmentState::SEALED && state_ != core::SegmentState::FLUSHED) {
@@ -107,12 +109,15 @@ absl::StatusOr<core::SearchResult> Segment::Search(const core::Vector& query, in
         absl::StrCat("Segment ", core::ToUInt32(id_), " has no index"));
   }
 
-  // Over-fetch to make up for the expired entries that the search drops.
+  // Over-fetch to make up for the expired entries, and the entries of other
+  // shards, that the search drops.
   const int64_t now = NowEpochSeconds();
   return SearchKeeping(
       k, k * 2, static_cast<int>(index_->GetVectorCount()),
       [&](int fetch) { return index_->Search(query, fetch); },
-      [this, now](uint64_t id) { return !IsExpired(id, now); });
+      [this, now, shard](uint64_t id) {
+        return !IsExpired(id, now) && (!shard || shard->Contains(id));
+      });
 }
 
 // ========== Build Sparse Index ==========
@@ -211,7 +216,8 @@ absl::StatusOr<core::SearchResult> Segment::SearchRangeWithFilter(const core::Ve
 }
 
 absl::StatusOr<core::SearchResult> Segment::SearchWithFilter(const core::Vector& query, int k,
-                                                             const core::FilterNode& filter) const {
+                                                             const core::FilterNode& filter,
+                                                             const core::ShardScope* shard) const {
   std::shared_lock lock(mutex_);
 
   // Try to use scalar indexes to narrow the candidate set
@@ -234,7 +240,7 @@ absl::StatusOr<core::SearchResult> Segment::SearchWithFilter(const core::Vector&
     for (size_t i = 0; i < vectors_.size(); ++i) {
       uint64_t id_uint = core::ToUInt64(vector_ids_[i]);
 
-      if (IsExpired(id_uint, now)) continue;
+      if (IsExpired(id_uint, now) || (shard && !shard->Contains(id_uint))) continue;
 
       // Fast path: scalar index pre-filter
       if (indexed_candidates) {
@@ -292,7 +298,7 @@ absl::StatusOr<core::SearchResult> Segment::SearchWithFilter(const core::Vector&
       k, k * 10, static_cast<int>(index_->GetVectorCount()),
       [&](int fetch) { return index_->Search(query, fetch); },
       [&](uint64_t id) {
-        if (IsExpired(id, now)) return false;
+        if (IsExpired(id, now) || (shard && !shard->Contains(id))) return false;
         // Fast path: check scalar index first
         if (indexed_candidates && !indexed_candidates->contains(id)) return false;
         // Full filter evaluation (for partial index coverage or unindexed predicates)
