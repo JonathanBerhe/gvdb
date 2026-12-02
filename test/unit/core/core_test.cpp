@@ -8,6 +8,7 @@
 #include <functional>
 #include <string>
 
+#include "core/collection_name.h"
 #include "core/config.h"
 #include "core/filter.h"
 #include "core/interfaces.h"
@@ -198,6 +199,35 @@ TEST_CASE("CheckVectorForMetric rejects only a COSINE vector without a direction
     CAPTURE(row.values[0]);
     CAPTURE(row.values[1]);
     const auto status = CheckVectorForMetric(row.metric, Vector(row.values));
+    CHECK_EQ(status.ok(), row.ok);
+    if (!row.ok) CHECK_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+  }
+}
+
+TEST_CASE("CheckCollectionName accepts letters, digits, '_' and '-' up to 255 characters") {
+  struct Row {
+    std::string name;
+    bool ok;
+  };
+  const Row rows[] = {
+      {"a", true},
+      {"products", true},
+      {"my-collection_2", true},
+      {"2026_logs", true},
+      {std::string(kMaxCollectionNameLength, 'x'), true},
+      {"", false},
+      {std::string(kMaxCollectionNameLength + 1, 'x'), false},
+      {"..", false},
+      {"a/b", false},
+      {"a.b", false},
+      {"with space", false},
+      {"line\nbreak", false},
+      {std::string("nul\0byte", 8), false},
+      {"na\xc3\xafve", false},
+  };
+  for (const Row& row : rows) {
+    CAPTURE(row.name);
+    const auto status = CheckCollectionName(row.name);
     CHECK_EQ(status.ok(), row.ok);
     if (!row.ok) CHECK_EQ(status.code(), absl::StatusCode::kInvalidArgument);
   }

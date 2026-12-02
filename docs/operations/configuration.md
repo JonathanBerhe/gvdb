@@ -16,7 +16,7 @@ logging:
   level: "info"
 ```
 
-Run with `--config /etc/gvdb/config.yaml`.
+Run with `--config /etc/gvdb/config.yaml`. If the file does not load, for example because of a YAML syntax error or an invalid value, the program stops with "Failed to load config" and exit code 1.
 
 ## Full schema
 

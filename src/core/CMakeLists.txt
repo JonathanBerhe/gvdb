@@ -2,6 +2,7 @@
 # abseil.
 gvdb_add_library(core
   SOURCES
+    collection_name.cpp
     vector.cpp
     metadata.cpp
     filter.cpp

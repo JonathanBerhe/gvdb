@@ -45,6 +45,11 @@ absl::StatusOr<std::string> BulkImporter::StartImport(
   if (source_uri.empty()) {
     return absl::InvalidArgumentError("source_uri is required");
   }
+  // Every check of the request runs before a concurrency slot is taken, so
+  // a refused request never holds one.
+  if (auto s3_key = ParseS3Uri(source_uri); !s3_key.ok()) {
+    return s3_key.status();
+  }
 
   // Check idempotency
   auto fingerprint = ComputeFingerprint(source_uri, collection_name);
@@ -73,12 +78,6 @@ absl::StatusOr<std::string> BulkImporter::StartImport(
     active_imports_.fetch_sub(1);
     return absl::ResourceExhaustedError(absl::StrCat("Maximum concurrent imports reached (",
                                                      max_concurrent_, "). Try again later."));
-  }
-
-  // Validate URI format
-  auto s3_key = ParseS3Uri(source_uri);
-  if (!s3_key.ok()) {
-    return s3_key.status();
   }
 
   // Create job

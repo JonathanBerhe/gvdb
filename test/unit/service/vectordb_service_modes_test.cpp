@@ -203,6 +203,14 @@ TEST_CASE_TEMPLATE("VectorDBService modes: CreateCollection rejects invalid argu
     CHECK_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
   }
 
+  SUBCASE("a name with a character outside letters, digits, '_' and '-'") {
+    for (const std::string name : {"../escape", "a/b", "with space", "line\nbreak"}) {
+      CAPTURE(name);
+      auto status = f.CreateCollection(name, 128);
+      CHECK_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+    }
+  }
+
   SUBCASE("dimension 0") {
     auto status = f.CreateCollection("zero_dim", 0);
     CHECK_FALSE(status.ok());
