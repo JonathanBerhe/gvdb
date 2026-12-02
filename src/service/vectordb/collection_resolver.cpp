@@ -58,13 +58,13 @@ class LocalCollectionResolver : public ICollectionResolver {
     return it->second.id;
   }
 
-  absl::StatusOr<core::MetricType> GetMetricType(const std::string& name) override {
+  absl::StatusOr<VectorSpace> GetVectorSpace(const std::string& name) override {
     std::shared_lock lock(mutex_);
     auto it = entries_.find(name);
     if (it == entries_.end()) {
       return absl::NotFoundError("Collection not found: " + name);
     }
-    return it->second.metric;
+    return VectorSpace{static_cast<core::Dimension>(it->second.dimension), it->second.metric};
   }
 
   absl::StatusOr<core::CollectionId> CreateCollection(const std::string& name,
@@ -278,10 +278,10 @@ class CoordinatorCollectionResolver : public ICollectionResolver {
     return result->collection_id;
   }
 
-  absl::StatusOr<core::MetricType> GetMetricType(const std::string& name) override {
+  absl::StatusOr<VectorSpace> GetVectorSpace(const std::string& name) override {
     auto result = coordinator_->GetCollectionMetadata(name);
     if (!result.ok()) return result.status();
-    return result->metric_type;
+    return VectorSpace{result->dimension, result->metric_type};
   }
 
   absl::StatusOr<core::CollectionId> CreateCollection(const std::string& name,
@@ -346,7 +346,7 @@ class CachedCoordinatorResolver : public ICollectionResolver {
     return FetchFromCoordinator(name);
   }
 
-  absl::StatusOr<core::MetricType> GetMetricType(const std::string& name) override {
+  absl::StatusOr<VectorSpace> GetVectorSpace(const std::string& name) override {
     auto cached = cache_->GetByName(name);
     if (!cached.ok()) {
       auto fetched = FetchFromCoordinator(name);
@@ -354,7 +354,7 @@ class CachedCoordinatorResolver : public ICollectionResolver {
       cached = cache_->GetByName(name);
       if (!cached.ok()) return cached.status();
     }
-    return cached->metric_type;
+    return VectorSpace{cached->dimension, cached->metric_type};
   }
 
   absl::StatusOr<core::CollectionId> CreateCollection(const std::string&, core::Dimension,

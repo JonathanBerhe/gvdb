@@ -336,6 +336,41 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentSearchWithFilterSealed") {
   CHECK_LE(search_result.value().Size(), 10);
 }
 
+// An index reads as many values from the query as its dimension, so every
+// segment search refuses a query of another dimension before it searches.
+TEST_CASE_FIXTURE(StorageTest, "SegmentSearchesRefuseAQueryOfAnotherDimension") {
+  storage::Segment segment(core::MakeSegmentId(1), collection_id_, 4, core::MetricType::L2);
+  const std::vector<core::Vector> vectors = {core::Vector(std::vector<float>{1, 0, 0, 0}),
+                                             core::Vector(std::vector<float>{0, 1, 0, 0})};
+  const std::vector<core::VectorId> ids = {core::MakeVectorId(1), core::MakeVectorId(2)};
+  const std::vector<core::Metadata> metadata = {{{"text", core::MetadataValue(std::string("a"))}},
+                                                {{"text", core::MetadataValue(std::string("b"))}}};
+  REQUIRE(segment.AddVectorsWithMetadata(vectors, ids, metadata).ok());
+
+  const auto check_every_search = [&] {
+    const core::Vector query(std::vector<float>{1, 0, 0, 0, 0});
+    const auto filter = Filter("text = 'a'");
+    CHECK(absl::IsInvalidArgument(segment.Search(query, 2).status()));
+    CHECK(absl::IsInvalidArgument(segment.SearchWithFilter(query, 2, *filter).status()));
+    CHECK(absl::IsInvalidArgument(segment.SearchRange(query, 10.0F).status()));
+    CHECK(absl::IsInvalidArgument(segment.SearchRangeWithFilter(query, 10.0F, *filter).status()));
+    CHECK(absl::IsInvalidArgument(segment.SearchHybrid(query, "a", 2).status()));
+  };
+
+  SUBCASE("a growing segment") { check_every_search(); }
+
+  SUBCASE("a sealed segment") {
+    core::IndexConfig config;
+    config.index_type = core::IndexType::FLAT;
+    config.dimension = 4;
+    config.metric_type = core::MetricType::L2;
+    auto index_result = index_factory_->CreateIndex(config);
+    REQUIRE(index_result.ok());
+    REQUIRE(segment.Seal(index_result.value().release()).ok());
+    check_every_search();
+  }
+}
+
 TEST_CASE_FIXTURE(StorageTest, "SealedSearchFindsTheFarMatchesOfASelectiveFilter") {
   // 1000 vectors on the x axis: vector i is at distance i - 1 from the query.
   // Only the 5 farthest vectors carry rare = 'yes', and the 20 nearest
