@@ -51,6 +51,8 @@ let collections = client.list_collections().await?;
 client.drop_collection("my_collection").await?;
 ```
 
+A collection name has 1 to 255 characters: ASCII letters, digits, `_` and `-`. The server refuses another name with `INVALID_ARGUMENT`.
+
 Available metrics: `Metric::L2`, `Metric::InnerProduct`, and `Metric::Cosine`.
 
 Available index types: `Flat`, `Hnsw`, `IvfFlat`, `IvfPq`, `IvfSq`, `IvfTurboQuant`, `TurboQuant`, and `Auto`.
