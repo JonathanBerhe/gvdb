@@ -95,6 +95,8 @@ Use `stream_insert` to split a large slice into gRPC client-streaming chunks:
 let total = client.stream_insert("my_collection", &records, 10_000).await?;
 ```
 
+The server writes each chunk as one `insert` call, so a chunk can hold at most 50,000 records.
+
 ### Delete
 
 ```rust

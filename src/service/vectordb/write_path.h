@@ -58,19 +58,19 @@ class WritePath {
                                        const std::string& collection_name,
                                        uint64_t sample_vector_id) const;
 
-  // Groups the vectors of `request` by shard, splits each shard batch into
-  // ranges that fit an empty segment, and writes each range to a writable
-  // segment of the collection. Sets `inserted` to the number of written
-  // vectors.
-  [[nodiscard]] grpc::Status Insert(const proto::InsertRequest& request, size_t* inserted);
+  // The most vectors that one Insert request, or one message of a
+  // StreamInsert, can hold.
+  static constexpr size_t kMaxInsertBatch = 50000;
 
-  // Writes one message of a StreamInsert to the shard-primary segments, with
-  // metadata but without sparse vectors, TTL or the batch split. Adds the
-  // written count to `inserted`. `metrics_collection` names the collection
-  // in the failure metric.
-  [[nodiscard]] grpc::Status StreamInsertChunk(const proto::InsertRequest& chunk,
-                                               const std::string& metrics_collection,
-                                               uint64_t* inserted);
+  // Writes an Insert request, or one message of a StreamInsert. It refuses
+  // an empty batch and a batch of more than kMaxInsertBatch vectors with
+  // INVALID_ARGUMENT, and runs CheckGate for the shard of the first vector.
+  // Then it groups the vectors by shard, splits each shard batch into ranges
+  // that fit an empty segment, and writes each range to a writable segment
+  // of the collection, with metadata, sparse vectors and TTL. Sets
+  // `inserted` to the number of written vectors.
+  [[nodiscard]] grpc::Status Insert(const rpc::PrimaryTermFromHeader& header,
+                                    const proto::InsertRequest& request, size_t* inserted);
 
   // Upserts the vectors of `request` into the first writable shard-primary
   // segment.

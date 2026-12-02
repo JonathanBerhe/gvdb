@@ -30,7 +30,7 @@ with GVDBClient("proxy.gvdb.svc:50051") as client:
 
 ## Stream insert
 
-`stream_insert` splits the ids and vectors into pieces of `batch_size` and sends them over one gRPC client-streaming call. It returns the number of inserted vectors. `upsert` is the call that replaces an existing id, so use `upsert` when the producer can send a record again.
+`stream_insert` splits the ids and vectors into pieces of `batch_size` and sends them over one gRPC client-streaming call. It returns the number of inserted vectors. The server writes each piece as one `insert` call, with the same checks, so a piece can hold at most 50,000 vectors. All pieces of one call must go to the same collection. `upsert` is the call that replaces an existing id, so use `upsert` when the producer can send a record again.
 
 ```python
 total = client.stream_insert(
