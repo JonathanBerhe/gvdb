@@ -62,6 +62,9 @@ absl::Status Run(const Args& args) {
   const int metrics_port = 9090 + args.node_id;
   server::StartMetricsServer(metrics_port);
 
+  // A configuration that does not load stops the program before Raft starts.
+  ASSIGN_OR_RETURN(const config::GVDBConfig config, server::LoadConfig(args.config_file));
+
   consensus::RaftConfig raft_config;
   raft_config.node_id = args.node_id;
   raft_config.single_node_mode = args.single_node_mode;
@@ -74,8 +77,6 @@ absl::Status Run(const Args& args) {
   if (!args.single_node_mode) {
     server::WaitForLeaderElection(*raft_node, std::chrono::seconds(60));
   }
-
-  const config::GVDBConfig config = server::LoadConfigOrDefault(args.config_file);
 
   // The coordinator writes the top-level backup manifest into the bucket
   // where the data nodes upload their shards. Without an object store, only

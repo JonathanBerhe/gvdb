@@ -219,6 +219,31 @@ TEST_CASE("Every server program exits with 0 after --help and with 1 after an un
   }
 }
 
+// A --config file that does not load stops the program. Running with the
+// defaults instead would turn off what the file asks for, such as auth.
+TEST_CASE("Every server program with --config exits with 1 when the file does not load") {
+  ScopedTempDir dir("gvdb_programs_config");
+  const auto config = dir.path() / "broken.yaml";
+  {
+    std::ofstream out(config);
+    out << "server: [not closed\n";
+  }
+  for (const std::string path :
+       {GVDB_SINGLE_NODE_BIN, GVDB_COORDINATOR_BIN, GVDB_DATA_NODE_BIN, GVDB_PROXY_BIN}) {
+    CAPTURE(path);
+    std::vector<std::string> args = {"--config", config.string(), "--data-dir",
+                                     (dir.path() / "data").string()};
+    // The proxy needs a coordinator address before it reads the file. It
+    // never connects to this one.
+    if (path == GVDB_PROXY_BIN) args.insert(args.end(), {"--coordinators", "127.0.0.1:1"});
+    Program program(path, args, dir / "broken.log");
+    const int exit_code = program.Wait();
+    INFO(program.Log());
+    CHECK_EQ(exit_code, 1);
+    CHECK_NE(program.Log().find("Failed to load config"), std::string::npos);
+  }
+}
+
 TEST_CASE("The single node serves a collection with tiered storage and exits on SIGTERM") {
   ScopedTempDir dir("gvdb_single_node");
   const auto config_file = dir / "gvdb.yaml";
