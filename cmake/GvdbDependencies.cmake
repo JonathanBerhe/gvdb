@@ -23,7 +23,7 @@ set(ENV{GIT_CEILING_DIRECTORIES} "${FETCHCONTENT_BASE_DIR}")
 
 # gvdb_fetch(<name> GIT_REPOSITORY <url> GIT_TAG <tag>
 #            [SOURCE_SUBDIR <dir>] [GIT_SUBMODULES <path>...]
-#            [OPTIONS <VAR=VALUE>...])
+#            [OPTIONS <VAR=VALUE>...] [PATCHES <file>...])
 #
 # Fetches a dependency and adds it to the build as a static library, without
 # its tests or install rules. Those settings live in this function's scope,
@@ -35,8 +35,11 @@ set(ENV{GIT_CEILING_DIRECTORIES} "${FETCHCONTENT_BASE_DIR}")
 #
 # GIT_SUBMODULES clones only the listed submodules, without their own
 # submodules; without it, every submodule is cloned recursively.
+#
+# PATCHES are `git apply` patches for the fetched source, applied in order.
 function(gvdb_fetch name)
-  cmake_parse_arguments(PARSE_ARGV 1 arg "" "GIT_REPOSITORY;GIT_TAG;SOURCE_SUBDIR" "GIT_SUBMODULES;OPTIONS")
+  cmake_parse_arguments(PARSE_ARGV 1 arg "" "GIT_REPOSITORY;GIT_TAG;SOURCE_SUBDIR"
+                        "GIT_SUBMODULES;OPTIONS;PATCHES")
 
   set(BUILD_TESTING OFF)
   set(BUILD_SHARED_LIBS OFF)
@@ -63,6 +66,17 @@ function(gvdb_fetch name)
     set(submodules GIT_SUBMODULES ${arg_GIT_SUBMODULES} GIT_SUBMODULES_RECURSE FALSE)
   endif()
 
+  # Each patch applies once: a later configure finds it applied and skips it.
+  set(patch_command)
+  if(arg_PATCHES)
+    set(patch_script)
+    foreach(patch IN LISTS arg_PATCHES)
+      string(APPEND patch_script
+             "git apply --reverse --check '${patch}' 2>/dev/null || git apply '${patch}' || exit 1\n")
+    endforeach()
+    set(patch_command PATCH_COMMAND sh -c "${patch_script}")
+  endif()
+
   message(STATUS "Fetching ${name} ${arg_GIT_TAG}")
   FetchContent_Declare(${name}
     GIT_REPOSITORY ${arg_GIT_REPOSITORY}
@@ -70,6 +84,7 @@ function(gvdb_fetch name)
     GIT_SHALLOW    TRUE
     ${submodules}
     ${source_subdir}
+    ${patch_command}
     SYSTEM
     EXCLUDE_FROM_ALL
   )
@@ -176,6 +191,11 @@ gvdb_fetch(prometheus-cpp
 gvdb_fetch(NuRaft
   GIT_REPOSITORY https://github.com/eBay/NuRaft.git
   GIT_TAG        v3.0.0
+  # raft_server::shutdown cancels the timers and shuts down the peers without
+  # the server lock, while an RPC error handler can use the same peers. Same
+  # code on NuRaft master (2026-10).
+  PATCHES
+    ${CMAKE_CURRENT_LIST_DIR}/patches/nuraft-shutdown-lock.patch
   OPTIONS
     DISABLE_SSL=ON
     ENABLE_RAFT_STATS=OFF

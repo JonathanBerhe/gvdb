@@ -182,17 +182,37 @@ TestCoordinator* FindLeader(const std::vector<std::unique_ptr<TestCoordinator>>&
   return nullptr;
 }
 
+// The leader that every running coordinator names, or null. Right after a
+// bootstrap, two nodes can win elections one after the other (term 1, then
+// term 2), so a test that picks nodes by the first leader it sees can pick
+// the next leader as its victim. Agreement of all nodes ends that window.
+TestCoordinator* AgreedLeader(const std::vector<std::unique_ptr<TestCoordinator>>& coords) {
+  auto* leader = FindLeader(coords);
+  if (leader == nullptr) return nullptr;
+  for (const auto& c : coords) {
+    if (c && c->raft && c->raft->GetLeaderId() != leader->node_id) return nullptr;
+  }
+  return leader;
+}
+
 // RemovePeer with bounded retry. NuRaft's remove_srv can transiently
 // return CONFIG_CHANGING when called immediately after leader election
 // (the bootstrap-era membership log entry is still being committed).
 // Matches the behavior real operator reconcilers exhibit: each reconcile
 // retries idempotently, so the test mirrors the production retry loop.
-bool RemovePeerWithRetry(const std::string& leader_target, uint32_t node_id,
+// Each attempt goes to the leader of that moment: right after a bootstrap,
+// a second election can move the leadership, and the old leader answers
+// "not leader".
+bool RemovePeerWithRetry(const std::vector<std::unique_ptr<TestCoordinator>>& coords,
+                         uint32_t node_id,
                          std::chrono::milliseconds budget = std::chrono::seconds(5)) {
-  auto channel = grpc::CreateChannel(leader_target, grpc::InsecureChannelCredentials());
-  auto stub = proto::internal::InternalService::NewStub(channel);
   return WaitFor(
       [&]() {
+        const auto* leader = FindLeader(coords);
+        if (leader == nullptr) return false;
+        auto channel =
+            grpc::CreateChannel(leader->grpc_endpoint(), grpc::InsecureChannelCredentials());
+        auto stub = proto::internal::InternalService::NewStub(channel);
         proto::internal::RemovePeerRequest req;
         req.set_node_id(node_id);
         proto::internal::RemovePeerResponse resp;
@@ -267,10 +287,10 @@ TEST_CASE_FIXTURE(RaftAutoJoinFixture, "3NodeBootstrapElectsLeader") {
   // Leader election + config convergence. 10s is generous; typical
   // elections finish in 200-500ms on localhost.
   bool elected =
-      WaitFor([&]() { return FindLeader(coords_) != nullptr; }, std::chrono::seconds(10));
+      WaitFor([&]() { return AgreedLeader(coords_) != nullptr; }, std::chrono::seconds(10));
   REQUIRE(elected);
 
-  auto* leader = FindLeader(coords_);
+  auto* leader = AgreedLeader(coords_);
   CHECK(leader != nullptr);
   CHECK(leader->raft->GetLeaderId() == leader->node_id);
 
@@ -310,9 +330,9 @@ TEST_CASE_FIXTURE(RaftAutoJoinFixture, "ScaleUpJoinsExistingCluster") {
   }
 
   bool elected =
-      WaitFor([&]() { return FindLeader(coords_) != nullptr; }, std::chrono::seconds(15));
+      WaitFor([&]() { return AgreedLeader(coords_) != nullptr; }, std::chrono::seconds(15));
   REQUIRE(elected);
-  auto* leader = FindLeader(coords_);
+  auto* leader = AgreedLeader(coords_);
   REQUIRE(leader != nullptr);
 
   // Phase 2: bring up node 4. Its data dir is fresh, so persisted_cluster_size
@@ -365,9 +385,9 @@ TEST_CASE_FIXTURE(RaftAutoJoinFixture, "ScaleDownRemovesPeerViaRPC") {
   }
 
   bool elected =
-      WaitFor([&]() { return FindLeader(coords_) != nullptr; }, std::chrono::seconds(15));
+      WaitFor([&]() { return AgreedLeader(coords_) != nullptr; }, std::chrono::seconds(15));
   REQUIRE(elected);
-  auto* leader = FindLeader(coords_);
+  auto* leader = AgreedLeader(coords_);
   REQUIRE(leader != nullptr);
 
   // Send the RemovePeer RPC to the leader (not to ourselves, because a real
@@ -382,7 +402,7 @@ TEST_CASE_FIXTURE(RaftAutoJoinFixture, "ScaleDownRemovesPeerViaRPC") {
     }
   }
   REQUIRE(victim != nullptr);
-  CHECK(RemovePeerWithRetry(leader->grpc_endpoint(), static_cast<uint32_t>(victim->node_id)));
+  CHECK(RemovePeerWithRetry(coords_, static_cast<uint32_t>(victim->node_id)));
 
   // Tear down the removed node locally to mirror what the pod SIGTERM
   // path would do next.
@@ -421,9 +441,9 @@ TEST_CASE_FIXTURE(RaftAutoJoinFixture, "GhostPeerCleanupAfterHardKill") {
   }
 
   bool elected =
-      WaitFor([&]() { return FindLeader(coords_) != nullptr; }, std::chrono::seconds(15));
+      WaitFor([&]() { return AgreedLeader(coords_) != nullptr; }, std::chrono::seconds(15));
   REQUIRE(elected);
-  auto* leader = FindLeader(coords_);
+  auto* leader = AgreedLeader(coords_);
   REQUIRE(leader != nullptr);
 
   // Pick a non-leader victim (mirrors the common scale-down case where
@@ -460,7 +480,7 @@ TEST_CASE_FIXTURE(RaftAutoJoinFixture, "GhostPeerCleanupAfterHardKill") {
   // surface exactly as reconcileCoordinatorScale would. Idempotent per
   // MapNuRaftCode if the pod had already left cleanly. Uses retry
   // to absorb NuRaft's transient CONFIG_CHANGING window.
-  CHECK(RemovePeerWithRetry(leader->grpc_endpoint(), static_cast<uint32_t>(victim_node_id)));
+  CHECK(RemovePeerWithRetry(coords_, static_cast<uint32_t>(victim_node_id)));
 
   // Assert membership converges to 3 members, excluding the ghost.
   bool removed = WaitFor(
@@ -493,9 +513,9 @@ TEST_CASE_FIXTURE(RaftAutoJoinFixture, "TransferLeadershipBeforeScaleDown") {
   }
 
   bool elected =
-      WaitFor([&]() { return FindLeader(coords_) != nullptr; }, std::chrono::seconds(15));
+      WaitFor([&]() { return AgreedLeader(coords_) != nullptr; }, std::chrono::seconds(15));
   REQUIRE(elected);
-  auto* original_leader = FindLeader(coords_);
+  auto* original_leader = AgreedLeader(coords_);
   REQUIRE(original_leader != nullptr);
 
   // Pick a target successor that is NOT the current leader.
@@ -525,8 +545,7 @@ TEST_CASE_FIXTURE(RaftAutoJoinFixture, "TransferLeadershipBeforeScaleDown") {
 
   // Now RemovePeer on the ex-leader succeeds (no CANNOT_REMOVE_LEADER
   // because it's a follower now).
-  CHECK(RemovePeerWithRetry(successor->grpc_endpoint(),
-                            static_cast<uint32_t>(original_leader->node_id)));
+  CHECK(RemovePeerWithRetry(coords_, static_cast<uint32_t>(original_leader->node_id)));
 
   // Membership on the new leader converges to 3 members, excluding
   // the ex-leader.
