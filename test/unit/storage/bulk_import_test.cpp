@@ -268,6 +268,28 @@ TEST_SUITE("BulkImporter") {
     CHECK(result.status().code() == absl::StatusCode::kInvalidArgument);
   }
 
+  // A refused request must not keep a concurrency slot: after more refused
+  // requests than slots, a valid import still starts.
+  TEST_CASE_FIXTURE(BulkImportFixture, "Refused imports leave every slot free") {
+    auto cid = SetupCollection(4);
+    UploadNpy("data/vectors.npy", 10, 4);
+
+    gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
+    for (int i = 0; i < 3; ++i) {
+      auto refused = importer.StartImport(
+          "test", cid, 4, gvdb::core::MetricType::L2, gvdb::core::IndexType::FLAT,
+          "http://not-s3/file-" + std::to_string(i) + ".npy", gvdb::storage::ImportFormat::NUMPY);
+      CHECK_EQ(refused.status().code(), absl::StatusCode::kInvalidArgument);
+    }
+
+    auto started = importer.StartImport("test", cid, 4, gvdb::core::MetricType::L2,
+                                        gvdb::core::IndexType::FLAT, "s3://bucket/data/vectors.npy",
+                                        gvdb::storage::ImportFormat::NUMPY);
+    INFO(started.status().message());
+    REQUIRE(started.ok());
+    REQUIRE(WaitForTerminalState(importer, *started));
+  }
+
   TEST_CASE_FIXTURE(BulkImportFixture, "Import rejects empty source_uri") {
     auto cid = SetupCollection(4);
 
