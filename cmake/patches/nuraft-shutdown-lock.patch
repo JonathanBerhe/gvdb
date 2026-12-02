@@ -1,0 +1,56 @@
+diff --git a/src/raft_server.cxx b/src/raft_server.cxx
+index 150bc20..61a87ef 100644
+--- a/src/raft_server.cxx
++++ b/src/raft_server.cxx
+@@ -479,7 +479,15 @@ void raft_server::shutdown() {
+ 
+     // Cancel all scheduler tasks.
+     // TODO: how do we guarantee all tasks are done?
+-    cancel_schedulers();
++    //
++    // Hold `lock_`, as every other caller of `cancel_schedulers` does. It
++    // shuts down the peers, and an RPC error handler that holds `lock_`
++    // (`handle_peer_resp` -> `handle_join_leave_rpc_err`) can use the same
++    // peers at the same time. Without the lock, the handler can cancel a
++    // heartbeat task that the shutdown just reset, and crash.
++    {   recur_lock(lock_);
++        cancel_schedulers();
++    }
+ 
+     p_in("cancelled all schedulers.");
+ 
+@@ -507,12 +515,15 @@ void raft_server::shutdown() {
+ 
+     p_in("reset all pointers.");
+ 
+-    // Server to join/leave.
+-    if (srv_to_join_) {
+-        reset_srv_to_join();
+-    }
+-    if (srv_to_leave_) {
+-        reset_srv_to_leave();
++    // Server to join/leave. Under `lock_`, because the RPC error handlers
++    // read and reset the same pointers under it.
++    {   recur_lock(lock_);
++        if (srv_to_join_) {
++            reset_srv_to_join();
++        }
++        if (srv_to_leave_) {
++            reset_srv_to_leave();
++        }
+     }
+ 
+     // Wait for BG commit thread.
+@@ -814,6 +825,12 @@ void raft_server::reset_peer_info() {
+ 
+ void raft_server::handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
+     recur_lock(lock_);
++    if (stopping_) {
++        // `shutdown` shuts down the peers and resets the server to join or
++        // leave. A response that arrives after that has nothing to act on.
++        p_in("ignore a peer response, server is shutting down");
++        return;
++    }
+     if (err) {
+         int32 peer_id = err->req()->get_dst();
+         ptr<peer> pp = nullptr;
