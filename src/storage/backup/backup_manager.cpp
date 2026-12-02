@@ -469,6 +469,7 @@ absl::StatusOr<BackupJobStatus> BackupManager::GetStatus(const std::string& back
   }
   BackupJobStatus s;
   s.backup_id = job->id;
+  s.collection_name = job->collection_name;
   s.state = job->state.load();
   s.shards_total = job->shards_total.load();
   s.shards_completed = job->shards_completed.load();

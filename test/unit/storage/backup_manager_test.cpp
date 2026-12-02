@@ -252,7 +252,7 @@ TEST_SUITE("RestoreManager") {
 
     // 3. Restore.
     RestoreManager rmgr(MakeRestoreOptions());
-    auto rid = rmgr.StartRestoreSingleShard(MakeS3Target("p"), "bk-rt", collection_id,
+    auto rid = rmgr.StartRestoreSingleShard(MakeS3Target("p"), "bk-rt", collection_id, "restored",
                                             core::MakeShardId(0), restore_store);
     REQUIRE(rid.ok());
     REQUIRE_EQ(WaitForRestore(rmgr, *rid), BackupState::COMPLETED);

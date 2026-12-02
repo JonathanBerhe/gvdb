@@ -96,7 +96,7 @@ grpc::Status VectorDBService::Get(grpc::ServerContext* /*context*/,
 grpc::Status VectorDBService::ListVectors(grpc::ServerContext* /*context*/,
                                           const proto::ListVectorsRequest* request,
                                           proto::ListVectorsResponse* response) {
-  RETURN_IF_ERROR(guard_.Check(auth::Permission::LIST_VECTORS, request->collection_name()));
+  RETURN_IF_ERROR(guard_.Authorize(auth::Permission::LIST_VECTORS, request->collection_name()));
 
   return read_path_.ListVectors(*request, response);
 }
