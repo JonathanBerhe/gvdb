@@ -248,6 +248,10 @@ message ExecuteShardQueryRequest {
   uint32 top_k = 4;
   string filter = 5;
   bool return_metadata = 6;
+  // The shard count of the collection. The data node searches every segment
+  // of the collection and keeps the vectors that ShardIndexForVector maps to
+  // shard_id. Must be greater than shard_id.
+  uint32 num_shards = 7;
 }
 
 message SearchResult {

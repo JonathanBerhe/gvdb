@@ -37,10 +37,15 @@ class SegmentLocator {
   absl::StatusOr<std::vector<storage::Segment*>> CollectionSegments(
       const std::string& collection_name);
 
-  // The metadata of `id` from the first segment in `segment_ids` that has
-  // it, or nullopt when no segment has it.
-  [[nodiscard]] std::optional<core::Metadata> FindMetadata(
-      core::VectorId id, const std::vector<core::SegmentId>& segment_ids) const;
+  // Every segment of the collection in the local store, with the rotated
+  // ones. It pulls nothing from the coordinator.
+  [[nodiscard]] std::vector<storage::Segment*> LocalCollectionSegments(
+      core::CollectionId collection_id) const;
+
+  // The metadata of `id` from the first segment in `segments` that has it,
+  // or nullopt when no segment has it.
+  [[nodiscard]] static std::optional<core::Metadata> FindMetadata(
+      core::VectorId id, const std::vector<storage::Segment*>& segments);
 
  private:
   std::shared_ptr<storage::ISegmentStore> segment_store_;

@@ -42,6 +42,18 @@ inline SegmentId ShardSegmentId(CollectionId cid, uint32_t shard_index) {
 inline uint32_t ShardIndexForVector(uint64_t vector_id, uint32_t num_shards) {
   return static_cast<uint32_t>(vector_id % num_shards);
 }
+
+// One shard of a collection: the vectors that ShardIndexForVector maps to
+// `shard_index`. A node can keep the vectors of a shard in any segment of the
+// collection, so a search for one shard keeps only the ids in this scope.
+struct ShardScope {
+  uint32_t shard_index = 0;
+  uint32_t num_shards = 1;
+
+  [[nodiscard]] bool Contains(uint64_t vector_id) const {
+    return ShardIndexForVector(vector_id, num_shards) == shard_index;
+  }
+};
 inline ShardId MakeShardId(uint16_t value) { return ShardId{value}; }
 inline NodeId MakeNodeId(uint32_t value) { return NodeId{value}; }
 

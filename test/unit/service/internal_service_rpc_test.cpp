@@ -4,6 +4,9 @@
 #include <doctest/doctest.h>
 #include <grpcpp/grpcpp.h>
 #include <chrono>
+#include <initializer_list>
+#include <utility>
+#include <vector>
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/coordinator/node_registry.h"
 #include "cluster/datanode/primary_term_tracker.h"
@@ -657,6 +660,7 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "ExecuteShardQuery_NonexistentSegment"
   proto::internal::ExecuteShardQueryRequest request;
   request.set_collection_id(9999);
   request.set_shard_id(0);
+  request.set_num_shards(1);
   request.add_query_vector(1.0f);
   request.add_query_vector(2.0f);
   request.set_top_k(5);
@@ -680,6 +684,7 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "ExecuteShardQuery_BadFilterIsInvalidA
   proto::internal::ExecuteShardQueryRequest request;
   request.set_collection_id(77);
   request.set_shard_id(0);
+  request.set_num_shards(1);
   request.add_query_vector(1.0F);
   request.add_query_vector(2.0F);
   request.set_top_k(5);
@@ -688,6 +693,93 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "ExecuteShardQuery_BadFilterIsInvalidA
 
   auto status = service_->ExecuteShardQuery(&ctx, &request, &response);
   CHECK_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+}
+
+// A write for a shard lands in the newest writable segment of the collection
+// on the node, which can be the segment of another shard or a segment that
+// replaced a full one. So a shard query searches every segment of the
+// collection and keeps only the vectors of its shard.
+TEST_CASE_FIXTURE(InternalServiceRpcTest,
+                  "ExecuteShardQuery keeps the vectors of its shard from every segment") {
+  const auto collection = core::MakeCollectionId(78);
+  core::IndexConfig flat;
+  flat.index_type = core::IndexType::FLAT;
+  flat.dimension = 2;
+  flat.metric_type = core::MetricType::L2;
+  for (uint32_t shard = 0; shard < 2; ++shard) {
+    REQUIRE(segment_store_
+                ->CreateSegmentWithId(core::ShardSegmentId(collection, shard), collection, 2,
+                                      core::MetricType::L2, core::IndexType::FLAT)
+                .ok());
+  }
+  // The vector with id i is (i, 0), so the query (0, 0) ranks them by id.
+  auto vectors_for = [](std::initializer_list<uint64_t> ids) {
+    std::vector<core::Vector> vectors;
+    std::vector<core::VectorId> vector_ids;
+    for (uint64_t id : ids) {
+      vectors.emplace_back(std::vector<float>{static_cast<float>(id), 0.0F});
+      vector_ids.push_back(core::MakeVectorId(id));
+    }
+    return std::pair{vectors, vector_ids};
+  };
+  // The segment of shard 0 holds the vector 8. The vectors 1 to 4 of both
+  // shards are in the segment of shard 1. Both are full, so the vectors 5 and
+  // 6 are in a new segment.
+  const auto shard0_segment = core::ShardSegmentId(collection, 0);
+  const auto shard1_segment = core::ShardSegmentId(collection, 1);
+  auto [shard0_vectors, shard0_ids] = vectors_for({8});
+  REQUIRE(segment_store_->WriteVectors(shard0_segment, shard0_vectors, shard0_ids).ok());
+  auto [first_vectors, first_ids] = vectors_for({1, 2, 3, 4});
+  REQUIRE(segment_store_->WriteVectors(shard1_segment, first_vectors, first_ids).ok());
+  REQUIRE(segment_store_->SealSegment(shard0_segment, flat).ok());
+  REQUIRE(segment_store_->SealSegment(shard1_segment, flat).ok());
+  auto* rotated = segment_store_->GetWritableSegment(collection);
+  REQUIRE(rotated != nullptr);
+  auto [later_vectors, later_ids] = vectors_for({5, 6});
+  REQUIRE(rotated->AddVectors(later_vectors, later_ids).ok());
+
+  struct Row {
+    uint32_t shard;
+    std::vector<uint64_t> expected_ids;
+  };
+  for (const Row& row : {Row{0, {2, 4, 6, 8}}, Row{1, {1, 3, 5}}}) {
+    CAPTURE(row.shard);
+    grpc::ServerContext ctx;
+    proto::internal::ExecuteShardQueryRequest request;
+    request.set_collection_id(78);
+    request.set_shard_id(row.shard);
+    request.set_num_shards(2);
+    request.add_query_vector(0.0F);
+    request.add_query_vector(0.0F);
+    request.set_top_k(10);
+    proto::internal::ExecuteShardQueryResponse response;
+    REQUIRE(service_->ExecuteShardQuery(&ctx, &request, &response).ok());
+    std::vector<uint64_t> ids;
+    for (const auto& result : response.results()) ids.push_back(result.id());
+    CHECK_EQ(ids, row.expected_ids);
+  }
+}
+
+TEST_CASE_FIXTURE(InternalServiceRpcTest, "ExecuteShardQuery needs a shard inside num_shards") {
+  const auto collection = core::MakeCollectionId(79);
+  REQUIRE(segment_store_
+              ->CreateSegmentWithId(core::ShardSegmentId(collection, 0), collection, 2,
+                                    core::MetricType::L2, core::IndexType::FLAT)
+              .ok());
+  for (uint32_t num_shards : {0U, 1U}) {
+    CAPTURE(num_shards);
+    grpc::ServerContext ctx;
+    proto::internal::ExecuteShardQueryRequest request;
+    request.set_collection_id(79);
+    request.set_shard_id(1);
+    request.set_num_shards(num_shards);
+    request.add_query_vector(0.0F);
+    request.add_query_vector(0.0F);
+    request.set_top_k(5);
+    proto::internal::ExecuteShardQueryResponse response;
+    CHECK_EQ(service_->ExecuteShardQuery(&ctx, &request, &response).error_code(),
+             grpc::StatusCode::INVALID_ARGUMENT);
+  }
 }
 
 // ============================================================================
