@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_format.h"
 #include "common/metrics.h"
 #include "common/timer.h"
 #include "core/distance.h"
@@ -120,10 +121,16 @@ ReadPath::ReadPath(std::shared_ptr<storage::ISegmentStore> segment_store,
       resolver_(resolver),
       locator_(locator) {}
 
-absl::Status ReadPath::CheckQueryVector(const std::string& collection_name,
-                                        const core::Vector& query) {
-  ASSIGN_OR_RETURN(auto metric, resolver_.GetMetricType(collection_name));
-  return core::CheckVectorForMetric(metric, query);
+absl::StatusOr<VectorSpace> ReadPath::CheckQueryVector(const std::string& collection_name,
+                                                       const core::Vector& query) {
+  ASSIGN_OR_RETURN(auto space, resolver_.GetVectorSpace(collection_name));
+  if (static_cast<core::Dimension>(query.dimension()) != space.dimension) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Query vector dimension mismatch: expected %d, got %d", space.dimension,
+                        query.dimension()));
+  }
+  RETURN_IF_ERROR(core::CheckVectorForMetric(space.metric, query));
+  return space;
 }
 
 grpc::Status ReadPath::Search(const proto::SearchRequest& request,
@@ -143,9 +150,9 @@ grpc::Status ReadPath::Search(const proto::SearchRequest& request,
     common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), false);
     return rpc::ToGrpcStatus(query_result.status());
   }
-  if (auto status = CheckQueryVector(request.collection_name(), *query_result); !status.ok()) {
+  if (auto space = CheckQueryVector(request.collection_name(), *query_result); !space.ok()) {
     common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), false);
-    return rpc::ToGrpcStatus(status);
+    return rpc::ToGrpcStatus(space.status());
   }
 
   // The data nodes parse the filter of a fan-out, so a bad filter is caught
@@ -243,21 +250,18 @@ grpc::Status ReadPath::RangeSearch(const proto::RangeSearchRequest& request,
     return rpc::ToGrpcStatus(filter.status());
   }
 
-  // The meaning of the radius depends on the metric of the collection.
-  auto metric = resolver_.GetMetricType(request.collection_name());
-  if (!metric.ok()) {
-    return rpc::ToGrpcStatus(metric.status());
-  }
-  auto radius = RangeSearchRadius(*metric, request);
-  if (!radius.ok()) {
-    return rpc::ToGrpcStatus(radius.status());
-  }
   auto query_result = rpc::FromProto(request.query_vector());
   if (!query_result.ok()) {
     return rpc::ToGrpcStatus(query_result.status());
   }
-  if (auto status = core::CheckVectorForMetric(*metric, *query_result); !status.ok()) {
-    return rpc::ToGrpcStatus(status);
+  auto space = CheckQueryVector(request.collection_name(), *query_result);
+  if (!space.ok()) {
+    return rpc::ToGrpcStatus(space.status());
+  }
+  // The meaning of the radius depends on the metric of the collection.
+  auto radius = RangeSearchRadius(space->metric, request);
+  if (!radius.ok()) {
+    return rpc::ToGrpcStatus(radius.status());
   }
 
   auto segment_ids_result = resolver_.GetSegmentIds(request.collection_name());
@@ -358,8 +362,8 @@ grpc::Status ReadPath::HybridSearch(const proto::HybridSearchRequest& request,
   if (has_vector) {
     auto qr = rpc::FromProto(request.query_vector());
     if (!qr.ok()) return rpc::ToGrpcStatus(qr.status());
-    if (auto status = CheckQueryVector(request.collection_name(), *qr); !status.ok()) {
-      return rpc::ToGrpcStatus(status);
+    if (auto space = CheckQueryVector(request.collection_name(), *qr); !space.ok()) {
+      return rpc::ToGrpcStatus(space.status());
     }
     query_vector = std::move(*qr);
   }

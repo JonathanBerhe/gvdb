@@ -288,6 +288,10 @@ class Segment {
   [[nodiscard]] absl::StatusOr<DeleteVectorsResult> DeleteVectorsUnlocked(
       const std::vector<core::VectorId>& ids);
 
+  // InvalidArgument when `query` has another dimension than the segment. A
+  // search checks it first: an index reads as many values as its dimension.
+  [[nodiscard]] absl::Status CheckQueryDimension(const core::Vector& query) const;
+
   // Compute distance between two vectors using the segment's metric
   [[nodiscard]] float ComputeDistance(const core::Vector& a, const core::Vector& b) const;
 

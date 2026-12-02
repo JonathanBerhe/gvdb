@@ -91,8 +91,17 @@ absl::StatusOr<core::SearchResult> Segment::BruteForceSearchUnlocked(
   return result;
 }
 
+absl::Status Segment::CheckQueryDimension(const core::Vector& query) const {
+  if (static_cast<core::Dimension>(query.dimension()) != dimension_) {
+    return absl::InvalidArgumentError(absl::StrCat("Query vector dimension mismatch: expected ",
+                                                   dimension_, ", got ", query.dimension()));
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<core::SearchResult> Segment::Search(const core::Vector& query, int k,
                                                    const core::ShardScope* shard) const {
+  RETURN_IF_ERROR(CheckQueryDimension(query));
   std::shared_lock lock(mutex_);
 
   if (state_ == core::SegmentState::GROWING) {
@@ -140,6 +149,7 @@ absl::Status Segment::BuildSparseIndex(std::unique_ptr<index::SparseIndex> spars
 
 absl::StatusOr<core::SearchResult> Segment::SearchRange(const core::Vector& query, float radius,
                                                         int max_results) const {
+  RETURN_IF_ERROR(CheckQueryDimension(query));
   std::shared_lock lock(mutex_);
 
   core::SearchResult result;
@@ -218,6 +228,7 @@ absl::StatusOr<core::SearchResult> Segment::SearchRangeWithFilter(const core::Ve
 absl::StatusOr<core::SearchResult> Segment::SearchWithFilter(const core::Vector& query, int k,
                                                              const core::FilterNode& filter,
                                                              const core::ShardScope* shard) const {
+  RETURN_IF_ERROR(CheckQueryDimension(query));
   std::shared_lock lock(mutex_);
 
   // Try to use scalar indexes to narrow the candidate set
@@ -311,6 +322,7 @@ absl::StatusOr<core::SearchResult> Segment::SearchHybrid(
     const core::Vector& query_vector, const std::string& text_query, int k, float vector_weight,
     float text_weight, const std::string& /*text_field*/, const core::SparseVector* sparse_query,
     float sparse_weight, const core::FilterNode* filter) const {
+  RETURN_IF_ERROR(CheckQueryDimension(query_vector));
   std::shared_lock lock(mutex_);
 
   if (vectors_.empty() && !index_) {

@@ -590,6 +590,12 @@ TEST_CASE_FIXTURE(RangeSearchTest, "RangeSearchArgumentErrors") {
     CHECK_EQ(RangeSearch(request, &response).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
   }
 
+  SUBCASE("a query vector of another dimension than the collection") {
+    auto request = MakeRequest(std::vector<float>(kDim + 1, 0.5F), 1.0F);
+    proto::RangeSearchResponse response;
+    CHECK_EQ(RangeSearch(request, &response).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  }
+
   SUBCASE("unknown collection") {
     auto request = MakeRequest(query, 1.0f);
     request.set_collection_name("no_such_collection");
@@ -947,6 +953,14 @@ TEST_CASE_FIXTURE(HybridSearchTest, "HybridSearchArgumentErrors") {
     auto request = MakeRequest();
     SetProtoVector({1, 0, 0}, request.mutable_query_vector());
     request.mutable_query_vector()->set_dimension(4);
+    request.set_top_k(5);
+    proto::HybridSearchResponse response;
+    CHECK_EQ(HybridSearch(request, &response).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  }
+
+  SUBCASE("a query vector of another dimension than the collection") {
+    auto request = MakeRequest();
+    SetProtoVector({1, 0, 0, 0, 0}, request.mutable_query_vector());
     request.set_top_k(5);
     proto::HybridSearchResponse response;
     CHECK_EQ(HybridSearch(request, &response).error_code(), grpc::StatusCode::INVALID_ARGUMENT);

@@ -61,6 +61,12 @@ struct CollectionInfo {
 //   - LocalCollectionResolver (single-node)
 //   - CachedCoordinatorResolver (distributed data/query nodes)
 //   - CoordinatorCollectionResolver (coordinator node)
+// The vector space of a collection: what a query vector must match.
+struct VectorSpace {
+  core::Dimension dimension;
+  core::MetricType metric;
+};
+
 class ICollectionResolver {
  public:
   virtual ~ICollectionResolver() = default;
@@ -68,8 +74,8 @@ class ICollectionResolver {
   // Resolve a collection name to its ID
   virtual absl::StatusOr<core::CollectionId> GetCollectionId(const std::string& name) = 0;
 
-  // Get the distance metric of a collection by name
-  virtual absl::StatusOr<core::MetricType> GetMetricType(const std::string& name) = 0;
+  // The dimension and the distance metric of a collection by name
+  virtual absl::StatusOr<VectorSpace> GetVectorSpace(const std::string& name) = 0;
 
   // Create a new collection, returning its ID
   virtual absl::StatusOr<core::CollectionId> CreateCollection(const std::string& name,
