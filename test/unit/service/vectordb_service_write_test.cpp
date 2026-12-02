@@ -12,10 +12,12 @@
 #include <string>
 #include <vector>
 
+#include "cluster/datanode/shard_write_gate.h"
 #include "compute/query_executor.h"
 #include "index/index_factory.h"
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/vectordb_service.h"
+#include "service/vectordb/write_path.h"
 #include "storage/segment/segment_manager.h"
 #include "support/grpc_server.h"
 #include "support/temp_dir.h"
@@ -100,15 +102,16 @@ int64_t EpochMillis() {
 
 class ServiceWriteTest {
  public:
-  ServiceWriteTest() {
+  explicit ServiceWriteTest(size_t max_segment_bytes = storage::Segment::kMaxSegmentSize,
+                            service::VectorDBServiceOptions options = {}) {
     index_factory_ = std::make_unique<index::IndexFactory>();
-    segment_store_ =
-        std::make_shared<storage::SegmentManager>(test_dir_.str(), index_factory_.get());
+    segment_store_ = std::make_shared<storage::SegmentManager>(
+        test_dir_.str(), index_factory_.get(), max_segment_bytes);
     query_executor_ = std::make_shared<compute::QueryExecutor>(*segment_store_);
 
     auto resolver = service::MakeLocalResolver(segment_store_);
     service_ = std::make_unique<service::VectorDBService>(segment_store_, query_executor_,
-                                                          std::move(resolver));
+                                                          std::move(resolver), std::move(options));
   }
 
   ~ServiceWriteTest() {
@@ -236,7 +239,9 @@ class ServiceWriteTest {
 // ephemeral port, for the client-streaming RPC.
 class ServiceWriteServerTest : public ServiceWriteTest {
  public:
-  ServiceWriteServerTest() {
+  explicit ServiceWriteServerTest(size_t max_segment_bytes = storage::Segment::kMaxSegmentSize,
+                                  service::VectorDBServiceOptions options = {})
+      : ServiceWriteTest(max_segment_bytes, std::move(options)) {
     REQUIRE(server_.ok());
     stub_ = proto::VectorDBService::NewStub(server_.NewChannel());
   }
@@ -760,6 +765,123 @@ TEST_CASE_FIXTURE(ServiceWriteTest, "L2CollectionsAcceptZeroVectors") {
   CHECK_EQ(resp.results(0).id(), 1);
   CHECK(resp.results(0).distance() == doctest::Approx(0.0F));
   CHECK(resp.results(1).distance() == doctest::Approx(5.0F));
+}
+
+// StreamInsert writes each message like an Insert request: with sparse
+// vectors and TTL, with the batch limit, the batch split and the write gate.
+TEST_CASE_FIXTURE(ServiceWriteServerTest, "StreamInsertWritesSparseVectorsAndTtl") {
+  const std::string coll = "stream_sparse_ttl";
+  CreateCollection(coll);
+
+  proto::InsertRequest message;
+  message.set_collection_name(coll);
+  auto* with_extras = message.add_vectors();
+  *with_extras = MakeVector(1, {1, 0, 0, 0}, "one", 1);
+  with_extras->mutable_sparse_vector()->add_indices(3);
+  with_extras->mutable_sparse_vector()->add_values(1.0F);
+  // A sparse batch needs metadata on every vector.
+  *message.add_vectors() = MakeVector(2, {2, 0, 0, 0}, "two");
+
+  proto::InsertResponse resp;
+  auto status = StreamInsert({message}, &resp);
+  INFO(status.error_message());
+  REQUIRE(status.ok());
+  CHECK_EQ(resp.inserted_count(), 2);
+
+  // A sparse-only hybrid search finds the vector by its sparse vector.
+  {
+    grpc::ServerContext ctx;
+    proto::HybridSearchRequest req;
+    req.set_collection_name(coll);
+    req.mutable_sparse_query()->add_indices(3);
+    req.mutable_sparse_query()->add_values(1.0F);
+    req.set_sparse_weight(1.0F);
+    req.set_top_k(1);
+    proto::HybridSearchResponse hybrid;
+    REQUIRE(service_->HybridSearch(&ctx, &req, &hybrid).ok());
+    REQUIRE_EQ(hybrid.results_size(), 1);
+    CHECK_EQ(hybrid.results(0).id(), 1);
+  }
+
+  // Only the vector with ttl_seconds expires. A ttl of 1 second expires at
+  // the next wall-clock second, so the wait is at most 2 seconds.
+  REQUIRE(test::WaitFor([&] { return Get(coll, {1}).vectors_size() == 0; }));
+  CHECK_EQ(Get(coll, {2}).vectors_size(), 1);
+}
+
+TEST_CASE_FIXTURE(ServiceWriteServerTest, "StreamInsertChecksEveryMessageLikeInsert") {
+  const std::string coll = "stream_checks";
+  const std::string other = "stream_checks_other";
+  CreateCollection(coll);
+  CreateCollection(other);
+  proto::InsertResponse resp;
+
+  SUBCASE("a message over the batch limit") {
+    proto::InsertRequest big;
+    big.set_collection_name(coll);
+    for (uint64_t id = 1; id <= service::WritePath::kMaxInsertBatch + 1; ++id) {
+      *big.add_vectors() = MakeVector(id, {static_cast<float>(id), 0, 0, 0});
+    }
+    CHECK_EQ(StreamInsert({big}, &resp).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+    CHECK_EQ(TotalCount(coll), 0);
+  }
+  SUBCASE("a message for another collection") {
+    proto::InsertRequest first;
+    first.set_collection_name(coll);
+    *first.add_vectors() = MakeVector(1, {1, 0, 0, 0});
+    proto::InsertRequest second;
+    second.set_collection_name(other);
+    *second.add_vectors() = MakeVector(2, {2, 0, 0, 0});
+    CHECK_EQ(StreamInsert({first, second}, &resp).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+    CHECK_EQ(TotalCount(other), 0);
+  }
+}
+
+// With a segment of 1200 bytes, a message of 20 vectors of dimension 64 does
+// not fit one segment, so the write splits it over new segments.
+class SmallSegmentStreamTest : public ServiceWriteServerTest {
+ public:
+  SmallSegmentStreamTest() : ServiceWriteServerTest(1200) {}
+};
+
+TEST_CASE_FIXTURE(SmallSegmentStreamTest, "StreamInsertSplitsAMessageLargerThanASegment") {
+  const std::string coll = "stream_split";
+  CreateCollection(coll, 64);
+  proto::InsertRequest message;
+  message.set_collection_name(coll);
+  for (uint64_t id = 1; id <= 20; ++id) {
+    *message.add_vectors() = MakeVector(id, std::vector<float>(64, static_cast<float>(id)));
+  }
+  proto::InsertResponse resp;
+  auto status = StreamInsert({message}, &resp);
+  INFO(status.error_message());
+  REQUIRE(status.ok());
+  CHECK_EQ(resp.inserted_count(), 20);
+  CHECK_EQ(TotalCount(coll), 20);
+  CHECK_GT(segment_store_->GetSegmentCount(), 1);
+}
+
+// The freeze gate outlives the service, so it is a base before the service.
+struct FrozenShardGate {
+  FrozenShardGate() { REQUIRE(gate.Freeze(core::MakeShardId(0), "backup", 60'000)); }
+  cluster::ShardWriteGate gate;
+};
+
+class FrozenShardStreamTest : public FrozenShardGate, public ServiceWriteServerTest {
+ public:
+  FrozenShardStreamTest()
+      : ServiceWriteServerTest(storage::Segment::kMaxSegmentSize, {.shard_write_gate = &gate}) {}
+};
+
+TEST_CASE_FIXTURE(FrozenShardStreamTest, "StreamInsertWaitsForAFrozenShard") {
+  const std::string coll = "stream_frozen";
+  CreateCollection(coll);
+  proto::InsertRequest message;
+  message.set_collection_name(coll);
+  *message.add_vectors() = MakeVector(1, {1, 0, 0, 0});
+  proto::InsertResponse resp;
+  CHECK_EQ(StreamInsert({message}, &resp).error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
+  CHECK_EQ(TotalCount(coll), 0);
 }
 
 TEST_CASE_FIXTURE(ServiceWriteServerTest, "StreamInsertUnknownCollectionFails") {

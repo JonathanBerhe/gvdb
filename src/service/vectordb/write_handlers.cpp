@@ -30,26 +30,8 @@ grpc::Status VectorDBService::Insert(grpc::ServerContext* context,
                              common::MetricsTimer::OperationType::INSERT,
                              request->collection_name());
 
-  constexpr size_t kMaxBatchSize = 50000;
-
-  if (static_cast<size_t>(request->vectors().size()) > kMaxBatchSize) {
-    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
-                        absl::StrCat("Batch size exceeds maximum (", kMaxBatchSize,
-                                     " vectors). Current batch: ", request->vectors().size()));
-  }
-
-  if (request->vectors().empty()) {
-    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Cannot insert empty vector batch");
-  }
-
-  // The first vector's id is the shard sample: the proxy splits per shard
-  // before it sends, so all vectors in an RPC share a shard. A malformed
-  // client that sends mixed shards still gets the gate of the dominant one.
-  RETURN_IF_ERROR(write_path_.CheckGate(rpc::ReadPrimaryTermHeader(context),
-                                        request->collection_name(), request->vectors(0).id()));
-
   size_t inserted = 0;
-  RETURN_IF_ERROR(write_path_.Insert(*request, &inserted));
+  RETURN_IF_ERROR(write_path_.Insert(rpc::ReadPrimaryTermHeader(context), *request, &inserted));
 
   response->set_inserted_count(inserted);
   response->set_message("Vectors inserted successfully");
@@ -57,33 +39,46 @@ grpc::Status VectorDBService::Insert(grpc::ServerContext* context,
   return grpc::Status::OK;
 }
 
-grpc::Status VectorDBService::StreamInsert(grpc::ServerContext* /*context*/,
+grpc::Status VectorDBService::StreamInsert(grpc::ServerContext* context,
                                            grpc::ServerReader<proto::InsertRequest>* reader,
                                            proto::InsertResponse* response) {
   common::MetricsTimer timer(common::MetricsRegistry::Instance(),
                              common::MetricsTimer::OperationType::INSERT, "stream");
 
+  // Each message goes through the checks and the write of Insert. A stream
+  // writes to one collection: the collection of its first message.
+  const auto header = rpc::ReadPrimaryTermHeader(context);
   uint64_t total_inserted = 0;
   proto::InsertRequest chunk;
   std::string collection_name;
-  bool perm_checked = false;
+  grpc::Status status = grpc::Status::OK;
 
-  while (reader->Read(&chunk)) {
+  while (status.ok() && reader->Read(&chunk)) {
     if (chunk.vectors().empty()) continue;
-    if (collection_name.empty()) collection_name = chunk.collection_name();
-    if (!perm_checked) {
-      RETURN_IF_ERROR(guard_.Authorize(auth::Permission::STREAM_INSERT, collection_name));
-      perm_checked = true;
+    if (collection_name.empty()) {
+      collection_name = chunk.collection_name();
+      status = guard_.Authorize(auth::Permission::STREAM_INSERT, collection_name);
+      if (!status.ok()) break;
+    } else if (chunk.collection_name() != collection_name) {
+      status = grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                            absl::StrCat("A StreamInsert writes to one collection: a message for '",
+                                         chunk.collection_name(), "' came after messages for '",
+                                         collection_name, "'"));
+      break;
     }
-    RETURN_IF_ERROR(write_path_.StreamInsertChunk(chunk, collection_name, &total_inserted));
+    size_t inserted = 0;
+    status = write_path_.Insert(header, chunk, &inserted);
+    total_inserted += inserted;
   }
 
-  common::MetricsRegistry::Instance().RecordInsert(collection_name, true, total_inserted);
-  common::MetricsRegistry::Instance().RecordBatchSize(total_inserted);
+  // The messages before a failed one, and part of the failed one, can be
+  // written, so the collection can change either way.
+  if (!collection_name.empty()) write_path_.InvalidateCache(collection_name);
+  if (!status.ok()) return status;
 
+  common::MetricsRegistry::Instance().RecordBatchSize(total_inserted);
   response->set_inserted_count(total_inserted);
   response->set_message("Vectors inserted successfully");
-  if (!collection_name.empty()) write_path_.InvalidateCache(collection_name);
   return grpc::Status::OK;
 }
 
