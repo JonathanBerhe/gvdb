@@ -47,6 +47,8 @@ client.list_collections()     # -> list[CollectionInfo(name, id, dimension, vect
 client.drop_collection("my_collection")
 ```
 
+A collection name has 1 to 255 characters: ASCII letters, digits, `_` and `-`. The server refuses another name with `INVALID_ARGUMENT`.
+
 ## Writes
 
 ### Insert

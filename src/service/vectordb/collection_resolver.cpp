@@ -15,6 +15,8 @@
 #include "common/json_util.h"
 #include "common/logger.h"
 #include "common/metrics.h"
+#include "core/collection_name.h"
+#include "core/status.h"
 #include "core/type_names.h"
 #include "internal.grpc.pb.h"
 #include "rpc/proto_conversions.h"
@@ -72,6 +74,7 @@ class LocalCollectionResolver : public ICollectionResolver {
                                                       core::MetricType metric_type,
                                                       core::IndexType index_type,
                                                       size_t num_shards = 1) override {
+    RETURN_IF_ERROR(core::CheckCollectionName(name));
     std::unique_lock lock(mutex_);
     if (entries_.contains(name)) {
       return absl::AlreadyExistsError("Collection already exists: " + name);
