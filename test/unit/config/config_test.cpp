@@ -7,6 +7,7 @@
 #include <string>
 
 #include "absl/status/statusor.h"
+#include "auth/rbac.h"
 #include "config/config.h"
 #include "support/temp_dir.h"
 
@@ -108,6 +109,31 @@ storage:
   CHECK_FALSE(storage.object_store.use_ssl);
   CHECK_EQ(storage.object_store_cache_size_mb, 512);
   CHECK_EQ(storage.object_store_upload_threads, 4);
+}
+
+// The loader keeps each auth role entry as written, with no default for a
+// missing key or role. RbacStore::Create then refuses the entry, so the
+// server does not start with it.
+TEST_CASE_FIXTURE(ConfigFileTest, "ConfigTest - An auth role entry needs a key and a role") {
+  struct Row {
+    const char* name;
+    const char* entry;
+  };
+  const Row rows[] = {
+      {"no role", "      - key: some-key\n        collections: [\"*\"]\n"},
+      {"no key", "      - role: readonly\n        collections: [\"*\"]\n"},
+  };
+  for (const Row& row : rows) {
+    const std::string name = row.name;
+    CAPTURE(name);
+    auto config =
+        Load(std::string("server:\n  auth:\n    enabled: true\n    roles:\n") + row.entry);
+    INFO(config.status().message());
+    REQUIRE(config.ok());
+    REQUIRE_EQ(config->server.auth.roles.size(), 1U);
+    auto store = auth::RbacStore::Create(config->server.auth);
+    CHECK_EQ(store.status().code(), absl::StatusCode::kInvalidArgument);
+  }
 }
 
 TEST_CASE_FIXTURE(ConfigFileTest, "ConfigTest - ObjectStoreKeysLeftOutGetDefaults") {
