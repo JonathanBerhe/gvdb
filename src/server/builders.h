@@ -27,9 +27,6 @@ namespace gvdb::server {
 // empty. The error message starts with "Failed to load config: ".
 absl::StatusOr<config::GVDBConfig> LoadConfig(const std::string& path);
 
-// Like LoadConfig, but returns the defaults when the file does not load.
-config::GVDBConfig LoadConfigOrDefault(const std::string& path);
-
 // What BuildSegmentStore does when the object store in the configuration
 // cannot be created.
 enum class ObjectStoreFailure {

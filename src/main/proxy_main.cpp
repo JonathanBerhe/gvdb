@@ -40,7 +40,7 @@ absl::Status Run(const Args& args) {
   const int metrics_port = 9050;
   server::StartMetricsServer(metrics_port);
 
-  const config::GVDBConfig config = server::LoadConfigOrDefault(args.config_file);
+  ASSIGN_OR_RETURN(const config::GVDBConfig config, server::LoadConfig(args.config_file));
   server::InterceptorFactories interceptors;
   ASSIGN_OR_RETURN(auto rbac_store, server::AddAuthInterceptor(config.server.auth, interceptors));
   server::AddAuditInterceptor(config.logging.audit, interceptors);
