@@ -50,6 +50,9 @@ absl::Status Run(const Args& args) {
   if (auto status = config::Config::Validate(config); !status.ok()) {
     return server::WithPrefix("Invalid configuration: ", status);
   }
+  auto credentials = server::MakeServerCredentials(config.server.tls);
+  if (!credentials.ok())
+    return server::WithPrefix("Invalid TLS configuration: ", credentials.status());
   const std::string data_dir = config.storage.data_dir;
   const int node_id = config.consensus.node_id;
 
@@ -106,8 +109,7 @@ absl::Status Run(const Args& args) {
 
   const std::string address = absl::StrCat("0.0.0.0:", config.server.grpc_port);
   ASSIGN_OR_RETURN(auto grpc_server,
-                   server::StartGrpcServer(address, {vectordb_service.get()},
-                                           server::MakeServerCredentials(config.server.tls),
+                   server::StartGrpcServer(address, {vectordb_service.get()}, *credentials,
                                            std::move(interceptors)));
 
   std::thread ttl_sweep_thread(

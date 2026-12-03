@@ -64,6 +64,9 @@ absl::Status Run(const Args& args) {
 
   // A configuration that does not load stops the program before Raft starts.
   ASSIGN_OR_RETURN(const config::GVDBConfig config, server::LoadConfig(args.config_file));
+  auto credentials = server::MakeServerCredentials(config.server.tls);
+  if (!credentials.ok())
+    return server::WithPrefix("Invalid TLS configuration: ", credentials.status());
 
   consensus::RaftConfig raft_config;
   raft_config.node_id = args.node_id;
@@ -140,10 +143,10 @@ absl::Status Run(const Args& args) {
   auto vectordb_service =
       std::make_unique<service::CoordinatorService>(coordinator, query_executor, rbac_store);
 
-  ASSIGN_OR_RETURN(auto grpc_server,
-                   server::StartGrpcServer(
-                       args.bind_address, {internal_service.get(), vectordb_service.get()},
-                       server::MakeServerCredentials(config.server.tls), std::move(interceptors)));
+  ASSIGN_OR_RETURN(
+      auto grpc_server,
+      server::StartGrpcServer(args.bind_address, {internal_service.get(), vectordb_service.get()},
+                              *credentials, std::move(interceptors)));
 
   server::PrintBanner(
       "GVDB Coordinator Node",
