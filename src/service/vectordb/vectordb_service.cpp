@@ -9,6 +9,8 @@
 #include <utility>
 
 #include "common/logger.h"
+#include "rpc/collection_id_header.h"
+#include "rpc/proto_conversions.h"
 #include "storage/backup/backup_manager.h"
 #include "storage/backup/restore_manager.h"
 
@@ -39,5 +41,13 @@ VectorDBService::VectorDBService(std::shared_ptr<storage::ISegmentStore> segment
 }
 
 VectorDBService::~VectorDBService() = default;
+
+grpc::Status VectorDBService::ObserveRoutedCollection(grpc::ServerContext* context,
+                                                      const std::string& collection_name) {
+  auto routed = rpc::ReadCollectionIdHeader(context);
+  if (!routed.ok()) return rpc::ToGrpcStatus(routed.status());
+  if (*routed) resolver_->ObserveCollectionId(collection_name, **routed);
+  return grpc::Status::OK;
+}
 
 }  // namespace gvdb::service

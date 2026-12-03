@@ -38,6 +38,24 @@ void CollectionMetadataCache::Put(const meta::CollectionMetadata& metadata) {
   by_id_[metadata.collection_id] = metadata;
 }
 
+void CollectionMetadataCache::Forget(const std::string& collection_name) {
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  auto it = by_name_.find(collection_name);
+  if (it == by_name_.end()) return;
+  by_id_.erase(it->second.collection_id);
+  by_name_.erase(it);
+}
+
+bool CollectionMetadataCache::ForgetUnless(const std::string& collection_name,
+                                           core::CollectionId collection_id) {
+  std::unique_lock<std::shared_mutex> lock(mutex_);
+  auto it = by_name_.find(collection_name);
+  if (it == by_name_.end() || it->second.collection_id == collection_id) return false;
+  by_id_.erase(it->second.collection_id);
+  by_name_.erase(it);
+  return true;
+}
+
 size_t CollectionMetadataCache::Size() const {
   std::shared_lock<std::shared_mutex> lock(mutex_);
   return by_name_.size();

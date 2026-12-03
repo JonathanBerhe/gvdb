@@ -91,7 +91,9 @@ ReplicaFallbackResult CallWithReplicaFallback(
 inline constexpr std::chrono::milliseconds kRouteQueryRpcDeadline{1000};
 
 // Convenience wrapper for read paths: pairs a RouteQuery RPC with
-// CallWithReplicaFallback. Always sets prefer_routable_replica=true on
+// CallWithReplicaFallback, and stamps the routed collection id
+// (rpc/collection_id_header.h) on each call. Always sets
+// prefer_routable_replica=true on
 // the request: writes go through a different (primary-only) path and
 // must not use this helper. Iterates the FIRST shard's options because
 // today's proxy read paths assume one logical shard owns the request;
@@ -135,6 +137,8 @@ inline constexpr std::chrono::milliseconds kWriteUnknownShardBackoff{200};
 //      `gvdb-shard-term` gRPC metadata header on each call. The
 //      data-node's write gate compares this term against its locally
 //      recorded term and bounces a stale-routing write with ABORTED.
+//      Both helpers also stamp the routed collection id
+//      (rpc/collection_id_header.h).
 //
 //   3. On ABORTED (term-mismatch, see vectordb_service.cpp's write
 //      gate), the helper re-issues RouteQuery rather than walking the

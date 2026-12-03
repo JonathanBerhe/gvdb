@@ -37,6 +37,39 @@ TEST_CASE_FIXTURE(CollectionMetadataCacheTest, "PutAndGetByName") {
   CHECK_EQ(result->index_type, core::IndexType::HNSW);
 }
 
+TEST_CASE_FIXTURE(CollectionMetadataCacheTest,
+                  "ForgetUnless forgets a name only when it holds another collection") {
+  cache_->Put(meta::CollectionMetadata(static_cast<core::CollectionId>(1), "c", 4,
+                                       core::MetricType::L2, core::IndexType::FLAT));
+
+  CHECK_FALSE(cache_->ForgetUnless("c", static_cast<core::CollectionId>(1)));
+  CHECK(cache_->GetByName("c").ok());
+  CHECK_FALSE(cache_->ForgetUnless("other", static_cast<core::CollectionId>(2)));
+
+  // "c" was dropped and created again as collection 2.
+  CHECK(cache_->ForgetUnless("c", static_cast<core::CollectionId>(2)));
+  CHECK_EQ(cache_->GetByName("c").status().code(), absl::StatusCode::kNotFound);
+  CHECK_EQ(cache_->Size(), 0);
+
+  // The new collection can take the name again.
+  cache_->Put(meta::CollectionMetadata(static_cast<core::CollectionId>(2), "c", 8,
+                                       core::MetricType::L2, core::IndexType::FLAT));
+  auto entry = cache_->GetByName("c");
+  REQUIRE(entry.ok());
+  CHECK_EQ(entry->collection_id, static_cast<core::CollectionId>(2));
+  CHECK_EQ(entry->dimension, 8);
+}
+
+TEST_CASE_FIXTURE(CollectionMetadataCacheTest, "Forget forgets a name") {
+  cache_->Put(meta::CollectionMetadata(static_cast<core::CollectionId>(1), "c", 4,
+                                       core::MetricType::L2, core::IndexType::FLAT));
+  cache_->Forget("missing");
+  CHECK_EQ(cache_->Size(), 1);
+  cache_->Forget("c");
+  CHECK_EQ(cache_->GetByName("c").status().code(), absl::StatusCode::kNotFound);
+  CHECK_EQ(cache_->Size(), 0);
+}
+
 // Test get non-existent collection by name
 TEST_CASE_FIXTURE(CollectionMetadataCacheTest, "GetNonExistentByName") {
   auto result = cache_->GetByName("nonexistent");

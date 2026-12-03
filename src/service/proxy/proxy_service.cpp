@@ -10,6 +10,7 @@
 #include "common/logger.h"
 #include "core/status.h"
 #include "core/types.h"
+#include "rpc/collection_id_header.h"
 #include "rpc/dns_channel_args.h"
 #include "rpc/primary_term_header.h"
 #include "rpc/replica_fallback.h"
@@ -114,43 +115,39 @@ proto::internal::InternalService::Stub* ProxyService::GetCoordinatorInternalClie
   return coordinator_internal_client_.get();
 }
 
-proto::VectorDBService::Stub* ProxyService::GetDataNodeClientForCollection(
-    const std::string& collection_name, bool read_only, uint64_t* out_primary_term) {
+void ProxyService::WriteRoute::Stamp(grpc::ClientContext* context) const {
+  if (primary_term > 0) rpc::StampPrimaryTermHeader(context, primary_term);
+  rpc::StampCollectionIdHeader(context, collection_id);
+}
+
+ProxyService::WriteRoute ProxyService::RouteWriteToDataNode(const std::string& collection_name) {
   // Ask the coordinator which data node owns this collection's shard
   auto* internal_client = GetCoordinatorInternalClient();
   if (!internal_client) {
-    return nullptr;
+    return {};
   }
 
-  // RouteQuery returns shard→node mappings
+  // RouteQuery returns shard→node mappings. Writes always go to the primary.
   proto::internal::RouteQueryRequest route_req;
   route_req.set_collection_name(collection_name);
-  // Reads can safely land on a routable replica if the primary is draining.
-  // Writes must always go to the primary.
-  route_req.set_prefer_routable_replica(read_only);
+  route_req.set_prefer_routable_replica(false);
 
   proto::internal::RouteQueryResponse route_resp;
   grpc::ClientContext ctx;
   auto status = internal_client->RouteQuery(&ctx, route_req, &route_resp);
 
   if (!status.ok() || route_resp.target_node_addresses_size() == 0) {
-    return nullptr;
+    return {};
   }
 
-  // Pull the routed shard's primary_term from the new per_shard_options
-  // list when present; falls back to 0 when talking to an older
-  // coordinator that doesn't emit the field. A zero term is a signal
-  // to the caller "don't stamp the header" (back-compat path).
-  if (out_primary_term != nullptr) {
-    *out_primary_term = 0;
-    if (route_resp.per_shard_options_size() > 0 &&
-        route_resp.per_shard_options(0).options_size() > 0) {
-      *out_primary_term = route_resp.per_shard_options(0).options(0).primary_term();
-    }
+  WriteRoute route;
+  route.client = GetOrCreateDataClient(route_resp.target_node_addresses(0));
+  route.collection_id = core::MakeCollectionId(route_resp.collection_id());
+  if (route_resp.per_shard_options_size() > 0 &&
+      route_resp.per_shard_options(0).options_size() > 0) {
+    route.primary_term = route_resp.per_shard_options(0).options(0).primary_term();
   }
-
-  const std::string& addr = route_resp.target_node_addresses(0);
-  return GetOrCreateDataClient(addr);
+  return route;
 }
 
 proto::VectorDBService::Stub* ProxyService::GetOrCreateDataClient(const std::string& address) {
@@ -233,16 +230,13 @@ grpc::Status ProxyService::Insert(grpc::ServerContext* /*context*/,
     // returns UNAVAILABLE; there is no "random data-node" fan-out because
     // the --data-nodes static list was removed when the proxy switched to
     // DNS-based discovery.
-    uint64_t primary_term = 0;
-    auto* client = GetDataNodeClientForCollection(request->collection_name(), /*read_only=*/false,
-                                                  &primary_term);
-    if (!client) {
+    const auto route = RouteWriteToDataNode(request->collection_name());
+    if (!route.client) {
       return grpc::Status(grpc::StatusCode::UNAVAILABLE, "No data node available");
     }
-    proto::InsertRequest internal_req = *request;
     grpc::ClientContext client_ctx;
-    if (primary_term > 0) rpc::StampPrimaryTermHeader(&client_ctx, primary_term);
-    return client->Insert(&client_ctx, internal_req, response);
+    route.Stamp(&client_ctx);
+    return route.client->Insert(&client_ctx, *request, response);
   }
 
   // Helper: pull the term for shard `shard_idx` from per_shard_options.
@@ -299,6 +293,7 @@ grpc::Status ProxyService::Insert(grpc::ServerContext* /*context*/,
     // shard `i`, and try once more before declaring this shard failed.
     std::string addr = route_resp.target_node_addresses(i);
     uint64_t shard_term = shard_term_at(i);
+    auto collection_id = core::MakeCollectionId(route_resp.collection_id());
 
     grpc::Status status;
     proto::InsertResponse shard_resp;
@@ -309,6 +304,7 @@ grpc::Status ProxyService::Insert(grpc::ServerContext* /*context*/,
       }
       grpc::ClientContext ctx;
       if (t > 0) rpc::StampPrimaryTermHeader(&ctx, t);
+      rpc::StampCollectionIdHeader(&ctx, collection_id);
       shard_resp.Clear();
       return client->Insert(&ctx, shard_reqs[i], &shard_resp);
     };
@@ -337,6 +333,7 @@ grpc::Status ProxyService::Insert(grpc::ServerContext* /*context*/,
       auto reroute_status = internal_client->RouteQuery(&reroute_ctx, reroute_req, &reroute_resp);
       if (reroute_status.ok() && i < reroute_resp.target_node_addresses_size()) {
         addr = reroute_resp.target_node_addresses(i);
+        collection_id = core::MakeCollectionId(reroute_resp.collection_id());
         if (i < reroute_resp.per_shard_options_size() &&
             reroute_resp.per_shard_options(i).options_size() > 0) {
           shard_term = reroute_resp.per_shard_options(i).options(0).primary_term();
@@ -383,17 +380,15 @@ grpc::Status ProxyService::StreamInsert(grpc::ServerContext* /*context*/,
   }
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::STREAM_INSERT, first_chunk.collection_name()));
 
-  uint64_t primary_term = 0;
-  auto* client = GetDataNodeClientForCollection(first_chunk.collection_name(), /*read_only=*/false,
-                                                &primary_term);
-  if (!client) {
+  const auto route = RouteWriteToDataNode(first_chunk.collection_name());
+  if (!route.client) {
     return grpc::Status(grpc::StatusCode::UNAVAILABLE, "No data node available");
   }
 
   // Open client-side stream to data node
   grpc::ClientContext client_ctx;
-  if (primary_term > 0) rpc::StampPrimaryTermHeader(&client_ctx, primary_term);
-  auto writer = client->StreamInsert(&client_ctx, response);
+  route.Stamp(&client_ctx);
+  auto writer = route.client->StreamInsert(&client_ctx, response);
 
   // Forward first chunk
   if (!writer->Write(first_chunk)) {

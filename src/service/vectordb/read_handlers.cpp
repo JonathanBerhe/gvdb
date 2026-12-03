@@ -14,10 +14,11 @@
 
 namespace gvdb::service {
 
-grpc::Status VectorDBService::RangeSearch(grpc::ServerContext* /*context*/,
+grpc::Status VectorDBService::RangeSearch(grpc::ServerContext* context,
                                           const proto::RangeSearchRequest* request,
                                           proto::RangeSearchResponse* response) {
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::RANGE_SEARCH, request->collection_name()));
+  RETURN_IF_ERROR(ObserveRoutedCollection(context, request->collection_name()));
 
   if (request->collection_name().empty()) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Collection name is required");
@@ -28,10 +29,11 @@ grpc::Status VectorDBService::RangeSearch(grpc::ServerContext* /*context*/,
   return read_path_.RangeSearch(*request, response);
 }
 
-grpc::Status VectorDBService::Search(grpc::ServerContext* /*context*/,
+grpc::Status VectorDBService::Search(grpc::ServerContext* context,
                                      const proto::SearchRequest* request,
                                      proto::SearchResponse* response) {
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::SEARCH, request->collection_name()));
+  RETURN_IF_ERROR(ObserveRoutedCollection(context, request->collection_name()));
 
   common::MetricsTimer metrics_timer(common::MetricsRegistry::Instance(),
                                      common::MetricsTimer::OperationType::SEARCH,
@@ -40,10 +42,11 @@ grpc::Status VectorDBService::Search(grpc::ServerContext* /*context*/,
   return read_path_.Search(*request, response);
 }
 
-grpc::Status VectorDBService::HybridSearch(grpc::ServerContext* /*context*/,
+grpc::Status VectorDBService::HybridSearch(grpc::ServerContext* context,
                                            const proto::HybridSearchRequest* request,
                                            proto::HybridSearchResponse* response) {
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::HYBRID_SEARCH, request->collection_name()));
+  RETURN_IF_ERROR(ObserveRoutedCollection(context, request->collection_name()));
 
   common::Logger::Instance().Info("HybridSearch: collection={}, text_query='{}'",
                                   request->collection_name(), request->text_query());
@@ -61,10 +64,11 @@ grpc::Status VectorDBService::HybridSearch(grpc::ServerContext* /*context*/,
   return read_path_.HybridSearch(*request, response);
 }
 
-grpc::Status VectorDBService::Get(grpc::ServerContext* /*context*/,
-                                  const proto::GetRequest* request, proto::GetResponse* response) {
+grpc::Status VectorDBService::Get(grpc::ServerContext* context, const proto::GetRequest* request,
+                                  proto::GetResponse* response) {
   RETURN_IF_ERROR(
       guard_.Authorize(auth::Permission::GET, request->collection_name(), request->ids().size()));
+  RETURN_IF_ERROR(ObserveRoutedCollection(context, request->collection_name()));
 
   common::Logger::Instance().Info("Get: {} IDs from {}", request->ids().size(),
                                   request->collection_name());
@@ -93,10 +97,11 @@ grpc::Status VectorDBService::Get(grpc::ServerContext* /*context*/,
   return read_path_.Get(*request, response);
 }
 
-grpc::Status VectorDBService::ListVectors(grpc::ServerContext* /*context*/,
+grpc::Status VectorDBService::ListVectors(grpc::ServerContext* context,
                                           const proto::ListVectorsRequest* request,
                                           proto::ListVectorsResponse* response) {
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::LIST_VECTORS, request->collection_name()));
+  RETURN_IF_ERROR(ObserveRoutedCollection(context, request->collection_name()));
 
   return read_path_.ListVectors(*request, response);
 }

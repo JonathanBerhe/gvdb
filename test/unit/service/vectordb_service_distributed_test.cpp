@@ -29,10 +29,29 @@ using namespace gvdb;
 // collection gets found=true with its metadata, and an unknown one gets OK
 // with found=false (not a gRPC error). should_fail makes the RPC itself fail,
 // as when the coordinator cannot serve the call.
+//
+// "test_collection" is collection `test_collection_id`. A test changes the
+// id to create the name again, and sets `dropped` to drop it. RouteQuery
+// answers with the current id, or NOT_FOUND after a drop.
 class MockCoordinatorInternalService : public proto::internal::InternalService::Service {
  public:
   std::atomic<int> get_collection_metadata_calls{0};
   std::atomic<bool> should_fail{false};
+  std::atomic<uint32_t> test_collection_id{42};
+  std::atomic<bool> dropped{false};
+
+  grpc::Status RouteQuery(grpc::ServerContext* /*context*/,
+                          const proto::internal::RouteQueryRequest* request,
+                          proto::internal::RouteQueryResponse* response) override {
+    if (request->collection_name() != "test_collection" || dropped) {
+      return {grpc::StatusCode::NOT_FOUND, "Collection not found: " + request->collection_name()};
+    }
+    response->set_collection_id(test_collection_id);
+    response->add_target_shard_ids(0);
+    response->add_target_node_ids(100);
+    response->add_target_node_addresses("localhost:1");
+    return grpc::Status::OK;
+  }
 
   grpc::Status GetCollectionMetadata(
       grpc::ServerContext* /*context*/,
@@ -46,9 +65,9 @@ class MockCoordinatorInternalService : public proto::internal::InternalService::
 
     // Return mock collection metadata
     if (request->has_collection_name()) {
-      if (request->collection_name() == "test_collection") {
+      if (request->collection_name() == "test_collection" && !dropped) {
         auto* metadata = response->mutable_metadata();
-        metadata->set_collection_id(42);
+        metadata->set_collection_id(test_collection_id);
         metadata->set_collection_name("test_collection");
         metadata->set_dimension(128);
         metadata->set_metric_type("L2");
@@ -455,6 +474,52 @@ TEST_CASE_FIXTURE(VectorDBServiceDistributedTest, "SearchWithInvalidDimension") 
   auto status = service_->Search(&context, &request, &response);
 
   CHECK_FALSE(status.ok());
+}
+
+// ============================================================================
+// A collection that is dropped and created again under the same name
+// ============================================================================
+
+TEST_CASE_FIXTURE(VectorDBServiceDistributedTest,
+                  "The resolver forgets a cached collection when the router names another id") {
+  auto resolver = service::MakeCachedCoordinatorResolver(coordinator_server_.address(),
+                                                         *gvdb::test::ClusterTls());
+  REQUIRE_EQ(resolver->GetCollectionId("test_collection").value(), core::MakeCollectionId(42));
+  const int calls = mock_coordinator_->get_collection_metadata_calls.load();
+
+  // The coordinator dropped "test_collection" and created it again.
+  mock_coordinator_->test_collection_id = 43;
+  CHECK_EQ(resolver->GetCollectionId("test_collection").value(), core::MakeCollectionId(42));
+
+  // The same id keeps the cached entry.
+  resolver->ObserveCollectionId("test_collection", core::MakeCollectionId(42));
+  CHECK_EQ(resolver->GetCollectionId("test_collection").value(), core::MakeCollectionId(42));
+  CHECK_EQ(mock_coordinator_->get_collection_metadata_calls.load(), calls);
+
+  resolver->ObserveCollectionId("test_collection", core::MakeCollectionId(43));
+  CHECK_EQ(resolver->GetCollectionId("test_collection").value(), core::MakeCollectionId(43));
+  CHECK_EQ(mock_coordinator_->get_collection_metadata_calls.load(), calls + 1);
+}
+
+TEST_CASE_FIXTURE(VectorDBServiceDistributedTest,
+                  "RouteQuery refreshes the cached collection of a dropped name") {
+  auto resolver = service::MakeCachedCoordinatorResolver(coordinator_server_.address(),
+                                                         *gvdb::test::ClusterTls());
+  REQUIRE_EQ(resolver->GetCollectionId("test_collection").value(), core::MakeCollectionId(42));
+
+  mock_coordinator_->test_collection_id = 43;
+  auto targets = resolver->GetShardTargets("test_collection");
+  REQUIRE(targets.ok());
+  REQUIRE_EQ(targets->size(), 1);
+  CHECK_EQ(targets->front().collection_id, 43);
+  CHECK_EQ(resolver->GetCollectionId("test_collection").value(), core::MakeCollectionId(43));
+
+  // After a drop, RouteQuery answers NOT_FOUND, and the name is not cached.
+  mock_coordinator_->dropped = true;
+  CHECK_EQ(resolver->GetShardTargets("test_collection").status().code(),
+           absl::StatusCode::kNotFound);
+  CHECK_EQ(resolver->GetCollectionId("test_collection").status().code(),
+           absl::StatusCode::kNotFound);
 }
 
 }  // namespace
