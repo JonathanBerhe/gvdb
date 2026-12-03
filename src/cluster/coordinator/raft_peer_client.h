@@ -14,7 +14,8 @@ namespace gvdb::cluster {
 
 // IRaftPeerClient over the internal gRPC API: GetLeaderInfo and JoinCluster
 // on the InternalService of another coordinator. Each call opens a new
-// insecure channel, so the client keeps no state and is thread-safe.
+// channel with rpc::MakeInternalChannel, so the client keeps no state and is
+// thread-safe.
 class GrpcRaftPeerClient : public consensus::IRaftPeerClient {
  public:
   absl::StatusOr<LeaderInfo> GetLeaderInfo(const std::string& address,

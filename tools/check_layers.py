@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 # Copyright 2026 jonathanberhe
 # Licensed under the Apache License, Version 2.0
-"""Fails when a module in src/ includes a module that comes after it.
+"""Fails when a module in src/ includes a module that comes after it, or when
+code creates a gRPC channel outside src/rpc/internal_channel.cpp.
 
 Every GVDB module is a folder in src/, and all modules share one include root,
 so the build cannot stop a forbidden include. This script does. A module can
 include its own headers and the headers of the modules before it in LAYERS.
 The programs in src/main can include every module.
+
+Every connection between two GVDB processes must use the credentials of
+rpc::MakeInternalChannel, so only that file can call the gRPC functions that
+create a channel or its credentials.
 
 Usage: python3 tools/check_layers.py
 """
@@ -34,6 +39,9 @@ LAYERS = [
 PROGRAMS = "main"
 SOURCE_SUFFIXES = {".h", ".cpp", ".mm", ".cu", ".cuh"}
 INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"/]+)/')
+CHANNEL_FACTORY = "src/rpc/internal_channel.cpp"
+CHANNEL_CALL = re.compile(
+    r"\bgrpc::(CreateChannel|CreateCustomChannel|InsecureChannelCredentials|SslCredentials)\s*\(")
 
 
 def main() -> int:
@@ -53,20 +61,27 @@ def main() -> int:
         for path in sorted(folder.rglob("*")):
             if path.suffix not in SOURCE_SUFFIXES:
                 continue
+            relative = path.relative_to(repo).as_posix()
             for number, line in enumerate(path.read_text().splitlines(), start=1):
                 match = INCLUDE.match(line)
                 if match and match.group(1) in modules and match.group(1) not in allowed:
                     problems.append(
-                        f"{path.relative_to(repo)}:{number}: {folder.name} includes "
+                        f"{relative}:{number}: {folder.name} includes "
                         f"{match.group(1)}, which comes after it in the layer order")
+                call = CHANNEL_CALL.search(line)
+                if call and relative != CHANNEL_FACTORY:
+                    problems.append(
+                        f"{relative}:{number}: grpc::{call.group(1)} outside {CHANNEL_FACTORY}; "
+                        "use rpc::MakeInternalChannel")
 
     for problem in problems:
         print(problem, file=sys.stderr)
     if problems:
-        print(f"check_layers: {len(problems)} forbidden include(s). Order: {', '.join(LAYERS)}.",
+        print(f"check_layers: {len(problems)} problem(s). Layer order: {', '.join(LAYERS)}.",
               file=sys.stderr)
         return 1
-    print(f"check_layers: every module includes only the modules before it ({', '.join(LAYERS)}).")
+    print(f"check_layers: every module includes only the modules before it ({', '.join(LAYERS)}), "
+          f"and only {CHANNEL_FACTORY} creates gRPC channels.")
     return 0
 
 

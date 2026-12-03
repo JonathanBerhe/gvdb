@@ -11,6 +11,7 @@
 #include "cluster/coordinator/raft_peer_client.h"
 #include "common/logger.h"
 #include "internal.grpc.pb.h"
+#include "rpc/internal_channel.h"
 #include "server/bootstrap.h"
 
 namespace gvdb::server {
@@ -59,7 +60,7 @@ void RemoveSelfFromRaft(const consensus::RaftNode& raft, int node_id,
   for (int attempt = 0; attempt < 2 && !leader_target.empty(); ++attempt) {
     common::Logger::Instance().Info("Self-removing node_id={} via leader {} (attempt {})", node_id,
                                     leader_target, attempt);
-    auto channel = grpc::CreateChannel(leader_target, grpc::InsecureChannelCredentials());
+    auto channel = rpc::MakeInternalChannel(leader_target);
     auto stub = proto::internal::InternalService::NewStub(channel);
     proto::internal::RemovePeerRequest req;
     req.set_node_id(static_cast<uint32_t>(node_id));
@@ -100,7 +101,7 @@ void WaitForDrainCompletion(const std::string& coordinator_address, int node_id,
                             std::chrono::seconds timeout) {
   if (coordinator_address.empty() || timeout.count() <= 0) return;
 
-  auto channel = grpc::CreateChannel(coordinator_address, grpc::InsecureChannelCredentials());
+  auto channel = rpc::MakeInternalChannel(coordinator_address);
   auto stub = proto::internal::InternalService::NewStub(channel);
 
   const auto deadline = std::chrono::steady_clock::now() + timeout;
