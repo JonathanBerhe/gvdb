@@ -19,8 +19,12 @@ namespace gvdb::server {
 absl::StatusOr<std::unique_ptr<consensus::RaftNode>> StartRaft(
     const consensus::RaftConfig& config, std::shared_ptr<const rpc::InternalTls> tls) {
   std::shared_ptr<consensus::IRaftPeerClient> peer_client;
-  if (tls) peer_client = std::make_shared<cluster::GrpcRaftPeerClient>(std::move(tls));
-  auto created = consensus::RaftNode::Create(config, std::move(peer_client));
+  consensus::RaftTls raft_tls;
+  if (tls) {
+    raft_tls = cluster::MakeRaftTls(tls);
+    peer_client = std::make_shared<cluster::GrpcRaftPeerClient>(std::move(tls));
+  }
+  auto created = consensus::RaftNode::Create(config, std::move(peer_client), std::move(raft_tls));
   if (!created.ok()) return WithPrefix("Failed to start Raft: ", created.status());
   std::unique_ptr<consensus::RaftNode> raft = std::move(*created);
   if (auto status = raft->Start(); !status.ok()) {

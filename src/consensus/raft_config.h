@@ -3,8 +3,13 @@
 
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
+
+// The TLS context type of the OpenSSL API, as OpenSSL, BoringSSL and NuRaft
+// declare it.
+using SSL_CTX = struct ssl_ctx_st;
 
 namespace gvdb::consensus {
 
@@ -44,6 +49,15 @@ struct RaftConfig {
     if (!single_node_mode && peers.empty()) return false;
     return true;
   }
+};
+
+// The mutual TLS of the Raft traffic between the coordinators. NuRaft calls
+// each function once, when Raft starts, and frees the context that it
+// returns. The server context must require a client certificate, and both
+// contexts must accept only a peer certificate of the cluster CA.
+struct RaftTls {
+  std::function<SSL_CTX*()> new_server_context;
+  std::function<SSL_CTX*()> new_client_context;
 };
 
 }  // namespace gvdb::consensus

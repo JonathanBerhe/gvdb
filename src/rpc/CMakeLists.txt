@@ -1,7 +1,7 @@
 # RPC module: conversions between the protobuf messages and the core, storage
 # and meta types, gRPC status mapping, channel arguments, the primary term
-# header, replica fallback, the mutual TLS of internal traffic, and the auth
-# and audit server interceptors.
+# header, replica fallback, the mutual TLS of internal traffic (gRPC and the
+# TLS contexts of Raft), and the auth and audit server interceptors.
 gvdb_add_library(rpc
   SOURCES
     proto_conversions.cpp
@@ -24,4 +24,5 @@ gvdb_add_library(rpc
   PRIVATE_DEPS
     gvdb::common
     absl::str_format
+    OpenSSL::SSL
 )

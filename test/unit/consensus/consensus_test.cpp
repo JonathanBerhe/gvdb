@@ -2,9 +2,11 @@
 // Licensed under the Apache License, Version 2.0
 
 #include <doctest/doctest.h>
+#include "cluster/coordinator/raft_peer_client.h"
 #include "consensus/raft_node.h"
 #include "consensus/timestamp_oracle.h"
 #include "core/types.h"
+#include "support/cluster_tls.h"
 #include "support/temp_dir.h"
 
 namespace {
@@ -177,11 +179,27 @@ TEST_CASE("RaftNode Start fails when coordinator gRPC peers are set without a pe
   config.coordinator_grpc_peers = {"127.0.0.1:1"};
   config.data_dir = dir.str();
 
-  auto node = RaftNode::Create(config);
+  auto node = RaftNode::Create(config, nullptr, cluster::MakeRaftTls(gvdb::test::ClusterTls()));
   REQUIRE(node.ok());
   auto status = (*node)->Start();
   CHECK_EQ(status.code(), absl::StatusCode::kInvalidArgument);
   CHECK_FALSE((*node)->IsRunning());
+}
+
+TEST_CASE("RaftNode::Create refuses a multi-node config without TLS") {
+  RaftConfig config;
+  config.node_id = 1;
+  config.single_node_mode = false;
+  config.peers = {"1:127.0.0.1:1"};
+
+  auto no_tls = RaftNode::Create(config);
+  CHECK_EQ(no_tls.status().code(), absl::StatusCode::kInvalidArgument);
+  auto server_only = RaftNode::Create(
+      config, nullptr,
+      {.new_server_context = cluster::MakeRaftTls(gvdb::test::ClusterTls()).new_server_context,
+       .new_client_context = nullptr});
+  CHECK_EQ(server_only.status().code(), absl::StatusCode::kInvalidArgument);
+  CHECK(RaftNode::Create(config, nullptr, cluster::MakeRaftTls(gvdb::test::ClusterTls())).ok());
 }
 
 }  // namespace

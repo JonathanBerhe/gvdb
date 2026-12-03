@@ -49,4 +49,9 @@ absl::StatusOr<consensus::IRaftPeerClient::JoinReply> GrpcRaftPeerClient::JoinCl
   return JoinReply{resp.success(), resp.message(), resp.current_leader_id()};
 }
 
+consensus::RaftTls MakeRaftTls(const std::shared_ptr<const rpc::InternalTls>& tls) {
+  return {.new_server_context = [tls] { return tls->NewServerSslContext(); },
+          .new_client_context = [tls] { return tls->NewClientSslContext(); }};
+}
+
 }  // namespace gvdb::cluster

@@ -2,7 +2,8 @@
 # Copyright 2026 jonathanberhe
 # Licensed under the Apache License, Version 2.0
 """Fails when a module in src/ includes a module that comes after it, or when
-code creates a gRPC channel outside src/rpc/internal_channel.cpp.
+code creates a gRPC channel, gRPC credentials or a TLS context outside
+src/rpc/internal_tls.cpp.
 
 Every GVDB module is a folder in src/, and all modules share one include root,
 so the build cannot stop a forbidden include. This script does. A module can
@@ -10,8 +11,10 @@ include its own headers and the headers of the modules before it in LAYERS.
 The programs in src/main can include every module.
 
 Every connection between two GVDB processes must use the credentials of
-rpc::MakeInternalChannel, so only that file can call the gRPC functions that
-create a channel or its credentials.
+rpc::InternalTls, so only that file can call the gRPC functions that create a
+channel or its credentials, or the OpenSSL function that creates a TLS
+context (for Raft). src/server/bootstrap.cpp can also create the server
+credentials of the listeners that clients connect to.
 
 Usage: python3 tools/check_layers.py
 """
@@ -50,6 +53,7 @@ CHANNEL_CALL = re.compile(
 SERVER_CREDENTIALS_CALL = re.compile(
     r"\bgrpc::(InsecureServerCredentials|SslServerCredentials"
     r"|experimental::TlsServerCredentials)\s*\(")
+SSL_CONTEXT_CALL = re.compile(r"\b(SSL_CTX_new)\s*\(")
 
 
 def main() -> int:
@@ -86,6 +90,11 @@ def main() -> int:
                     problems.append(
                         f"{relative}:{number}: grpc::{call.group(1)} outside {CHANNEL_FACTORY} and "
                         f"{CLIENT_LISTENER_CREDENTIALS}; use rpc::InternalTls::ServerCredentials")
+                call = SSL_CONTEXT_CALL.search(line)
+                if call and relative != CHANNEL_FACTORY:
+                    problems.append(
+                        f"{relative}:{number}: {call.group(1)} outside {CHANNEL_FACTORY}; use "
+                        "rpc::InternalTls::NewServerSslContext or NewClientSslContext")
 
     for problem in problems:
         print(problem, file=sys.stderr)
@@ -94,7 +103,8 @@ def main() -> int:
               file=sys.stderr)
         return 1
     print(f"check_layers: every module includes only the modules before it ({', '.join(LAYERS)}), "
-          f"and only {CHANNEL_FACTORY} and {CLIENT_LISTENER_CREDENTIALS} create gRPC credentials.")
+          f"only {CHANNEL_FACTORY} and {CLIENT_LISTENER_CREDENTIALS} create gRPC credentials, "
+          f"and only {CHANNEL_FACTORY} creates TLS contexts.")
     return 0
 
 
