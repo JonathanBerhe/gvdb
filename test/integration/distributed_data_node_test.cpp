@@ -115,8 +115,7 @@ class DistributedDataNodeTest {
     auto dn_resolver =
         service::MakeCachedCoordinatorResolver(coord_server_address_, *gvdb::test::ClusterTls());
     dn_vectordb_service_ = std::make_unique<service::VectorDBService>(
-        dn_segment_store_, dn_query_executor_, std::move(dn_resolver),
-        service::VectorDBServiceOptions{.internal_tls = gvdb::test::ClusterTls()});
+        dn_segment_store_, dn_query_executor_, std::move(dn_resolver));
   }
 
   ~DistributedDataNodeTest() {
@@ -468,7 +467,7 @@ TEST_CASE_FIXTURE(DistributedDataNodeTest,
       service::MakeCachedCoordinatorResolver(coord_server_address_, *gvdb::test::ClusterTls());
   auto qn_service = std::make_unique<service::VectorDBService>(
       qn_segment_manager, qn_query_executor, std::move(qn_resolver),
-      service::VectorDBServiceOptions{.internal_tls = gvdb::test::ClusterTls()});
+      service::VectorDBServiceOptions{.fan_out_tls = gvdb::test::ClusterTls()});
 
   // Search from query node -- should trigger distributed fan-out to data node
   proto::SearchRequest search_req;

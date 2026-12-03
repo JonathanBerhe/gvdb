@@ -189,8 +189,7 @@ class BackupRestoreIntegrationTest {
         service::MakeCachedCoordinatorResolver(coord_address_, *gvdb::test::ClusterTls());
     dn_vectordb_service_ = std::make_unique<service::VectorDBService>(
         dn_segment_store_, dn_query_executor_, std::move(dn_resolver),
-        service::VectorDBServiceOptions{.shard_write_gate = shard_write_gate_.get(),
-                                        .internal_tls = gvdb::test::ClusterTls()});
+        service::VectorDBServiceOptions{.shard_write_gate = shard_write_gate_.get()});
 
     {
       grpc::ServerBuilder builder;

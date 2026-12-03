@@ -9,7 +9,7 @@ A distributed GVDB cluster has four roles:
 | Role | Purpose |
 |------|---------|
 | **Coordinator** | Cluster metadata via Raft consensus. Typically 3 replicas for quorum. |
-| **Data node** | Sharded vector storage and indexing. Scale horizontally for capacity. |
+| **Data node** | Sharded vector storage and indexing. Searches only its own segments. Scale horizontally for capacity. |
 | **Query node** | Distributed search with fan-out and result merging. Scale for QPS. |
 | **Proxy** | Client entry point, request routing, load balancing. |
 

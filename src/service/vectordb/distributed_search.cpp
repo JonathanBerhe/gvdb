@@ -19,23 +19,11 @@
 
 namespace gvdb::service {
 
-namespace {
-
-// Only a node in a cluster has shard targets, and every cluster process has
-// the cluster certificate. So a fan-out without it is a wiring mistake.
-grpc::Status NoInternalTls() {
-  return {grpc::StatusCode::FAILED_PRECONDITION,
-          "This node has no cluster certificate to reach the data nodes"};
-}
-
-}  // namespace
-
 grpc::Status ReadPath::SearchDistributed(const proto::SearchRequest* request,
                                          proto::SearchResponse* response,
                                          const core::Vector& query) {
   common::Timer timer;
-  if (!internal_tls_) return NoInternalTls();
-  const rpc::InternalTls& tls = *internal_tls_;
+  const rpc::InternalTls& tls = *fan_out_tls_;
 
   // Get shard targets from coordinator
   auto targets_result = resolver_.GetShardTargets(request->collection_name());
@@ -215,8 +203,7 @@ grpc::Status ReadPath::SearchDistributed(const proto::SearchRequest* request,
 grpc::Status ReadPath::RangeSearchDistributed(const proto::RangeSearchRequest* request,
                                               proto::RangeSearchResponse* response) {
   common::Timer timer;
-  if (!internal_tls_) return NoInternalTls();
-  const rpc::InternalTls& tls = *internal_tls_;
+  const rpc::InternalTls& tls = *fan_out_tls_;
 
   auto targets_result = resolver_.GetShardTargets(request->collection_name());
   if (!targets_result.ok()) {

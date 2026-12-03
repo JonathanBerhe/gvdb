@@ -26,7 +26,7 @@ VectorDBService::VectorDBService(std::shared_ptr<storage::ISegmentStore> segment
       write_path_(segment_store_, query_executor_, *resolver_, locator_,
                   options.primary_term_tracker, options.shard_write_gate),
       read_path_(segment_store_, query_executor_, *resolver_, locator_,
-                 std::move(options.internal_tls)),
+                 std::move(options.fan_out_tls)),
       admin_(*resolver_, query_executor_),
       backup_(*resolver_, segment_store_, guard_, std::move(options.backup_manager),
               std::move(options.restore_manager), /*coordinator=*/nullptr),

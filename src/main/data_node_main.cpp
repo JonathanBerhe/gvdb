@@ -104,8 +104,7 @@ absl::Status Run(const Args& args) {
                                       .backup_manager = backup.backup,
                                       .restore_manager = backup.restore,
                                       .primary_term_tracker = tracker,
-                                      .shard_write_gate = &shard_write_gate,
-                                      .internal_tls = internal_tls});
+                                      .shard_write_gate = &shard_write_gate});
 
   server::InterceptorFactories interceptors;
   server::AddAuditInterceptor(config.logging.audit, interceptors);

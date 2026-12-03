@@ -82,8 +82,7 @@ class SegmentReplicationIntegrationTest {
     auto resolver =
         service::MakeCachedCoordinatorResolver(server_address_, *gvdb::test::ClusterTls());
     data_vectordb_service_ = std::make_unique<service::VectorDBService>(
-        data_segment_store_, data_query_executor_, std::move(resolver),
-        service::VectorDBServiceOptions{.internal_tls = gvdb::test::ClusterTls()});
+        data_segment_store_, data_query_executor_, std::move(resolver));
   }
 
   ~SegmentReplicationIntegrationTest() {
@@ -275,9 +274,10 @@ TEST_CASE_FIXTURE(SegmentReplicationIntegrationTest, "MultipleSearchesReuseCache
 // The fixture registers data-node 1 but no server runs for it; only the
 // coordinator's InternalService runs (on a dynamic port). The coordinator's
 // InternalService has no node registry, so RouteQuery returns the shard
-// with an empty address. SearchDistributed routes the query to that
-// backend, can't dial it, walks any replicas (none in this fixture), and
-// surfaces an error listing the failed shard. Pre-replica-fallback the failure
+// with an empty address. A query node holds no segments, so it fans the
+// search out: SearchDistributed routes the query to that backend, can't
+// dial it, walks any replicas (none in this fixture), and surfaces an error
+// listing the failed shard. Pre-replica-fallback the failure
 // was silently swallowed and SearchDistributed returned OK with 0 results,
 // a partial-data hazard masquerading as success. The new contract:
 // any unreachable shard is a hard error so callers can act on it.
@@ -296,9 +296,16 @@ TEST_CASE_FIXTURE(SegmentReplicationIntegrationTest,
     query->add_values(1.0f);
   }
 
+  auto query_node_store = std::make_shared<storage::SegmentManager>((dir_ / "query_node").string(),
+                                                                    index_factory_.get());
+  service::VectorDBService query_node(
+      query_node_store, std::make_shared<compute::QueryExecutor>(*query_node_store),
+      service::MakeCachedCoordinatorResolver(server_address_, *gvdb::test::ClusterTls()),
+      service::VectorDBServiceOptions{.fan_out_tls = gvdb::test::ClusterTls()});
+
   grpc::ServerContext context;
   proto::SearchResponse response;
-  grpc::Status status = data_vectordb_service_->Search(&context, &request, &response);
+  grpc::Status status = query_node.Search(&context, &request, &response);
 
   // SearchDistributed must NOT silently drop a shard whose RPC failed.
   //

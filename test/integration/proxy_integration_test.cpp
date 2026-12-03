@@ -100,8 +100,7 @@ class ProxyIntegrationTest {
     auto dn_resolver =
         service::MakeCachedCoordinatorResolver(coord_address_, *gvdb::test::ClusterTls());
     dn_vectordb_service_ = std::make_unique<service::VectorDBService>(
-        dn_segment_store_, dn_query_executor_, std::move(dn_resolver),
-        service::VectorDBServiceOptions{.internal_tls = gvdb::test::ClusterTls()});
+        dn_segment_store_, dn_query_executor_, std::move(dn_resolver));
 
     dn_server_ =
         StartServer({dn_internal_service_.get(), dn_vectordb_service_.get()}, &dn_address_);
