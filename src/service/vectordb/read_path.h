@@ -8,6 +8,9 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
+#include <vector>
 
 #include "absl/status/statusor.h"
 #include "compute/query_executor.h"
@@ -64,19 +67,30 @@ class ReadPath {
   }
 
  private:
-  // Fan out search to remote data nodes holding shards for the collection.
-  // Only when fan_out_tls_ is set.
+  // The shard targets of a search, from RouteQuery, or nullopt on a node
+  // without fan_out_tls_. A search calls it first: the collection id of
+  // the answer makes the resolver forget the cached metadata of a dropped
+  // collection with the same name, so the checks of the search use the
+  // collection of this request.
+  using FanOutTargets = std::optional<absl::StatusOr<std::vector<ShardTarget>>>;
+  [[nodiscard]] FanOutTargets RouteFanOut(const std::string& collection_name);
+
+  // The shard targets to fan the read out to, when this node has none of
+  // the segments of the collection and `targets` holds at least one.
+  // Otherwise null, and the read runs on the local segments.
+  [[nodiscard]] const std::vector<ShardTarget>* FansOut(
+      const absl::StatusOr<std::vector<core::SegmentId>>& segment_ids,
+      const FanOutTargets& targets);
+
+  // Fan out search to the data nodes of `targets`, which is not empty.
   grpc::Status SearchDistributed(const proto::SearchRequest* request,
-                                 proto::SearchResponse* response, const core::Vector& query);
+                                 proto::SearchResponse* response, const core::Vector& query,
+                                 const std::vector<ShardTarget>& targets);
 
-  // Fan out range search to remote data nodes. Only when fan_out_tls_ is set.
+  // Fan out range search to the data nodes of `targets`, which is not empty.
   grpc::Status RangeSearchDistributed(const proto::RangeSearchRequest* request,
-                                      proto::RangeSearchResponse* response);
-
-  // True when this node has none of the segments of the collection and can
-  // fan the read out to the data nodes of its shards.
-  [[nodiscard]] bool FansOut(const std::string& collection_name,
-                             const absl::StatusOr<std::vector<core::SegmentId>>& segment_ids);
+                                      proto::RangeSearchResponse* response,
+                                      const std::vector<ShardTarget>& targets);
 
   // The vector space of the collection when the query fits it. Otherwise
   // InvalidArgument: the query has another dimension, or the metric cannot

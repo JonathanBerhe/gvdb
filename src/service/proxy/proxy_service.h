@@ -12,6 +12,7 @@
 
 #include <grpcpp/grpcpp.h>
 #include "auth/rbac.h"
+#include "core/types.h"
 #include "internal.grpc.pb.h"
 #include "rpc/internal_tls.h"
 #include "service/vectordb/request_guard.h"
@@ -156,20 +157,20 @@ class ProxyService final : public proto::VectorDBService::Service {
   proto::VectorDBService::Stub* GetCoordinatorClient();
   proto::internal::InternalService::Stub* GetCoordinatorInternalClient();
   proto::VectorDBService::Stub* GetQueryNodeClient();
-  // Resolve a collection to one of its data nodes via the coordinator's
-  // RouteQuery RPC. Set `read_only=true` for read operations so the
-  // coordinator may return a routable replica when the primary is draining.
-  // Writes must leave read_only=false: they go to the primary (possibly
-  // draining) for correct ordering.
-  //
-  // out_primary_term, if non-null, receives the routed shard's
-  // primary_term: write callers stamp it onto the gRPC client context
-  // as the gvdb-shard-term header so the data-node can reject writes
-  // that race a primary swap. Reads pass nullptr (they don't enforce
-  // term equality).
-  proto::VectorDBService::Stub* GetDataNodeClientForCollection(
-      const std::string& collection_name, bool read_only = false,
-      uint64_t* out_primary_term = nullptr);
+  // The primary data node of the first shard of a collection, from the
+  // coordinator's RouteQuery, for a write. client is null when the
+  // coordinator gave no route.
+  struct WriteRoute {
+    proto::VectorDBService::Stub* client = nullptr;
+    core::CollectionId collection_id{};
+    // The primary_term of the shard, or 0 when the coordinator sent none.
+    uint64_t primary_term = 0;
+
+    // Stamps the gvdb-shard-term header, so the data node refuses a write
+    // that races a primary swap, and the gvdb-collection-id header.
+    void Stamp(grpc::ClientContext* context) const;
+  };
+  WriteRoute RouteWriteToDataNode(const std::string& collection_name);
   proto::VectorDBService::Stub* GetOrCreateDataClient(const std::string& address);
 };
 

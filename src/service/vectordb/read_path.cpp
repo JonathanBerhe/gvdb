@@ -123,16 +123,20 @@ ReadPath::ReadPath(std::shared_ptr<storage::ISegmentStore> segment_store,
       locator_(locator),
       fan_out_tls_(std::move(fan_out_tls)) {}
 
-bool ReadPath::FansOut(const std::string& collection_name,
-                       const absl::StatusOr<std::vector<core::SegmentId>>& segment_ids) {
-  if (!fan_out_tls_) return false;
+ReadPath::FanOutTargets ReadPath::RouteFanOut(const std::string& collection_name) {
+  if (!fan_out_tls_) return std::nullopt;
+  return resolver_.GetShardTargets(collection_name);
+}
+
+const std::vector<ShardTarget>* ReadPath::FansOut(
+    const absl::StatusOr<std::vector<core::SegmentId>>& segment_ids, const FanOutTargets& targets) {
+  if (!targets || !targets->ok() || (*targets)->empty()) return nullptr;
   if (segment_ids.ok()) {
     for (const auto& segment_id : *segment_ids) {
-      if (segment_store_->GetSegment(segment_id)) return false;
+      if (segment_store_->GetSegment(segment_id)) return nullptr;
     }
   }
-  auto targets = resolver_.GetShardTargets(collection_name);
-  return targets.ok() && !targets->empty();
+  return &**targets;
 }
 
 absl::StatusOr<VectorSpace> ReadPath::CheckQueryVector(const std::string& collection_name,
@@ -150,6 +154,7 @@ absl::StatusOr<VectorSpace> ReadPath::CheckQueryVector(const std::string& collec
 grpc::Status ReadPath::Search(const proto::SearchRequest& request,
                               proto::SearchResponse* response) {
   common::Timer search_timer;
+  const auto targets = RouteFanOut(request.collection_name());
 
   // Get collection ID
   auto collection_id_result = resolver_.GetCollectionId(request.collection_name());
@@ -172,19 +177,19 @@ grpc::Status ReadPath::Search(const proto::SearchRequest& request,
   // The data nodes parse the filter of a fan-out, so a bad filter is caught
   // here first and is an INVALID_ARGUMENT error, not an empty result. The
   // local path parses it in QueryExecutor.
-  auto fan_out = [&]() -> grpc::Status {
+  auto fan_out = [&](const std::vector<ShardTarget>& shard_targets) -> grpc::Status {
     if (auto filter = ParseRequestFilter(request.filter()); !filter.ok()) {
       common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), false);
       return rpc::ToGrpcStatus(filter.status());
     }
     common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), true);
-    return SearchDistributed(&request, response, *query_result);
+    return SearchDistributed(&request, response, *query_result, shard_targets);
   };
 
   // Get all segments for this collection
   auto segment_ids_result = resolver_.GetSegmentIds(request.collection_name());
-  if (FansOut(request.collection_name(), segment_ids_result)) {
-    return fan_out();
+  if (const auto* shard_targets = FansOut(segment_ids_result, targets)) {
+    return fan_out(*shard_targets);
   }
   if (!segment_ids_result.ok()) {
     common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), false);
@@ -242,6 +247,7 @@ grpc::Status ReadPath::Search(const proto::SearchRequest& request,
 grpc::Status ReadPath::RangeSearch(const proto::RangeSearchRequest& request,
                                    proto::RangeSearchResponse* response) {
   common::Timer timer;
+  const auto targets = RouteFanOut(request.collection_name());
 
   // Parse the filter once for every segment. A bad filter is an
   // INVALID_ARGUMENT error, not an empty result.
@@ -265,8 +271,8 @@ grpc::Status ReadPath::RangeSearch(const proto::RangeSearchRequest& request,
   }
 
   auto segment_ids_result = resolver_.GetSegmentIds(request.collection_name());
-  if (FansOut(request.collection_name(), segment_ids_result)) {
-    return RangeSearchDistributed(&request, response);
+  if (const auto* shard_targets = FansOut(segment_ids_result, targets)) {
+    return RangeSearchDistributed(&request, response, *shard_targets);
   }
   if (!segment_ids_result.ok()) {
     return rpc::ToGrpcStatus(segment_ids_result.status());

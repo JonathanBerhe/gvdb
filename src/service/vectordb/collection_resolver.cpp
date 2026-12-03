@@ -410,8 +410,12 @@ class CachedCoordinatorResolver : public ICollectionResolver {
 
     auto status = stub_->RouteQuery(&context, request, &response);
     if (!status.ok()) {
+      // The collection was dropped: a later create of the name is another
+      // collection.
+      if (status.error_code() == grpc::StatusCode::NOT_FOUND) cache_->Forget(collection_name);
       return rpc::FromGrpcStatus(status);
     }
+    ObserveCollectionId(collection_name, core::MakeCollectionId(response.collection_id()));
 
     // Index per_shard_options by shard_id so we can pair with the legacy
     // parallel arrays without assuming the coordinator emits them in the
@@ -444,6 +448,14 @@ class CachedCoordinatorResolver : public ICollectionResolver {
       targets.push_back(std::move(t));
     }
     return targets;
+  }
+
+  void ObserveCollectionId(const std::string& name, core::CollectionId id) override {
+    if (cache_->ForgetUnless(name, id)) {
+      common::Logger::Instance().Info(
+          "Collection '{}' is now collection {}: forgot the cached metadata of the dropped one",
+          name, core::ToUInt32(id));
+    }
   }
 
  private:

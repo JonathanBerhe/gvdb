@@ -12,6 +12,7 @@
 #include "common/logger.h"
 #include "common/timer.h"
 #include "internal.grpc.pb.h"
+#include "rpc/collection_id_header.h"
 #include "rpc/proto_conversions.h"
 #include "rpc/replica_fallback.h"
 #include "service/vectordb/collection_resolver.h"
@@ -20,22 +21,10 @@
 namespace gvdb::service {
 
 grpc::Status ReadPath::SearchDistributed(const proto::SearchRequest* request,
-                                         proto::SearchResponse* response,
-                                         const core::Vector& query) {
+                                         proto::SearchResponse* response, const core::Vector& query,
+                                         const std::vector<ShardTarget>& targets) {
   common::Timer timer;
   const rpc::InternalTls& tls = *fan_out_tls_;
-
-  // Get shard targets from coordinator
-  auto targets_result = resolver_.GetShardTargets(request->collection_name());
-  if (!targets_result.ok()) {
-    return rpc::ToGrpcStatus(targets_result.status());
-  }
-
-  const auto& targets = *targets_result;
-  if (targets.empty()) {
-    return grpc::Status(grpc::StatusCode::NOT_FOUND,
-                        "No shards found for collection: " + request->collection_name());
-  }
 
   // Each data node keeps only the vectors of the asked shard, so it needs the
   // shard count that routes vectors to shards.
@@ -201,20 +190,12 @@ grpc::Status ReadPath::SearchDistributed(const proto::SearchRequest* request,
 }
 
 grpc::Status ReadPath::RangeSearchDistributed(const proto::RangeSearchRequest* request,
-                                              proto::RangeSearchResponse* response) {
+                                              proto::RangeSearchResponse* response,
+                                              const std::vector<ShardTarget>& targets) {
   common::Timer timer;
   const rpc::InternalTls& tls = *fan_out_tls_;
-
-  auto targets_result = resolver_.GetShardTargets(request->collection_name());
-  if (!targets_result.ok()) {
-    return rpc::ToGrpcStatus(targets_result.status());
-  }
-
-  const auto& targets = *targets_result;
-  if (targets.empty()) {
-    return grpc::Status(grpc::StatusCode::NOT_FOUND,
-                        "No shards found for collection: " + request->collection_name());
-  }
+  // The data node resolves the collection by name, so it gets the id too.
+  const auto collection_id = core::MakeCollectionId(targets.front().collection_id);
 
   // Deduplicate node addresses: multiple shards may live on the same
   // node, in which case one RangeSearch RPC covers all of them. We do
@@ -244,26 +225,28 @@ grpc::Status ReadPath::RangeSearchDistributed(const proto::RangeSearchRequest* r
   futures.reserve(node_addrs.size());
 
   for (const auto& addr : node_addrs) {
-    futures.push_back(std::async(std::launch::async, [addr, &request, &tls]() -> NodeResult {
-      NodeResult result;
-      result.addr = addr;
+    futures.push_back(
+        std::async(std::launch::async, [addr, &request, &tls, collection_id]() -> NodeResult {
+          NodeResult result;
+          result.addr = addr;
 
-      auto channel = tls.MakeChannel(addr);
-      auto stub = proto::VectorDBService::NewStub(channel);
+          auto channel = tls.MakeChannel(addr);
+          auto stub = proto::VectorDBService::NewStub(channel);
 
-      grpc::ClientContext ctx;
-      ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(10));
+          grpc::ClientContext ctx;
+          ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(10));
+          rpc::StampCollectionIdHeader(&ctx, collection_id);
 
-      auto status = stub->RangeSearch(&ctx, *request, &result.resp);
-      result.ok = status.ok();
-      result.last_status_code = status.error_code();
-      result.last_error = std::string(status.error_message());
-      if (!result.ok) {
-        common::Logger::Instance().Warn("Distributed RangeSearch failed on {}: {}", result.addr,
-                                        result.last_error);
-      }
-      return result;
-    }));
+          auto status = stub->RangeSearch(&ctx, *request, &result.resp);
+          result.ok = status.ok();
+          result.last_status_code = status.error_code();
+          result.last_error = std::string(status.error_message());
+          if (!result.ok) {
+            common::Logger::Instance().Warn("Distributed RangeSearch failed on {}: {}", result.addr,
+                                            result.last_error);
+          }
+          return result;
+        }));
   }
 
   // Collect and merge results. Surface partial failures explicitly so a

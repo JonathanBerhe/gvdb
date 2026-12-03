@@ -161,6 +161,14 @@ class VectorDBService final : public proto::VectorDBService::Service {
                         proto::GetStatsResponse* response) override;
 
  private:
+  // A router (the proxy, or a query node that fans a search out) stamps the
+  // collection id from RouteQuery on each call (rpc/collection_id_header.h).
+  // The resolver then forgets a cached entry of another collection with the
+  // same name, so the handler resolves the collection of this request.
+  // Each handler that resolves a collection by name calls this first.
+  grpc::Status ObserveRoutedCollection(grpc::ServerContext* context,
+                                       const std::string& collection_name);
+
   // The members are initialized in this order: the parts below resolver_
   // keep references to it, the paths to locator_, and backup_ and import_ to
   // guard_.

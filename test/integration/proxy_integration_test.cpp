@@ -269,6 +269,103 @@ TEST_CASE_FIXTURE(ProxyIntegrationTest, "FullWorkflowThroughProxy") {
   }
 }
 
+// The data node keeps the metadata of the collections that it served.
+// After a drop and a create with the same name, the name is another
+// collection, with another id and here another dimension. Every call must
+// reach the new collection.
+TEST_CASE_FIXTURE(ProxyIntegrationTest,
+                  "A collection that is dropped and created again works "
+                  "through the proxy") {
+  auto create = [&](uint32_t dimension) {
+    proto::CreateCollectionRequest req;
+    req.set_collection_name("recreated");
+    req.set_dimension(dimension);
+    req.set_metric(proto::CreateCollectionRequest::L2);
+    req.set_index_type(proto::CreateCollectionRequest::FLAT);
+    proto::CreateCollectionResponse resp;
+    grpc::ClientContext ctx;
+    return client_->CreateCollection(&ctx, req, &resp);
+  };
+  // Vector `id` is (id, 0, 0, ...).
+  auto vector = [](uint64_t id, uint32_t dimension) {
+    proto::Vector v;
+    v.set_dimension(dimension);
+    v.add_values(static_cast<float>(id));
+    for (uint32_t i = 1; i < dimension; ++i) v.add_values(0.0F);
+    return v;
+  };
+  auto insert = [&](std::initializer_list<uint64_t> ids, uint32_t dimension) {
+    proto::InsertRequest req;
+    req.set_collection_name("recreated");
+    for (uint64_t id : ids) {
+      auto* entry = req.add_vectors();
+      entry->set_id(id);
+      *entry->mutable_vector() = vector(id, dimension);
+    }
+    proto::InsertResponse resp;
+    grpc::ClientContext ctx;
+    return client_->Insert(&ctx, req, &resp);
+  };
+
+  REQUIRE(create(4).ok());
+  {
+    auto status = insert({1, 2, 3}, 4);
+    INFO(status.error_message());
+    REQUIRE(status.ok());
+  }
+  // The data node now has the first collection in its cache.
+  {
+    proto::GetRequest req;
+    req.set_collection_name("recreated");
+    req.add_ids(1);
+    proto::GetResponse resp;
+    grpc::ClientContext ctx;
+    REQUIRE(client_->Get(&ctx, req, &resp).ok());
+    REQUIRE_EQ(resp.vectors_size(), 1);
+  }
+
+  {
+    proto::DropCollectionRequest req;
+    req.set_collection_name("recreated");
+    proto::DropCollectionResponse resp;
+    grpc::ClientContext ctx;
+    REQUIRE(client_->DropCollection(&ctx, req, &resp).ok());
+  }
+  REQUIRE(create(8).ok());
+
+  {
+    auto status = insert({10, 11, 12}, 8);
+    INFO(status.error_message());
+    CHECK(status.ok());
+  }
+  {
+    proto::GetRequest req;
+    req.set_collection_name("recreated");
+    req.add_ids(10);
+    req.add_ids(1);
+    proto::GetResponse resp;
+    grpc::ClientContext ctx;
+    auto status = client_->Get(&ctx, req, &resp);
+    INFO(status.error_message());
+    CHECK(status.ok());
+    REQUIRE_EQ(resp.vectors_size(), 1);
+    CHECK_EQ(resp.vectors(0).id(), 10);
+  }
+  {
+    proto::SearchRequest req;
+    req.set_collection_name("recreated");
+    req.set_top_k(3);
+    *req.mutable_query_vector() = vector(11, 8);
+    proto::SearchResponse resp;
+    grpc::ClientContext ctx;
+    auto status = client_->Search(&ctx, req, &resp);
+    INFO(status.error_message());
+    CHECK(status.ok());
+    REQUIRE_GT(resp.results_size(), 0);
+    CHECK_EQ(resp.results(0).id(), 11);
+  }
+}
+
 TEST_CASE_FIXTURE(ProxyIntegrationTest, "HealthCheckThroughProxy") {
   proto::HealthCheckRequest req;
   proto::HealthCheckResponse resp;

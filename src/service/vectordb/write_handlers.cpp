@@ -20,6 +20,7 @@ grpc::Status VectorDBService::Insert(grpc::ServerContext* context,
                                      proto::InsertResponse* response) {
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::INSERT, request->collection_name(),
                                    request->vectors().size()));
+  RETURN_IF_ERROR(ObserveRoutedCollection(context, request->collection_name()));
 
   common::Logger::Instance().Info("Insert: {} vectors into {}", request->vectors().size(),
                                   request->collection_name());
@@ -61,6 +62,7 @@ grpc::Status VectorDBService::StreamInsert(grpc::ServerContext* context,
     if (collection_name.empty()) {
       collection_name = chunk.collection_name();
       status = guard_.Authorize(auth::Permission::STREAM_INSERT, collection_name);
+      if (status.ok()) status = ObserveRoutedCollection(context, collection_name);
       if (!status.ok()) break;
     } else if (chunk.collection_name() != collection_name) {
       status = grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
@@ -90,6 +92,7 @@ grpc::Status VectorDBService::Upsert(grpc::ServerContext* context,
                                      proto::UpsertResponse* response) {
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::UPSERT, request->collection_name(),
                                    request->vectors().size()));
+  RETURN_IF_ERROR(ObserveRoutedCollection(context, request->collection_name()));
   if (request->collection_name().empty()) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Collection name is required");
   }
@@ -119,6 +122,7 @@ grpc::Status VectorDBService::Delete(grpc::ServerContext* context,
                                      proto::DeleteResponse* response) {
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::DELETE, request->collection_name(),
                                    request->ids().size()));
+  RETURN_IF_ERROR(ObserveRoutedCollection(context, request->collection_name()));
 
   common::Logger::Instance().Info("Delete: {} IDs from {}", request->ids().size(),
                                   request->collection_name());
@@ -173,6 +177,7 @@ grpc::Status VectorDBService::UpdateMetadata(grpc::ServerContext* context,
                                              const proto::UpdateMetadataRequest* request,
                                              proto::UpdateMetadataResponse* response) {
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::UPDATE_METADATA, request->collection_name()));
+  RETURN_IF_ERROR(ObserveRoutedCollection(context, request->collection_name()));
 
   common::Logger::Instance().Info("UpdateMetadata: ID {} in {}", request->id(),
                                   request->collection_name());

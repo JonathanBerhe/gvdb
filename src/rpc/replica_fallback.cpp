@@ -8,6 +8,7 @@
 
 #include "common/logger.h"
 #include "common/metrics.h"
+#include "rpc/collection_id_header.h"
 #include "rpc/primary_term_header.h"
 
 namespace gvdb::rpc {
@@ -165,12 +166,14 @@ grpc::Status RouteReadAndCallWithFallback(proto::internal::InternalService::Stub
   }
 
   const auto& options = route_resp.per_shard_options(0).options();
+  const auto collection_id = core::MakeCollectionId(route_resp.collection_id());
 
   auto adapter = [&](grpc::ClientContext* ctx, const std::string& addr) -> grpc::Status {
     proto::VectorDBService::Stub* stub = dial_fn(addr);
     if (!stub) {
       return grpc::Status(grpc::StatusCode::UNAVAILABLE, "could not dial target");
     }
+    StampCollectionIdHeader(ctx, collection_id);
     return call_fn(ctx, stub);
   };
 
@@ -243,6 +246,7 @@ grpc::Status RouteWriteAndCallWithFallback(proto::internal::InternalService::Stu
     if (primary_term > 0) {
       StampPrimaryTermHeader(&call_ctx, primary_term);
     }
+    StampCollectionIdHeader(&call_ctx, core::MakeCollectionId(route_resp.collection_id()));
 
     common::Logger::Instance().Debug("write_fallback[{}]: attempt {}/{} target={} term={}",
                                      operation_label, attempt + 1, kRouteWriteMaxReroutes + 1,

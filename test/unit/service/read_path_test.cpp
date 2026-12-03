@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -246,6 +247,9 @@ class ShardTargetResolver final : public service::ICollectionResolver {
     return local_->GetCollectionId(name);
   }
   absl::StatusOr<service::VectorSpace> GetVectorSpace(const std::string& name) override {
+    if (recreated_dimension_ && routed_) {
+      return service::VectorSpace{*recreated_dimension_, core::MetricType::L2};
+    }
     return local_->GetVectorSpace(name);
   }
   absl::StatusOr<core::CollectionId> CreateCollection(const std::string& name,
@@ -267,6 +271,7 @@ class ShardTargetResolver final : public service::ICollectionResolver {
   }
   absl::StatusOr<std::vector<service::ShardTarget>> GetShardTargets(
       const std::string& name) override {
+    routed_ = true;
     ASSIGN_OR_RETURN(const auto collection_id, local_->GetCollectionId(name));
     return std::vector<service::ShardTarget>{
         {.shard_id = 0,
@@ -275,9 +280,19 @@ class ShardTargetResolver final : public service::ICollectionResolver {
          .options = {{.node_id = 1, .node_address = address_, .is_primary = true}}}};
   }
 
+  // Acts like a cache that still holds a dropped collection of the name:
+  // GetVectorSpace answers the old dimension until GetShardTargets has seen
+  // the new collection, and `dimension` after it.
+  void CreateAgainWithDimension(core::Dimension dimension) {
+    recreated_dimension_ = dimension;
+    routed_ = false;
+  }
+
  private:
   std::unique_ptr<service::ICollectionResolver> local_;
   std::string address_;
+  std::optional<core::Dimension> recreated_dimension_;
+  bool routed_ = false;
 };
 
 // A node in a cluster that holds none of the segments of collection "c":
@@ -338,7 +353,7 @@ struct NoLocalSegmentFixture {
   std::unique_ptr<index::IndexFactory> index_factory_;
   std::shared_ptr<storage::ISegmentStore> segment_store_;
   std::shared_ptr<compute::QueryExecutor> query_executor_;
-  std::unique_ptr<service::ICollectionResolver> resolver_;
+  std::unique_ptr<ShardTargetResolver> resolver_;
   std::unique_ptr<service::SegmentLocator> locator_;
 };
 
@@ -381,6 +396,36 @@ TEST_CASE_FIXTURE(NoLocalSegmentFixture,
 
   CHECK_EQ(data_node_.range_searches.load(), 1);
   CHECK_EQ(data_node_.shard_queries.load(), 1);
+}
+
+// A query node routes a search first: on a real query node, the collection
+// id of the answer makes the resolver forget the cached metadata of a
+// dropped collection with the same name. Only then does it check the query
+// vector, against the collection of the request.
+TEST_CASE_FIXTURE(NoLocalSegmentFixture,
+                  "A query node routes a search before it checks the query vector") {
+  resolver_->CreateAgainWithDimension(8);
+  auto read_path = MakeReadPath(test::ClusterTls());
+  proto::Vector query;
+  rpc::ToProto(core::Vector(std::vector<float>(8, 1.0F)), &query);
+
+  auto search = SearchRequest();
+  *search.mutable_query_vector() = query;
+  proto::SearchResponse search_response;
+  const auto search_status = read_path->Search(search, &search_response);
+  INFO(search_status.error_message());
+  CHECK(search_status.ok());
+
+  resolver_->CreateAgainWithDimension(8);
+  auto range = RangeSearchRequest();
+  *range.mutable_query_vector() = query;
+  proto::RangeSearchResponse range_response;
+  const auto range_status = read_path->RangeSearch(range, &range_response);
+  INFO(range_status.error_message());
+  CHECK(range_status.ok());
+
+  CHECK_EQ(data_node_.shard_queries.load(), 1);
+  CHECK_EQ(data_node_.range_searches.load(), 1);
 }
 
 }  // namespace

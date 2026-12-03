@@ -107,6 +107,12 @@ class ICollectionResolver {
       const std::string& /*collection_name*/) {
     return absl::UnimplementedError("Not a distributed resolver");
   }
+
+  // The coordinator says that `name` is collection `id`, for example through
+  // the router of this request. A caching resolver forgets a cached entry of
+  // another collection for `name`: the name was dropped and created again.
+  // The other resolvers ask the source of truth on each call and do nothing.
+  virtual void ObserveCollectionId(const std::string& /*name*/, core::CollectionId /*id*/) {}
 };
 
 // Factory functions for creating resolvers.
