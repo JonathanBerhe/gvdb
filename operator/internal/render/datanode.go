@@ -84,12 +84,13 @@ func DataNodeStatefulSet(cluster *gvdbv1alpha1.GVDBCluster, opts Options) *appsv
 			VolumeMounts: []corev1.VolumeMount{
 				{Name: "data", MountPath: "/data/gvdb/data_node"},
 				{Name: "config", MountPath: "/etc/gvdb"},
+				internalTLSVolumeMount(),
 			},
 			ReadinessProbe: tcpProbe(DataNodeGRPCPort, 10, 10),
 			LivenessProbe:  tcpProbe(DataNodeGRPCPort, 20, 20),
 			Resources:      spec.Resources,
 		}},
-		Volumes: []corev1.Volume{configVolume(cluster)},
+		Volumes: []corev1.Volume{configVolume(cluster), internalTLSVolume(cluster)},
 	}
 	applyWorkloadCommon(&podSpec, spec.WorkloadCommon, SelectorLabels(cluster, DataNodeComponent), cluster, DataNodeComponent)
 

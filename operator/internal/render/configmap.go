@@ -66,6 +66,11 @@ func ConfigMap(cluster *gvdbv1alpha1.GVDBCluster) *corev1.ConfigMap {
 	fmt.Fprintf(&b, "  election_timeout_ms: 5000\n")
 	fmt.Fprintf(&b, "  heartbeat_interval_ms: 1000\n")
 	fmt.Fprintf(&b, "  peers: []\n")
+	fmt.Fprintf(&b, "cluster:\n")
+	fmt.Fprintf(&b, "  internal_tls:\n")
+	fmt.Fprintf(&b, "    ca_cert_path: %q\n", InternalTLSMountPath+"/ca.crt")
+	fmt.Fprintf(&b, "    cert_path: %q\n", InternalTLSMountPath+"/tls.crt")
+	fmt.Fprintf(&b, "    key_path: %q\n", InternalTLSMountPath+"/tls.key")
 
 	return &corev1.ConfigMap{
 		TypeMeta: metav1.TypeMeta{

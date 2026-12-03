@@ -401,6 +401,49 @@ type GVDBClusterSpec struct {
 	// config is the server-side GVDB configuration file contents.
 	// +optional
 	Config ConfigSpec `json:"config,omitempty"`
+
+	// internalTls configures the certificate for mutual TLS between the
+	// cluster processes. The operator issues it with cert-manager, which
+	// must run in the cluster.
+	// +optional
+	InternalTLS InternalTLSSpec `json:"internalTls,omitempty"`
+}
+
+// IssuerReference names a cert-manager issuer.
+type IssuerReference struct {
+	// name of the issuer. If it is empty, the operator creates a
+	// self-signed CA for the cluster and signs the certificate with it.
+	// +optional
+	Name string `json:"name,omitempty"`
+
+	// kind of the issuer.
+	// +kubebuilder:validation:Enum=Issuer;ClusterIssuer
+	// +kubebuilder:default:="Issuer"
+	// +optional
+	Kind string `json:"kind,omitempty"`
+}
+
+// InternalTLSSpec configures the certificate for mutual TLS between the
+// cluster processes: the coordinators, the data nodes, the query nodes and
+// the proxy. The operator issues one certificate per cluster into the
+// <cluster>-internal-tls Secret, and every workload mounts it at
+// /etc/gvdb/internal-tls. It mirrors the internalTls values of the Helm
+// chart.
+type InternalTLSSpec struct {
+	// issuerRef names the cert-manager issuer that signs the certificate.
+	// +optional
+	IssuerRef IssuerReference `json:"issuerRef,omitempty"`
+
+	// duration is the lifetime of the certificate.
+	// +kubebuilder:default:="2160h0m0s"
+	// +optional
+	Duration *metav1.Duration `json:"duration,omitempty"`
+
+	// renewBefore is the time before the end of its lifetime at which
+	// cert-manager renews the certificate.
+	// +kubebuilder:default:="360h0m0s"
+	// +optional
+	RenewBefore *metav1.Duration `json:"renewBefore,omitempty"`
 }
 
 // GVDBClusterPhase is a high-level summary of the cluster state. Detailed
