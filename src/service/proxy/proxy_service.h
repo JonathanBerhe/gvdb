@@ -13,6 +13,7 @@
 #include <grpcpp/grpcpp.h>
 #include "auth/rbac.h"
 #include "internal.grpc.pb.h"
+#include "rpc/internal_tls.h"
 #include "service/vectordb/request_guard.h"
 #include "vectordb.grpc.pb.h"
 
@@ -35,8 +36,10 @@ class ProxyService final : public proto::VectorDBService::Service {
  public:
   // `rbac_store` checks the role of the API key of each request before the
   // proxy forwards it; the nodes behind the proxy run without RBAC. Null
-  // turns off the role check.
+  // turns off the role check. The proxy connects to the coordinators, the
+  // query nodes and the data nodes with the mutual TLS of `tls`.
   ProxyService(const std::vector<std::string>& coordinator_addrs, std::string query_node_uri,
+               std::shared_ptr<const rpc::InternalTls> tls,
                std::shared_ptr<auth::RbacStore> rbac_store = nullptr);
 
   ~ProxyService() override = default;
@@ -125,6 +128,7 @@ class ProxyService final : public proto::VectorDBService::Service {
 
   // Backend targets
   std::vector<std::string> coordinator_addrs_;
+  std::shared_ptr<const rpc::InternalTls> tls_;
   // Single dns:///<headless-svc>:<port> URI (or a bare host:port for
   // single-node / non-K8s deployments). Empty means query-node ops should
   // fail with UNAVAILABLE.

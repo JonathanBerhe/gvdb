@@ -12,6 +12,7 @@
 #include "absl/status/statusor.h"
 #include "compute/query_executor.h"
 #include "core/vector.h"
+#include "rpc/internal_tls.h"
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/segment_locator.h"
 #include "storage/segment/segment_store.h"
@@ -33,12 +34,14 @@ namespace gvdb::service {
 // functions. The functions take proto requests but no gRPC context, so tests
 // call them without a server.
 //
-// The resolver and the locator must outlive the read path.
+// The resolver and the locator must outlive the read path. A fan-out to the
+// data nodes uses the mutual TLS of `internal_tls`. It is null on a single
+// node, whose resolver has no shard targets, so the read path never fans out.
 class ReadPath {
  public:
   ReadPath(std::shared_ptr<storage::ISegmentStore> segment_store,
            std::shared_ptr<compute::QueryExecutor> query_executor, ICollectionResolver& resolver,
-           SegmentLocator& locator);
+           SegmentLocator& locator, std::shared_ptr<const rpc::InternalTls> internal_tls);
 
   [[nodiscard]] grpc::Status Search(const proto::SearchRequest& request,
                                     proto::SearchResponse* response);
@@ -78,6 +81,7 @@ class ReadPath {
   std::shared_ptr<compute::QueryExecutor> query_executor_;
   ICollectionResolver& resolver_;
   SegmentLocator& locator_;
+  std::shared_ptr<const rpc::InternalTls> internal_tls_;
 
   std::atomic<uint64_t> total_queries_{0};
   std::atomic<uint64_t> total_query_time_ms_{0};

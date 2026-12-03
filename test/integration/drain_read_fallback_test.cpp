@@ -127,7 +127,7 @@ class DrainReadFallbackTest {
         std::vector<std::string>{coord_server_->address()},
         // The proxy's query-node URI is irrelevant for Get (proxy routes
         // Get via RouteQuery) but the constructor requires a value.
-        mock1_server_->address());
+        mock1_server_->address(), gvdb::test::ClusterTls());
     proxy_server_ = StartServer({proxy_.get()});
 
     client_ = proto::VectorDBService::NewStub(proxy_server_->NewChannel());

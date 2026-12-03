@@ -8,6 +8,7 @@
 #include <string>
 #include "core/types.h"
 #include "internal.grpc.pb.h"
+#include "rpc/internal_tls.h"
 
 namespace gvdb::cluster {
 
@@ -140,10 +141,14 @@ class GrpcInternalServiceClient : public IInternalServiceClient {
 // Production factory that creates real gRPC clients
 class GrpcInternalServiceClientFactory : public IInternalServiceClientFactory {
  public:
-  GrpcInternalServiceClientFactory() = default;
+  // The clients connect with the mutual TLS of `tls`.
+  explicit GrpcInternalServiceClientFactory(std::shared_ptr<const rpc::InternalTls> tls);
 
   std::unique_ptr<IInternalServiceClient> CreateClient(core::NodeId node_id,
                                                        const std::string& address) override;
+
+ private:
+  std::shared_ptr<const rpc::InternalTls> tls_;
 };
 
 // Null factory for tests (returns nullptr - no actual RPC calls made)

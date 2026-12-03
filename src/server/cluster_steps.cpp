@@ -7,19 +7,20 @@
 
 #include <algorithm>
 #include <thread>
+#include <utility>
 
 #include "cluster/coordinator/raft_peer_client.h"
 #include "common/logger.h"
 #include "internal.grpc.pb.h"
-#include "rpc/internal_channel.h"
 #include "server/bootstrap.h"
 
 namespace gvdb::server {
 
 absl::StatusOr<std::unique_ptr<consensus::RaftNode>> StartRaft(
-    const consensus::RaftConfig& config) {
-  auto created =
-      consensus::RaftNode::Create(config, std::make_shared<cluster::GrpcRaftPeerClient>());
+    const consensus::RaftConfig& config, std::shared_ptr<const rpc::InternalTls> tls) {
+  std::shared_ptr<consensus::IRaftPeerClient> peer_client;
+  if (tls) peer_client = std::make_shared<cluster::GrpcRaftPeerClient>(std::move(tls));
+  auto created = consensus::RaftNode::Create(config, std::move(peer_client));
   if (!created.ok()) return WithPrefix("Failed to start Raft: ", created.status());
   std::unique_ptr<consensus::RaftNode> raft = std::move(*created);
   if (auto status = raft->Start(); !status.ok()) {
@@ -45,7 +46,7 @@ void WaitForLeaderElection(const consensus::RaftNode& raft, std::chrono::seconds
 }
 
 void RemoveSelfFromRaft(const consensus::RaftNode& raft, int node_id,
-                        const std::vector<std::string>& grpc_peers) {
+                        const std::vector<std::string>& grpc_peers, const rpc::InternalTls& tls) {
   if (grpc_peers.empty() || raft.IsLeader()) return;
 
   auto resolve_target = [&](int id) -> std::string {
@@ -60,7 +61,7 @@ void RemoveSelfFromRaft(const consensus::RaftNode& raft, int node_id,
   for (int attempt = 0; attempt < 2 && !leader_target.empty(); ++attempt) {
     common::Logger::Instance().Info("Self-removing node_id={} via leader {} (attempt {})", node_id,
                                     leader_target, attempt);
-    auto channel = rpc::MakeInternalChannel(leader_target);
+    auto channel = tls.MakeChannel(leader_target);
     auto stub = proto::internal::InternalService::NewStub(channel);
     proto::internal::RemovePeerRequest req;
     req.set_node_id(static_cast<uint32_t>(node_id));
@@ -86,22 +87,22 @@ void RemoveSelfFromRaft(const consensus::RaftNode& raft, int node_id,
 }
 
 std::unique_ptr<cluster::HeartbeatSender> StartHeartbeat(
-    const std::vector<std::string>& coordinators, int node_id, const std::string& bind_address,
-    const std::string& advertise_address, proto::internal::NodeType node_type,
-    cluster::PrimaryTermTracker* tracker) {
+    const std::vector<std::string>& coordinators, std::shared_ptr<const rpc::InternalTls> tls,
+    int node_id, const std::string& bind_address, const std::string& advertise_address,
+    proto::internal::NodeType node_type, cluster::PrimaryTermTracker* tracker) {
   if (coordinators.empty()) return nullptr;
   const std::string& address = advertise_address.empty() ? bind_address : advertise_address;
-  auto heartbeat = std::make_unique<cluster::HeartbeatSender>(coordinators[0], node_id, address,
-                                                              node_type, ShutdownFlag(), tracker);
+  auto heartbeat = std::make_unique<cluster::HeartbeatSender>(
+      coordinators[0], std::move(tls), node_id, address, node_type, ShutdownFlag(), tracker);
   heartbeat->Start();
   return heartbeat;
 }
 
 void WaitForDrainCompletion(const std::string& coordinator_address, int node_id,
-                            std::chrono::seconds timeout) {
+                            std::chrono::seconds timeout, const rpc::InternalTls& tls) {
   if (coordinator_address.empty() || timeout.count() <= 0) return;
 
-  auto channel = rpc::MakeInternalChannel(coordinator_address);
+  auto channel = tls.MakeChannel(coordinator_address);
   auto stub = proto::internal::InternalService::NewStub(channel);
 
   const auto deadline = std::chrono::steady_clock::now() + timeout;

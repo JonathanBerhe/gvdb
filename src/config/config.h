@@ -11,6 +11,7 @@
 #include "absl/status/statusor.h"
 #include "auth/audit_logger.h"
 #include "auth/rbac.h"
+#include "rpc/internal_tls.h"
 #include "storage/objstore/object_store_factory.h"
 
 namespace YAML {  // NOLINT(readability-identifier-naming): yaml-cpp name.
@@ -101,6 +102,14 @@ struct ConsensusConfig {
   int heartbeat_interval_ms = 1000;
 };
 
+// The settings of a process in a cluster: a coordinator, a data node, a
+// query node or the proxy. A single node reads none of them.
+struct ClusterConfig {
+  // The cluster certificate for mutual TLS between the cluster processes.
+  // A cluster process does not start without all three files.
+  rpc::InternalTlsFiles internal_tls;
+};
+
 /**
  * @brief Complete GVDB configuration
  */
@@ -110,6 +119,7 @@ struct GVDBConfig {
   IndexConfig index;
   LoggingConfig logging;
   ConsensusConfig consensus;
+  ClusterConfig cluster;
 };
 
 /**
@@ -164,6 +174,7 @@ class Config {
   static IndexConfig ParseIndexConfig(const YAML::Node& node);
   static LoggingConfig ParseLoggingConfig(const YAML::Node& node);
   static ConsensusConfig ParseConsensusConfig(const YAML::Node& node);
+  static ClusterConfig ParseClusterConfig(const YAML::Node& node);
 };
 
 }  // namespace gvdb::config

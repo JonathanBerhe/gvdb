@@ -15,6 +15,7 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -76,5 +77,35 @@ var _ = Describe("Internal certificate", func() {
 		issuer, _, err := unstructured.NestedString(leaf.Object, "spec", "issuerRef", "name")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(issuer).To(Equal(render.InternalCAName(cluster)))
+	})
+
+	It("reads the cluster certificate from the Secret that cert-manager writes", func() {
+		cluster := &gvdbv1alpha1.GVDBCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "secret-tls", Namespace: "default"},
+		}
+		r := &GVDBClusterReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), APIReader: k8sClient}
+
+		By("failing while cert-manager has not written the Secret")
+		_, err := r.clusterTLS(ctx, cluster)
+		Expect(err).To(MatchError(ContainSubstring("default/secret-tls-internal-tls")))
+
+		By("failing on a Secret without the key")
+		secret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: render.InternalTLSSecretName(cluster), Namespace: "default"},
+			Data:       map[string][]byte{"ca.crt": []byte("ca"), "tls.crt": []byte("cert")},
+		}
+		Expect(k8sClient.Create(ctx, secret)).To(Succeed())
+		DeferCleanup(func() { Expect(k8sClient.Delete(ctx, secret)).To(Succeed()) })
+		_, err = r.clusterTLS(ctx, cluster)
+		Expect(err).To(MatchError(ContainSubstring("tls.key is missing or empty")))
+
+		By("reading all three files")
+		secret.Data["tls.key"] = []byte("key")
+		Expect(k8sClient.Update(ctx, secret)).To(Succeed())
+		tls, err := r.clusterTLS(ctx, cluster)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(string(tls.CA)).To(Equal("ca"))
+		Expect(string(tls.Cert)).To(Equal("cert"))
+		Expect(string(tls.Key)).To(Equal("key"))
 	})
 })

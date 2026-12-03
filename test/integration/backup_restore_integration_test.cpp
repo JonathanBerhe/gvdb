@@ -38,6 +38,7 @@
 #include "storage/backup/restore_manager.h"
 #include "storage/objstore/object_store.h"
 #include "storage/segment/segment_manager.h"
+#include "support/cluster_tls.h"
 #include "support/temp_dir.h"
 #include "support/wait.h"
 #include "vectordb.grpc.pb.h"
@@ -127,7 +128,8 @@ class BackupRestoreIntegrationTest {
     coordinator_ = std::make_shared<cluster::Coordinator>(
         shard_manager_, node_registry_,
         cluster::CoordinatorOptions{
-            .client_factory = std::make_shared<cluster::GrpcInternalServiceClientFactory>(),
+            .client_factory = std::make_shared<cluster::GrpcInternalServiceClientFactory>(
+                gvdb::test::ClusterTls()),
             .backup_manager = coord_backup_mgr_,
             .restore_manager = coord_restore_mgr_});
 
@@ -141,7 +143,7 @@ class BackupRestoreIntegrationTest {
     {
       grpc::ServerBuilder builder;
       int port = 0;
-      builder.AddListeningPort("localhost:0", grpc::InsecureServerCredentials(), &port);
+      builder.AddListeningPort("localhost:0", gvdb::test::ClusterTls()->ServerCredentials(), &port);
       builder.RegisterService(coord_internal_service_.get());
       builder.RegisterService(coord_vectordb_service_.get());
       coord_server_ = builder.BuildAndStart();
@@ -183,15 +185,17 @@ class BackupRestoreIntegrationTest {
                                         .restore_manager = dn_restore_mgr_,
                                         .shard_write_gate = shard_write_gate_.get()});
 
-    auto dn_resolver = service::MakeCachedCoordinatorResolver(coord_address_);
+    auto dn_resolver =
+        service::MakeCachedCoordinatorResolver(coord_address_, *gvdb::test::ClusterTls());
     dn_vectordb_service_ = std::make_unique<service::VectorDBService>(
         dn_segment_store_, dn_query_executor_, std::move(dn_resolver),
-        service::VectorDBServiceOptions{.shard_write_gate = shard_write_gate_.get()});
+        service::VectorDBServiceOptions{.shard_write_gate = shard_write_gate_.get(),
+                                        .internal_tls = gvdb::test::ClusterTls()});
 
     {
       grpc::ServerBuilder builder;
       int port = 0;
-      builder.AddListeningPort("localhost:0", grpc::InsecureServerCredentials(), &port);
+      builder.AddListeningPort("localhost:0", gvdb::test::ClusterTls()->ServerCredentials(), &port);
       builder.RegisterService(dn_internal_service_.get());
       builder.RegisterService(dn_vectordb_service_.get());
       dn_server_ = builder.BuildAndStart();
@@ -211,18 +215,18 @@ class BackupRestoreIntegrationTest {
 
     // --- Proxy in front of both ---
     proxy_service_ = std::make_unique<service::ProxyService>(
-        std::vector<std::string>{coord_address_}, dn_address_);
+        std::vector<std::string>{coord_address_}, dn_address_, gvdb::test::ClusterTls());
     {
       grpc::ServerBuilder builder;
       int port = 0;
-      builder.AddListeningPort("localhost:0", grpc::InsecureServerCredentials(), &port);
+      builder.AddListeningPort("localhost:0", gvdb::test::ClusterTls()->ServerCredentials(), &port);
       builder.RegisterService(proxy_service_.get());
       proxy_server_ = builder.BuildAndStart();
       REQUIRE_NE(proxy_server_, nullptr);
       proxy_address_ = "localhost:" + std::to_string(port);
     }
 
-    auto channel = grpc::CreateChannel(proxy_address_, grpc::InsecureChannelCredentials());
+    auto channel = gvdb::test::ClusterTls()->MakeChannel(proxy_address_);
     client_ = proto::VectorDBService::NewStub(channel);
   }
 

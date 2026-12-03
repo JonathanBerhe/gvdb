@@ -61,14 +61,21 @@ func (p *Pool) Get(target string) (*Client, error) {
 
 // GetCoordinator returns a cached InternalService client for the target,
 // dialing lazily on first use. Callers pass a coordinator pod FQDN like
-// "prod-coordinator-0.prod-coordinator.gvdb.svc.cluster.local:50051".
-func (p *Pool) GetCoordinator(target string) (*CoordinatorClient, error) {
+// "prod-coordinator-0.prod-coordinator.gvdb.svc.cluster.local:50051" and the
+// certificate of its cluster. When the certificate changes (cert-manager
+// renewed it), the pool closes the old connection and dials again.
+func (p *Pool) GetCoordinator(target string, cluster ClusterTLS) (*CoordinatorClient, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	fingerprint := cluster.Fingerprint()
 	if c, ok := p.coordinators[target]; ok {
-		return c, nil
+		if c.fingerprint == fingerprint {
+			return c, nil
+		}
+		_ = c.Close()
+		delete(p.coordinators, target)
 	}
-	c, err := DialCoordinator(target)
+	c, err := DialCoordinator(target, cluster)
 	if err != nil {
 		return nil, err
 	}
@@ -135,6 +142,8 @@ type CoordinatorClient struct {
 	conn   *grpc.ClientConn
 	stub   pb.InternalServiceClient
 	target string
+	// fingerprint of the ClusterTLS that the connection uses.
+	fingerprint string
 }
 
 // Stats is the reconciler-relevant subset of data returned by the coordinator.
@@ -143,10 +152,9 @@ type Stats struct {
 	TotalVectors    int64
 }
 
-// Dial opens a gRPC connection to the given "host:port" address using an
-// insecure transport. In-cluster traffic between the operator pod and GVDB
-// coordinator/proxy flows over the cluster pod network — TLS for that path
-// is a follow-up (roadmap Tier 1.Full).
+// Dial opens a gRPC connection to the client listener of the proxy at the
+// given "host:port" address. The operator renders the proxy without
+// server.tls, so the transport is plaintext.
 //
 // Dial itself is non-blocking (grpc.NewClient establishes the connection
 // lazily on first RPC); callers apply their own context timeout on the
@@ -170,18 +178,22 @@ func (c *Client) Target() string {
 	return c.target
 }
 
-// DialCoordinator opens an InternalService connection to a coordinator pod.
-func DialCoordinator(target string) (*CoordinatorClient, error) {
-	conn, err := grpc.NewClient(target,
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
+// DialCoordinator opens an InternalService connection to a coordinator pod
+// with the mutual TLS of its cluster.
+func DialCoordinator(target string, cluster ClusterTLS) (*CoordinatorClient, error) {
+	creds, err := cluster.TransportCredentials()
+	if err != nil {
+		return nil, fmt.Errorf("grpc dial %s: %w", target, err)
+	}
+	conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(creds))
 	if err != nil {
 		return nil, fmt.Errorf("grpc dial %s: %w", target, err)
 	}
 	return &CoordinatorClient{
-		conn:   conn,
-		stub:   pb.NewInternalServiceClient(conn),
-		target: target,
+		conn:        conn,
+		stub:        pb.NewInternalServiceClient(conn),
+		target:      target,
+		fingerprint: cluster.Fingerprint(),
 	}, nil
 }
 

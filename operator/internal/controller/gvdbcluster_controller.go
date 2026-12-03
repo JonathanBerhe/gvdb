@@ -61,6 +61,10 @@ type GVDBClusterReconciler struct {
 	// re-dial every 30s.
 	StatsPool *gvdbclient.Pool
 
+	// APIReader reads the Secret of the cluster certificate without a cache
+	// (the manager's GetAPIReader()).
+	APIReader client.Reader
+
 	// Recorder emits Kubernetes Events on the GVDBCluster CR. Used to surface
 	// rollout decisions that a user needs to see without tailing operator
 	// logs (e.g. RF=1 deadlock blocking data-node rollout).
@@ -782,7 +786,7 @@ func (r *GVDBClusterReconciler) reconcileCoordinatorScale(
 	var membership gvdbclient.RaftMembership
 	var gotMembership bool
 	for _, target := range render.CoordinatorPodAddresses(cluster) {
-		cc, err := r.StatsPool.GetCoordinator(target)
+		cc, err := r.coordinatorClient(ctx, cluster, target)
 		if err != nil {
 			log.V(1).Info("coordinator dial failed; trying next", "target", target, "err", err)
 			continue
@@ -868,7 +872,7 @@ func (r *GVDBClusterReconciler) callRemovePeerOnLeader(
 ) error {
 	var lastErr error
 	for _, target := range render.CoordinatorPodAddresses(cluster) {
-		cc, err := r.StatsPool.GetCoordinator(target)
+		cc, err := r.coordinatorClient(ctx, cluster, target)
 		if err != nil {
 			lastErr = err
 			continue
@@ -892,7 +896,7 @@ func (r *GVDBClusterReconciler) callTransferLeadershipOnLeader(
 ) error {
 	var lastErr error
 	for _, target := range render.CoordinatorPodAddresses(cluster) {
-		cc, err := r.StatsPool.GetCoordinator(target)
+		cc, err := r.coordinatorClient(ctx, cluster, target)
 		if err != nil {
 			lastErr = err
 			continue
@@ -1162,7 +1166,7 @@ func (r *GVDBClusterReconciler) callRebalanceShardsOnLeader(
 ) (uint32, error) {
 	var lastErr error
 	for _, target := range render.CoordinatorPodAddresses(cluster) {
-		cc, err := r.StatsPool.GetCoordinator(target)
+		cc, err := r.coordinatorClient(ctx, cluster, target)
 		if err != nil {
 			lastErr = err
 			continue
@@ -1341,7 +1345,7 @@ func (r *GVDBClusterReconciler) refreshCoordinatorStatus(
 	log := logf.FromContext(ctx)
 
 	for _, target := range render.CoordinatorPodAddresses(cluster) {
-		cc, err := r.StatsPool.GetCoordinator(target)
+		cc, err := r.coordinatorClient(ctx, cluster, target)
 		if err != nil {
 			log.V(1).Info("coordinator dial failed; trying next", "target", target, "err", err)
 			continue
@@ -1394,7 +1398,7 @@ func (r *GVDBClusterReconciler) fetchShardAssignments(
 ) []gvdbclient.ShardAssignment {
 	log := logf.FromContext(ctx)
 	for _, target := range render.CoordinatorPodAddresses(cluster) {
-		cc, err := r.StatsPool.GetCoordinator(target)
+		cc, err := r.coordinatorClient(ctx, cluster, target)
 		if err != nil {
 			continue
 		}

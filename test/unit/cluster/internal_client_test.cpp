@@ -12,6 +12,7 @@
 
 #include "cluster/coordinator/internal_client.h"
 #include "internal.grpc.pb.h"
+#include "support/cluster_tls.h"
 
 namespace {
 
@@ -80,7 +81,7 @@ class InternalClientTest {
   // is needed before the first call.
   void StartServer(const std::string& address) {
     grpc::ServerBuilder builder;
-    builder.AddListeningPort(address, grpc::InsecureServerCredentials(), &port_);
+    builder.AddListeningPort(address, test::ClusterTls()->ServerCredentials(), &port_);
     builder.RegisterService(mock_service_.get());
     server_ = builder.BuildAndStart();
     REQUIRE(server_ != nullptr);
@@ -114,7 +115,7 @@ class InternalClientTest {
 
 TEST_CASE_FIXTURE(InternalClientTest, "CreateSegmentSucceeds") {
   // Create client
-  cluster::GrpcInternalServiceClientFactory factory;
+  cluster::GrpcInternalServiceClientFactory factory(test::ClusterTls());
   auto client = factory.CreateClient(core::MakeNodeId(1), server_address_);
   REQUIRE_NE(client, nullptr);
 
@@ -139,7 +140,7 @@ TEST_CASE_FIXTURE(InternalClientTest, "CreateSegmentFailsWithError") {
   mock_service_->should_fail = true;
 
   // Create client
-  cluster::GrpcInternalServiceClientFactory factory;
+  cluster::GrpcInternalServiceClientFactory factory(test::ClusterTls());
   auto client = factory.CreateClient(core::MakeNodeId(1), server_address_);
   REQUIRE_NE(client, nullptr);
 
@@ -159,7 +160,7 @@ TEST_CASE_FIXTURE(InternalClientTest, "CreateSegmentFailsWithError") {
 
 TEST_CASE_FIXTURE(InternalClientTest, "DeleteSegmentSucceeds") {
   // Create client
-  cluster::GrpcInternalServiceClientFactory factory;
+  cluster::GrpcInternalServiceClientFactory factory(test::ClusterTls());
   auto client = factory.CreateClient(core::MakeNodeId(1), server_address_);
   REQUIRE_NE(client, nullptr);
 
@@ -181,7 +182,7 @@ TEST_CASE_FIXTURE(InternalClientTest, "DeleteSegmentFailsWithNotFound") {
   mock_service_->should_fail = true;
 
   // Create client
-  cluster::GrpcInternalServiceClientFactory factory;
+  cluster::GrpcInternalServiceClientFactory factory(test::ClusterTls());
   auto client = factory.CreateClient(core::MakeNodeId(1), server_address_);
   REQUIRE_NE(client, nullptr);
 
@@ -200,7 +201,7 @@ TEST_CASE_FIXTURE(InternalClientTest, "DeleteSegmentFailsWithNotFound") {
 
 TEST_CASE_FIXTURE(InternalClientTest, "MultipleRPCCallsSucceed") {
   // Create client
-  cluster::GrpcInternalServiceClientFactory factory;
+  cluster::GrpcInternalServiceClientFactory factory(test::ClusterTls());
   auto client = factory.CreateClient(core::MakeNodeId(1), server_address_);
   REQUIRE_NE(client, nullptr);
 
@@ -248,7 +249,7 @@ TEST_CASE_FIXTURE(InternalClientTest, "ClientHandlesServerUnavailable") {
   StopServer();
 
   // Create client (should succeed - lazy connection)
-  cluster::GrpcInternalServiceClientFactory factory;
+  cluster::GrpcInternalServiceClientFactory factory(test::ClusterTls());
   auto client = factory.CreateClient(core::MakeNodeId(1), server_address_);
   REQUIRE_NE(client, nullptr);
 
@@ -270,7 +271,7 @@ TEST_CASE_FIXTURE(InternalClientTest, "ClientHandlesServerUnavailable") {
 
 TEST_CASE_FIXTURE(InternalClientTest, "ClientReconnectsAfterServerRestart") {
   // Create client
-  cluster::GrpcInternalServiceClientFactory factory;
+  cluster::GrpcInternalServiceClientFactory factory(test::ClusterTls());
   auto client = factory.CreateClient(core::MakeNodeId(1), server_address_);
   REQUIRE_NE(client, nullptr);
 
@@ -319,7 +320,7 @@ TEST_CASE_FIXTURE(InternalClientTest, "ClientReconnectsAfterServerRestart") {
 
 TEST_CASE_FIXTURE(InternalClientTest, "ConcurrentRPCCalls") {
   // Create client
-  cluster::GrpcInternalServiceClientFactory factory;
+  cluster::GrpcInternalServiceClientFactory factory(test::ClusterTls());
   auto client = factory.CreateClient(core::MakeNodeId(1), server_address_);
   REQUIRE_NE(client, nullptr);
 
@@ -356,7 +357,7 @@ TEST_CASE_FIXTURE(InternalClientTest, "ConcurrentRPCCalls") {
 
 TEST_CASE_FIXTURE(InternalClientTest, "MultipleClientsToSameServer") {
   // Create multiple clients
-  cluster::GrpcInternalServiceClientFactory factory;
+  cluster::GrpcInternalServiceClientFactory factory(test::ClusterTls());
   auto client1 = factory.CreateClient(core::MakeNodeId(1), server_address_);
   auto client2 = factory.CreateClient(core::MakeNodeId(2), server_address_);
   auto client3 = factory.CreateClient(core::MakeNodeId(3), server_address_);

@@ -184,6 +184,19 @@ ConsensusConfig Config::ParseConsensusConfig(const YAML::Node& node) {
   return config;
 }
 
+ClusterConfig Config::ParseClusterConfig(const YAML::Node& node) {
+  ClusterConfig config;
+  if (!node || !node["internal_tls"]) {
+    return config;
+  }
+  auto tls = node["internal_tls"];
+  config.internal_tls.ca_cert_path =
+      GetOrDefault(tls, "ca_cert_path", config.internal_tls.ca_cert_path);
+  config.internal_tls.cert_path = GetOrDefault(tls, "cert_path", config.internal_tls.cert_path);
+  config.internal_tls.key_path = GetOrDefault(tls, "key_path", config.internal_tls.key_path);
+  return config;
+}
+
 // ============================================================================
 // Public API
 // ============================================================================
@@ -199,6 +212,7 @@ absl::StatusOr<GVDBConfig> Config::LoadFromFile(const std::string& config_path) 
     config.index = ParseIndexConfig(root["index"]);
     config.logging = ParseLoggingConfig(root["logging"]);
     config.consensus = ParseConsensusConfig(root["consensus"]);
+    config.cluster = ParseClusterConfig(root["cluster"]);
 
     // Validate configuration
     RETURN_IF_ERROR(Validate(config));

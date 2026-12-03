@@ -28,6 +28,8 @@ server:
   max_message_size_mb: 256
   max_concurrent_streams: 1000
 
+  # The listener that clients connect to: the single node and the proxy.
+  # The coordinator ignores this block.
   tls:
     enabled: false
     cert_path: ""
@@ -100,7 +102,18 @@ consensus:
   peers: []                         # list of peer addresses for coordinator role
   election_timeout_ms: 5000
   heartbeat_interval_ms: 1000
+
+# Mutual TLS between the cluster processes. The coordinator, the data node,
+# the query node and the proxy require all three files. The single node
+# ignores this block.
+cluster:
+  internal_tls:
+    ca_cert_path: ""                # the CA that signs every cluster certificate
+    cert_path: ""                   # the certificate of this process
+    key_path: ""                    # its private key
 ```
+
+A cluster process (`gvdb-coordinator`, `gvdb-data-node`, `gvdb-query-node` or `gvdb-proxy`) does not start without `cluster.internal_tls`. If a file is not set, cannot be read or is empty, the program stops with "Invalid internal TLS configuration" and exit code 1. See [Security](security.md#mutual-tls-between-cluster-processes).
 
 ## Default config shipped with the Helm chart
 

@@ -17,6 +17,7 @@
 #include "absl/status/statusor.h"
 #include "common/logger.h"
 #include "config/config.h"
+#include "rpc/internal_tls.h"
 
 // The startup and shutdown steps that every server program shares: signal
 // handlers, logger, metrics endpoint, gRPC server and the exit code.
@@ -52,6 +53,14 @@ void StartMetricsServer(int port);
 // mutual_tls) the CA file is not set, cannot be read or is empty.
 absl::StatusOr<std::shared_ptr<grpc::ServerCredentials>> MakeServerCredentials(
     const config::TlsConfig& tls);
+
+// The mutual TLS of a cluster process (coordinator, data node, query node or
+// proxy) from cluster.internal_tls. A cluster process calls it right after it
+// loads the configuration, and stops on an error. INVALID_ARGUMENT with
+// "Invalid internal TLS configuration: cluster.internal_tls.<member> ..."
+// when a file is not set, cannot be read or is empty.
+absl::StatusOr<std::shared_ptr<const rpc::InternalTls>> LoadInternalTls(
+    const rpc::InternalTlsFiles& files);
 
 // Starts a gRPC server with 256 MB message limits for large vector batches.
 absl::StatusOr<std::unique_ptr<grpc::Server>> StartGrpcServer(

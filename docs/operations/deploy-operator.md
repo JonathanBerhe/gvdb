@@ -81,7 +81,7 @@ kubectl apply -f gvdb-cluster.yaml
 
 For each `GVDBCluster`, the operator issues one certificate for mutual TLS between the cluster processes: the coordinators, the data nodes, the query nodes and the proxy. cert-manager writes it into the `<cluster>-internal-tls` Secret (`ca.crt`, `tls.crt`, `tls.key`), and every workload mounts that Secret at `/etc/gvdb/internal-tls`. The rendered server config names the three files in a `cluster.internal_tls` block.
 
-The certificate is valid for server auth and client auth. Its SANs (the names that a certificate is valid for) cover the Services of the coordinators, the data nodes and the query nodes, and the DNS name of each of their pods.
+The certificate is valid for server auth and client auth. Its SANs (the names that a certificate is valid for) cover the Services of the coordinators, the data nodes and the query nodes, and the DNS name of each of their pods. Every cluster process uses it for all connections to the other processes, and the operator uses it to call the coordinators. See [Security](security.md#mutual-tls-between-cluster-processes).
 
 By default, the operator creates a self-signed CA for the cluster, in the `<cluster>-internal-ca` Secret, and signs the certificate with it. To sign with an issuer of your own, set `spec.internalTls`:
 

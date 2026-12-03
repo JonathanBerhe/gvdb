@@ -13,6 +13,7 @@
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/vectordb_service.h"
 #include "storage/segment/segment_manager.h"
+#include "support/cluster_tls.h"
 #include "support/grpc_server.h"
 #include "support/temp_dir.h"
 
@@ -91,9 +92,11 @@ struct VectorDBServiceDistributedTest {
     REQUIRE(coordinator_server_.ok());
 
     // Create VectorDBService in DISTRIBUTED mode
-    auto resolver = service::MakeCachedCoordinatorResolver(coordinator_server_.address());
-    service_ = std::make_unique<service::VectorDBService>(segment_store_, query_executor_,
-                                                          std::move(resolver));
+    auto resolver = service::MakeCachedCoordinatorResolver(coordinator_server_.address(),
+                                                           *gvdb::test::ClusterTls());
+    service_ = std::make_unique<service::VectorDBService>(
+        segment_store_, query_executor_, std::move(resolver),
+        service::VectorDBServiceOptions{.internal_tls = gvdb::test::ClusterTls()});
   }
 
   ~VectorDBServiceDistributedTest() {

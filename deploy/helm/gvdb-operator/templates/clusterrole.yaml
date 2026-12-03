@@ -34,6 +34,11 @@ rules:
   - apiGroups: [""]
     resources: ["services", "configmaps", "serviceaccounts"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # The certificate of each cluster, to dial its coordinators. Read one by
+  # one, without list or watch.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
   # Hardening primitives
   - apiGroups: ["policy"]
     resources: ["poddisruptionbudgets"]

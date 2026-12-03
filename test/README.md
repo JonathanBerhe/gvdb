@@ -23,8 +23,10 @@ Header-only helpers that every test links (`#include "support/<file>.h"`, namesp
 |------|----------|
 | `temp_dir.h` | `MakeUniqueTempDir`, `ScopedTempDir`: a temp folder that no other test or process uses |
 | `wait.h` | `WaitFor`: polls a condition with a timeout, instead of a fixed sleep |
-| `grpc_server.h` | `TestGrpcServer`: an in-process gRPC server on a free port |
+| `grpc_server.h` | `TestGrpcServer`: an in-process gRPC server on a free port, with the mutual TLS of the test cluster |
 | `vectors.h` | `RandomVectors` (seeded) and `SequentialIds` |
+
+The cluster processes use mutual TLS in the tests too. `support/cluster_tls.h` (`ClusterTlsFiles`, `ClusterTls`, `ForeignClusterTlsFiles`) generates a CA and a certificate for `localhost`, `127.0.0.1` and `::1` when a test process first needs them. A test that includes it, or `grpc_server.h`, lists `gvdb::test_cluster_tls` in its `DEPS`. Give a component under test `test::ClusterTls()`, and connect to a cluster server with `test::ClusterTls()->MakeChannel(address)`.
 
 ## Unit (`unit/`)
 

@@ -1,12 +1,13 @@
 # RPC module: conversions between the protobuf messages and the core, storage
 # and meta types, gRPC status mapping, channel arguments, the primary term
-# header, replica fallback, the channel of internal traffic, and the auth and
-# audit server interceptors.
+# header, replica fallback, the mutual TLS of internal traffic, and the auth
+# and audit server interceptors.
 gvdb_add_library(rpc
   SOURCES
     proto_conversions.cpp
     dns_channel_args.cpp
-    internal_channel.cpp
+    internal_tls.cpp
+    tls_files.cpp
     primary_term_header.cpp
     replica_fallback.cpp
     interceptors/auth_processor.cpp

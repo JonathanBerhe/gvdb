@@ -115,11 +115,13 @@ absl::StatusOr<float> RangeSearchRadius(core::MetricType metric,
 
 ReadPath::ReadPath(std::shared_ptr<storage::ISegmentStore> segment_store,
                    std::shared_ptr<compute::QueryExecutor> query_executor,
-                   ICollectionResolver& resolver, SegmentLocator& locator)
+                   ICollectionResolver& resolver, SegmentLocator& locator,
+                   std::shared_ptr<const rpc::InternalTls> internal_tls)
     : segment_store_(std::move(segment_store)),
       query_executor_(std::move(query_executor)),
       resolver_(resolver),
-      locator_(locator) {}
+      locator_(locator),
+      internal_tls_(std::move(internal_tls)) {}
 
 absl::StatusOr<VectorSpace> ReadPath::CheckQueryVector(const std::string& collection_name,
                                                        const core::Vector& query) {

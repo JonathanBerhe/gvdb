@@ -8,6 +8,7 @@
 #include <string>
 #include <thread>
 #include "internal.grpc.pb.h"
+#include "rpc/internal_tls.h"
 
 namespace gvdb::cluster {
 
@@ -21,9 +22,11 @@ class HeartbeatSender {
   // feeds its shard_primaries field into the tracker, keeping the data
   // node's local "am I primary for shard X at term Y?" view in sync with
   // the coordinator. The caller owns the tracker, and it must outlive this
-  // HeartbeatSender. Null skips the update (query nodes, tests).
-  HeartbeatSender(std::string coordinator_address, int node_id, std::string grpc_address,
-                  proto::internal::NodeType node_type, std::atomic<bool>& shutdown_flag,
+  // HeartbeatSender. Null skips the update (query nodes, tests). The
+  // heartbeats use the mutual TLS of `tls`.
+  HeartbeatSender(std::string coordinator_address, std::shared_ptr<const rpc::InternalTls> tls,
+                  int node_id, std::string grpc_address, proto::internal::NodeType node_type,
+                  std::atomic<bool>& shutdown_flag,
                   PrimaryTermTracker* primary_term_tracker = nullptr);
   ~HeartbeatSender();
 
@@ -53,6 +56,7 @@ class HeartbeatSender {
   bool SendDrainHeartbeatOnce();
 
   std::string coordinator_address_;
+  std::shared_ptr<const rpc::InternalTls> tls_;
   int node_id_;
   std::string grpc_address_;
   proto::internal::NodeType node_type_;

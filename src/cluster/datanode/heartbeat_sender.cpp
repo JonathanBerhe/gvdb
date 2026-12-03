@@ -7,15 +7,16 @@
 #include <utility>
 #include "cluster/datanode/primary_term_tracker.h"
 #include "common/logger.h"
-#include "rpc/internal_channel.h"
 
 namespace gvdb::cluster {
 
-HeartbeatSender::HeartbeatSender(std::string coordinator_address, int node_id,
+HeartbeatSender::HeartbeatSender(std::string coordinator_address,
+                                 std::shared_ptr<const rpc::InternalTls> tls, int node_id,
                                  std::string grpc_address, proto::internal::NodeType node_type,
                                  std::atomic<bool>& shutdown_flag,
                                  PrimaryTermTracker* primary_term_tracker)
     : coordinator_address_(std::move(coordinator_address)),
+      tls_(std::move(tls)),
       node_id_(node_id),
       grpc_address_(std::move(grpc_address)),
       node_type_(node_type),
@@ -36,7 +37,7 @@ void HeartbeatSender::Stop() {
 }
 
 bool HeartbeatSender::SendDrainHeartbeatOnce() {
-  auto channel = rpc::MakeInternalChannel(coordinator_address_);
+  auto channel = tls_->MakeChannel(coordinator_address_);
   auto stub = proto::internal::InternalService::NewStub(channel);
 
   proto::internal::HeartbeatRequest request;
@@ -76,7 +77,7 @@ bool HeartbeatSender::DrainAndStop() {
 }
 
 void HeartbeatSender::SendLoop() {
-  auto channel = rpc::MakeInternalChannel(coordinator_address_);
+  auto channel = tls_->MakeChannel(coordinator_address_);
   auto stub = proto::internal::InternalService::NewStub(channel);
 
   common::Logger::Instance().Info("Heartbeat sender started (coordinator={})",

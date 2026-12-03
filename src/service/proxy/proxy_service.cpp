@@ -11,7 +11,6 @@
 #include "core/status.h"
 #include "core/types.h"
 #include "rpc/dns_channel_args.h"
-#include "rpc/internal_channel.h"
 #include "rpc/primary_term_header.h"
 #include "rpc/replica_fallback.h"
 
@@ -43,9 +42,11 @@ grpc::Status Forward(proto::VectorDBService::Stub* client, const char* unavailab
 }  // namespace
 
 ProxyService::ProxyService(const std::vector<std::string>& coordinator_addrs,
-                           std::string query_node_uri, std::shared_ptr<auth::RbacStore> rbac_store)
+                           std::string query_node_uri, std::shared_ptr<const rpc::InternalTls> tls,
+                           std::shared_ptr<auth::RbacStore> rbac_store)
     : guard_(std::move(rbac_store)),
       coordinator_addrs_(coordinator_addrs),
+      tls_(std::move(tls)),
       query_node_uri_(std::move(query_node_uri)) {}
 
 proto::VectorDBService::Stub* ProxyService::GetCoordinatorClient() {
@@ -62,7 +63,7 @@ proto::VectorDBService::Stub* ProxyService::GetCoordinatorClient() {
   if (coordinator_addrs_.empty()) {
     return nullptr;
   }
-  auto channel = rpc::MakeInternalChannel(coordinator_addrs_[0]);
+  auto channel = tls_->MakeChannel(coordinator_addrs_[0]);
   coordinator_client_ = proto::VectorDBService::NewStub(channel);
   coordinator_client_ready_.store(true, std::memory_order_release);
   return coordinator_client_.get();
@@ -87,9 +88,9 @@ proto::VectorDBService::Stub* ProxyService::GetQueryNodeClient() {
   // the extra args.
   std::shared_ptr<grpc::Channel> channel;
   if (rpc::IsDnsUri(query_node_uri_)) {
-    channel = rpc::MakeInternalChannel(query_node_uri_, rpc::BuildDnsChannelArgs());
+    channel = tls_->MakeChannel(query_node_uri_, rpc::BuildDnsChannelArgs());
   } else {
-    channel = rpc::MakeInternalChannel(query_node_uri_);
+    channel = tls_->MakeChannel(query_node_uri_);
   }
   query_node_client_ = proto::VectorDBService::NewStub(channel);
   query_node_client_ready_.store(true, std::memory_order_release);
@@ -107,7 +108,7 @@ proto::internal::InternalService::Stub* ProxyService::GetCoordinatorInternalClie
   if (coordinator_addrs_.empty()) {
     return nullptr;
   }
-  auto channel = rpc::MakeInternalChannel(coordinator_addrs_[0]);
+  auto channel = tls_->MakeChannel(coordinator_addrs_[0]);
   coordinator_internal_client_ = proto::internal::InternalService::NewStub(channel);
   coordinator_internal_client_ready_.store(true, std::memory_order_release);
   return coordinator_internal_client_.get();
@@ -156,7 +157,7 @@ proto::VectorDBService::Stub* ProxyService::GetOrCreateDataClient(const std::str
   std::scoped_lock lock(clients_mutex_);
   auto it = data_client_by_addr_.find(address);
   if (it == data_client_by_addr_.end()) {
-    auto channel = rpc::MakeInternalChannel(address);
+    auto channel = tls_->MakeChannel(address);
     data_client_by_addr_[address] = proto::VectorDBService::NewStub(channel);
     return data_client_by_addr_[address].get();
   }

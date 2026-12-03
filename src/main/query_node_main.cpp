@@ -15,6 +15,7 @@
 #include "index/index_factory.h"
 #include "internal.pb.h"
 #include "server/bootstrap.h"
+#include "server/builders.h"
 #include "server/cluster_steps.h"
 #include "server/flags.h"
 #include "service/vectordb/collection_resolver.h"
@@ -29,6 +30,7 @@ struct Args {
   std::string bind_address = "0.0.0.0:50070";
   std::string advertise_address;
   std::string data_dir = "/tmp/gvdb/query_node";
+  std::string config_file;
   std::vector<std::string> coordinator_addresses;
   size_t memory_limit_gb = 16;
 };
@@ -40,6 +42,9 @@ absl::Status Run(const Args& args) {
   const int metrics_port = 9200 + (args.node_id - 200);
   server::StartMetricsServer(metrics_port);
 
+  ASSIGN_OR_RETURN(const config::GVDBConfig config, server::LoadConfig(args.config_file));
+  ASSIGN_OR_RETURN(auto internal_tls, server::LoadInternalTls(config.cluster.internal_tls));
+
   auto index_factory = std::make_unique<index::IndexFactory>();
   auto segment_manager =
       std::make_shared<storage::SegmentManager>(args.data_dir + "/cache", index_factory.get());
@@ -49,15 +54,17 @@ absl::Status Run(const Args& args) {
   auto query_node = std::make_unique<cluster::QueryNode>(
       segment_manager, query_executor, args.memory_limit_gb * 1024ULL * 1024ULL * 1024ULL);
 
-  auto resolver = args.coordinator_addresses.empty()
-                      ? service::MakeLocalResolver(segment_manager)
-                      : service::MakeCachedCoordinatorResolver(args.coordinator_addresses[0]);
+  auto resolver =
+      args.coordinator_addresses.empty()
+          ? service::MakeLocalResolver(segment_manager)
+          : service::MakeCachedCoordinatorResolver(args.coordinator_addresses[0], *internal_tls);
   auto vectordb_service = std::make_unique<service::VectorDBService>(
-      segment_manager, query_executor, std::move(resolver));
+      segment_manager, query_executor, std::move(resolver),
+      service::VectorDBServiceOptions{.internal_tls = internal_tls});
 
   ASSIGN_OR_RETURN(auto grpc_server,
                    server::StartGrpcServer(args.bind_address, {vectordb_service.get()},
-                                           grpc::InsecureServerCredentials()));
+                                           internal_tls->ServerCredentials()));
 
   server::PrintBanner("GVDB Query Node",
                       {
@@ -68,7 +75,7 @@ absl::Status Run(const Args& args) {
                           "Cache Memory Limit: " + std::to_string(args.memory_limit_gb) + " GB",
                       });
 
-  auto heartbeat = server::StartHeartbeat(args.coordinator_addresses, args.node_id,
+  auto heartbeat = server::StartHeartbeat(args.coordinator_addresses, internal_tls, args.node_id,
                                           args.bind_address, args.advertise_address,
                                           proto::internal::NodeType::NODE_TYPE_QUERY_NODE);
   server::WaitForShutdown();
@@ -98,6 +105,7 @@ int main(int argc, char** argv) {
                   &args.data_dir, "GVDB_DATA_DIR");
   flags.AddList("--coordinator", "ADDR", "Coordinator addresses (comma-separated)",
                 &args.coordinator_addresses);
+  flags.AddString("--config", "FILE", "YAML configuration file", &args.config_file);
   flags.AddSize("--memory-limit-gb", "SIZE", "Memory limit for caching in GB (default: 16)",
                 &args.memory_limit_gb);
   if (auto exit_code = flags.Parse(argc, argv)) return *exit_code;

@@ -44,14 +44,16 @@ absl::Status Run(const Args& args) {
   auto credentials = server::MakeServerCredentials(config.server.tls);
   if (!credentials.ok())
     return server::WithPrefix("Invalid TLS configuration: ", credentials.status());
+  ASSIGN_OR_RETURN(auto internal_tls, server::LoadInternalTls(config.cluster.internal_tls));
   server::InterceptorFactories interceptors;
   ASSIGN_OR_RETURN(auto rbac_store, server::AddAuthInterceptor(config.server.auth, interceptors));
   server::AddAuditInterceptor(config.logging.audit, interceptors);
 
   // The nodes behind the proxy run without RBAC, so the proxy checks the role
-  // of each request.
+  // of each request. Clients connect with server.tls, and the proxy connects
+  // to the cluster with the mutual TLS of cluster.internal_tls.
   auto proxy_service = std::make_unique<service::ProxyService>(
-      args.coordinator_addresses, args.query_node_uri, std::move(rbac_store));
+      args.coordinator_addresses, args.query_node_uri, internal_tls, std::move(rbac_store));
   ASSIGN_OR_RETURN(auto grpc_server,
                    server::StartGrpcServer(args.bind_address, {proxy_service.get()}, *credentials,
                                            std::move(interceptors)));
@@ -83,7 +85,7 @@ int main(int argc, char** argv) {
                   &args.bind_address, "GVDB_BIND_ADDRESS");
   flags.AddString("--data-dir", "PATH", "Data directory (default: /tmp/gvdb/proxy)", &args.data_dir,
                   "GVDB_DATA_DIR");
-  flags.AddString("--config", "FILE", "YAML config file (optional, for auth)", &args.config_file);
+  flags.AddString("--config", "FILE", "YAML configuration file", &args.config_file);
   flags.AddList("--coordinators", "ADDRS", "Coordinator addresses (comma-separated)",
                 &args.coordinator_addresses);
   // One URI, not a list: a dns:/// URI has no commas, and gRPC round robin

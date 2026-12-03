@@ -816,13 +816,10 @@ jobs:
       - name: helm template smoke (TLS / cert-manager + External Secrets)
         if: steps.filter.outputs.gvdb-chart == 'true'
         run: |
-          # TLS on with cert-manager: a Certificate is emitted, the three
-          # config-consuming workloads (coordinator, data-node, proxy) mount
-          # the TLS secret at /etc/gvdb/tls and are started with --config,
-          # and the rendered server config carries the tls block. The
-          # query-node binary does not accept --config, so it gets neither
-          # the flag nor the config and TLS mounts; passing --config crashes
-          # the pod. Its internal certificate mount is checked below.
+          # TLS on with cert-manager: a Certificate is emitted, the
+          # coordinator, the data node and the proxy mount the TLS secret at
+          # /etc/gvdb/tls, and the rendered server config carries the tls
+          # block. The query node serves no client, so it does not mount it.
           tls=$(helm template gvdb deploy/helm/gvdb \
             --set tls.enabled=true \
             --set tls.certManager.enabled=true)
@@ -838,8 +835,8 @@ jobs:
             --set tls.enabled=true \
             --set tls.certManager.enabled=true \
             --show-only templates/query-node-statefulset.yaml \
-            | grep -qE -- '--config|mountPath: /etc/gvdb(/tls)?$'; then
-            echo "ERROR: query-node must not receive --config or config/TLS mounts (binary rejects --config)"; exit 1
+            | grep -q 'mountPath: /etc/gvdb/tls$'; then
+            echo "ERROR: query-node must not mount the TLS secret of the clients"; exit 1
           fi
           # A typo'd/empty issuer must fail fast rather than emit a dangling ref.
           if helm template gvdb deploy/helm/gvdb \
@@ -861,8 +858,13 @@ jobs:
         run: |
           # The chart always issues the internal certificate. By default a
           # self-signed CA of the release signs it. All four workloads mount
-          # it at /etc/gvdb/internal-tls, and the config names its files.
+          # it at /etc/gvdb/internal-tls, and start with the config that
+          # names its files.
           it=$(helm template gvdb deploy/helm/gvdb)
+          cfgs=$(echo "$it" | grep -c -- '--config')
+          if [ "$cfgs" -ne 4 ]; then
+            echo "ERROR: expected --config on 4 workloads, got $cfgs"; exit 1
+          fi
           for name in gvdb-internal-selfsigned gvdb-internal-ca gvdb-internal-tls; do
             echo "$it" | grep -q "^  name: $name$" || \
               { echo "ERROR: $name not emitted"; exit 1; }
@@ -889,8 +891,8 @@ jobs:
         if: steps.filter.outputs.gvdb-chart == 'true'
         run: |
           # Object store on: the rendered server config carries the
-          # storage.object_store block and the config-consuming workloads
-          # (coordinator, data-node, proxy) are started with --config.
+          # storage.object_store block, which the coordinator, the data
+          # node and the proxy read.
           os=$(helm template gvdb deploy/helm/gvdb \
             --set objectStore.enabled=true \
             --set objectStore.type=s3 \
@@ -901,8 +903,8 @@ jobs:
           echo "$os" | grep -q 'bucket: "gvdb-segments"' || \
             { echo "ERROR: object_store.bucket missing from config"; exit 1; }
           cfgs=$(echo "$os" | grep -c -- '--config')
-          if [ "$cfgs" -ne 3 ]; then
-            echo "ERROR: expected --config on 3 workloads (coordinator, data-node, proxy), got $cfgs"; exit 1
+          if [ "$cfgs" -ne 4 ]; then
+            echo "ERROR: expected --config on 4 workloads, got $cfgs"; exit 1
           fi
           # Off by default: no object_store block leaks into the config.
           if helm template gvdb deploy/helm/gvdb | grep -q 'object_store:'; then

@@ -6,5 +6,6 @@ gvdb_add_test(rpc_tests DISCOVER
     replica_fallback_test.cpp
     auth_processor_test.cpp
     audit_interceptor_test.cpp
-  DEPS gvdb::rpc gvdb::service gvdb::config gvdb::auth gvdb::compute gvdb::storage gvdb::index gvdb::common gvdb::core gvdb::proto
+    internal_tls_test.cpp
+  DEPS gvdb::test_cluster_tls gvdb::rpc gvdb::service gvdb::config gvdb::auth gvdb::compute gvdb::storage gvdb::index gvdb::common gvdb::core gvdb::proto
   TIMEOUT 60 LABELS unit)

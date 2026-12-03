@@ -19,7 +19,6 @@
 #include "core/status.h"
 #include "core/type_names.h"
 #include "internal.grpc.pb.h"
-#include "rpc/internal_channel.h"
 #include "rpc/proto_conversions.h"
 #include "service/vectordb/collection_metadata_cache.h"
 #include "storage/segment/segment_store.h"
@@ -333,9 +332,9 @@ class CoordinatorCollectionResolver : public ICollectionResolver {
 
 class CachedCoordinatorResolver : public ICollectionResolver {
  public:
-  explicit CachedCoordinatorResolver(const std::string& coordinator_address)
+  CachedCoordinatorResolver(const std::string& coordinator_address, const rpc::InternalTls& tls)
       : cache_(std::make_unique<CollectionMetadataCache>()) {
-    auto channel = rpc::MakeInternalChannel(coordinator_address);
+    auto channel = tls.MakeChannel(coordinator_address);
     stub_ = proto::internal::InternalService::NewStub(channel);
     common::Logger::Instance().Info("CachedCoordinatorResolver connected to {}",
                                     coordinator_address);
@@ -510,8 +509,8 @@ std::unique_ptr<ICollectionResolver> MakeCoordinatorResolver(
 }
 
 std::unique_ptr<ICollectionResolver> MakeCachedCoordinatorResolver(
-    const std::string& coordinator_address) {
-  return std::make_unique<CachedCoordinatorResolver>(coordinator_address);
+    const std::string& coordinator_address, const rpc::InternalTls& tls) {
+  return std::make_unique<CachedCoordinatorResolver>(coordinator_address, tls);
 }
 
 }  // namespace gvdb::service
