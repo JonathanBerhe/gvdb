@@ -821,11 +821,12 @@ jobs:
           # the TLS secret at /etc/gvdb/tls and are started with --config,
           # and the rendered server config carries the tls block. The
           # query-node binary does not accept --config, so it gets neither
-          # the flag nor the mounts; passing it either crashes the pod.
+          # the flag nor the config and TLS mounts; passing --config crashes
+          # the pod. Its internal certificate mount is checked below.
           tls=$(helm template gvdb deploy/helm/gvdb \
             --set tls.enabled=true \
             --set tls.certManager.enabled=true)
-          echo "$tls" | grep -q '^kind: Certificate$' || \
+          echo "$tls" | grep -q '^  secretName: gvdb-tls$' || \
             { echo "ERROR: cert-manager Certificate not emitted"; exit 1; }
           echo "$tls" | grep -q 'cert_path: /etc/gvdb/tls/tls.crt' || \
             { echo "ERROR: server.tls block missing from config"; exit 1; }
@@ -837,7 +838,7 @@ jobs:
             --set tls.enabled=true \
             --set tls.certManager.enabled=true \
             --show-only templates/query-node-statefulset.yaml \
-            | grep -qE -- '--config|/etc/gvdb'; then
+            | grep -qE -- '--config|mountPath: /etc/gvdb(/tls)?$'; then
             echo "ERROR: query-node must not receive --config or config/TLS mounts (binary rejects --config)"; exit 1
           fi
           # A typo'd/empty issuer must fail fast rather than emit a dangling ref.
@@ -854,6 +855,35 @@ jobs:
             { echo "ERROR: ExternalSecret not emitted"; exit 1; }
           echo "$es" | grep -q 'external-secrets.io/v1' || \
             { echo "ERROR: ExternalSecret not on the v1 API"; exit 1; }
+
+      - name: helm template smoke (internal certificate)
+        if: steps.filter.outputs.gvdb-chart == 'true'
+        run: |
+          # The chart always issues the internal certificate. By default a
+          # self-signed CA of the release signs it. All four workloads mount
+          # it at /etc/gvdb/internal-tls, and the config names its files.
+          it=$(helm template gvdb deploy/helm/gvdb)
+          for name in gvdb-internal-selfsigned gvdb-internal-ca gvdb-internal-tls; do
+            echo "$it" | grep -q "^  name: $name$" || \
+              { echo "ERROR: $name not emitted"; exit 1; }
+          done
+          echo "$it" | grep -q -- '- client auth' || \
+            { echo "ERROR: internal certificate lacks client auth"; exit 1; }
+          echo "$it" | grep -q 'cert_path: /etc/gvdb/internal-tls/tls.crt' || \
+            { echo "ERROR: cluster.internal_tls block missing from config"; exit 1; }
+          mounts=$(echo "$it" | grep -c 'mountPath: /etc/gvdb/internal-tls')
+          if [ "$mounts" -ne 4 ]; then
+            echo "ERROR: expected the internal certificate on 4 workloads, got $mounts"; exit 1
+          fi
+          # A named issuer replaces the self-signed CA.
+          own=$(helm template gvdb deploy/helm/gvdb \
+            --set internalTls.issuerRef.name=corp-ca \
+            --set internalTls.issuerRef.kind=ClusterIssuer)
+          if echo "$own" | grep -q '^  name: gvdb-internal-selfsigned$'; then
+            echo "ERROR: self-signed CA emitted with a named issuer"; exit 1
+          fi
+          echo "$own" | grep -q '^    name: corp-ca$' || \
+            { echo "ERROR: internal certificate does not use the named issuer"; exit 1; }
 
       - name: helm template smoke (object store)
         if: steps.filter.outputs.gvdb-chart == 'true'
