@@ -41,6 +41,9 @@ absl::Status Run(const Args& args) {
   server::StartMetricsServer(metrics_port);
 
   ASSIGN_OR_RETURN(const config::GVDBConfig config, server::LoadConfig(args.config_file));
+  auto credentials = server::MakeServerCredentials(config.server.tls);
+  if (!credentials.ok())
+    return server::WithPrefix("Invalid TLS configuration: ", credentials.status());
   server::InterceptorFactories interceptors;
   ASSIGN_OR_RETURN(auto rbac_store, server::AddAuthInterceptor(config.server.auth, interceptors));
   server::AddAuditInterceptor(config.logging.audit, interceptors);
@@ -50,8 +53,7 @@ absl::Status Run(const Args& args) {
   auto proxy_service = std::make_unique<service::ProxyService>(
       args.coordinator_addresses, args.query_node_uri, std::move(rbac_store));
   ASSIGN_OR_RETURN(auto grpc_server,
-                   server::StartGrpcServer(args.bind_address, {proxy_service.get()},
-                                           server::MakeServerCredentials(config.server.tls),
+                   server::StartGrpcServer(args.bind_address, {proxy_service.get()}, *credentials,
                                            std::move(interceptors)));
 
   std::vector<std::string> banner_lines = {

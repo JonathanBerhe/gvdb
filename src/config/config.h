@@ -22,12 +22,15 @@ namespace gvdb::config {
 /**
  * @brief Server configuration options
  */
+// Every member has a default member initializer, so a designated
+// initializer can leave members out.
 struct TlsConfig {
   bool enabled = false;
-  std::string cert_path;     // Server certificate (PEM)
-  std::string key_path;      // Server private key (PEM)
-  std::string ca_cert_path;  // CA certificate for client verification (PEM, optional)
-  bool mutual_tls = false;   // Require client certificates
+  std::string cert_path{};  // Server certificate (PEM)
+  std::string key_path{};   // Server private key (PEM)
+  std::string
+      ca_cert_path{};       // CA certificate for client verification (PEM), needed for mutual_tls
+  bool mutual_tls = false;  // Require client certificates
 };
 
 struct ServerConfig {

@@ -46,9 +46,12 @@ void StartLogging(const std::string& data_dir, const std::string& file_name,
 // use, the error goes to the log and the program continues.
 void StartMetricsServer(int port);
 
-// TLS credentials when the configuration turns TLS on. Insecure credentials
-// when TLS is off, or when the certificate or the key cannot be read.
-std::shared_ptr<grpc::ServerCredentials> MakeServerCredentials(const config::TlsConfig& tls);
+// Insecure credentials when the configuration turns TLS off. TLS credentials
+// when it turns TLS on, with client certificates when mutual_tls is true.
+// InvalidArgument when TLS is on and the certificate, the key or (for
+// mutual_tls) the CA file is not set, cannot be read or is empty.
+absl::StatusOr<std::shared_ptr<grpc::ServerCredentials>> MakeServerCredentials(
+    const config::TlsConfig& tls);
 
 // Starts a gRPC server with 256 MB message limits for large vector batches.
 absl::StatusOr<std::unique_ptr<grpc::Server>> StartGrpcServer(

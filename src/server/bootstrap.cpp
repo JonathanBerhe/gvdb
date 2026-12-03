@@ -10,12 +10,15 @@
 #include <chrono>
 #include <exception>
 #include <iostream>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
 #include "absl/strings/str_cat.h"
 #include "common/file_util.h"
 #include "common/metrics.h"
+#include "core/status.h"
 
 namespace gvdb::server {
 
@@ -32,10 +35,22 @@ void SignalHandler(int signal) {
   }
 }
 
-// An unreadable file gives an empty string, which the callers treat as
-// missing.
-std::string ReadFile(const std::string& path) {
-  return common::ReadFileToString(path).value_or("");
+// The PEM text of the TLS file that `field` of the configuration names. A
+// field that is not set, a file that cannot be read and an empty file are
+// errors.
+absl::StatusOr<std::string> ReadTlsFile(std::string_view field, const std::string& path) {
+  if (path.empty()) {
+    return absl::InvalidArgumentError(absl::StrCat("server.tls.", field, " is not set"));
+  }
+  auto text = common::ReadFileToString(path);
+  if (!text.ok()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("server.tls.", field, " (", path, "): ", text.status().message()));
+  }
+  if (text->empty()) {
+    return absl::InvalidArgumentError(absl::StrCat("server.tls.", field, " (", path, ") is empty"));
+  }
+  return std::move(*text);
 }
 
 }  // namespace
@@ -73,30 +88,23 @@ void StartLogging(const std::string& data_dir, const std::string& file_name,
 
 void StartMetricsServer(int port) { common::MetricsRegistry::Instance().StartMetricsServer(port); }
 
-std::shared_ptr<grpc::ServerCredentials> MakeServerCredentials(const config::TlsConfig& tls) {
-  if (tls.enabled && !tls.cert_path.empty() && !tls.key_path.empty()) {
-    std::string cert = ReadFile(tls.cert_path);
-    std::string key = ReadFile(tls.key_path);
+absl::StatusOr<std::shared_ptr<grpc::ServerCredentials>> MakeServerCredentials(
+    const config::TlsConfig& tls) {
+  if (!tls.enabled) return grpc::InsecureServerCredentials();
 
-    if (cert.empty() || key.empty()) {
-      common::Logger::Instance().Error("TLS enabled but cert/key files could not be read");
-      return grpc::InsecureServerCredentials();
-    }
+  ASSIGN_OR_RETURN(std::string cert, ReadTlsFile("cert_path", tls.cert_path));
+  ASSIGN_OR_RETURN(std::string key, ReadTlsFile("key_path", tls.key_path));
+  grpc::SslServerCredentialsOptions ssl_opts;
+  ssl_opts.pem_key_cert_pairs.push_back({std::move(key), std::move(cert)});
 
-    grpc::SslServerCredentialsOptions ssl_opts;
-    ssl_opts.pem_key_cert_pairs.push_back({key, cert});
-
-    if (tls.mutual_tls && !tls.ca_cert_path.empty()) {
-      ssl_opts.pem_root_certs = ReadFile(tls.ca_cert_path);
-      ssl_opts.client_certificate_request =
-          GRPC_SSL_REQUEST_AND_REQUIRE_CLIENT_CERTIFICATE_AND_VERIFY;
-    }
-
-    common::Logger::Instance().Info("gRPC server using TLS (mutual_tls={})", tls.mutual_tls);
-    return grpc::SslServerCredentials(ssl_opts);
+  if (tls.mutual_tls) {
+    ASSIGN_OR_RETURN(ssl_opts.pem_root_certs, ReadTlsFile("ca_cert_path", tls.ca_cert_path));
+    ssl_opts.client_certificate_request =
+        GRPC_SSL_REQUEST_AND_REQUIRE_CLIENT_CERTIFICATE_AND_VERIFY;
   }
 
-  return grpc::InsecureServerCredentials();
+  common::Logger::Instance().Info("gRPC server using TLS (mutual_tls={})", tls.mutual_tls);
+  return grpc::SslServerCredentials(ssl_opts);
 }
 
 absl::StatusOr<std::unique_ptr<grpc::Server>> StartGrpcServer(

@@ -17,6 +17,8 @@ server:
     mutual_tls: true
 ```
 
+When `enabled` is true, `cert_path` and `key_path` must name readable, non-empty files. When `mutual_tls` is true, `ca_cert_path` must name one too. If a file is missing, `gvdb-single-node`, `gvdb-coordinator` and `gvdb-proxy` stop at startup with "Invalid TLS configuration" and exit code 1. They never fall back to plaintext.
+
 Clients connect over an insecure channel by default. If the server uses TLS, set `tls=True` or pass `grpc.ssl_channel_credentials(...)`:
 
 === "Python"
