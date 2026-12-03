@@ -80,6 +80,8 @@ GVDB auto-builds per-field indexes for metadata:
 
 This turns predicate evaluation into a posting-list intersection that runs **before** the ANN probe, shrinking the candidate set dramatically for selective filters.
 
+Every insert, upsert, metadata update and delete updates the indexes. A segment also builds them when it loads from disk, from a backup or from another node. A filter therefore finds each vector by its current metadata.
+
 ## Hybrid with vector search
 
 Metadata filters compose with all search modes:

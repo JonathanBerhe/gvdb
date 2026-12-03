@@ -1149,6 +1149,47 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentSerializeDeserializeWithMetadata") {
   }
 }
 
+// A replicated segment and a growing segment from a backup come from
+// DeserializeFromBytes and take writes. A filtered search takes its candidates
+// from the scalar indexes, so the indexes must list the loaded vectors too.
+TEST_CASE_FIXTURE(StorageTest, "A loaded segment finds its vectors by a filter after an insert") {
+  storage::Segment segment(core::MakeSegmentId(1), collection_id_, dimension_, metric_);
+  auto text = [](const char* value) { return core::MetadataValue(std::string(value)); };
+  REQUIRE(segment
+              .AddVectorsWithMetadata(
+                  CreateTestVectors(2), CreateTestVectorIds(2),
+                  {{{"brand", text("Nike")}, {"price", core::MetadataValue(100.0)}},
+                   {{"brand", text("Puma")}, {"price", core::MetadataValue(300.0)}}})
+              .ok());
+
+  auto bytes = segment.SerializeToBytes();
+  REQUIRE(bytes.ok());
+  auto loaded_or = storage::Segment::DeserializeFromBytes(*bytes);
+  REQUIRE(loaded_or.ok());
+  auto loaded = std::move(*loaded_or);
+  REQUIRE(loaded->CanAcceptWrites());
+
+  // The insert gives the brand and price fields an index entry for vector 3.
+  REQUIRE(loaded
+              ->AddVectorsWithMetadata(
+                  CreateTestVectors(1), CreateTestVectorIds(1, 3),
+                  {{{"brand", text("Adidas")}, {"price", core::MetadataValue(200.0)}}})
+              .ok());
+
+  const auto query = CreateTestVector();
+  auto matching = [&](const std::string& filter) {
+    auto result = loaded->SearchWithFilter(query, 10, *Filter(filter));
+    REQUIRE(result.ok());
+    std::set<uint64_t> ids;
+    for (const auto& entry : result->entries) ids.insert(core::ToUInt64(entry.id));
+    return ids;
+  };
+  CHECK_EQ(matching("brand = 'Nike'"), std::set<uint64_t>{1});
+  CHECK_EQ(matching("brand IN ('Nike', 'Adidas')"), std::set<uint64_t>{1, 3});
+  CHECK_EQ(matching("brand LIKE 'Pu%'"), std::set<uint64_t>{2});
+  CHECK_EQ(matching("price >= 150.0"), std::set<uint64_t>{2, 3});
+}
+
 TEST_CASE_FIXTURE(StorageTest, "SegmentSerializeDeserializeLargeSegment") {
   auto segment_id = core::MakeSegmentId(300);
   storage::Segment segment(segment_id, collection_id_, dimension_, metric_);
