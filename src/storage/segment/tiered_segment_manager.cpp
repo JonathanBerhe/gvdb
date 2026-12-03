@@ -6,9 +6,11 @@
 // store side: upload with retry, download and discovery.
 
 #include "storage/segment/tiered_segment_manager.h"
+
 #include <algorithm>
 #include <array>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 #include "absl/container/flat_hash_set.h"
@@ -96,6 +98,7 @@ absl::Status TieredSegmentManager::FlushSegment(core::SegmentId id) {
   auto seg_id = id;
   {
     std::scoped_lock lock(upload_mutex_);
+    if (dropping_.contains(core::ToUInt32(seg_id))) return absl::OkStatus();
     uploading_.insert(core::ToUInt32(seg_id));
   }
 
@@ -105,30 +108,48 @@ absl::Status TieredSegmentManager::FlushSegment(core::SegmentId id) {
 }
 
 absl::Status TieredSegmentManager::DropSegment(core::SegmentId id, bool delete_files) {
+  auto seg_key = core::ToUInt32(id);
+
+  // An upload reads the segment until it ends, and then records it as
+  // remote. So stop new uploads, forget a failed one, and wait until a
+  // running one ends before the segment is freed.
+  {
+    std::unique_lock lock(upload_mutex_);
+    dropping_.insert(seg_key);
+    if (failed_uploads_.erase(seg_key) > 0) UpdateFailedUploadsMetricLocked();
+    upload_done_cv_.wait(lock, [&] { return !uploading_.contains(seg_key); });
+  }
+
+  // The collection of the segment names its object keys. A stopped upload
+  // can leave some files of a segment that is not tracked as remote, so the
+  // local segment gives the collection too.
+  std::optional<core::CollectionId> collection_id;
+  if (const auto* local = local_->GetSegment(id)) collection_id = local->GetCollectionId();
+
   auto status = local_->DropSegment(id, delete_files);
 
   // Copy remote info under lock, then do S3 I/O without holding the lock
   // to avoid blocking concurrent readers during potentially slow network calls.
-  auto seg_key = core::ToUInt32(id);
-  RemoteSegmentInfo info;
   bool is_remote = false;
   {
     std::shared_lock lock(remote_mutex_);
     auto it = remote_segments_.find(seg_key);
     if (it != remote_segments_.end()) {
-      info = it->second;
+      collection_id = it->second.collection_id;
       is_remote = true;
     }
   }
 
-  if (is_remote) {
-    auto col_id = core::ToUInt32(info.collection_id);
+  if (collection_id) {
+    auto col_id = core::ToUInt32(*collection_id);
 
     // Delete files from S3 (best-effort, don't block on failure)
     for (const auto& filename : kSegmentFiles) {
       (void)object_store_->DeleteObject(MakeS3Key(col_id, seg_key, filename));
     }
+  }
 
+  if (is_remote) {
     // Update manifest (best-effort)
     ManifestEntry dummy;
     dummy.segment_id = seg_key;
@@ -141,6 +162,10 @@ absl::Status TieredSegmentManager::DropSegment(core::SegmentId id, bool delete_f
     remote_segments_.erase(seg_key);
   }
 
+  {
+    std::scoped_lock lock(upload_mutex_);
+    dropping_.erase(seg_key);
+  }
   return status;
 }
 
