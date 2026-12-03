@@ -148,8 +148,8 @@ grpc::Status BackupOps::RestoreCollection(const proto::RestoreCollectionRequest&
       manifest->collection.num_shards);
   if (!create_or.ok()) return rpc::ToGrpcStatus(create_or.status());
 
-  auto result = restore_manager_->StartRestoreSingleShard(*source, request.backup_id(), *create_or,
-                                                          core::MakeShardId(0), segment_store_);
+  auto result = restore_manager_->StartRestoreSingleShard(
+      *source, request.backup_id(), *create_or, target_name, core::MakeShardId(0), segment_store_);
   if (!result.ok()) {
     return rpc::ToGrpcStatus(result.status());
   }
@@ -173,7 +173,10 @@ grpc::Status BackupOps::GetBackupStatus(const proto::GetBackupStatusRequest& req
   if (!status.ok()) {
     return rpc::ToGrpcStatus(status.status());
   }
+  // The caller needs the permission that starts a backup of the collection.
+  RETURN_IF_ERROR(guard_.Authorize(auth::Permission::BACKUP, status->collection_name));
   response->set_backup_id(status->backup_id);
+  response->set_collection_name(status->collection_name);
   response->set_state(rpc::ToProto(status->state));
   response->set_shards_total(status->shards_total);
   response->set_shards_completed(status->shards_completed);
@@ -197,7 +200,10 @@ grpc::Status BackupOps::GetRestoreStatus(const proto::GetRestoreStatusRequest& r
   if (!status.ok()) {
     return rpc::ToGrpcStatus(status.status());
   }
+  // The caller needs the permission that starts a restore into the collection.
+  RETURN_IF_ERROR(guard_.Authorize(auth::Permission::RESTORE, status->target_collection_name));
   response->set_restore_id(status->restore_id);
+  response->set_target_collection_name(status->target_collection_name);
   response->set_state(rpc::ToProto(status->state));
   response->set_shards_total(status->shards_total);
   response->set_shards_completed(status->shards_completed);
@@ -226,18 +232,13 @@ grpc::Status BackupOps::CancelBackup(const proto::CancelBackupRequest& request,
   if (!backup_manager_) {
     return grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "Backup is not configured on this server");
   }
-  // RBAC: the caller must hold BACKUP on the underlying collection. We
-  // need to look up which collection by id before we can authorize.
+  // The caller needs the permission that starts a backup of the collection
+  // of the job, so the job is looked up first.
   auto status_or = backup_manager_->GetStatus(request.backup_id());
   if (!status_or.ok()) {
     return rpc::ToGrpcStatus(status_or.status());
   }
-  // We don't store collection_name on BackupJobStatus directly; do the
-  // permission check at the collection-wildcard level by passing the
-  // empty name (admin-only paths will reject; others fall through). The
-  // strict per-collection gate lands when we surface collection_name on
-  // the status struct in a later refinement.
-  RETURN_IF_ERROR(guard_.Check(auth::Permission::BACKUP, /*collection_name=*/""));
+  RETURN_IF_ERROR(guard_.Authorize(auth::Permission::BACKUP, status_or->collection_name));
 
   auto status = backup_manager_->Cancel(request.backup_id());
   if (!status.ok()) {

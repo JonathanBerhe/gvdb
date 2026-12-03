@@ -7,6 +7,9 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
+
+#include "absl/functional/function_ref.h"
 
 #include "compute/query_executor.h"
 #include "service/vectordb/collection_resolver.h"
@@ -26,7 +29,10 @@ class CollectionAdmin {
                                               proto::CreateCollectionResponse* response);
   [[nodiscard]] grpc::Status DropCollection(const proto::DropCollectionRequest& request,
                                             proto::DropCollectionResponse* response);
-  [[nodiscard]] grpc::Status ListCollections(proto::ListCollectionsResponse* response);
+  // Lists the collections for which `visible` returns true.
+  [[nodiscard]] grpc::Status ListCollections(
+      absl::FunctionRef<bool(const std::string& collection_name)> visible,
+      proto::ListCollectionsResponse* response);
 
   // `total_queries` and `total_query_time_ms` come from the read path of the
   // service, or are 0 on a service without one.

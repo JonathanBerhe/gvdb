@@ -46,7 +46,9 @@ grpc::Status CoordinatorService::ListCollections(grpc::ServerContext* /*context*
                                                  const proto::ListCollectionsRequest* /*request*/,
                                                  proto::ListCollectionsResponse* response) {
   RETURN_IF_ERROR(guard_.Check(auth::Permission::LIST_COLLECTIONS, ""));
-  return admin_.ListCollections(response);
+  return admin_.ListCollections(
+      [this](const std::string& collection_name) { return guard_.CanSee(collection_name); },
+      response);
 }
 
 grpc::Status CoordinatorService::BackupCollection(grpc::ServerContext* /*context*/,

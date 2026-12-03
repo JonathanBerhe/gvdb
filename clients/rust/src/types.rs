@@ -747,6 +747,8 @@ pub struct BackupStatus {
     pub error_message: String,
     pub elapsed_seconds: f32,
     pub manifest_uri: String,
+    /// The collection that the backup copies.
+    pub collection_name: String,
 }
 
 /// Status of a server-side restore job.
@@ -758,6 +760,8 @@ pub struct RestoreStatus {
     pub shards_completed: u32,
     pub error_message: String,
     pub elapsed_seconds: f32,
+    /// The collection that the restore writes.
+    pub target_collection_name: String,
 }
 
 /// Metadata for a backup stored in a backup target.

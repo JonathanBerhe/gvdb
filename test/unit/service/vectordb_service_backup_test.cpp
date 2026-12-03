@@ -18,6 +18,8 @@
 #include <string>
 #include <vector>
 
+#include "auth/auth_context.h"
+#include "auth/rbac.h"
 #include "compute/query_executor.h"
 #include "index/index_factory.h"
 #include "service/vectordb/collection_resolver.h"
@@ -76,7 +78,8 @@ proto::BackupTarget LocalTarget(const std::string& path) {
 // directory, which is the default gvdb-single-node configuration.
 class BackupServiceFixtureBase {
  public:
-  explicit BackupServiceFixtureBase(bool with_backup_storage) {
+  explicit BackupServiceFixtureBase(bool with_backup_storage,
+                                    std::shared_ptr<auth::RbacStore> rbac_store = nullptr) {
     data_dir_ = (test_dir_ / "data").string();
     fs::create_directories(data_dir_);
 
@@ -119,7 +122,8 @@ class BackupServiceFixtureBase {
 
     service_ = std::make_unique<service::VectorDBService>(
         segment_store_, query_executor_, service::MakeLocalResolver(segment_store_, data_dir_),
-        service::VectorDBServiceOptions{.backup_manager = backup_manager_,
+        service::VectorDBServiceOptions{.rbac_store = std::move(rbac_store),
+                                        .backup_manager = backup_manager_,
                                         .restore_manager = restore_manager_});
   }
 
@@ -508,6 +512,87 @@ TEST_CASE_FIXTURE(NoBackupStorageServiceTest, "BackupAndRestoreRejectedWithoutBa
   }
   CHECK_FALSE(fs::exists(local_path));
   CheckHoldsInsertedVectors(kSource);
+}
+
+// ============================================================================
+// Permissions with RBAC
+// ============================================================================
+
+// Four keys: an admin, a writer of the source collection, a writer of
+// another collection, and a reader of every collection.
+std::shared_ptr<auth::RbacStore> FourKeyRbac() {
+  auth::AuthConfig config;
+  config.enabled = true;
+  config.roles = {{"admin-key", "admin", {}},
+                  {"source-writer", "readwrite", {kSource}},
+                  {"other-writer", "readwrite", {"other"}},
+                  {"all-reader", "readonly", {"*"}}};
+  auto store = auth::RbacStore::Create(config);
+  REQUIRE(store.ok());
+  return *store;
+}
+
+class RbacBackupServiceTest : public BackupServiceFixtureBase {
+ public:
+  RbacBackupServiceTest() : BackupServiceFixtureBase(/*with_backup_storage=*/true, FourKeyRbac()) {}
+  ~RbacBackupServiceTest() { auth::AuthContext::Clear(); }
+
+  static void AsKey(const std::string& key) { auth::AuthContext::SetCurrentKey(key); }
+};
+
+// A job and the collection list show only what the role of the key reaches.
+TEST_CASE_FIXTURE(RbacBackupServiceTest, "BackupJobsAndCollectionsFollowTheKey") {
+  AsKey("admin-key");
+  CreatePopulatedSource();
+  CreateCollection("other");
+  const auto backup = BackupAndWait(S3Target());
+
+  const auto backup_status = [&](const std::string& key) {
+    AsKey(key);
+    grpc::ServerContext context;
+    proto::GetBackupStatusRequest request;
+    request.set_backup_id(backup.backup_id());
+    proto::GetBackupStatusResponse response;
+    return service_->GetBackupStatus(&context, &request, &response).error_code();
+  };
+  CHECK_EQ(backup_status("source-writer"), grpc::StatusCode::OK);
+  CHECK_EQ(backup_status("other-writer"), grpc::StatusCode::PERMISSION_DENIED);
+
+  {
+    AsKey("other-writer");
+    grpc::ServerContext context;
+    proto::CancelBackupRequest request;
+    request.set_backup_id(backup.backup_id());
+    proto::CancelBackupResponse response;
+    CHECK_EQ(service_->CancelBackup(&context, &request, &response).error_code(),
+             grpc::StatusCode::PERMISSION_DENIED);
+  }
+
+  AsKey("admin-key");
+  proto::RestoreCollectionResponse restore;
+  REQUIRE(Restore(S3Target(), backup.backup_id(), "restored", /*overwrite=*/false, &restore).ok());
+  WaitForRestore(restore.restore_id());
+  const auto restore_status = [&](const std::string& key) {
+    AsKey(key);
+    grpc::ServerContext context;
+    proto::GetRestoreStatusRequest request;
+    request.set_restore_id(restore.restore_id());
+    proto::GetRestoreStatusResponse response;
+    return service_->GetRestoreStatus(&context, &request, &response).error_code();
+  };
+  CHECK_EQ(restore_status("admin-key"), grpc::StatusCode::OK);
+  // A readwrite role cannot restore, so it cannot read a restore job either.
+  CHECK_EQ(restore_status("source-writer"), grpc::StatusCode::PERMISSION_DENIED);
+
+  {
+    AsKey("other-writer");
+    grpc::ServerContext context;
+    proto::ListCollectionsRequest request;
+    proto::ListCollectionsResponse response;
+    REQUIRE(service_->ListCollections(&context, &request, &response).ok());
+    REQUIRE_EQ(response.collections_size(), 1);
+    CHECK_EQ(response.collections(0).collection_name(), "other");
+  }
 }
 
 }  // namespace

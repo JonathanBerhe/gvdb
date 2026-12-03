@@ -3316,9 +3316,11 @@ type GetBackupStatusResponse struct {
 	// Canonical URI of the top-level backup manifest, for example
 	// "s3://bucket/prefix/backups/<id>/backup.manifest.json". Empty until the
 	// backup reaches BACKUP_COMPLETED.
-	ManifestUri   string `protobuf:"bytes,8,opt,name=manifest_uri,json=manifestUri,proto3" json:"manifest_uri,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	ManifestUri string `protobuf:"bytes,8,opt,name=manifest_uri,json=manifestUri,proto3" json:"manifest_uri,omitempty"`
+	// The collection that the backup copies.
+	CollectionName string `protobuf:"bytes,9,opt,name=collection_name,json=collectionName,proto3" json:"collection_name,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *GetBackupStatusResponse) Reset() {
@@ -3407,6 +3409,13 @@ func (x *GetBackupStatusResponse) GetManifestUri() string {
 	return ""
 }
 
+func (x *GetBackupStatusResponse) GetCollectionName() string {
+	if x != nil {
+		return x.CollectionName
+	}
+	return ""
+}
+
 type GetRestoreStatusRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RestoreId     string                 `protobuf:"bytes,1,opt,name=restore_id,json=restoreId,proto3" json:"restore_id,omitempty"`
@@ -3460,8 +3469,10 @@ type GetRestoreStatusResponse struct {
 	ShardsCompleted uint32      `protobuf:"varint,4,opt,name=shards_completed,json=shardsCompleted,proto3" json:"shards_completed,omitempty"`
 	ErrorMessage    string      `protobuf:"bytes,5,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
 	ElapsedSeconds  float32     `protobuf:"fixed32,6,opt,name=elapsed_seconds,json=elapsedSeconds,proto3" json:"elapsed_seconds,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// The collection that the restore writes.
+	TargetCollectionName string `protobuf:"bytes,7,opt,name=target_collection_name,json=targetCollectionName,proto3" json:"target_collection_name,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *GetRestoreStatusResponse) Reset() {
@@ -3534,6 +3545,13 @@ func (x *GetRestoreStatusResponse) GetElapsedSeconds() float32 {
 		return x.ElapsedSeconds
 	}
 	return 0
+}
+
+func (x *GetRestoreStatusResponse) GetTargetCollectionName() string {
+	if x != nil {
+		return x.TargetCollectionName
+	}
+	return ""
 }
 
 type ListBackupsRequest struct {
@@ -4045,7 +4063,7 @@ const file_vectordb_proto_rawDesc = "" +
 	"restore_id\x18\x01 \x01(\tR\trestoreId\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"5\n" +
 	"\x16GetBackupStatusRequest\x12\x1b\n" +
-	"\tbackup_id\x18\x01 \x01(\tR\bbackupId\"\xcb\x02\n" +
+	"\tbackup_id\x18\x01 \x01(\tR\bbackupId\"\xf4\x02\n" +
 	"\x17GetBackupStatusResponse\x12\x1b\n" +
 	"\tbackup_id\x18\x01 \x01(\tR\bbackupId\x12-\n" +
 	"\x05state\x18\x02 \x01(\x0e2\x17.gvdb.proto.BackupStateR\x05state\x12!\n" +
@@ -4054,10 +4072,11 @@ const file_vectordb_proto_rawDesc = "" +
 	"\x0ebytes_uploaded\x18\x05 \x01(\x04R\rbytesUploaded\x12#\n" +
 	"\rerror_message\x18\x06 \x01(\tR\ferrorMessage\x12'\n" +
 	"\x0felapsed_seconds\x18\a \x01(\x02R\x0eelapsedSeconds\x12!\n" +
-	"\fmanifest_uri\x18\b \x01(\tR\vmanifestUri\"8\n" +
+	"\fmanifest_uri\x18\b \x01(\tR\vmanifestUri\x12'\n" +
+	"\x0fcollection_name\x18\t \x01(\tR\x0ecollectionName\"8\n" +
 	"\x17GetRestoreStatusRequest\x12\x1d\n" +
 	"\n" +
-	"restore_id\x18\x01 \x01(\tR\trestoreId\"\x84\x02\n" +
+	"restore_id\x18\x01 \x01(\tR\trestoreId\"\xba\x02\n" +
 	"\x18GetRestoreStatusResponse\x12\x1d\n" +
 	"\n" +
 	"restore_id\x18\x01 \x01(\tR\trestoreId\x12-\n" +
@@ -4065,7 +4084,8 @@ const file_vectordb_proto_rawDesc = "" +
 	"\fshards_total\x18\x03 \x01(\rR\vshardsTotal\x12)\n" +
 	"\x10shards_completed\x18\x04 \x01(\rR\x0fshardsCompleted\x12#\n" +
 	"\rerror_message\x18\x05 \x01(\tR\ferrorMessage\x12'\n" +
-	"\x0felapsed_seconds\x18\x06 \x01(\x02R\x0eelapsedSeconds\"F\n" +
+	"\x0felapsed_seconds\x18\x06 \x01(\x02R\x0eelapsedSeconds\x124\n" +
+	"\x16target_collection_name\x18\a \x01(\tR\x14targetCollectionName\"F\n" +
 	"\x12ListBackupsRequest\x120\n" +
 	"\x06source\x18\x01 \x01(\v2\x18.gvdb.proto.BackupTargetR\x06source\"\x91\x02\n" +
 	"\n" +

@@ -415,6 +415,8 @@ message GetBackupStatusResponse {
   // "s3://bucket/prefix/backups/<id>/backup.manifest.json". Empty until the
   // backup reaches BACKUP_COMPLETED.
   string manifest_uri = 8;
+  // The collection that the backup copies.
+  string collection_name = 9;
 }
 
 message GetRestoreStatusRequest {
@@ -429,6 +431,8 @@ message GetRestoreStatusResponse {
   uint32 shards_completed = 4;
   string error_message = 5;
   float elapsed_seconds = 6;
+  // The collection that the restore writes.
+  string target_collection_name = 7;
 }
 
 message ListBackupsRequest {

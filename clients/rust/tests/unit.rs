@@ -368,6 +368,7 @@ impl VectorDbService for MockServer {
             error_message: String::new(),
             elapsed_seconds: 0.8,
             manifest_uri: "s3://bkt/backups/bk-1/backup.manifest.json".to_owned(),
+            collection_name: "docs".to_owned(),
         })))
     }
 
@@ -385,6 +386,7 @@ impl VectorDbService for MockServer {
                 shards_completed: 2,
                 error_message: String::new(),
                 elapsed_seconds: 0.4,
+                target_collection_name: "docs_copy".to_owned(),
             },
         )))
     }
@@ -700,14 +702,12 @@ async fn every_rpc_sends_bearer_auth_and_maps_fields() -> TestResult {
         )
         .await?;
     assert_eq!(rs_id, "rs-1");
-    assert_eq!(
-        client.get_backup_status("bk-1").await?.state,
-        BackupState::Completed
-    );
-    assert_eq!(
-        client.get_restore_status("rs-1").await?.state,
-        BackupState::Completed
-    );
+    let backup_status = client.get_backup_status("bk-1").await?;
+    assert_eq!(backup_status.state, BackupState::Completed);
+    assert_eq!(backup_status.collection_name, "docs");
+    let restore_status = client.get_restore_status("rs-1").await?;
+    assert_eq!(restore_status.state, BackupState::Completed);
+    assert_eq!(restore_status.target_collection_name, "docs_copy");
     let backups = client
         .list_backups(BackupTarget::s3("bkt", None::<String>))
         .await?;

@@ -41,6 +41,12 @@ grpc::Status RequestGuard::Check(auth::Permission permission,
   return grpc::Status::OK;
 }
 
+bool RequestGuard::CanSee(const std::string& collection_name) const {
+  if (!rbac_store_) return true;
+  const auto* role = rbac_store_->Lookup(auth::AuthContext::GetCurrentKey());
+  return role != nullptr && auth::HasCollectionAccess(*role, collection_name);
+}
+
 grpc::Status RequestGuard::Authorize(auth::Permission permission,
                                      const std::string& collection_name,
                                      std::optional<size_t> item_count) const {

@@ -51,6 +51,9 @@ struct BackupJob {
 
 struct BackupJobStatus {
   std::string backup_id;
+  // The collection that the backup copies. The status and cancel RPCs check
+  // the permission of the caller on it.
+  std::string collection_name;
   BackupState state = BackupState::PENDING;
   uint32_t shards_total = 0;
   uint32_t shards_completed = 0;
