@@ -40,6 +40,7 @@ gvdb_add_library(service
     gvdb::index
     gvdb::rpc
     gvdb::consensus
+    absl::cleanup
     absl::status
     absl::statusor
     absl::strings

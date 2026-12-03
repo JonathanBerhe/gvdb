@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <set>
@@ -13,7 +14,10 @@
 #include <vector>
 
 #include "cluster/datanode/shard_write_gate.h"
+#include "compute/query_cache.h"
 #include "compute/query_executor.h"
+#include "core/config.h"
+#include "core/types.h"
 #include "index/index_factory.h"
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/vectordb_service.h"
@@ -102,12 +106,15 @@ int64_t EpochMillis() {
 
 class ServiceWriteTest {
  public:
+  // A null cache turns off the query cache.
   explicit ServiceWriteTest(size_t max_segment_bytes = storage::Segment::kMaxSegmentSize,
-                            service::VectorDBServiceOptions options = {}) {
+                            service::VectorDBServiceOptions options = {},
+                            std::shared_ptr<compute::QueryCache> cache = nullptr) {
     index_factory_ = std::make_unique<index::IndexFactory>();
     segment_store_ = std::make_shared<storage::SegmentManager>(
         test_dir_.str(), index_factory_.get(), max_segment_bytes);
-    query_executor_ = std::make_shared<compute::QueryExecutor>(*segment_store_);
+    query_executor_ =
+        std::make_shared<compute::QueryExecutor>(*segment_store_, nullptr, std::move(cache));
 
     auto resolver = service::MakeLocalResolver(segment_store_);
     service_ = std::make_unique<service::VectorDBService>(segment_store_, query_executor_,
@@ -122,15 +129,18 @@ class ServiceWriteTest {
     // test_dir_ is the first member, so it removes the folder last.
   }
 
+  // A num_shards of 0 takes the default shard count.
   void CreateCollection(
       const std::string& name, uint32_t dim = kDim,
-      proto::CreateCollectionRequest::MetricType metric = proto::CreateCollectionRequest::L2) {
+      proto::CreateCollectionRequest::MetricType metric = proto::CreateCollectionRequest::L2,
+      uint32_t num_shards = 0) {
     grpc::ServerContext ctx;
     proto::CreateCollectionRequest req;
     req.set_collection_name(name);
     req.set_dimension(dim);
     req.set_metric(metric);
     req.set_index_type(proto::CreateCollectionRequest::FLAT);
+    req.set_num_shards(num_shards);
     proto::CreateCollectionResponse resp;
     auto status = service_->CreateCollection(&ctx, &req, &resp);
     INFO(status.error_message());
@@ -240,8 +250,9 @@ class ServiceWriteTest {
 class ServiceWriteServerTest : public ServiceWriteTest {
  public:
   explicit ServiceWriteServerTest(size_t max_segment_bytes = storage::Segment::kMaxSegmentSize,
-                                  service::VectorDBServiceOptions options = {})
-      : ServiceWriteTest(max_segment_bytes, std::move(options)) {
+                                  service::VectorDBServiceOptions options = {},
+                                  std::shared_ptr<compute::QueryCache> cache = nullptr)
+      : ServiceWriteTest(max_segment_bytes, std::move(options), std::move(cache)) {
     REQUIRE(server_.ok());
     stub_ = proto::VectorDBService::NewStub(server_.NewChannel());
   }
@@ -889,6 +900,199 @@ TEST_CASE_FIXTURE(ServiceWriteServerTest, "StreamInsertUnknownCollectionFails") 
   auto status = StreamInsert({StreamMessage("no_such_collection", 1, 5, false)}, &resp);
   CHECK_FALSE(status.ok());
   CHECK_EQ(status.error_code(), grpc::StatusCode::NOT_FOUND);
+}
+
+// ============================================================================
+// Query cache
+// ============================================================================
+
+// The service with a query cache, as in the single-node server and the data
+// nodes. A search result stays in the cache until a write clears it.
+class CachedWriteTest : public ServiceWriteServerTest {
+ public:
+  CachedWriteTest()
+      : ServiceWriteServerTest(storage::Segment::kMaxSegmentSize, {},
+                               std::make_shared<compute::QueryCache>(100)) {}
+
+  // The query of the searches. Vector 1 is the nearest of the three vectors
+  // of CreateThreeVectors, then 2, then 3.
+  static inline const std::vector<float> kQuery = {0.9f, 0.1f, 0, 0};
+
+  // Creates a collection with 1 at (1, 0, 0, 0) and 2 at (0, 1, 0, 0), both
+  // named "a", and 3 at (0, 0, 1, 0), named "b".
+  void CreateThreeVectors(const std::string& name, uint32_t num_shards = 0) {
+    CreateCollection(name, kDim, proto::CreateCollectionRequest::L2, num_shards);
+    InsertOk(name, {MakeVector(1, {1, 0, 0, 0}, "a"), MakeVector(2, {0, 1, 0, 0}, "a"),
+                    MakeVector(3, {0, 0, 1, 0}, "b")});
+  }
+
+  // The id of the vector nearest to kQuery that matches the filter.
+  uint64_t Nearest(const std::string& name, const std::string& filter = "") {
+    auto resp = Search(name, kQuery, 1, filter);
+    REQUIRE_EQ(resp.results_size(), 1);
+    return resp.results(0).id();
+  }
+
+  grpc::Status Delete(const std::string& name, const std::vector<uint64_t>& ids) {
+    grpc::ServerContext ctx;
+    proto::DeleteRequest req;
+    req.set_collection_name(name);
+    for (uint64_t id : ids) req.add_ids(id);
+    proto::DeleteResponse resp;
+    return service_->Delete(&ctx, &req, &resp);
+  }
+
+  // Replaces the metadata of a vector with one "name" field.
+  grpc::Status Rename(const std::string& name, uint64_t id, const std::string& new_name) {
+    grpc::ServerContext ctx;
+    proto::UpdateMetadataRequest req;
+    req.set_collection_name(name);
+    req.set_id(id);
+    (*req.mutable_metadata()->mutable_fields())["name"].set_string_value(new_name);
+    proto::UpdateMetadataResponse resp;
+    return service_->UpdateMetadata(&ctx, &req, &resp);
+  }
+
+  // Seals the segment of the collection that holds the vector.
+  void SealSegmentOf(const std::string& name, uint64_t id) {
+    grpc::ServerContext ctx;
+    proto::ListCollectionsRequest req;
+    proto::ListCollectionsResponse resp;
+    REQUIRE(service_->ListCollections(&ctx, &req, &resp).ok());
+    std::optional<core::CollectionId> collection_id;
+    for (const auto& c : resp.collections()) {
+      if (c.collection_name() == name) collection_id = core::MakeCollectionId(c.collection_id());
+    }
+    REQUIRE(collection_id.has_value());
+
+    core::IndexConfig flat;
+    flat.index_type = core::IndexType::FLAT;
+    flat.dimension = kDim;
+    flat.metric_type = core::MetricType::L2;
+    for (const auto& segment_id : segment_store_->GetCollectionSegments(*collection_id)) {
+      auto* segment = segment_store_->GetSegment(segment_id);
+      REQUIRE(segment != nullptr);
+      if (!segment->GetVectors({core::MakeVectorId(id)}, false).found_ids.empty()) {
+        REQUIRE(segment_store_->SealSegment(segment_id, flat).ok());
+        return;
+      }
+    }
+    FAIL("no segment holds vector " << id);
+  }
+
+  static proto::InsertRequest Message(const std::string& name,
+                                      const std::vector<proto::VectorWithId>& vectors) {
+    proto::InsertRequest message;
+    message.set_collection_name(name);
+    for (const auto& v : vectors) *message.add_vectors() = v;
+    return message;
+  }
+};
+
+TEST_CASE_FIXTURE(CachedWriteTest, "A search after a write sees the write") {
+  // Each row searches once, so the cache holds the result, then writes, then
+  // runs the same search again. The UpdateMetadata row filters with !=,
+  // because the segment evaluates != on the metadata of each vector. For =,
+  // it reads the scalar index of the field, and UpdateMetadata does not
+  // update that index.
+  struct Row {
+    const char* write;
+    const char* filter;
+    uint64_t before;  // the nearest id before the write
+    std::function<grpc::Status(const std::string&)> apply;
+    uint64_t after;  // the nearest id after the write
+  };
+  const Row rows[] = {
+      {"Insert", "", 1,
+       [&](const std::string& c) {
+         proto::InsertResponse resp;
+         return Insert(c, {MakeVector(4, kQuery)}, &resp);
+       },
+       4},
+      {"StreamInsert", "", 1,
+       [&](const std::string& c) {
+         proto::InsertResponse resp;
+         return StreamInsert({Message(c, {MakeVector(4, kQuery)})}, &resp);
+       },
+       4},
+      {"Upsert", "", 1,
+       [&](const std::string& c) {
+         proto::UpsertResponse resp;
+         return Upsert(c, {MakeVector(2, kQuery, "a")}, &resp);
+       },
+       2},
+      {"Delete", "", 1, [&](const std::string& c) { return Delete(c, {1}); }, 2},
+      {"UpdateMetadata", "name != 'a'", 3, [&](const std::string& c) { return Rename(c, 1, "b"); },
+       1},
+  };
+
+  int n = 0;
+  for (const auto& row : rows) {
+    INFO(std::string(row.write));
+    const std::string collection = "cache_" + std::to_string(n++);
+    CreateThreeVectors(collection);
+    CHECK_EQ(Nearest(collection, row.filter), row.before);
+
+    auto status = row.apply(collection);
+    INFO(status.error_message());
+    REQUIRE(status.ok());
+    CHECK_EQ(Nearest(collection, row.filter), row.after);
+  }
+}
+
+TEST_CASE_FIXTURE(CachedWriteTest, "A write that fails after a partial write clears the cache") {
+  SUBCASE("Insert") {
+    // With two shards, the write path writes the vectors of shard 0 (even
+    // ids) before the vectors of shard 1 (odd ids). The segment refuses the
+    // batch of shard 1, because its first vector has no metadata and its
+    // second one has, so the batch has fewer metadata entries than vectors.
+    CreateThreeVectors("insert_fails", 2);
+    CHECK_EQ(Nearest("insert_fails"), 1);
+
+    proto::InsertResponse resp;
+    auto status = Insert("insert_fails",
+                         {MakeVector(10, kQuery, "c"), MakeVector(11, {0, 0, 0, 1}),
+                          MakeVector(13, {0, 0, 0, 1}, "c")},
+                         &resp);
+    INFO(status.error_message());
+    REQUIRE_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+    REQUIRE_EQ(IdsOf(Get("insert_fails", {10, 11, 13})), std::set<uint64_t>{10});
+    CHECK_EQ(Nearest("insert_fails"), 10);
+  }
+
+  SUBCASE("Delete") {
+    // A write goes to the newest writable segment of the collection. With
+    // two shards, vector 1 goes to the second segment, which is then sealed,
+    // and vector 2 goes to the first one. Delete goes through the segments
+    // in order: it deletes vector 2, then fails, because a sealed segment
+    // refuses a delete.
+    CreateCollection("delete_fails", kDim, proto::CreateCollectionRequest::L2, 2);
+    InsertOk("delete_fails", {MakeVector(1, {1, 0, 0, 0})});
+    SealSegmentOf("delete_fails", 1);
+    InsertOk("delete_fails", {MakeVector(2, kQuery)});
+    CHECK_EQ(Nearest("delete_fails"), 2);
+
+    auto status = Delete("delete_fails", {2, 1});
+    INFO(status.error_message());
+    REQUIRE_FALSE(status.ok());
+    REQUIRE_EQ(IdsOf(Get("delete_fails", {1, 2})), std::set<uint64_t>{1});
+    CHECK_EQ(Nearest("delete_fails"), 1);
+  }
+
+  SUBCASE("StreamInsert") {
+    // The first message is written. The second one has the wrong dimension.
+    CreateThreeVectors("stream_fails");
+    CHECK_EQ(Nearest("stream_fails"), 1);
+
+    proto::InsertResponse resp;
+    auto status = StreamInsert({Message("stream_fails", {MakeVector(4, kQuery)}),
+                                Message("stream_fails", {MakeVector(5, {1, 0, 0})})},
+                               &resp);
+    INFO(status.error_message());
+    REQUIRE_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+    REQUIRE_EQ(IdsOf(Get("stream_fails", {4, 5})), std::set<uint64_t>{4});
+    CHECK_EQ(Nearest("stream_fails"), 4);
+  }
 }
 
 }  // namespace
