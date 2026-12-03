@@ -60,7 +60,7 @@ absl::Status Run(const Args& args) {
           : service::MakeCachedCoordinatorResolver(args.coordinator_addresses[0], *internal_tls);
   auto vectordb_service = std::make_unique<service::VectorDBService>(
       segment_manager, query_executor, std::move(resolver),
-      service::VectorDBServiceOptions{.internal_tls = internal_tls});
+      service::VectorDBServiceOptions{.fan_out_tls = internal_tls});
 
   ASSIGN_OR_RETURN(auto grpc_server,
                    server::StartGrpcServer(args.bind_address, {vectordb_service.get()},

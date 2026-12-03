@@ -116,12 +116,24 @@ absl::StatusOr<float> RangeSearchRadius(core::MetricType metric,
 ReadPath::ReadPath(std::shared_ptr<storage::ISegmentStore> segment_store,
                    std::shared_ptr<compute::QueryExecutor> query_executor,
                    ICollectionResolver& resolver, SegmentLocator& locator,
-                   std::shared_ptr<const rpc::InternalTls> internal_tls)
+                   std::shared_ptr<const rpc::InternalTls> fan_out_tls)
     : segment_store_(std::move(segment_store)),
       query_executor_(std::move(query_executor)),
       resolver_(resolver),
       locator_(locator),
-      internal_tls_(std::move(internal_tls)) {}
+      fan_out_tls_(std::move(fan_out_tls)) {}
+
+bool ReadPath::FansOut(const std::string& collection_name,
+                       const absl::StatusOr<std::vector<core::SegmentId>>& segment_ids) {
+  if (!fan_out_tls_) return false;
+  if (segment_ids.ok()) {
+    for (const auto& segment_id : *segment_ids) {
+      if (segment_store_->GetSegment(segment_id)) return false;
+    }
+  }
+  auto targets = resolver_.GetShardTargets(collection_name);
+  return targets.ok() && !targets->empty();
+}
 
 absl::StatusOr<VectorSpace> ReadPath::CheckQueryVector(const std::string& collection_name,
                                                        const core::Vector& query) {
@@ -171,33 +183,19 @@ grpc::Status ReadPath::Search(const proto::SearchRequest& request,
 
   // Get all segments for this collection
   auto segment_ids_result = resolver_.GetSegmentIds(request.collection_name());
+  if (FansOut(request.collection_name(), segment_ids_result)) {
+    return fan_out();
+  }
   if (!segment_ids_result.ok()) {
-    // Try distributed search
-    auto targets_result = resolver_.GetShardTargets(request.collection_name());
-    if (targets_result.ok() && !targets_result->empty()) {
-      return fan_out();
-    }
     common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), false);
     return rpc::ToGrpcStatus(segment_ids_result.status());
   }
 
-  const auto& segment_ids = *segment_ids_result;
-
-  // Check if any segment exists locally
-  bool any_local = false;
-  for (const auto& seg_id : segment_ids) {
-    if (segment_store_->GetSegment(seg_id)) {
-      any_local = true;
-      break;
-    }
-  }
-
+  // Search only when a segment of the collection is here.
+  const bool any_local = std::ranges::any_of(*segment_ids_result, [this](core::SegmentId id) {
+    return segment_store_->GetSegment(id) != nullptr;
+  });
   if (!any_local) {
-    // No local segments: try distributed search
-    auto targets_result = resolver_.GetShardTargets(request.collection_name());
-    if (targets_result.ok() && !targets_result->empty()) {
-      return fan_out();
-    }
     common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), false);
     return rpc::ToGrpcStatus(absl::NotFoundError("No segments found"));
   }
@@ -267,26 +265,11 @@ grpc::Status ReadPath::RangeSearch(const proto::RangeSearchRequest& request,
   }
 
   auto segment_ids_result = resolver_.GetSegmentIds(request.collection_name());
-
-  // Check if we have local segments; if not, fan out to data nodes
-  bool any_local = false;
-  if (segment_ids_result.ok()) {
-    for (const auto& seg_id : *segment_ids_result) {
-      if (segment_store_->GetSegment(seg_id)) {
-        any_local = true;
-        break;
-      }
-    }
+  if (FansOut(request.collection_name(), segment_ids_result)) {
+    return RangeSearchDistributed(&request, response);
   }
-
-  if (!any_local) {
-    auto targets = resolver_.GetShardTargets(request.collection_name());
-    if (targets.ok() && !targets->empty()) {
-      return RangeSearchDistributed(&request, response);
-    }
-    if (!segment_ids_result.ok()) {
-      return rpc::ToGrpcStatus(segment_ids_result.status());
-    }
+  if (!segment_ids_result.ok()) {
+    return rpc::ToGrpcStatus(segment_ids_result.status());
   }
 
   // Every segment of the collection, with the ones that replaced a full

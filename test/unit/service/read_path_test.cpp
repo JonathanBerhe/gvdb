@@ -4,25 +4,32 @@
 // ReadPath without a gRPC server. The handler tests in
 // vectordb_service_search_test.cpp and network_test.cpp cover the results;
 // this file covers the query counters that GetStats reports, the paging of
-// ListVectors, and the segments that replace a full shard segment.
+// ListVectors, the segments that replace a full shard segment, and which
+// node fans a search out to the data nodes.
 
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "compute/query_executor.h"
+#include "core/status.h"
 #include "core/types.h"
 #include "index/index_factory.h"
+#include "internal.grpc.pb.h"
 #include "rpc/proto_conversions.h"
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/read_path.h"
 #include "service/vectordb/segment_locator.h"
 #include "storage/segment/segment_manager.h"
+#include "support/cluster_tls.h"
+#include "support/grpc_server.h"
 #include "support/temp_dir.h"
 #include "support/vectors.h"
+#include "vectordb.grpc.pb.h"
 
 namespace {
 
@@ -50,10 +57,9 @@ struct ReadPathFixture {
         segment_store_->WriteVectors((*segments)[0], vectors_, test::SequentialIds(kVectorCount))
             .ok());
     locator_ = std::make_unique<service::SegmentLocator>(segment_store_, *resolver_);
-    // A local resolver has no shard targets, so the read path never fans
-    // out and needs no cluster certificate, as on a single node.
+    // A single node never fans out, so it passes no fan-out TLS.
     read_path_ = std::make_unique<service::ReadPath>(segment_store_, query_executor_, *resolver_,
-                                                     *locator_, /*internal_tls=*/nullptr);
+                                                     *locator_, /*fan_out_tls=*/nullptr);
   }
 
   proto::Vector Query() const {
@@ -204,6 +210,177 @@ TEST_CASE_FIXTURE(ReadPathFixture, "ReadPath searches the segment that replaced 
     REQUIRE(read_path_->HybridSearch(request, &response).ok());
     check(response.results());
   }
+}
+
+// A data node at a shard target. It counts the reads that reach it, and
+// answers each one with no results.
+class CountingDataNode final : public proto::VectorDBService::Service,
+                               public proto::internal::InternalService::Service {
+ public:
+  grpc::Status RangeSearch(grpc::ServerContext* /*context*/,
+                           const proto::RangeSearchRequest* /*request*/,
+                           proto::RangeSearchResponse* /*response*/) override {
+    ++range_searches;
+    return grpc::Status::OK;
+  }
+  grpc::Status ExecuteShardQuery(
+      grpc::ServerContext* /*context*/,
+      const proto::internal::ExecuteShardQueryRequest* /*request*/,
+      proto::internal::ExecuteShardQueryResponse* /*response*/) override {
+    ++shard_queries;
+    return grpc::Status::OK;
+  }
+
+  std::atomic<int> range_searches{0};
+  std::atomic<int> shard_queries{0};
+};
+
+// The local resolver, with `address` as the data node of every shard, like
+// the resolver of a node in a cluster.
+class ShardTargetResolver final : public service::ICollectionResolver {
+ public:
+  ShardTargetResolver(std::unique_ptr<service::ICollectionResolver> local, std::string address)
+      : local_(std::move(local)), address_(std::move(address)) {}
+
+  absl::StatusOr<core::CollectionId> GetCollectionId(const std::string& name) override {
+    return local_->GetCollectionId(name);
+  }
+  absl::StatusOr<service::VectorSpace> GetVectorSpace(const std::string& name) override {
+    return local_->GetVectorSpace(name);
+  }
+  absl::StatusOr<core::CollectionId> CreateCollection(const std::string& name,
+                                                      core::Dimension dimension,
+                                                      core::MetricType metric_type,
+                                                      core::IndexType index_type,
+                                                      size_t num_shards) override {
+    return local_->CreateCollection(name, dimension, metric_type, index_type, num_shards);
+  }
+  absl::Status DropCollection(const std::string& name) override {
+    return local_->DropCollection(name);
+  }
+  std::vector<service::CollectionInfo> ListCollections() override {
+    return local_->ListCollections();
+  }
+  size_t CollectionCount() override { return local_->CollectionCount(); }
+  absl::StatusOr<std::vector<core::SegmentId>> GetSegmentIds(const std::string& name) override {
+    return local_->GetSegmentIds(name);
+  }
+  absl::StatusOr<std::vector<service::ShardTarget>> GetShardTargets(
+      const std::string& name) override {
+    ASSIGN_OR_RETURN(const auto collection_id, local_->GetCollectionId(name));
+    return std::vector<service::ShardTarget>{
+        {.shard_id = 0,
+         .collection_id = core::ToUInt32(collection_id),
+         .node_address = address_,
+         .options = {{.node_id = 1, .node_address = address_, .is_primary = true}}}};
+  }
+
+ private:
+  std::unique_ptr<service::ICollectionResolver> local_;
+  std::string address_;
+};
+
+// A node in a cluster that holds none of the segments of collection "c":
+// its resolver knows the collection and its shard, but the segment of the
+// shard is not in its store. In kind, a data node got this state from
+// metadata that it kept after the collection was dropped and created again.
+struct NoLocalSegmentFixture {
+  NoLocalSegmentFixture() {
+    REQUIRE(data_node_server_.ok());
+    index_factory_ = std::make_unique<index::IndexFactory>();
+    segment_store_ =
+        std::make_shared<storage::SegmentManager>(temp_dir_.str(), index_factory_.get());
+    query_executor_ = std::make_shared<compute::QueryExecutor>(*segment_store_);
+    resolver_ = std::make_unique<ShardTargetResolver>(service::MakeLocalResolver(segment_store_),
+                                                      data_node_server_.address());
+    REQUIRE(
+        resolver_->CreateCollection("c", kDimension, core::MetricType::L2, core::IndexType::FLAT, 1)
+            .ok());
+    auto segments = resolver_->GetSegmentIds("c");
+    REQUIRE(segments.ok());
+    REQUIRE(segment_store_->DropSegment((*segments)[0]).ok());
+    locator_ = std::make_unique<service::SegmentLocator>(segment_store_, *resolver_);
+  }
+
+  std::unique_ptr<service::ReadPath> MakeReadPath(
+      std::shared_ptr<const rpc::InternalTls> fan_out_tls) {
+    return std::make_unique<service::ReadPath>(segment_store_, query_executor_, *resolver_,
+                                               *locator_, std::move(fan_out_tls));
+  }
+
+  static proto::Vector Query() {
+    proto::Vector query;
+    rpc::ToProto(core::Vector(std::vector<float>(kDimension, 1.0F)), &query);
+    return query;
+  }
+
+  static proto::SearchRequest SearchRequest() {
+    proto::SearchRequest request;
+    request.set_collection_name("c");
+    *request.mutable_query_vector() = Query();
+    request.set_top_k(3);
+    return request;
+  }
+
+  static proto::RangeSearchRequest RangeSearchRequest() {
+    proto::RangeSearchRequest request;
+    request.set_collection_name("c");
+    *request.mutable_query_vector() = Query();
+    request.set_radius(1.0F);
+    return request;
+  }
+
+  CountingDataNode data_node_;
+  test::TestGrpcServer data_node_server_{
+      static_cast<proto::VectorDBService::Service*>(&data_node_),
+      static_cast<proto::internal::InternalService::Service*>(&data_node_)};
+  test::ScopedTempDir temp_dir_{"gvdb_read_path_fan_out_test"};
+  std::unique_ptr<index::IndexFactory> index_factory_;
+  std::shared_ptr<storage::ISegmentStore> segment_store_;
+  std::shared_ptr<compute::QueryExecutor> query_executor_;
+  std::unique_ptr<service::ICollectionResolver> resolver_;
+  std::unique_ptr<service::SegmentLocator> locator_;
+};
+
+// A data node gets no fan-out TLS. When it has lost the segment of its
+// shard, a range search sent it to the data node of the shard, which was the
+// same data node, so the call repeated itself.
+TEST_CASE_FIXTURE(NoLocalSegmentFixture,
+                  "A read path without fan-out TLS reads only its own segments") {
+  auto read_path = MakeReadPath(nullptr);
+
+  proto::RangeSearchResponse range_response;
+  const auto range_status = read_path->RangeSearch(RangeSearchRequest(), &range_response);
+  CHECK_EQ(range_status.error_code(), grpc::StatusCode::NOT_FOUND);
+  CHECK_EQ(range_status.error_message(), "Segment not found");
+
+  proto::SearchResponse search_response;
+  const auto search_status = read_path->Search(SearchRequest(), &search_response);
+  CHECK_EQ(search_status.error_code(), grpc::StatusCode::NOT_FOUND);
+  CHECK_EQ(search_status.error_message(), "No segments found");
+
+  CHECK_EQ(data_node_.range_searches.load(), 0);
+  CHECK_EQ(data_node_.shard_queries.load(), 0);
+}
+
+// A query node holds no segments, so it sends each search to the data nodes
+// of the shards.
+TEST_CASE_FIXTURE(NoLocalSegmentFixture,
+                  "A read path with fan-out TLS sends a search to the data node of each shard") {
+  auto read_path = MakeReadPath(test::ClusterTls());
+
+  proto::RangeSearchResponse range_response;
+  const auto range_status = read_path->RangeSearch(RangeSearchRequest(), &range_response);
+  INFO(range_status.error_message());
+  CHECK(range_status.ok());
+
+  proto::SearchResponse search_response;
+  const auto search_status = read_path->Search(SearchRequest(), &search_response);
+  INFO(search_status.error_message());
+  CHECK(search_status.ok());
+
+  CHECK_EQ(data_node_.range_searches.load(), 1);
+  CHECK_EQ(data_node_.shard_queries.load(), 1);
 }
 
 }  // namespace

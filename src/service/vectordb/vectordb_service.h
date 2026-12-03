@@ -51,9 +51,10 @@ struct VectorDBServiceOptions {
   // The backup write fence. The write path returns ABORTED while a backup
   // freezes the shard. Null skips the check.
   cluster::ShardWriteGate* shard_write_gate = nullptr;
-  // The mutual TLS of the calls to the data nodes when a search fans out.
-  // Null on a single node, which never fans out.
-  std::shared_ptr<const rpc::InternalTls> internal_tls = nullptr;
+  // The mutual TLS of the fan-out of a search to the data nodes of the
+  // shards. Only a query node sets it, because it holds no segments. A data
+  // node and a single node search only their own segments.
+  std::shared_ptr<const rpc::InternalTls> fan_out_tls = nullptr;
 };
 
 // The client API of the programs that hold vectors: the single node, the
