@@ -4,7 +4,8 @@
 // Starts the five server programs as real processes. The tests cover the
 // command line, the startup wiring of each program, a collection round trip
 // and a clean exit on SIGTERM. The other tests build the services in
-// process, so only this test runs the code in src/main.
+// process, so only this test runs the code in src/main. The cluster programs
+// run with the mutual TLS of the test cluster (support/cluster_tls.h).
 
 #include <doctest/doctest.h>
 #include <grpcpp/grpcpp.h>
@@ -25,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include "support/cluster_tls.h"
 #include "support/temp_dir.h"
 #include "support/wait.h"
 #include "vectordb.grpc.pb.h"
@@ -126,23 +128,59 @@ class Program {
   std::filesystem::path log_file_;
 };
 
+// A client of a listener that clients connect to: the single node and the
+// proxy, with server.tls off.
 std::unique_ptr<proto::VectorDBService::Stub> Client(const std::string& address) {
   return proto::VectorDBService::NewStub(
       grpc::CreateChannel(address, grpc::InsecureChannelCredentials()));
 }
 
-// True when the program at `address` answers HealthCheck within 30 s.
-bool Serves(const std::string& address) {
-  auto client = Client(address);
+// A client of a cluster process, with the certificate of the test cluster.
+std::unique_ptr<proto::VectorDBService::Stub> ClusterClient(const std::string& address) {
+  return proto::VectorDBService::NewStub(ClusterTls()->MakeChannel(address));
+}
+
+// The configuration of a cluster program: the files of the test cluster
+// certificate.
+std::filesystem::path WriteClusterConfig(const ScopedTempDir& dir) {
+  const auto& files = ClusterTlsFiles();
+  const auto path = dir / "cluster.yaml";
+  std::ofstream(path) << "cluster:\n"
+                      << "  internal_tls:\n"
+                      << "    ca_cert_path: " << files.ca_cert_path << "\n"
+                      << "    cert_path: " << files.cert_path << "\n"
+                      << "    key_path: " << files.key_path << "\n";
+  return path;
+}
+
+// True when `client` gets an answer to HealthCheck within 30 s.
+bool Serves(proto::VectorDBService::Stub& client) {
   return WaitFor(
       [&] {
         grpc::ClientContext ctx;
         ctx.set_deadline(std::chrono::system_clock::now() + seconds(1));
         proto::HealthCheckRequest req;
         proto::HealthCheckResponse resp;
-        return client->HealthCheck(&ctx, req, &resp).ok();
+        return client.HealthCheck(&ctx, req, &resp).ok();
       },
       seconds(30), std::chrono::milliseconds(100));
+}
+
+// True when the single node or the proxy at `address` serves.
+bool Serves(const std::string& address) { return Serves(*Client(address)); }
+
+// True when the cluster process at `address` serves a client with the
+// certificate of the test cluster.
+bool ServesCluster(const std::string& address) { return Serves(*ClusterClient(address)); }
+
+// The status of one HealthCheck through `channel`.
+grpc::StatusCode HealthCheck(const std::shared_ptr<grpc::Channel>& channel) {
+  auto client = proto::VectorDBService::NewStub(channel);
+  grpc::ClientContext ctx;
+  ctx.set_deadline(std::chrono::system_clock::now() + seconds(5));
+  proto::HealthCheckRequest req;
+  proto::HealthCheckResponse resp;
+  return client->HealthCheck(&ctx, req, &resp).error_code();
 }
 
 grpc::Status CreateCollection(proto::VectorDBService::Stub& client, const std::string& name) {
@@ -228,8 +266,8 @@ TEST_CASE("Every server program with --config exits with 1 when the file does no
     std::ofstream out(config);
     out << "server: [not closed\n";
   }
-  for (const std::string path :
-       {GVDB_SINGLE_NODE_BIN, GVDB_COORDINATOR_BIN, GVDB_DATA_NODE_BIN, GVDB_PROXY_BIN}) {
+  for (const std::string path : {GVDB_SINGLE_NODE_BIN, GVDB_COORDINATOR_BIN, GVDB_DATA_NODE_BIN,
+                                 GVDB_QUERY_NODE_BIN, GVDB_PROXY_BIN}) {
     CAPTURE(path);
     std::vector<std::string> args = {"--config", config.string(), "--data-dir",
                                      (dir.path() / "data").string()};
@@ -245,7 +283,8 @@ TEST_CASE("Every server program with --config exits with 1 when the file does no
 }
 
 // TLS that cannot load its files stops the program. It never falls back to
-// plaintext.
+// plaintext. The coordinator serves only the cluster, so server.tls does not
+// apply to it.
 TEST_CASE("Every server program with TLS exits with 1 when a TLS file is missing") {
   ScopedTempDir dir("gvdb_programs_tls");
   const auto config = dir.path() / "tls.yaml";
@@ -255,7 +294,7 @@ TEST_CASE("Every server program with TLS exits with 1 when a TLS file is missing
         << (dir.path() / "missing.crt").string()
         << "\n    key_path: " << (dir.path() / "missing.key").string() << "\n";
   }
-  for (const std::string path : {GVDB_SINGLE_NODE_BIN, GVDB_COORDINATOR_BIN, GVDB_PROXY_BIN}) {
+  for (const std::string path : {GVDB_SINGLE_NODE_BIN, GVDB_PROXY_BIN}) {
     CAPTURE(path);
     std::vector<std::string> args = {"--config", config.string(), "--data-dir",
                                      (dir.path() / "data").string()};
@@ -267,6 +306,47 @@ TEST_CASE("Every server program with TLS exits with 1 when a TLS file is missing
     INFO(program.Log());
     CHECK_EQ(exit_code, 1);
     CHECK_NE(program.Log().find("Invalid TLS configuration"), std::string::npos);
+  }
+}
+
+// A cluster program does not start without the cluster certificate: it
+// never serves or connects in plaintext.
+TEST_CASE("Every cluster program exits with 1 without a complete cluster certificate") {
+  ScopedTempDir dir("gvdb_programs_internal_tls");
+  const auto& files = ClusterTlsFiles();
+  const auto missing_key = dir.path() / "missing-key.yaml";
+  std::ofstream(missing_key) << "cluster:\n"
+                             << "  internal_tls:\n"
+                             << "    ca_cert_path: " << files.ca_cert_path << "\n"
+                             << "    cert_path: " << files.cert_path << "\n"
+                             << "    key_path: " << (dir.path() / "missing.key").string() << "\n";
+
+  struct Row {
+    const char* name;
+    std::vector<std::string> config_args;
+    std::string error;
+  };
+  const Row rows[] = {
+      {"no configuration file", {}, "cluster.internal_tls.ca_cert_path is not set"},
+      {"a key file that does not exist",
+       {"--config", missing_key.string()},
+       "cluster.internal_tls.key_path (" + (dir.path() / "missing.key").string() + "): "},
+  };
+  for (const auto& row : rows) {
+    for (const std::string path :
+         {GVDB_COORDINATOR_BIN, GVDB_DATA_NODE_BIN, GVDB_QUERY_NODE_BIN, GVDB_PROXY_BIN}) {
+      CAPTURE(std::string(row.name));
+      CAPTURE(path);
+      std::vector<std::string> args = row.config_args;
+      args.insert(args.end(), {"--data-dir", (dir.path() / "data").string()});
+      if (path == GVDB_PROXY_BIN) args.insert(args.end(), {"--coordinators", "127.0.0.1:1"});
+      Program program(path, args, dir / "internal_tls.log");
+      const int exit_code = program.Wait();
+      INFO(program.Log());
+      CHECK_EQ(exit_code, 1);
+      CHECK_NE(program.Log().find("Invalid internal TLS configuration: " + row.error),
+               std::string::npos);
+    }
   }
 }
 
@@ -302,6 +382,7 @@ TEST_CASE("The single node serves a collection with tiered storage and exits on 
 // which search the data nodes, as in the Helm chart.
 TEST_CASE("A coordinator, a data node, a query node and a proxy serve a collection") {
   ScopedTempDir dir("gvdb_cluster");
+  const std::string config = WriteClusterConfig(dir).string();
   const std::string coordinator_address = LocalAddress(FreePort());
   const std::string data_node_address = LocalAddress(FreePort());
   const std::string query_node_address = LocalAddress(FreePort());
@@ -309,25 +390,40 @@ TEST_CASE("A coordinator, a data node, a query node and a proxy serve a collecti
 
   Program coordinator(GVDB_COORDINATOR_BIN,
                       {"--single-node", "--bind-address", coordinator_address, "--data-dir",
-                       (dir / "coordinator").string()},
+                       (dir / "coordinator").string(), "--config", config},
                       dir / "coordinator.log");
-  REQUIRE(Serves(coordinator_address));
+  REQUIRE(ServesCluster(coordinator_address));
   Program data_node(GVDB_DATA_NODE_BIN,
                     {"--node-id", "101", "--bind-address", data_node_address, "--coordinator",
                      coordinator_address, "--data-dir", (dir / "data_node").string(),
-                     "--drain-wait-seconds", "1"},
+                     "--drain-wait-seconds", "1", "--config", config},
                     dir / "data_node.log");
-  Program query_node(GVDB_QUERY_NODE_BIN,
-                     {"--node-id", "201", "--bind-address", query_node_address, "--coordinator",
-                      coordinator_address, "--data-dir", (dir / "query_node").string()},
-                     dir / "query_node.log");
-  Program proxy(GVDB_PROXY_BIN,
-                {"--bind-address", proxy_address, "--coordinators", coordinator_address,
-                 "--query-nodes", query_node_address, "--data-dir", (dir / "proxy").string()},
-                dir / "proxy.log");
-  REQUIRE(Serves(data_node_address));
-  REQUIRE(Serves(query_node_address));
+  Program query_node(
+      GVDB_QUERY_NODE_BIN,
+      {"--node-id", "201", "--bind-address", query_node_address, "--coordinator",
+       coordinator_address, "--data-dir", (dir / "query_node").string(), "--config", config},
+      dir / "query_node.log");
+  Program proxy(
+      GVDB_PROXY_BIN,
+      {"--bind-address", proxy_address, "--coordinators", coordinator_address, "--query-nodes",
+       query_node_address, "--data-dir", (dir / "proxy").string(), "--config", config},
+      dir / "proxy.log");
+  REQUIRE(ServesCluster(data_node_address));
+  REQUIRE(ServesCluster(query_node_address));
   REQUIRE(Serves(proxy_address));
+
+  // The coordinator, the data node and the query node serve only cluster
+  // processes: a plaintext client and a client of another CA get no answer.
+  {
+    auto foreign = rpc::InternalTls::Create(ForeignClusterTlsFiles());
+    REQUIRE(foreign.ok());
+    for (const auto& address : {coordinator_address, data_node_address, query_node_address}) {
+      CAPTURE(address);
+      CHECK(HealthCheck(grpc::CreateChannel(address, grpc::InsecureChannelCredentials())) ==
+            grpc::StatusCode::UNAVAILABLE);
+      CHECK(HealthCheck((*foreign)->MakeChannel(address)) == grpc::StatusCode::UNAVAILABLE);
+    }
+  }
 
   {
     INFO("coordinator log:\n" << coordinator.Log() << "\ndata node log:\n" << data_node.Log());

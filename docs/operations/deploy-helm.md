@@ -317,7 +317,7 @@ In both cases the chart routes traffic to the `<release>-proxy` Service on `prox
 
 The chart always issues one certificate for mutual TLS between the cluster processes: the coordinators, the data nodes, the query nodes and the proxy. cert-manager writes it into the `<release>-internal-tls` Secret (`ca.crt`, `tls.crt`, `tls.key`), and every workload mounts that Secret at `/etc/gvdb/internal-tls`. The rendered server config names the three files in a `cluster.internal_tls` block.
 
-The certificate is valid for server auth and client auth. Its SANs (the names that a certificate is valid for) cover the Services of the coordinators, the data nodes and the query nodes, and the DNS name of each of their pods.
+The certificate is valid for server auth and client auth. Its SANs (the names that a certificate is valid for) cover the Services of the coordinators, the data nodes and the query nodes, and the DNS name of each of their pods. Every cluster process uses it for all connections to the other processes, and does not start without it. See [Security](security.md#mutual-tls-between-cluster-processes).
 
 By default, the chart creates a self-signed CA for the release, in the `<release>-internal-ca` Secret, and signs the certificate with it. To sign with an issuer of your own, name it:
 
@@ -345,7 +345,7 @@ internalTls:
 
 ## TLS (cert-manager or an existing Secret)
 
-Set `tls.enabled: true` to turn on TLS. Every workload then mounts a TLS Secret at `/etc/gvdb/tls`, and the rendered server config gains a `server.tls` block pointing at `tls.crt` / `tls.key` / `ca.crt`. Consensus and routing still come from CLI flags, so enabling TLS does not disturb distributed mode.
+Set `tls.enabled: true` to turn on TLS for the clients of the proxy. Every workload then mounts a TLS Secret at `/etc/gvdb/tls`, and the rendered server config gains a `server.tls` block pointing at `tls.crt` / `tls.key` / `ca.crt`. Only the proxy serves clients with it. The other workloads accept only the cluster processes, with the [internal certificate](#internal-certificate).
 
 Provide the keypair one of two ways. **cert-manager** (`tls.certManager.enabled: true`) emits a `Certificate` that a `ClusterIssuer`/`Issuer` you run signs into the `<release>-tls` Secret, with SANs covering every workload Service and the headless per-pod FQDNs (so one cert validates all inter-node connections):
 

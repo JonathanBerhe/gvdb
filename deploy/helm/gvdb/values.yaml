@@ -234,10 +234,11 @@ internalTls:
     duration: 87600h0m0s    # 10 years
     renewBefore: 720h0m0s   # 30d
 
-# Inter-node / client TLS. Default off, so the dev/kind install stays plaintext.
-# When enabled, every workload mounts a TLS Secret at /etc/gvdb/tls, and the
-# server reads the rendered server.tls block from /etc/gvdb/config.yaml. Consensus/routing still come from CLI flags, so enabling
-# this does not disturb distributed mode.
+# TLS for the clients of the proxy. Default off. When enabled, every workload
+# mounts a TLS Secret at /etc/gvdb/tls, and the rendered server.tls block in
+# /etc/gvdb/config.yaml names its files. Only the proxy serves clients with
+# it: the other workloads accept only the cluster processes, with the
+# internal certificate above.
 #
 # The mounted Secret must carry tls.crt + tls.key (+ ca.crt for mutualTls).
 # Source it one of two ways:

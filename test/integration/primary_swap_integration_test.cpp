@@ -174,8 +174,9 @@ class PrimarySwapTest {
     coord_ = std::make_unique<PrimarySwapCoordinator>();
     coord_server_ = StartServer({coord_.get()});
 
-    proxy_ = std::make_unique<service::ProxyService>(
-        std::vector<std::string>{coord_server_->address()}, mock_a_address_);
+    proxy_ =
+        std::make_unique<service::ProxyService>(std::vector<std::string>{coord_server_->address()},
+                                                mock_a_address_, gvdb::test::ClusterTls());
     proxy_server_ = StartServer({proxy_.get()});
 
     client_ = proto::VectorDBService::NewStub(proxy_server_->NewChannel());

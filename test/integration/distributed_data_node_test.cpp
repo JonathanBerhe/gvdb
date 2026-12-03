@@ -24,6 +24,7 @@
 #include "service/vectordb/coordinator_service.h"
 #include "service/vectordb/vectordb_service.h"
 #include "storage/segment/segment_manager.h"
+#include "support/cluster_tls.h"
 #include "support/temp_dir.h"
 #include "vectordb.grpc.pb.h"
 
@@ -38,7 +39,7 @@ std::unique_ptr<grpc::Server> StartServer(std::initializer_list<grpc::Service*> 
                                           std::string* address) {
   grpc::ServerBuilder builder;
   int port = 0;
-  builder.AddListeningPort("localhost:0", grpc::InsecureServerCredentials(), &port);
+  builder.AddListeningPort("localhost:0", gvdb::test::ClusterTls()->ServerCredentials(), &port);
   for (auto* service : services) {
     builder.RegisterService(service);
   }
@@ -90,7 +91,8 @@ class DistributedDataNodeTest {
     RegisterDataNode(dn_server_address_);
 
     // Create coordinator with client factory that can reach data node
-    auto client_factory = std::make_shared<cluster::GrpcInternalServiceClientFactory>();
+    auto client_factory =
+        std::make_shared<cluster::GrpcInternalServiceClientFactory>(gvdb::test::ClusterTls());
     coordinator_ = std::make_shared<cluster::Coordinator>(
         shard_manager_, node_registry_,
         cluster::CoordinatorOptions{.client_factory = client_factory});
@@ -110,9 +112,11 @@ class DistributedDataNodeTest {
                                 &coord_server_address_);
 
     // Create data node VectorDBService pointing at coordinator
-    auto dn_resolver = service::MakeCachedCoordinatorResolver(coord_server_address_);
+    auto dn_resolver =
+        service::MakeCachedCoordinatorResolver(coord_server_address_, *gvdb::test::ClusterTls());
     dn_vectordb_service_ = std::make_unique<service::VectorDBService>(
-        dn_segment_store_, dn_query_executor_, std::move(dn_resolver));
+        dn_segment_store_, dn_query_executor_, std::move(dn_resolver),
+        service::VectorDBServiceOptions{.internal_tls = gvdb::test::ClusterTls()});
   }
 
   ~DistributedDataNodeTest() {
@@ -460,9 +464,11 @@ TEST_CASE_FIXTURE(DistributedDataNodeTest,
   auto qn_segment_manager = std::make_shared<storage::SegmentManager>(
       (dir_ / "query_node").string(), index_factory_.get());
   auto qn_query_executor = std::make_shared<compute::QueryExecutor>(*qn_segment_manager);
-  auto qn_resolver = service::MakeCachedCoordinatorResolver(coord_server_address_);
+  auto qn_resolver =
+      service::MakeCachedCoordinatorResolver(coord_server_address_, *gvdb::test::ClusterTls());
   auto qn_service = std::make_unique<service::VectorDBService>(
-      qn_segment_manager, qn_query_executor, std::move(qn_resolver));
+      qn_segment_manager, qn_query_executor, std::move(qn_resolver),
+      service::VectorDBServiceOptions{.internal_tls = gvdb::test::ClusterTls()});
 
   // Search from query node -- should trigger distributed fan-out to data node
   proto::SearchRequest search_req;

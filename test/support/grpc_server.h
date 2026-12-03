@@ -2,7 +2,9 @@
 // Licensed under the Apache License, Version 2.0
 //
 // An in-process gRPC server on a port that the operating system picks, so
-// that test binaries never compete for a fixed port.
+// that test binaries never compete for a fixed port. It serves with the
+// mutual TLS of the test cluster (support/cluster_tls.h), like a cluster
+// process, so a test that includes it links gvdb::test_cluster_tls.
 
 #pragma once
 
@@ -13,6 +15,8 @@
 #include <memory>
 #include <string>
 
+#include "support/cluster_tls.h"
+
 namespace gvdb::test {
 
 class TestGrpcServer {
@@ -21,7 +25,7 @@ class TestGrpcServer {
   // when the server did not start.
   explicit TestGrpcServer(std::initializer_list<grpc::Service*> services) {
     grpc::ServerBuilder builder;
-    builder.AddListeningPort("localhost:0", grpc::InsecureServerCredentials(), &port_);
+    builder.AddListeningPort("localhost:0", ClusterTls()->ServerCredentials(), &port_);
     for (auto* service : services) {
       builder.RegisterService(service);
     }
@@ -37,10 +41,8 @@ class TestGrpcServer {
   int port() const { return port_; }
   std::string address() const { return "localhost:" + std::to_string(port_); }
 
-  // A new insecure channel to the server.
-  std::shared_ptr<grpc::Channel> NewChannel() const {
-    return grpc::CreateChannel(address(), grpc::InsecureChannelCredentials());
-  }
+  // A new channel to the server, with the mutual TLS of the test cluster.
+  std::shared_ptr<grpc::Channel> NewChannel() const { return ClusterTls()->MakeChannel(address()); }
 
   // Stops the server. Calls still in flight get one second to finish, then
   // gRPC cancels them. Safe to call more than once.

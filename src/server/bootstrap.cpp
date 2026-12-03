@@ -19,6 +19,7 @@
 #include "common/file_util.h"
 #include "common/metrics.h"
 #include "core/status.h"
+#include "rpc/tls_files.h"
 
 namespace gvdb::server {
 
@@ -39,18 +40,7 @@ void SignalHandler(int signal) {
 // field that is not set, a file that cannot be read and an empty file are
 // errors.
 absl::StatusOr<std::string> ReadTlsFile(std::string_view field, const std::string& path) {
-  if (path.empty()) {
-    return absl::InvalidArgumentError(absl::StrCat("server.tls.", field, " is not set"));
-  }
-  auto text = common::ReadFileToString(path);
-  if (!text.ok()) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("server.tls.", field, " (", path, "): ", text.status().message()));
-  }
-  if (text->empty()) {
-    return absl::InvalidArgumentError(absl::StrCat("server.tls.", field, " (", path, ") is empty"));
-  }
-  return std::move(*text);
+  return rpc::ReadTlsFile(absl::StrCat("server.tls.", field), path);
 }
 
 }  // namespace
@@ -105,6 +95,17 @@ absl::StatusOr<std::shared_ptr<grpc::ServerCredentials>> MakeServerCredentials(
 
   common::Logger::Instance().Info("gRPC server using TLS (mutual_tls={})", tls.mutual_tls);
   return grpc::SslServerCredentials(ssl_opts);
+}
+
+absl::StatusOr<std::shared_ptr<const rpc::InternalTls>> LoadInternalTls(
+    const rpc::InternalTlsFiles& files) {
+  auto tls = rpc::InternalTls::Create(files);
+  if (!tls.ok()) {
+    return WithPrefix("Invalid internal TLS configuration: cluster.internal_tls.", tls.status());
+  }
+  common::Logger::Instance().Info("Internal traffic uses mutual TLS (CA {}, certificate {})",
+                                  files.ca_cert_path, files.cert_path);
+  return tls;
 }
 
 absl::StatusOr<std::unique_ptr<grpc::Server>> StartGrpcServer(

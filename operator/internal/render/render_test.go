@@ -172,6 +172,10 @@ func TestQueryNodeStatefulSet(t *testing.T) {
 	if !strings.Contains(args, "NODE_ID=$((201 + ORDINAL))") {
 		t.Fatalf("query-node must derive NODE_ID=201+ORDINAL, args=%q", args)
 	}
+	// The query node reads cluster.internal_tls from the config.
+	if !strings.Contains(args, "--config /etc/gvdb/config.yaml") {
+		t.Fatalf("query-node must start with --config, args=%q", args)
+	}
 }
 
 func TestProxyDeployment(t *testing.T) {

@@ -221,8 +221,9 @@ struct ProxyServiceTest {
     query_node_server_ = StartServer({mock_query_node_.get()});
     query_node_address_ = query_node_server_->address();
 
-    proxy_service_ = std::make_unique<service::ProxyService>(
-        std::vector<std::string>{coordinator_address_}, query_node_address_);
+    proxy_service_ =
+        std::make_unique<service::ProxyService>(std::vector<std::string>{coordinator_address_},
+                                                query_node_address_, gvdb::test::ClusterTls());
   }
 
   ~ProxyServiceTest() {
@@ -456,8 +457,9 @@ TEST_CASE_FIXTURE(ProxyServiceTest, "NoCoordinatorAvailable") {
   coordinator_server_.reset();
 
   // Create new proxy whose coordinator address has nothing listening
-  auto proxy = std::make_unique<service::ProxyService>(
-      std::vector<std::string>{coordinator_address_}, query_node_address_);
+  auto proxy =
+      std::make_unique<service::ProxyService>(std::vector<std::string>{coordinator_address_},
+                                              query_node_address_, gvdb::test::ClusterTls());
 
   grpc::ServerContext context;
   proto::CreateCollectionRequest request;
@@ -482,7 +484,8 @@ TEST_CASE_FIXTURE(ProxyServiceTest, "NoQueryNodeReturnsUnavailable") {
   // unsupported configuration; failure here is the correct surface.
   auto proxy =
       std::make_unique<service::ProxyService>(std::vector<std::string>{coordinator_address_},
-                                              std::string{});  // empty URI = no query-node target
+                                              std::string{},  // empty URI = no query-node target
+                                              gvdb::test::ClusterTls());
 
   grpc::ServerContext context;
   proto::SearchRequest request;
@@ -562,9 +565,9 @@ struct ProxyRbacTest : ProxyServiceTest {
                     {"admin-key", "admin", {}}};
     auto rbac_store = auth::RbacStore::Create(config);
     REQUIRE(rbac_store.ok());
-    proxy_service_ =
-        std::make_unique<service::ProxyService>(std::vector<std::string>{coordinator_address_},
-                                                query_node_address_, std::move(*rbac_store));
+    proxy_service_ = std::make_unique<service::ProxyService>(
+        std::vector<std::string>{coordinator_address_}, query_node_address_,
+        gvdb::test::ClusterTls(), std::move(*rbac_store));
   }
 
   ~ProxyRbacTest() { auth::AuthContext::Clear(); }

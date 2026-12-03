@@ -17,7 +17,9 @@ server:
     mutual_tls: true
 ```
 
-When `enabled` is true, `cert_path` and `key_path` must name readable, non-empty files. When `mutual_tls` is true, `ca_cert_path` must name one too. If a file is missing, `gvdb-single-node`, `gvdb-coordinator` and `gvdb-proxy` stop at startup with "Invalid TLS configuration" and exit code 1. They never fall back to plaintext.
+`server.tls` applies to the listener that clients connect to: `gvdb-single-node` and `gvdb-proxy`. In a cluster, clients connect only to the proxy. The coordinator ignores `server.tls` and writes a warning to its log.
+
+When `enabled` is true, `cert_path` and `key_path` must name readable, non-empty files. When `mutual_tls` is true, `ca_cert_path` must name one too. If a file is missing, `gvdb-single-node` and `gvdb-proxy` stop at startup with "Invalid TLS configuration" and exit code 1. They never fall back to plaintext.
 
 Clients connect over an insecure channel by default. If the server uses TLS, set `tls=True` or pass `grpc.ssl_channel_credentials(...)`:
 
@@ -39,6 +41,27 @@ Clients connect over an insecure channel by default. If the server uses TLS, set
         credentials=creds,
     )
     ```
+
+## Mutual TLS between cluster processes
+
+The processes of a cluster (the coordinators, the data nodes, the query nodes and the proxy) connect to each other with mutual TLS. In mutual TLS, the server and the client each show a certificate that one CA signed. Each process reads the files of its certificate from `cluster.internal_tls`:
+
+```yaml
+cluster:
+  internal_tls:
+    ca_cert_path: "/etc/gvdb/internal-tls/ca.crt"
+    cert_path: "/etc/gvdb/internal-tls/tls.crt"
+    key_path: "/etc/gvdb/internal-tls/tls.key"
+```
+
+The rules:
+
+- A cluster process does not start without all three files. It stops with "Invalid internal TLS configuration" and exit code 1. No setting turns mutual TLS off.
+- The coordinators, the data nodes and the query nodes accept only a client with a certificate that the cluster CA signed. A plaintext client or a client of another CA gets no answer.
+- A client accepts only a server certificate that the cluster CA signed and that is valid for the host name of its target. So the certificate must list the DNS names that the processes use for each other.
+- Each process reads the three files again every 60 seconds. When cert-manager renews the certificate, new connections use the new files without a restart.
+
+The [Helm chart](deploy-helm.md#internal-certificate) and the [operator](deploy-operator.md#internal-certificate) issue this certificate with cert-manager and mount it in every pod. The operator reads it from the `<cluster>-internal-tls` Secret to call the coordinators.
 
 ## API keys
 

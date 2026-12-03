@@ -3,7 +3,6 @@
 
 #include "cluster/coordinator/internal_client.h"
 #include "common/logger.h"
-#include "rpc/internal_channel.h"
 
 namespace gvdb::cluster {
 
@@ -85,10 +84,14 @@ grpc::Status GrpcInternalServiceClient::UnfreezeWrites(
 // GrpcInternalServiceClientFactory Implementation
 // ============================================================================
 
+GrpcInternalServiceClientFactory::GrpcInternalServiceClientFactory(
+    std::shared_ptr<const rpc::InternalTls> tls)
+    : tls_(std::move(tls)) {}
+
 std::unique_ptr<IInternalServiceClient> GrpcInternalServiceClientFactory::CreateClient(
     core::NodeId node_id, const std::string& address) {
   // Create gRPC channel
-  auto channel = rpc::MakeInternalChannel(address);
+  auto channel = tls_->MakeChannel(address);
 
   // Create stub
   auto stub = proto::internal::InternalService::NewStub(channel);

@@ -24,8 +24,11 @@ A flag replaces the value from the YAML file, and the YAML file replaces the bui
 
 ## `gvdb-coordinator`
 
+A cluster program (`gvdb-coordinator`, `gvdb-data-node`, `gvdb-query-node` and `gvdb-proxy`) needs `--config` with a `cluster.internal_tls` block: the certificate for mutual TLS between the cluster processes. Without it, the program stops at startup. See [Security](../operations/security.md#mutual-tls-between-cluster-processes).
+
 ```bash
 gvdb-coordinator \
+  --config /etc/gvdb/config.yaml \
   --node-id 1 \
   --bind-address 0.0.0.0:50051 \
   --raft-address 0.0.0.0:8300 \
@@ -43,7 +46,7 @@ gvdb-coordinator \
 | `--raft-peers LIST` | Raft peers as `id:host:port`. The flag turns on multi-node mode. |
 | `--coordinator-grpc-peers LIST` | Coordinator gRPC addresses for the startup peer probe and for the self-remove at shutdown. List them in the same order as `--raft-peers`: node ID 1 is the first. |
 | `--data-dir PATH` | Data folder. Default `/tmp/gvdb/coordinator`. |
-| `--config FILE` | YAML configuration file for the object store, auth, TLS and the audit log. |
+| `--config FILE` | YAML configuration file: the cluster certificate (`cluster.internal_tls`), the object store, auth and the audit log. Required. |
 | `--single-node` | Run Raft in single-node mode. This is the default when `--raft-peers` is not given. |
 | `--help`, `-h` | Show the usage text. |
 
@@ -51,6 +54,7 @@ gvdb-coordinator \
 
 ```bash
 gvdb-data-node \
+  --config /etc/gvdb/config.yaml \
   --node-id 101 \
   --bind-address 0.0.0.0:50060 \
   --coordinator localhost:50051
@@ -63,7 +67,7 @@ gvdb-data-node \
 | `--advertise-address ADDR` | Address advertised to the coordinator. Default: the bind address. |
 | `--data-dir PATH` | Data folder. Default `/tmp/gvdb/data_node`. |
 | `--coordinator LIST` | Coordinator addresses. The node sends its heartbeat to the first one. Without this flag, the node runs alone. |
-| `--config FILE` | YAML configuration file for the object store and the audit log. |
+| `--config FILE` | YAML configuration file: the cluster certificate (`cluster.internal_tls`), the object store and the audit log. Required. |
 | `--memory-limit-gb SIZE` | Shown in the startup banner. The data node does not apply this limit. Default `8`. |
 | `--drain-wait-seconds SEC` | At shutdown, the longest time to wait for the coordinator to move the shards off the node. Default `15`. |
 | `--help`, `-h` | Show the usage text. |
@@ -72,6 +76,7 @@ gvdb-data-node \
 
 ```bash
 gvdb-query-node \
+  --config /etc/gvdb/config.yaml \
   --node-id 201 \
   --bind-address 0.0.0.0:50070 \
   --coordinator localhost:50051
@@ -84,6 +89,7 @@ gvdb-query-node \
 | `--advertise-address ADDR` | Address advertised to the coordinator. Default: the bind address. |
 | `--data-dir PATH` | Cache folder. Default `/tmp/gvdb/query_node`. |
 | `--coordinator LIST` | Coordinator addresses. The node sends its heartbeat to the first one. |
+| `--config FILE` | YAML configuration file: the cluster certificate (`cluster.internal_tls`). Required. |
 | `--memory-limit-gb SIZE` | Shown in the startup banner. The query node does not apply this limit. Default `16`. |
 | `--help`, `-h` | Show the usage text. |
 
@@ -91,6 +97,7 @@ gvdb-query-node \
 
 ```bash
 gvdb-proxy \
+  --config /etc/gvdb/config.yaml \
   --bind-address 0.0.0.0:50050 \
   --coordinators localhost:50051 \
   --query-nodes dns:///gvdb-query-node.gvdb.svc.cluster.local:50070
@@ -101,7 +108,7 @@ gvdb-proxy \
 | `--node-id ID` | Node ID. Default `1`. |
 | `--bind-address ADDR` | gRPC bind address. Default `0.0.0.0:50050`. |
 | `--data-dir PATH` | Data folder for the log. Default `/tmp/gvdb/proxy`. |
-| `--config FILE` | YAML configuration file for auth, TLS and the audit log. |
+| `--config FILE` | YAML configuration file: the cluster certificate (`cluster.internal_tls`), and the auth, TLS and audit log of the client listener. Required. |
 | `--coordinators LIST` | Coordinator addresses. Required. |
 | `--query-nodes URI` | One gRPC target for all query nodes, for example `dns:///service:port` or `host:port`. The proxy sends reads to it. With a `dns:///` URI, gRPC balances the calls across all pods of the service. |
 | `--help`, `-h` | Show the usage text. |

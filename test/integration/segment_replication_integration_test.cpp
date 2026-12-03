@@ -19,6 +19,7 @@
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/vectordb_service.h"
 #include "storage/segment/segment_manager.h"
+#include "support/cluster_tls.h"
 #include "support/temp_dir.h"
 #include "vectordb.grpc.pb.h"
 
@@ -60,7 +61,8 @@ class SegmentReplicationIntegrationTest {
 
     // Start gRPC server for InternalService
     grpc::ServerBuilder builder;
-    builder.AddListeningPort("localhost:0", grpc::InsecureServerCredentials(), &server_port_);
+    builder.AddListeningPort("localhost:0", gvdb::test::ClusterTls()->ServerCredentials(),
+                             &server_port_);
     builder.RegisterService(internal_service_.get());
     builder.SetMaxReceiveMessageSize(256 * 1024 * 1024);
     builder.SetMaxSendMessageSize(256 * 1024 * 1024);
@@ -77,9 +79,11 @@ class SegmentReplicationIntegrationTest {
     data_query_executor_ = std::make_shared<compute::QueryExecutor>(*data_segment_store_);
 
     // Create data node's VectorDBService in distributed mode
-    auto resolver = service::MakeCachedCoordinatorResolver(server_address_);
+    auto resolver =
+        service::MakeCachedCoordinatorResolver(server_address_, *gvdb::test::ClusterTls());
     data_vectordb_service_ = std::make_unique<service::VectorDBService>(
-        data_segment_store_, data_query_executor_, std::move(resolver));
+        data_segment_store_, data_query_executor_, std::move(resolver),
+        service::VectorDBServiceOptions{.internal_tls = gvdb::test::ClusterTls()});
   }
 
   ~SegmentReplicationIntegrationTest() {
@@ -362,7 +366,8 @@ class ReadRepairIntegrationTest {
         service::InternalServiceOptions{.coordinator = coordinator_});
 
     grpc::ServerBuilder builder1;
-    builder1.AddListeningPort("localhost:0", grpc::InsecureServerCredentials(), &primary_port_);
+    builder1.AddListeningPort("localhost:0", gvdb::test::ClusterTls()->ServerCredentials(),
+                              &primary_port_);
     builder1.RegisterService(primary_internal_.get());
     builder1.SetMaxReceiveMessageSize(256 * 1024 * 1024);
     builder1.SetMaxSendMessageSize(256 * 1024 * 1024);
@@ -370,7 +375,8 @@ class ReadRepairIntegrationTest {
     REQUIRE_NE(primary_server_, nullptr);
 
     grpc::ServerBuilder builder2;
-    builder2.AddListeningPort("localhost:0", grpc::InsecureServerCredentials(), &replica_port_);
+    builder2.AddListeningPort("localhost:0", gvdb::test::ClusterTls()->ServerCredentials(),
+                              &replica_port_);
     builder2.RegisterService(replica_internal_.get());
     builder2.SetMaxReceiveMessageSize(256 * 1024 * 1024);
     builder2.SetMaxSendMessageSize(256 * 1024 * 1024);
@@ -396,7 +402,8 @@ class ReadRepairIntegrationTest {
     node_registry_->UpdateNode(node2_updated);
 
     // Now create a new coordinator WITH the client factory so it can make RPCs
-    auto client_factory = std::make_shared<cluster::GrpcInternalServiceClientFactory>();
+    auto client_factory =
+        std::make_shared<cluster::GrpcInternalServiceClientFactory>(gvdb::test::ClusterTls());
     coordinator_ = std::make_shared<cluster::Coordinator>(
         shard_manager_, node_registry_,
         cluster::CoordinatorOptions{.client_factory = client_factory});

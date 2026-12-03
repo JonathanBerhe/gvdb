@@ -21,6 +21,8 @@ The cluster programs read environment variables such as `GVDB_BIND_ADDRESS` and 
 
 `gvdb-single-node` reads no environment variable. Use the `--config`, `--port`, `--data-dir` and `--node-id` flags.
 
+A cluster program also needs a config file with the cluster certificate (`cluster.internal_tls`). See [Security](security.md#mutual-tls-between-cluster-processes). The certificate must be valid for the advertised address of the node.
+
 Example:
 
 ```bash
@@ -28,10 +30,12 @@ docker run -d \
   -e GVDB_BIND_ADDRESS=0.0.0.0:50060 \
   -e GVDB_ADVERTISE_ADDRESS=data-1.gvdb.svc:50060 \
   -e GVDB_DATA_DIR=/var/lib/gvdb \
+  -v "$PWD/config.yaml:/etc/gvdb/config.yaml" \
+  -v "$PWD/internal-tls:/etc/gvdb/internal-tls:ro" \
   -v "$PWD/gvdb-data:/var/lib/gvdb" \
   -p 50060:50060 \
   ghcr.io/jonathanberhe/gvdb:latest \
-  gvdb-data-node --node-id 101 --coordinator coord.gvdb.svc:50051
+  gvdb-data-node --config /etc/gvdb/config.yaml --node-id 101 --coordinator coord.gvdb.svc:50051
 ```
 
 ## Config file

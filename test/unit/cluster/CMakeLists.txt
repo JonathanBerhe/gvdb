@@ -10,5 +10,5 @@ gvdb_add_test(cluster_tests DISCOVER
     shard_write_gate_test.cpp
     coordinator_backup_test.cpp
     query_node_test.cpp
-  DEPS gvdb::cluster gvdb::service gvdb::consensus gvdb::compute gvdb::storage gvdb::index gvdb::common gvdb::core gvdb::proto
+  DEPS gvdb::test_cluster_tls gvdb::cluster gvdb::service gvdb::consensus gvdb::compute gvdb::storage gvdb::index gvdb::common gvdb::core gvdb::proto
   TIMEOUT 120 LABELS unit)

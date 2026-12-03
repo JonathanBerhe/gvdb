@@ -50,8 +50,10 @@ struct ReadPathFixture {
         segment_store_->WriteVectors((*segments)[0], vectors_, test::SequentialIds(kVectorCount))
             .ok());
     locator_ = std::make_unique<service::SegmentLocator>(segment_store_, *resolver_);
-    read_path_ =
-        std::make_unique<service::ReadPath>(segment_store_, query_executor_, *resolver_, *locator_);
+    // A local resolver has no shard targets, so the read path never fans
+    // out and needs no cluster certificate, as on a single node.
+    read_path_ = std::make_unique<service::ReadPath>(segment_store_, query_executor_, *resolver_,
+                                                     *locator_, /*internal_tls=*/nullptr);
   }
 
   proto::Vector Query() const {

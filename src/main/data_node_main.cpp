@@ -54,6 +54,7 @@ absl::Status Run(const Args& args) {
   server::StartMetricsServer(metrics_port);
 
   ASSIGN_OR_RETURN(const config::GVDBConfig config, server::LoadConfig(args.config_file));
+  ASSIGN_OR_RETURN(auto internal_tls, server::LoadInternalTls(config.cluster.internal_tls));
   const bool in_cluster = !args.coordinator_addresses.empty();
 
   ASSIGN_OR_RETURN(server::SegmentStoreParts storage,
@@ -94,7 +95,8 @@ absl::Status Run(const Args& args) {
                                       .primary_term_tracker = tracker,
                                       .shard_write_gate = &shard_write_gate});
 
-  auto resolver = in_cluster ? service::MakeCachedCoordinatorResolver(args.coordinator_addresses[0])
+  auto resolver = in_cluster ? service::MakeCachedCoordinatorResolver(args.coordinator_addresses[0],
+                                                                      *internal_tls)
                              : service::MakeLocalResolver(segment_store, args.data_dir);
   auto vectordb_service = std::make_unique<service::VectorDBService>(
       segment_store, query_executor, std::move(resolver),
@@ -102,14 +104,15 @@ absl::Status Run(const Args& args) {
                                       .backup_manager = backup.backup,
                                       .restore_manager = backup.restore,
                                       .primary_term_tracker = tracker,
-                                      .shard_write_gate = &shard_write_gate});
+                                      .shard_write_gate = &shard_write_gate,
+                                      .internal_tls = internal_tls});
 
   server::InterceptorFactories interceptors;
   server::AddAuditInterceptor(config.logging.audit, interceptors);
   ASSIGN_OR_RETURN(
       auto grpc_server,
       server::StartGrpcServer(args.bind_address, {internal_service.get(), vectordb_service.get()},
-                              grpc::InsecureServerCredentials(), std::move(interceptors)));
+                              internal_tls->ServerCredentials(), std::move(interceptors)));
 
   std::thread build_thread([data_node] { data_node->RunBuildLoop(server::ShutdownFlag()); });
   std::thread ttl_sweep_thread([data_node] { data_node->RunTTLSweepLoop(server::ShutdownFlag()); });
@@ -123,9 +126,10 @@ absl::Status Run(const Args& args) {
                           "Memory Limit: " + std::to_string(args.memory_limit_gb) + " GB",
                       });
 
-  auto heartbeat = server::StartHeartbeat(
-      args.coordinator_addresses, args.node_id, args.bind_address, args.advertise_address,
-      proto::internal::NodeType::NODE_TYPE_DATA_NODE, &primary_term_tracker);
+  auto heartbeat =
+      server::StartHeartbeat(args.coordinator_addresses, internal_tls, args.node_id,
+                             args.bind_address, args.advertise_address,
+                             proto::internal::NodeType::NODE_TYPE_DATA_NODE, &primary_term_tracker);
   server::WaitForShutdown();
 
   // Tell the coordinator that this node drains, so it stops routing new
@@ -141,7 +145,7 @@ absl::Status Run(const Args& args) {
   // the timeout the coordinator evicts the node when its heartbeat times out.
   if (in_cluster) {
     server::WaitForDrainCompletion(args.coordinator_addresses[0], args.node_id,
-                                   std::chrono::seconds(args.drain_wait_seconds));
+                                   std::chrono::seconds(args.drain_wait_seconds), *internal_tls);
   }
   server::StopServing(*grpc_server);
   return absl::OkStatus();

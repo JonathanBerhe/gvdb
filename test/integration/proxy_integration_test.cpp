@@ -23,6 +23,7 @@
 #include "service/vectordb/coordinator_service.h"
 #include "service/vectordb/vectordb_service.h"
 #include "storage/segment/segment_manager.h"
+#include "support/cluster_tls.h"
 #include "support/temp_dir.h"
 #include "vectordb.grpc.pb.h"
 
@@ -37,7 +38,7 @@ std::unique_ptr<grpc::Server> StartServer(std::initializer_list<grpc::Service*> 
                                           std::string* address) {
   grpc::ServerBuilder builder;
   int port = 0;
-  builder.AddListeningPort("localhost:0", grpc::InsecureServerCredentials(), &port);
+  builder.AddListeningPort("localhost:0", gvdb::test::ClusterTls()->ServerCredentials(), &port);
   for (auto* service : services) {
     builder.RegisterService(service);
   }
@@ -67,7 +68,8 @@ class ProxyIntegrationTest {
 
     // The client factory lets CreateCollection send CreateSegment to the
     // data node that step 3 registers.
-    auto client_factory = std::make_shared<cluster::GrpcInternalServiceClientFactory>();
+    auto client_factory =
+        std::make_shared<cluster::GrpcInternalServiceClientFactory>(gvdb::test::ClusterTls());
     coordinator_ = std::make_shared<cluster::Coordinator>(
         shard_manager_, node_registry_,
         cluster::CoordinatorOptions{.client_factory = client_factory});
@@ -95,9 +97,11 @@ class ProxyIntegrationTest {
         dn_shard_manager, dn_segment_store_, dn_query_executor_);
 
     // Data node's VectorDBService uses CachedCoordinatorResolver -> can resolve collection names
-    auto dn_resolver = service::MakeCachedCoordinatorResolver(coord_address_);
+    auto dn_resolver =
+        service::MakeCachedCoordinatorResolver(coord_address_, *gvdb::test::ClusterTls());
     dn_vectordb_service_ = std::make_unique<service::VectorDBService>(
-        dn_segment_store_, dn_query_executor_, std::move(dn_resolver));
+        dn_segment_store_, dn_query_executor_, std::move(dn_resolver),
+        service::VectorDBServiceOptions{.internal_tls = gvdb::test::ClusterTls()});
 
     dn_server_ =
         StartServer({dn_internal_service_.get(), dn_vectordb_service_.get()}, &dn_address_);
@@ -121,11 +125,11 @@ class ProxyIntegrationTest {
     // production": they do not, because a real deployment always has query-node
     // pods.
     proxy_service_ = std::make_unique<service::ProxyService>(
-        std::vector<std::string>{coord_address_}, dn_address_);
+        std::vector<std::string>{coord_address_}, dn_address_, gvdb::test::ClusterTls());
     proxy_server_ = StartServer({proxy_service_.get()}, &proxy_address_);
 
     // Client connects to proxy
-    auto channel = grpc::CreateChannel(proxy_address_, grpc::InsecureChannelCredentials());
+    auto channel = gvdb::test::ClusterTls()->MakeChannel(proxy_address_);
     client_ = proto::VectorDBService::NewStub(channel);
   }
 

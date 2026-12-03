@@ -64,9 +64,14 @@ absl::Status Run(const Args& args) {
 
   // A configuration that does not load stops the program before Raft starts.
   ASSIGN_OR_RETURN(const config::GVDBConfig config, server::LoadConfig(args.config_file));
-  auto credentials = server::MakeServerCredentials(config.server.tls);
-  if (!credentials.ok())
-    return server::WithPrefix("Invalid TLS configuration: ", credentials.status());
+  ASSIGN_OR_RETURN(auto internal_tls, server::LoadInternalTls(config.cluster.internal_tls));
+  // Clients reach a cluster through the proxy. The coordinator serves only
+  // the other cluster processes, with the mutual TLS of the cluster.
+  if (config.server.tls.enabled) {
+    common::Logger::Instance().Warn(
+        "server.tls is ignored: the coordinator accepts only cluster processes with a "
+        "certificate of the cluster CA (cluster.internal_tls)");
+  }
 
   consensus::RaftConfig raft_config;
   raft_config.node_id = args.node_id;
@@ -76,7 +81,8 @@ absl::Status Run(const Args& args) {
   raft_config.peers = args.raft_peers;
   raft_config.coordinator_grpc_peers = args.coordinator_grpc_peers;
   raft_config.data_dir = args.data_dir + "/raft";
-  ASSIGN_OR_RETURN(std::unique_ptr<consensus::RaftNode> raft_node, server::StartRaft(raft_config));
+  ASSIGN_OR_RETURN(std::unique_ptr<consensus::RaftNode> raft_node,
+                   server::StartRaft(raft_config, internal_tls));
   if (!args.single_node_mode) {
     server::WaitForLeaderElection(*raft_node, std::chrono::seconds(60));
   }
@@ -106,7 +112,8 @@ absl::Status Run(const Args& args) {
   auto coordinator = std::make_shared<cluster::Coordinator>(
       shard_manager, node_registry,
       cluster::CoordinatorOptions{
-          .client_factory = std::make_shared<cluster::GrpcInternalServiceClientFactory>(),
+          .client_factory =
+              std::make_shared<cluster::GrpcInternalServiceClientFactory>(internal_tls),
           .backup_manager = backup.backup,
           .restore_manager = backup.restore,
           .registry_dir = args.data_dir,
@@ -146,7 +153,7 @@ absl::Status Run(const Args& args) {
   ASSIGN_OR_RETURN(
       auto grpc_server,
       server::StartGrpcServer(args.bind_address, {internal_service.get(), vectordb_service.get()},
-                              *credentials, std::move(interceptors)));
+                              internal_tls->ServerCredentials(), std::move(interceptors)));
 
   server::PrintBanner(
       "GVDB Coordinator Node",
@@ -180,7 +187,8 @@ absl::Status Run(const Args& args) {
   // Leave the Raft group before the gRPC server stops, while the leader can
   // still reach this node.
   if (!args.single_node_mode) {
-    server::RemoveSelfFromRaft(*raft_node, args.node_id, args.coordinator_grpc_peers);
+    server::RemoveSelfFromRaft(*raft_node, args.node_id, args.coordinator_grpc_peers,
+                               *internal_tls);
   }
   server::StopServing(*grpc_server);
   (void)raft_node->Shutdown();

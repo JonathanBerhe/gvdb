@@ -64,7 +64,8 @@ absl::Status Run(const Args& args) {
   raft_config.node_id = node_id;
   raft_config.single_node_mode = true;
   raft_config.data_dir = data_dir + "/raft";
-  ASSIGN_OR_RETURN(std::unique_ptr<consensus::RaftNode> raft_node, server::StartRaft(raft_config));
+  ASSIGN_OR_RETURN(std::unique_ptr<consensus::RaftNode> raft_node,
+                   server::StartRaft(raft_config, /*tls=*/nullptr));
 
   ASSIGN_OR_RETURN(
       server::SegmentStoreParts storage,

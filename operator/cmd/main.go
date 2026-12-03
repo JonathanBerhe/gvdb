@@ -200,6 +200,7 @@ func main() {
 		// Unset here so `go run` falls through to "latest" in ImageRef.
 		DefaultImageTag: operatorVersion,
 		StatsPool:       pool,
+		APIReader:       mgr.GetAPIReader(),
 		Recorder:        mgr.GetEventRecorderFor("gvdbcluster-controller"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "GVDBCluster")

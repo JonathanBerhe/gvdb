@@ -12,7 +12,6 @@
 #include "common/logger.h"
 #include "common/timer.h"
 #include "internal.grpc.pb.h"
-#include "rpc/internal_channel.h"
 #include "rpc/proto_conversions.h"
 #include "rpc/replica_fallback.h"
 #include "service/vectordb/collection_resolver.h"
@@ -20,10 +19,23 @@
 
 namespace gvdb::service {
 
+namespace {
+
+// Only a node in a cluster has shard targets, and every cluster process has
+// the cluster certificate. So a fan-out without it is a wiring mistake.
+grpc::Status NoInternalTls() {
+  return {grpc::StatusCode::FAILED_PRECONDITION,
+          "This node has no cluster certificate to reach the data nodes"};
+}
+
+}  // namespace
+
 grpc::Status ReadPath::SearchDistributed(const proto::SearchRequest* request,
                                          proto::SearchResponse* response,
                                          const core::Vector& query) {
   common::Timer timer;
+  if (!internal_tls_) return NoInternalTls();
+  const rpc::InternalTls& tls = *internal_tls_;
 
   // Get shard targets from coordinator
   auto targets_result = resolver_.GetShardTargets(request->collection_name());
@@ -69,8 +81,8 @@ grpc::Status ReadPath::SearchDistributed(const proto::SearchRequest* request,
   futures.reserve(targets.size());
 
   for (const auto& target : targets) {
-    futures.push_back(
-        std::async(std::launch::async, [&target, &query, &request, num_shards]() -> ShardResult {
+    futures.push_back(std::async(
+        std::launch::async, [&target, &query, &request, &tls, num_shards]() -> ShardResult {
           ShardResult result;
           result.shard_id = target.shard_id;
 
@@ -103,7 +115,7 @@ grpc::Status ReadPath::SearchDistributed(const proto::SearchRequest* request,
                 // duplicate entries from multiple successful retries.
                 result.entries.clear();
 
-                auto channel = rpc::MakeInternalChannel(addr);
+                auto channel = tls.MakeChannel(addr);
                 auto stub = proto::internal::InternalService::NewStub(channel);
 
                 proto::internal::ExecuteShardQueryRequest shard_req;
@@ -203,6 +215,8 @@ grpc::Status ReadPath::SearchDistributed(const proto::SearchRequest* request,
 grpc::Status ReadPath::RangeSearchDistributed(const proto::RangeSearchRequest* request,
                                               proto::RangeSearchResponse* response) {
   common::Timer timer;
+  if (!internal_tls_) return NoInternalTls();
+  const rpc::InternalTls& tls = *internal_tls_;
 
   auto targets_result = resolver_.GetShardTargets(request->collection_name());
   if (!targets_result.ok()) {
@@ -243,11 +257,11 @@ grpc::Status ReadPath::RangeSearchDistributed(const proto::RangeSearchRequest* r
   futures.reserve(node_addrs.size());
 
   for (const auto& addr : node_addrs) {
-    futures.push_back(std::async(std::launch::async, [addr, &request]() -> NodeResult {
+    futures.push_back(std::async(std::launch::async, [addr, &request, &tls]() -> NodeResult {
       NodeResult result;
       result.addr = addr;
 
-      auto channel = rpc::MakeInternalChannel(addr);
+      auto channel = tls.MakeChannel(addr);
       auto stub = proto::VectorDBService::NewStub(channel);
 
       grpc::ClientContext ctx;

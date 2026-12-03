@@ -11,6 +11,7 @@
 #include "core/status.h"
 #include "core/types.h"
 #include "internal.grpc.pb.h"
+#include "rpc/internal_tls.h"
 
 namespace gvdb {
 namespace storage {
@@ -120,8 +121,10 @@ std::unique_ptr<ICollectionResolver> MakeLocalResolver(
 std::unique_ptr<ICollectionResolver> MakeCoordinatorResolver(
     std::shared_ptr<cluster::Coordinator> coordinator);
 
+// Reads the registry of the coordinator at `coordinator_address` over the
+// mutual TLS of `tls`, and caches it.
 std::unique_ptr<ICollectionResolver> MakeCachedCoordinatorResolver(
-    const std::string& coordinator_address);
+    const std::string& coordinator_address, const rpc::InternalTls& tls);
 
 }  // namespace service
 }  // namespace gvdb

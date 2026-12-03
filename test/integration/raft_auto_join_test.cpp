@@ -20,6 +20,7 @@
 #include "consensus/raft_node.h"
 #include "internal.grpc.pb.h"
 #include "service/internal/internal_service.h"
+#include "support/cluster_tls.h"
 #include "support/temp_dir.h"
 #include "support/wait.h"
 
@@ -137,7 +138,8 @@ std::unique_ptr<TestCoordinator> StartCoordinator(int node_id, const ClusterLayo
   cfg.coordinator_grpc_peers = layout.coordinator_grpc_peers;
   cfg.data_dir = c->data_dir.string();
 
-  auto created = RaftNode::Create(cfg, std::make_shared<cluster::GrpcRaftPeerClient>());
+  auto created = RaftNode::Create(
+      cfg, std::make_shared<cluster::GrpcRaftPeerClient>(gvdb::test::ClusterTls()));
   if (!created.ok()) return nullptr;
   c->raft = std::move(*created);
   auto status = c->raft->Start();
@@ -153,7 +155,7 @@ std::unique_ptr<TestCoordinator> StartCoordinator(int node_id, const ClusterLayo
       /*query_executor=*/nullptr, service::InternalServiceOptions{.raft_node = c->raft});
 
   grpc::ServerBuilder builder;
-  builder.AddListeningPort(c->grpc_endpoint(), grpc::InsecureServerCredentials());
+  builder.AddListeningPort(c->grpc_endpoint(), gvdb::test::ClusterTls()->ServerCredentials());
   builder.RegisterService(c->service.get());
   c->grpc_server = builder.BuildAndStart();
   if (!c->grpc_server) return nullptr;
@@ -210,8 +212,7 @@ bool RemovePeerWithRetry(const std::vector<std::unique_ptr<TestCoordinator>>& co
       [&]() {
         const auto* leader = FindLeader(coords);
         if (leader == nullptr) return false;
-        auto channel =
-            grpc::CreateChannel(leader->grpc_endpoint(), grpc::InsecureChannelCredentials());
+        auto channel = gvdb::test::ClusterTls()->MakeChannel(leader->grpc_endpoint());
         auto stub = proto::internal::InternalService::NewStub(channel);
         proto::internal::RemovePeerRequest req;
         req.set_node_id(node_id);
@@ -227,7 +228,7 @@ bool RemovePeerWithRetry(const std::vector<std::unique_ptr<TestCoordinator>>& co
 // Same retry wrapper for TransferLeadership.
 bool TransferLeadershipWithRetry(const std::string& leader_target, uint32_t target_node_id,
                                  std::chrono::milliseconds budget = std::chrono::seconds(8)) {
-  auto channel = grpc::CreateChannel(leader_target, grpc::InsecureChannelCredentials());
+  auto channel = gvdb::test::ClusterTls()->MakeChannel(leader_target);
   auto stub = proto::internal::InternalService::NewStub(channel);
   return WaitFor(
       [&]() {
@@ -245,7 +246,7 @@ bool TransferLeadershipWithRetry(const std::string& leader_target, uint32_t targ
 // Call GetLeaderInfo on a specific coordinator's gRPC port and return the
 // reported leader_id (or 0 if no leader / RPC failed).
 int32_t QueryLeader(const std::string& target) {
-  auto channel = grpc::CreateChannel(target, grpc::InsecureChannelCredentials());
+  auto channel = gvdb::test::ClusterTls()->MakeChannel(target);
   auto stub = proto::internal::InternalService::NewStub(channel);
   proto::internal::GetLeaderInfoRequest req;
   proto::internal::GetLeaderInfoResponse resp;

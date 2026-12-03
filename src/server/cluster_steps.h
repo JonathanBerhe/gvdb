@@ -14,14 +14,18 @@
 #include "consensus/raft_config.h"
 #include "consensus/raft_node.h"
 #include "internal.pb.h"
+#include "rpc/internal_tls.h"
 
 // Startup and shutdown steps of the programs in a cluster: Raft on the
 // coordinator, the heartbeat and the drain on the data and query nodes.
 
 namespace gvdb::server {
 
-// Starts a Raft node. The error message starts with "Failed to start Raft: ".
-absl::StatusOr<std::unique_ptr<consensus::RaftNode>> StartRaft(const consensus::RaftConfig& config);
+// Starts a Raft node. Its probe of the other coordinators uses the mutual
+// TLS of `tls`. A single node passes null: its Raft group has no other
+// coordinator. The error message starts with "Failed to start Raft: ".
+absl::StatusOr<std::unique_ptr<consensus::RaftNode>> StartRaft(
+    const consensus::RaftConfig& config, std::shared_ptr<const rpc::InternalTls> tls);
 
 // Waits until the Raft group has a leader, for at most `timeout`, and stops
 // early on shutdown. At a cold start of a cluster, the other coordinators
@@ -39,16 +43,16 @@ void WaitForLeaderElection(const consensus::RaftNode& raft, std::chrono::seconds
 // logged, because a peer that stays in the group is fixed by the next
 // reconcile.
 void RemoveSelfFromRaft(const consensus::RaftNode& raft, int node_id,
-                        const std::vector<std::string>& grpc_peers);
+                        const std::vector<std::string>& grpc_peers, const rpc::InternalTls& tls);
 
 // Starts the heartbeat to the first address in `coordinators`, or returns
 // null when the list is empty. The heartbeat advertises `advertise_address`,
 // or `bind_address` when `advertise_address` is empty. A non-null `tracker`
 // gets the shard primaries from each heartbeat response.
 std::unique_ptr<cluster::HeartbeatSender> StartHeartbeat(
-    const std::vector<std::string>& coordinators, int node_id, const std::string& bind_address,
-    const std::string& advertise_address, proto::internal::NodeType node_type,
-    cluster::PrimaryTermTracker* tracker = nullptr);
+    const std::vector<std::string>& coordinators, std::shared_ptr<const rpc::InternalTls> tls,
+    int node_id, const std::string& bind_address, const std::string& advertise_address,
+    proto::internal::NodeType node_type, cluster::PrimaryTermTracker* tracker = nullptr);
 
 // Polls the coordinator until no shard is assigned to `node_id` any more,
 // or until `timeout` passes. A data node calls it during shutdown and keeps
@@ -57,6 +61,6 @@ std::unique_ptr<cluster::HeartbeatSender> StartHeartbeat(
 // until the timeout: an early exit would close the server before the
 // migration ends.
 void WaitForDrainCompletion(const std::string& coordinator_address, int node_id,
-                            std::chrono::seconds timeout);
+                            std::chrono::seconds timeout, const rpc::InternalTls& tls);
 
 }  // namespace gvdb::server

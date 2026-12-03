@@ -5,19 +5,20 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <utility>
+
 #include "internal.grpc.pb.h"
-#include "rpc/internal_channel.h"
 #include "rpc/proto_conversions.h"
 
 namespace gvdb::cluster {
 
-namespace {
+GrpcRaftPeerClient::GrpcRaftPeerClient(std::shared_ptr<const rpc::InternalTls> tls)
+    : tls_(std::move(tls)) {}
 
-std::unique_ptr<proto::internal::InternalService::Stub> NewStub(const std::string& address) {
-  return proto::internal::InternalService::NewStub(rpc::MakeInternalChannel(address));
+std::unique_ptr<proto::internal::InternalService::Stub> GrpcRaftPeerClient::NewStub(
+    const std::string& address) const {
+  return proto::internal::InternalService::NewStub(tls_->MakeChannel(address));
 }
-
-}  // namespace
 
 absl::StatusOr<consensus::IRaftPeerClient::LeaderInfo> GrpcRaftPeerClient::GetLeaderInfo(
     const std::string& address, std::chrono::milliseconds timeout) {
