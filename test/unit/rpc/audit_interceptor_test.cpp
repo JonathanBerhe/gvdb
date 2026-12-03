@@ -244,29 +244,16 @@ TEST_CASE_FIXTURE(AuditIntegrationTest, "Unauthenticated request is rejected") {
   grpc::ClientContext ctx;
   // No authorization header
   auto status = stub->CreateCollection(&ctx, req, &resp);
-  CHECK_FALSE(status.ok());
+  CHECK_EQ(status.error_code(), grpc::StatusCode::UNAUTHENTICATED);
 
-  // Auth interceptor uses TryCancel() which cancels the RPC server-side.
-  // PRE_SEND_STATUS may or may not fire for cancelled RPCs (implementation-defined).
-  // If an entry was logged, verify it shows a non-OK status with empty collection.
-  //
-  // A cancelled call can reach PRE_SEND_STATUS after the client has its
-  // status. Shutdown returns only when every call has finished, interceptor
-  // hooks included, so a line that this call writes is in the file before it
-  // is read. The deadline is now: no call needs a grace period, and without
-  // it the shutdown waits for the idle client connection to ack a GOAWAY.
-  server_->Shutdown(std::chrono::system_clock::now());
+  // The handler returns the status, so the entry records it. The guard
+  // refuses the call before it records the collection.
   auto lines = GetAuditLines();
-  bool found = false;
-  for (const auto& line : lines) {
-    if (JsonContains(line, "operation", "CreateCollection") &&
-        JsonContains(line, "collection", "")) {
-      found = true;
-      CHECK_FALSE(JsonContains(line, "status", "OK"));
-    }
-  }
-  // Either no entry (cancelled before hook fires) or a non-OK entry, both valid
-  (void)found;
+  REQUIRE_EQ(lines.size(), 1);
+  CHECK(JsonContains(lines[0], "operation", "CreateCollection"));
+  CHECK(JsonContains(lines[0], "status", "UNAUTHENTICATED"));
+  CHECK(JsonContainsInt(lines[0], "grpc_code", 16));
+  CHECK(JsonContains(lines[0], "collection", ""));
 }
 
 TEST_CASE_FIXTURE(AuditIntegrationTest, "Multiple RPCs produce multiple audit lines") {

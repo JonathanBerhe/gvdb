@@ -12,7 +12,7 @@ namespace gvdb::rpc {
 
 // gRPC server interceptor that emits structured audit log entries.
 // Captures timing at POST_RECV_INITIAL_METADATA and emits JSON at PRE_SEND_STATUS.
-// Reads AuthContext (set by auth interceptor) and AuditContext (set by service handlers).
+// Reads the API key from the call metadata, and AuditContext (set by service handlers).
 class AuditInterceptor : public grpc::experimental::Interceptor {
  public:
   explicit AuditInterceptor(grpc::experimental::ServerRpcInfo* info);

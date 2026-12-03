@@ -372,7 +372,9 @@ grpc::Status ProxyService::Insert(grpc::ServerContext* /*context*/,
 grpc::Status ProxyService::StreamInsert(grpc::ServerContext* /*context*/,
                                         grpc::ServerReader<proto::InsertRequest>* reader,
                                         proto::InsertResponse* response) {
-  // Read first chunk to determine collection for routing
+  // The collection is known only from the first chunk, so the permission is
+  // checked before the stream is read, and the collection after.
+  RETURN_IF_ERROR(guard_.Check(auth::Permission::STREAM_INSERT, ""));
   proto::InsertRequest first_chunk;
   if (!reader->Read(&first_chunk)) {
     response->set_inserted_count(0);
@@ -557,6 +559,7 @@ grpc::Status ProxyService::RestoreCollection(grpc::ServerContext* /*context*/,
 grpc::Status ProxyService::GetBackupStatus(grpc::ServerContext* /*context*/,
                                            const proto::GetBackupStatusRequest* request,
                                            proto::GetBackupStatusResponse* response) {
+  RETURN_IF_ERROR(guard_.Check(auth::Permission::BACKUP, ""));
   RETURN_IF_ERROR(Forward(GetCoordinatorClient(), kNoCoordinator,
                           &proto::VectorDBService::Stub::GetBackupStatus, *request, response));
   // The status names the collection of the backup. The caller needs the
@@ -567,6 +570,7 @@ grpc::Status ProxyService::GetBackupStatus(grpc::ServerContext* /*context*/,
 grpc::Status ProxyService::GetRestoreStatus(grpc::ServerContext* /*context*/,
                                             const proto::GetRestoreStatusRequest* request,
                                             proto::GetRestoreStatusResponse* response) {
+  RETURN_IF_ERROR(guard_.Check(auth::Permission::RESTORE, ""));
   RETURN_IF_ERROR(Forward(GetCoordinatorClient(), kNoCoordinator,
                           &proto::VectorDBService::Stub::GetRestoreStatus, *request, response));
   // The caller needs the permission that starts a restore into the target.
@@ -576,6 +580,7 @@ grpc::Status ProxyService::GetRestoreStatus(grpc::ServerContext* /*context*/,
 grpc::Status ProxyService::ListBackups(grpc::ServerContext* /*context*/,
                                        const proto::ListBackupsRequest* request,
                                        proto::ListBackupsResponse* response) {
+  RETURN_IF_ERROR(guard_.Check(auth::Permission::BACKUP, ""));
   return Forward(GetCoordinatorClient(), kNoCoordinator, &proto::VectorDBService::Stub::ListBackups,
                  *request, response);
 }
@@ -585,6 +590,7 @@ grpc::Status ProxyService::CancelBackup(grpc::ServerContext* /*context*/,
                                         proto::CancelBackupResponse* response) {
   // The status of the job names its collection. The caller needs the
   // permission that starts a backup of it.
+  RETURN_IF_ERROR(guard_.Check(auth::Permission::BACKUP, ""));
   proto::GetBackupStatusRequest status_request;
   status_request.set_backup_id(request->backup_id());
   proto::GetBackupStatusResponse status;

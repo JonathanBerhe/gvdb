@@ -391,7 +391,7 @@ index:
         return Err("expected unauthenticated error".into());
     };
     let code = err.status().ok_or("expected gRPC status")?.code();
-    assert!(matches!(code, Code::Unauthenticated | Code::Cancelled));
+    assert_eq!(code, Code::Unauthenticated);
 
     // Legacy key acts as admin.
     let hits = legacy

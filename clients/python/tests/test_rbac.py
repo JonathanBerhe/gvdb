@@ -149,14 +149,17 @@ def _setup_collection(admin_client):
 
 class TestAuth:
     def test_list_collections_no_auth_rejected(self, no_auth_client):
-        # The auth interceptor rejects a call by cancelling it, so the client
-        # can see CANCELLED instead of UNAUTHENTICATED.
         with pytest.raises(grpc.RpcError) as exc:
             no_auth_client.list_collections()
-        assert exc.value.code() in (
-            grpc.StatusCode.UNAUTHENTICATED,
-            grpc.StatusCode.CANCELLED,
-        )
+        assert exc.value.code() == grpc.StatusCode.UNAUTHENTICATED
+        assert "Missing authorization header" in exc.value.details()
+
+    def test_unknown_key_rejected(self, rbac_server):
+        with GVDBClient(rbac_server, api_key="unknown-key") as client:
+            with pytest.raises(grpc.RpcError) as exc:
+                client.list_collections()
+        assert exc.value.code() == grpc.StatusCode.UNAUTHENTICATED
+        assert exc.value.details() == "Invalid API key"
 
 
 # ============================================================================
@@ -195,6 +198,13 @@ class TestReadwrite:
     def test_insert_allowed(self, rw_client):
         count = rw_client.insert(COLLECTION, [800], [_vec()])
         assert count == 1
+
+    def test_stream_insert_allowed(self, rw_client):
+        ids = [900, 901, 902]
+        count = rw_client.stream_insert(
+            COLLECTION, ids, [_vec() for _ in ids], batch_size=1
+        )
+        assert count == len(ids)
 
     def test_other_collection_denied(self, rw_client, admin_client):
         admin_client.create_collection(

@@ -13,15 +13,22 @@
 
 namespace gvdb::service {
 
-// The permission check that runs first in every VectorDBService handler. It
-// reads the API key of the current request from auth::AuthContext and looks
-// its role up in the RBAC store. Without an RBAC store every request passes.
+// The permission check that runs first in every handler that serves clients,
+// except HealthCheck and GetStats. It reads the API key of the current
+// request from auth::AuthContext and looks its role up in the RBAC store.
+// Without an RBAC store every request passes.
+//
+// The auth interceptor does not end a call that it refuses, so the first
+// check of a handler is the only thing that stops it. A handler that must
+// look something up to know the collection, for example the status of a
+// backup, calls Check with an empty collection name first.
 class RequestGuard {
  public:
   explicit RequestGuard(std::shared_ptr<auth::RbacStore> rbac_store);
 
   // OK when the role of the current key has `permission` and, for a
-  // non-empty `collection_name`, access to that collection.
+  // non-empty `collection_name`, access to that collection. UNAUTHENTICATED,
+  // with the reason of the auth interceptor, when the call has no valid key.
   [[nodiscard]] grpc::Status Check(auth::Permission permission,
                                    const std::string& collection_name) const;
 

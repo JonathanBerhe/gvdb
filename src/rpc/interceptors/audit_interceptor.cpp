@@ -116,8 +116,8 @@ void AuditInterceptor::Intercept(grpc::experimental::InterceptorBatchMethods* me
   if (!is_public_ && methods->QueryInterceptionHookPoint(
                          grpc::experimental::InterceptionHookPoints::POST_RECV_INITIAL_METADATA)) {
     start_time_ = std::chrono::steady_clock::now();
-    // Extract API key directly from gRPC metadata, self-contained, no dependency
-    // on AuthContext thread-local which is cleared by intermediate hook dispatches.
+    // The key comes from the metadata, so the entry names it also when the
+    // auth interceptor is not installed or refused the key.
     auto* ctx = info_->server_context();
     const auto& metadata = ctx->client_metadata();
     auto it = metadata.find("authorization");

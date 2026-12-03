@@ -20,7 +20,9 @@ grpc::Status RequestGuard::Check(auth::Permission permission,
 
   const auto& key = auth::AuthContext::GetCurrentKey();
   if (key.empty()) {
-    return grpc::Status(grpc::StatusCode::UNAUTHENTICATED, "No API key in auth context");
+    const auto& failure = auth::AuthContext::GetFailure();
+    return grpc::Status(grpc::StatusCode::UNAUTHENTICATED,
+                        failure.empty() ? "No API key in auth context" : failure);
   }
 
   auto* role = rbac_store_->Lookup(key);

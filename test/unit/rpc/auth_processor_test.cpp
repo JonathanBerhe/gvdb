@@ -2,20 +2,29 @@
 // Licensed under the Apache License, Version 2.0
 
 #include <doctest/doctest.h>
+#include <google/protobuf/descriptor.h>
+#include <grpcpp/generic/generic_stub.h>
 #include <grpcpp/grpcpp.h>
+#include <chrono>
 #include <cstdint>
+#include <future>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
+#include "absl/strings/str_cat.h"
 #include "auth/rbac.h"
 #include "compute/query_executor.h"
 #include "config/config.h"
 #include "index/index_factory.h"
 #include "rpc/interceptors/auth_processor.h"
+#include "service/proxy/proxy_service.h"
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/vectordb_service.h"
 #include "storage/segment/segment_manager.h"
+#include "support/cluster_tls.h"
 #include "support/temp_dir.h"
 #include "vectordb.grpc.pb.h"
 
@@ -186,45 +195,154 @@ TEST_CASE_FIXTURE(AuthIntegrationTest, "GetStatsSkipsAuth") {
 }
 
 // ============================================================================
-// Authentication: rejection for missing/invalid keys
+// Authentication: every RPC refuses a call without a valid key
 // ============================================================================
 
-TEST_CASE_FIXTURE(AuthIntegrationTest, "NoKeyRejected") {
-  auto stub = MakeStub();
-  proto::ListCollectionsRequest req;
-  proto::ListCollectionsResponse resp;
-  grpc::ClientContext ctx;
+// An authorization header that the server must refuse, and the message of
+// the UNAUTHENTICATED status that it returns.
+struct RefusedKey {
+  const char* name;
+  std::optional<std::string> authorization;
+  const char* message;
+};
 
-  auto status = stub->ListCollections(&ctx, req, &resp);
-  CHECK_FALSE(status.ok());
-  CHECK((status.error_code() == grpc::StatusCode::UNAUTHENTICATED ||
-         status.error_code() == grpc::StatusCode::CANCELLED));
+const RefusedKey kRefusedKeys[] = {
+    {"no header", std::nullopt,
+     "Missing authorization header. Use: authorization: Bearer <api-key>"},
+    {"no bearer token", "Basic abc123", "Invalid authorization format. Expected: Bearer <api-key>"},
+    {"an unknown key", "Bearer nonexistent-key", "Invalid API key"},
+};
+
+// Calls `method` with an empty request message, so the test needs no request
+// type. A client-streaming method gets a stream of one message.
+grpc::Status CallWithEmptyRequest(const std::shared_ptr<grpc::Channel>& channel,
+                                  const google::protobuf::MethodDescriptor& method,
+                                  const std::optional<std::string>& authorization) {
+  grpc::GenericStub stub(channel);
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(10));
+  if (authorization) context.AddMetadata("authorization", *authorization);
+  grpc::Slice empty(std::string{});
+  grpc::ByteBuffer request(&empty, 1);
+  grpc::ByteBuffer response;
+  std::promise<grpc::Status> done;
+  stub.UnaryCall(&context, absl::StrCat("/", method.service()->full_name(), "/", method.name()),
+                 grpc::StubOptions(), &request, &response,
+                 [&done](grpc::Status status) { done.set_value(std::move(status)); });
+  return done.get_future().get();
 }
 
-TEST_CASE_FIXTURE(AuthIntegrationTest, "WrongKeyRejected") {
-  auto stub = MakeStub();
-  proto::ListCollectionsRequest req;
-  proto::ListCollectionsResponse resp;
-  grpc::ClientContext ctx;
-  ctx.AddMetadata("authorization", "Bearer nonexistent-key");
+// Calls every method of the service `service_name` at `address` with each
+// refused key. A method in `exceptions` must return the code given there.
+// Every other method must return UNAUTHENTICATED with the message of the key,
+// so a new RPC that does not check the key first fails this test.
+void CheckEveryMethodRefusesTheKeys(const std::string& address, const std::string& service_name,
+                                    const std::map<std::string, grpc::StatusCode>& exceptions) {
+  const auto* service =
+      google::protobuf::DescriptorPool::generated_pool()->FindServiceByName(service_name);
+  REQUIRE(service != nullptr);
+  for (const auto& [name, code] : exceptions) {
+    INFO("exception " << name);
+    CHECK(service->FindMethodByName(name) != nullptr);
+  }
 
-  auto status = stub->ListCollections(&ctx, req, &resp);
-  CHECK_FALSE(status.ok());
-  CHECK((status.error_code() == grpc::StatusCode::UNAUTHENTICATED ||
-         status.error_code() == grpc::StatusCode::CANCELLED));
+  auto channel = grpc::CreateChannel(address, grpc::InsecureChannelCredentials());
+  for (int i = 0; i < service->method_count(); ++i) {
+    const auto& method = *service->method(i);
+    REQUIRE_FALSE(method.server_streaming());
+    for (const auto& key : kRefusedKeys) {
+      INFO(method.name() << " with " << key.name);
+      const auto status = CallWithEmptyRequest(channel, method, key.authorization);
+      INFO("got code " << static_cast<int>(status.error_code()) << ": " << status.error_message());
+      if (auto exception = exceptions.find(method.name()); exception != exceptions.end()) {
+        CHECK_EQ(status.error_code(), exception->second);
+      } else {
+        CHECK_EQ(status.error_code(), grpc::StatusCode::UNAUTHENTICATED);
+        CHECK_EQ(status.error_message(), key.message);
+      }
+    }
+  }
 }
 
-TEST_CASE_FIXTURE(AuthIntegrationTest, "BadFormatRejected") {
-  auto stub = MakeStub();
-  proto::ListCollectionsRequest req;
-  proto::ListCollectionsResponse resp;
-  grpc::ClientContext ctx;
-  ctx.AddMetadata("authorization", "Basic abc123");
+// The fixture has no bulk importer and no backup manager, so the import and
+// backup RPCs also show that the key is checked before anything else.
+TEST_CASE_FIXTURE(AuthIntegrationTest,
+                  "Every single-node RPC except HealthCheck and GetStats refuses a call without a "
+                  "valid key") {
+  CheckEveryMethodRefusesTheKeys(
+      address_, proto::VectorDBService::service_full_name(),
+      {{"HealthCheck", grpc::StatusCode::OK}, {"GetStats", grpc::StatusCode::OK}});
+}
 
-  auto status = stub->ListCollections(&ctx, req, &resp);
-  CHECK_FALSE(status.ok());
-  CHECK((status.error_code() == grpc::StatusCode::UNAUTHENTICATED ||
-         status.error_code() == grpc::StatusCode::CANCELLED));
+// A proxy with RBAC behind the auth interceptor, and with no coordinator, so
+// a call that it forwards fails with UNAVAILABLE.
+class ProxyAuthTest {
+ public:
+  ProxyAuthTest() {
+    auth::AuthConfig config;
+    config.enabled = true;
+    config.roles = {{"admin-key", "admin", {}}};
+    auto rbac_store = auth::RbacStore::Create(config);
+    REQUIRE(rbac_store.ok());
+    std::shared_ptr<auth::RbacStore> store = std::move(*rbac_store);
+    service_ = std::make_unique<service::ProxyService>(std::vector<std::string>{}, "",
+                                                       test::ClusterTls(), store);
+
+    std::vector<std::unique_ptr<grpc::experimental::ServerInterceptorFactoryInterface>> creators;
+    creators.push_back(std::make_unique<rpc::ApiKeyAuthInterceptorFactory>(store));
+    grpc::ServerBuilder builder;
+    int port = 0;
+    builder.AddListeningPort("localhost:0", grpc::InsecureServerCredentials(), &port);
+    builder.RegisterService(service_.get());
+    builder.experimental().SetInterceptorCreators(std::move(creators));
+    server_ = builder.BuildAndStart();
+    REQUIRE(server_ != nullptr);
+    address_ = "localhost:" + std::to_string(port);
+  }
+
+  ~ProxyAuthTest() {
+    server_->Shutdown();
+    server_->Wait();
+  }
+
+  std::unique_ptr<service::ProxyService> service_;
+  std::unique_ptr<grpc::Server> server_;
+  std::string address_;
+};
+
+// The proxy does not implement the import RPCs, so they get the UNIMPLEMENTED
+// of the generated service, and no proxy code runs.
+TEST_CASE_FIXTURE(ProxyAuthTest,
+                  "Every proxy RPC except HealthCheck and GetStats refuses a call without a valid "
+                  "key before it forwards the call") {
+  CheckEveryMethodRefusesTheKeys(address_, proto::VectorDBService::service_full_name(),
+                                 {{"HealthCheck", grpc::StatusCode::OK},
+                                  {"GetStats", grpc::StatusCode::UNAVAILABLE},
+                                  {"BulkImport", grpc::StatusCode::UNIMPLEMENTED},
+                                  {"GetImportStatus", grpc::StatusCode::UNIMPLEMENTED},
+                                  {"CancelImport", grpc::StatusCode::UNIMPLEMENTED}});
+}
+
+// The handler reads each message after the interceptor checked the key, so
+// the result of the check must last for the whole call.
+TEST_CASE_FIXTURE(AuthIntegrationTest, "StreamInsert with a valid key writes every message") {
+  CreateCollectionAsAdmin("test_collection");
+  auto stub = MakeStub();
+  grpc::ClientContext ctx;
+  ctx.AddMetadata("authorization", "Bearer rw-key");
+  proto::InsertResponse resp;
+  auto writer = stub->StreamInsert(&ctx, &resp);
+  for (uint64_t id = 1; id <= 3; ++id) {
+    proto::InsertRequest req;
+    req.set_collection_name("test_collection");
+    *req.add_vectors() = MakeVectorWithId(id);
+    REQUIRE(writer->Write(req));
+  }
+  writer->WritesDone();
+  const auto status = writer->Finish();
+  INFO(status.error_message());
+  REQUIRE(status.ok());
+  CHECK_EQ(resp.inserted_count(), 3);
 }
 
 // ============================================================================

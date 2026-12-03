@@ -42,6 +42,9 @@ grpc::Status VectorDBService::Insert(grpc::ServerContext* context,
 grpc::Status VectorDBService::StreamInsert(grpc::ServerContext* context,
                                            grpc::ServerReader<proto::InsertRequest>* reader,
                                            proto::InsertResponse* response) {
+  // The collection is known only from the first message, so the permission
+  // is checked before the stream is read, and the collection after.
+  RETURN_IF_ERROR(guard_.Check(auth::Permission::STREAM_INSERT, ""));
   common::MetricsTimer timer(common::MetricsRegistry::Instance(),
                              common::MetricsTimer::OperationType::INSERT, "stream");
 
