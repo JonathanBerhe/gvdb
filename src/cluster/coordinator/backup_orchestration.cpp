@@ -240,7 +240,7 @@ absl::StatusOr<std::string> Coordinator::StartRestoreDistributed(
   };
 
   return restore_manager_->StartRestoreDistributed(source, backup_id, target_collection_id,
-                                                   shard_ids, executor);
+                                                   target_collection_name, shard_ids, executor);
 }
 
 absl::StatusOr<storage::BackupJobStatus> Coordinator::GetDistributedBackupStatus(

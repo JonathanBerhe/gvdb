@@ -217,8 +217,8 @@ absl::Status RestoreManager::RunShardRestore(const BackupTarget& source,
 
 absl::StatusOr<std::string> RestoreManager::StartRestoreSingleShard(
     const BackupTarget& source, const std::string& backup_id,
-    core::CollectionId target_collection_id, core::ShardId shard_id,
-    const std::shared_ptr<ISegmentStore>& segment_store) {
+    core::CollectionId target_collection_id, const std::string& target_collection_name,
+    core::ShardId shard_id, const std::shared_ptr<ISegmentStore>& segment_store) {
   if (backup_id.empty()) {
     return absl::InvalidArgumentError("backup_id is required");
   }
@@ -235,6 +235,7 @@ absl::StatusOr<std::string> RestoreManager::StartRestoreSingleShard(
   job->source = source;
   job->backup_id = backup_id;
   job->target_collection_id = core::ToUInt32(target_collection_id);
+  job->target_collection_name = target_collection_name;
   job->shards_total = 1;
   job->start_time = std::chrono::steady_clock::now();
 
@@ -273,8 +274,8 @@ void RestoreManager::ExecuteSingleShardJob(const std::shared_ptr<RestoreJob>& jo
 
 absl::StatusOr<std::string> RestoreManager::StartRestoreDistributed(
     const BackupTarget& source, const std::string& backup_id,
-    core::CollectionId target_collection_id, const std::vector<core::ShardId>& shard_ids,
-    ShardRestoreExecutor executor) {
+    core::CollectionId target_collection_id, const std::string& target_collection_name,
+    const std::vector<core::ShardId>& shard_ids, ShardRestoreExecutor executor) {
   if (backup_id.empty()) {
     return absl::InvalidArgumentError("backup_id is required");
   }
@@ -293,6 +294,7 @@ absl::StatusOr<std::string> RestoreManager::StartRestoreDistributed(
   job->source = source;
   job->backup_id = backup_id;
   job->target_collection_id = core::ToUInt32(target_collection_id);
+  job->target_collection_name = target_collection_name;
   job->shards_total = static_cast<uint32_t>(shard_ids.size());
   job->start_time = std::chrono::steady_clock::now();
 
@@ -343,6 +345,7 @@ absl::StatusOr<RestoreJobStatus> RestoreManager::GetStatus(const std::string& re
   }
   RestoreJobStatus s;
   s.restore_id = job->id;
+  s.target_collection_name = job->target_collection_name;
   s.state = job->state.load();
   s.shards_total = job->shards_total.load();
   s.shards_completed = job->shards_completed.load();

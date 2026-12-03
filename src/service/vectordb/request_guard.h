@@ -25,6 +25,10 @@ class RequestGuard {
   [[nodiscard]] grpc::Status Check(auth::Permission permission,
                                    const std::string& collection_name) const;
 
+  // True when the current key may see `collection_name`, or without an RBAC
+  // store. A list of collections shows only these.
+  [[nodiscard]] bool CanSee(const std::string& collection_name) const;
+
   // Check for a request on one collection. When the check passes, it also
   // records the collection, and the item count when given, for the audit log.
   [[nodiscard]] grpc::Status Authorize(auth::Permission permission,

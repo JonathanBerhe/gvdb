@@ -33,6 +33,7 @@ def _backup_status_response(state, **overrides):
         "error_message": "",
         "elapsed_seconds": 1.5,
         "manifest_uri": "",
+        "collection_name": "docs",
     }
     defaults.update(overrides)
     return pb.GetBackupStatusResponse(**defaults)
@@ -46,6 +47,7 @@ def _restore_status_response(state, **overrides):
         "shards_completed": 2,
         "error_message": "",
         "elapsed_seconds": 0.5,
+        "target_collection_name": "docs_copy",
     }
     defaults.update(overrides)
     return pb.GetRestoreStatusResponse(**defaults)
@@ -221,6 +223,7 @@ class TestRequestMapping:
             error_message="",
             elapsed_seconds=1.5,
             manifest_uri="s3://bkt/backups/bk-1/manifest.json",
+            collection_name="docs",
         )
 
     def test_get_restore_status_maps_fields(self, offline_client):
@@ -240,6 +243,7 @@ class TestRequestMapping:
             shards_completed=1,
             error_message="",
             elapsed_seconds=0.5,
+            target_collection_name="docs_copy",
         )
 
     def test_cancel_backup(self, offline_client):

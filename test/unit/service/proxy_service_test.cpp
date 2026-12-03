@@ -59,8 +59,41 @@ class MockCoordinatorService : public proto::VectorDBService::Service {
     collection->set_collection_name("test_collection");
     collection->set_dimension(128);
     collection->set_metric_type("L2");
+    auto* other = response->add_collections();
+    other->set_collection_id(2);
+    other->set_collection_name("other_coll");
+    other->set_dimension(128);
+    other->set_metric_type("L2");
     return grpc::Status::OK;
   }
+
+  // A backup job "bk-<collection>" copies <collection>, and a restore job
+  // "rs-<collection>" writes <collection>.
+  grpc::Status GetBackupStatus(grpc::ServerContext* /*context*/,
+                               const proto::GetBackupStatusRequest* request,
+                               proto::GetBackupStatusResponse* response) override {
+    response->set_backup_id(request->backup_id());
+    response->set_collection_name(request->backup_id().substr(3));
+    return grpc::Status::OK;
+  }
+
+  grpc::Status GetRestoreStatus(grpc::ServerContext* /*context*/,
+                                const proto::GetRestoreStatusRequest* request,
+                                proto::GetRestoreStatusResponse* response) override {
+    response->set_restore_id(request->restore_id());
+    response->set_target_collection_name(request->restore_id().substr(3));
+    return grpc::Status::OK;
+  }
+
+  grpc::Status CancelBackup(grpc::ServerContext* /*context*/,
+                            const proto::CancelBackupRequest* /*request*/,
+                            proto::CancelBackupResponse* response) override {
+    cancel_backup_calls++;
+    response->set_success(true);
+    return grpc::Status::OK;
+  }
+
+  std::atomic<int> cancel_backup_calls{0};
 
   grpc::Status GetStats(grpc::ServerContext* /*context*/, const proto::GetStatsRequest* /*request*/,
                         proto::GetStatsResponse* response) override {
@@ -290,7 +323,8 @@ TEST_CASE_FIXTURE(ProxyServiceTest, "ListCollectionsRoutesToCoordinator") {
   auto status = proxy_service_->ListCollections(&context, &request, &response);
 
   CHECK(status.ok());
-  CHECK_EQ(response.collections_size(), 1);
+  // Without RBAC, the list holds every collection.
+  REQUIRE_EQ(response.collections_size(), 2);
   CHECK_EQ(response.collections(0).collection_name(), "test_collection");
   CHECK_EQ(mock_coordinator_->list_collections_calls.load(), 1);
 }
@@ -625,6 +659,56 @@ TEST_CASE_FIXTURE(ProxyRbacTest, "Proxy checks the role before it forwards") {
     // An allowed call reaches one backend, a refused one reaches none.
     CHECK_EQ(BackendCalls() - before, row.expected == Code::OK ? 1 : 0);
   }
+}
+
+// Backup and restore jobs name their collection in the status. The proxy
+// checks the key against that collection, and lists only the collections
+// that the key reaches.
+TEST_CASE_FIXTURE(ProxyRbacTest, "Proxy checks backup jobs and the collection list") {
+  using Code = grpc::StatusCode;
+  const auto backup_status = [&](const char* key, const char* backup_id) {
+    auth::AuthContext::SetCurrentKey(key);
+    grpc::ServerContext context;
+    proto::GetBackupStatusRequest request;
+    request.set_backup_id(backup_id);
+    proto::GetBackupStatusResponse response;
+    return proxy_service_->GetBackupStatus(&context, &request, &response).error_code();
+  };
+  CHECK_EQ(backup_status("rw-key", "bk-test_collection"), Code::OK);
+  CHECK_EQ(backup_status("rw-key", "bk-other_coll"), Code::PERMISSION_DENIED);
+
+  const auto cancel = [&](const char* key, const char* backup_id) {
+    auth::AuthContext::SetCurrentKey(key);
+    grpc::ServerContext context;
+    proto::CancelBackupRequest request;
+    request.set_backup_id(backup_id);
+    proto::CancelBackupResponse response;
+    return proxy_service_->CancelBackup(&context, &request, &response).error_code();
+  };
+  CHECK_EQ(cancel("rw-key", "bk-other_coll"), Code::PERMISSION_DENIED);
+  CHECK_EQ(mock_coordinator_->cancel_backup_calls, 0);
+  CHECK_EQ(cancel("rw-key", "bk-test_collection"), Code::OK);
+  CHECK_EQ(mock_coordinator_->cancel_backup_calls, 1);
+
+  const auto restore_status = [&](const char* key) {
+    auth::AuthContext::SetCurrentKey(key);
+    grpc::ServerContext context;
+    proto::GetRestoreStatusRequest request;
+    request.set_restore_id("rs-test_collection");
+    proto::GetRestoreStatusResponse response;
+    return proxy_service_->GetRestoreStatus(&context, &request, &response).error_code();
+  };
+  CHECK_EQ(restore_status("admin-key"), Code::OK);
+  // A readwrite role cannot restore.
+  CHECK_EQ(restore_status("rw-key"), Code::PERMISSION_DENIED);
+
+  auth::AuthContext::SetCurrentKey("ro-key");
+  grpc::ServerContext context;
+  proto::ListCollectionsRequest request;
+  proto::ListCollectionsResponse response;
+  REQUIRE(proxy_service_->ListCollections(&context, &request, &response).ok());
+  REQUIRE_EQ(response.collections_size(), 1);
+  CHECK_EQ(response.collections(0).collection_name(), "test_collection");
 }
 
 }  // namespace

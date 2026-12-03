@@ -78,10 +78,13 @@ grpc::Status CollectionAdmin::DropCollection(const proto::DropCollectionRequest&
   return grpc::Status::OK;
 }
 
-grpc::Status CollectionAdmin::ListCollections(proto::ListCollectionsResponse* response) {
+grpc::Status CollectionAdmin::ListCollections(
+    absl::FunctionRef<bool(const std::string& collection_name)> visible,
+    proto::ListCollectionsResponse* response) {
   auto collections = resolver_.ListCollections();
 
   for (const auto& coll : collections) {
+    if (!visible(coll.collection_name)) continue;
     auto* info = response->add_collections();
     info->set_collection_id(core::ToUInt32(coll.collection_id));
     info->set_collection_name(coll.collection_name);

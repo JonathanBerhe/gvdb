@@ -39,6 +39,8 @@ Wildcards (`["*"]`) grant access to every collection.
 
 Each entry must have a `key` and a `role`. A role other than `admin` must also list its `collections`. If an entry breaks one of these rules, the server does not start and logs "Invalid auth config".
 
+`ListCollections` returns only the collections that the role of the key reaches. `GetBackupStatus` and `CancelBackup` need the `BACKUP` permission on the collection of the backup. `GetRestoreStatus` needs the `RESTORE` permission on the target collection of the restore.
+
 ## Connect with an API key
 
 === "Python"

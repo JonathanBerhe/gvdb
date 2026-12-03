@@ -29,6 +29,7 @@ struct RestoreJob {
   BackupTarget source;
   std::string backup_id;
   uint32_t target_collection_id = 0;
+  std::string target_collection_name;
   std::atomic<BackupState> state{BackupState::PENDING};
   std::atomic<uint32_t> shards_total{0};
   std::atomic<uint32_t> shards_completed{0};
@@ -49,6 +50,9 @@ struct RestoreJob {
 
 struct RestoreJobStatus {
   std::string restore_id;
+  // The collection that the restore writes. The status RPC checks the
+  // permission of the caller on it.
+  std::string target_collection_name;
   BackupState state = BackupState::PENDING;
   uint32_t shards_total = 0;
   uint32_t shards_completed = 0;
@@ -89,8 +93,8 @@ class RestoreManager {
   // matches that id (the single-node path does not remap).
   [[nodiscard]] absl::StatusOr<std::string> StartRestoreSingleShard(
       const BackupTarget& source, const std::string& backup_id,
-      core::CollectionId target_collection_id, core::ShardId shard_id,
-      const std::shared_ptr<ISegmentStore>& segment_store);
+      core::CollectionId target_collection_id, const std::string& target_collection_name,
+      core::ShardId shard_id, const std::shared_ptr<ISegmentStore>& segment_store);
 
   // Per-shard restore executor used by the multi-shard orchestration
   // path. Caller (Coordinator) dispatches RestoreShard to the data-node
@@ -106,8 +110,8 @@ class RestoreManager {
   // state reflects the first failure.
   [[nodiscard]] absl::StatusOr<std::string> StartRestoreDistributed(
       const BackupTarget& source, const std::string& backup_id,
-      core::CollectionId target_collection_id, const std::vector<core::ShardId>& shard_ids,
-      ShardRestoreExecutor executor);
+      core::CollectionId target_collection_id, const std::string& target_collection_name,
+      const std::vector<core::ShardId>& shard_ids, ShardRestoreExecutor executor);
 
   [[nodiscard]] absl::StatusOr<RestoreJobStatus> GetStatus(const std::string& restore_id) const;
 

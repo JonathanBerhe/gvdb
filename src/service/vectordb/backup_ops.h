@@ -28,7 +28,8 @@ namespace service {
 // Without one (VectorDBService), the local managers run the single-shard
 // path against the segment store; a null manager makes its RPCs return
 // UNIMPLEMENTED. The handlers check the permission of BackupCollection and
-// RestoreCollection first. CancelBackup checks it here, after the job lookup.
+// RestoreCollection first. GetBackupStatus, GetRestoreStatus and CancelBackup
+// check it here, after the job lookup gives the collection.
 //
 // The resolver and the guard must outlive the backup ops.
 class BackupOps {

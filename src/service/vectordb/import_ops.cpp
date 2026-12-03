@@ -90,7 +90,7 @@ grpc::Status ImportOps::GetImportStatus(const proto::GetImportStatusRequest& req
   }
 
   // RBAC: check read access on the import's collection
-  RETURN_IF_ERROR(guard_.Check(auth::Permission::SEARCH, result->collection_name));
+  RETURN_IF_ERROR(guard_.Authorize(auth::Permission::SEARCH, result->collection_name));
 
   auto& status = *result;
   response->set_import_id(status.import_id);
@@ -120,7 +120,7 @@ grpc::Status ImportOps::CancelImport(const proto::CancelImportRequest& request,
   if (!job_status.ok()) {
     return rpc::ToGrpcStatus(job_status.status());
   }
-  RETURN_IF_ERROR(guard_.Check(auth::Permission::INSERT, job_status->collection_name));
+  RETURN_IF_ERROR(guard_.Authorize(auth::Permission::INSERT, job_status->collection_name));
 
   auto status = bulk_importer_->CancelImport(request.import_id());
   if (!status.ok()) {
