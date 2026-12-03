@@ -90,9 +90,8 @@ grpc::StatusCode Call(const std::shared_ptr<grpc::Channel>& channel) {
   return stub->HealthCheck(&ctx, request, &response).error_code();
 }
 
-std::shared_ptr<const InternalTls> CreateOrFail(const InternalTlsFiles& files,
-                                                std::chrono::seconds refresh =
-                                                    InternalTls::kRefreshInterval) {
+std::shared_ptr<const InternalTls> CreateOrFail(
+    const InternalTlsFiles& files, std::chrono::seconds refresh = InternalTls::kRefreshInterval) {
   auto tls = InternalTls::Create(files, refresh);
   REQUIRE_MESSAGE(tls.ok(), tls.status().ToString());
   return *tls;
@@ -111,7 +110,9 @@ TEST_CASE("InternalTls::Create refuses a file that is not set, cannot be read or
     std::string message_start;
   };
   const Row rows[] = {
-      {"no CA", {.cert_path = good.cert_path, .key_path = good.key_path}, "ca_cert_path is not set"},
+      {"no CA",
+       {.cert_path = good.cert_path, .key_path = good.key_path},
+       "ca_cert_path is not set"},
       {"no certificate",
        {.ca_cert_path = good.ca_cert_path, .key_path = good.key_path},
        "cert_path is not set"},
@@ -201,8 +202,7 @@ TEST_CASE("A renewed certificate applies to new connections without a restart") 
   CopyFiles(test::ForeignClusterTlsFiles(), dir);
   CHECK(test::WaitFor(
       [&] {
-        return Call(foreign->MakeChannel(server.Target(), args)) ==
-               grpc::StatusCode::UNIMPLEMENTED;
+        return Call(foreign->MakeChannel(server.Target(), args)) == grpc::StatusCode::UNIMPLEMENTED;
       },
       std::chrono::seconds(15)));
   CHECK(Call(cluster->MakeChannel(server.Target(), args)) == grpc::StatusCode::UNAVAILABLE);
