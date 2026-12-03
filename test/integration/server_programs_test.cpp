@@ -140,12 +140,24 @@ std::unique_ptr<proto::VectorDBService::Stub> ClusterClient(const std::string& a
   return proto::VectorDBService::NewStub(ClusterTls()->MakeChannel(address));
 }
 
-// The configuration of a cluster program: the files of the test cluster
-// certificate.
+// The API key of the admin role in WriteClusterConfig.
+constexpr char kAdminKey[] = "programs-test-admin-key";
+
+// The configuration of the cluster programs: the files of the test cluster
+// certificate, and auth with one admin key. All programs read the same file,
+// as in the Helm chart. The proxy checks the key, and the coordinator
+// ignores server.auth.
 std::filesystem::path WriteClusterConfig(const ScopedTempDir& dir) {
   const auto& files = ClusterTlsFiles();
   const auto path = dir / "cluster.yaml";
-  std::ofstream(path) << "cluster:\n"
+  std::ofstream(path) << "server:\n"
+                      << "  auth:\n"
+                      << "    enabled: true\n"
+                      << "    roles:\n"
+                      << "      - key: " << kAdminKey << "\n"
+                      << "        role: admin\n"
+                      << "        collections: [\"*\"]\n"
+                      << "cluster:\n"
                       << "  internal_tls:\n"
                       << "    ca_cert_path: " << files.ca_cert_path << "\n"
                       << "    cert_path: " << files.cert_path << "\n"
@@ -183,20 +195,28 @@ grpc::StatusCode HealthCheck(const std::shared_ptr<grpc::Channel>& channel) {
   return client->HealthCheck(&ctx, req, &resp).error_code();
 }
 
-grpc::Status CreateCollection(proto::VectorDBService::Stub& client, const std::string& name) {
+// A client context that sends `api_key` when it is not empty.
+std::unique_ptr<grpc::ClientContext> NewContext(const std::string& api_key) {
+  auto ctx = std::make_unique<grpc::ClientContext>();
+  if (!api_key.empty()) ctx->AddMetadata("authorization", "Bearer " + api_key);
+  return ctx;
+}
+
+grpc::Status CreateCollection(proto::VectorDBService::Stub& client, const std::string& name,
+                              const std::string& api_key = "") {
   proto::CreateCollectionRequest req;
   req.set_collection_name(name);
   req.set_dimension(4);
   req.set_metric(proto::CreateCollectionRequest::L2);
   req.set_index_type(proto::CreateCollectionRequest::FLAT);
   proto::CreateCollectionResponse resp;
-  grpc::ClientContext ctx;
-  return client.CreateCollection(&ctx, req, &resp);
+  return client.CreateCollection(NewContext(api_key).get(), req, &resp);
 }
 
 // Inserts the vectors (i, 0, 0, 0) with id i for i in 1..5, then checks
 // that a search for (1, 0, 0, 0) finds id 1 first.
-void InsertAndSearch(proto::VectorDBService::Stub& client, const std::string& name) {
+void InsertAndSearch(proto::VectorDBService::Stub& client, const std::string& name,
+                     const std::string& api_key = "") {
   {
     proto::InsertRequest req;
     req.set_collection_name(name);
@@ -208,8 +228,7 @@ void InsertAndSearch(proto::VectorDBService::Stub& client, const std::string& na
       for (float value : {static_cast<float>(i), 0.0f, 0.0f, 0.0f}) values->add_values(value);
     }
     proto::InsertResponse resp;
-    grpc::ClientContext ctx;
-    auto status = client.Insert(&ctx, req, &resp);
+    auto status = client.Insert(NewContext(api_key).get(), req, &resp);
     INFO("Insert: " << status.error_message());
     REQUIRE(status.ok());
     CHECK_EQ(resp.inserted_count(), 5);
@@ -222,8 +241,7 @@ void InsertAndSearch(proto::VectorDBService::Stub& client, const std::string& na
     query->set_dimension(4);
     for (float value : {1.0f, 0.0f, 0.0f, 0.0f}) query->add_values(value);
     proto::SearchResponse resp;
-    grpc::ClientContext ctx;
-    auto status = client.Search(&ctx, req, &resp);
+    auto status = client.Search(NewContext(api_key).get(), req, &resp);
     INFO("Search: " << status.error_message());
     REQUIRE(status.ok());
     REQUIRE_GT(resp.results_size(), 0);
@@ -379,7 +397,10 @@ TEST_CASE("The single node serves a collection with tiered storage and exits on 
 }
 
 // The proxy sends writes to the data nodes and reads to the query nodes,
-// which search the data nodes, as in the Helm chart.
+// which search the data nodes, as in the Helm chart. Auth is on in the
+// configuration of every program: the proxy checks the API key of the
+// client, and the coordinator still serves the heartbeats and the calls of
+// the other cluster processes.
 TEST_CASE("A coordinator, a data node, a query node and a proxy serve a collection") {
   ScopedTempDir dir("gvdb_cluster");
   const std::string config = WriteClusterConfig(dir).string();
@@ -431,11 +452,15 @@ TEST_CASE("A coordinator, a data node, a query node and a proxy serve a collecti
     // The coordinator places shards only on data nodes that sent a
     // heartbeat, so the first calls can fail.
     grpc::Status status;
-    CHECK(WaitFor([&] { return (status = CreateCollection(*client, "smoke")).ok(); }, seconds(30),
-                  std::chrono::milliseconds(200)));
+    CHECK(WaitFor([&] { return (status = CreateCollection(*client, "smoke", kAdminKey)).ok(); },
+                  seconds(30), std::chrono::milliseconds(200)));
     INFO("CreateCollection: " << status.error_message());
     REQUIRE(status.ok());
-    InsertAndSearch(*client, "smoke");
+    InsertAndSearch(*client, "smoke", kAdminKey);
+
+    // The proxy refuses a client without a key.
+    CHECK_FALSE(CreateCollection(*client, "no_key").ok());
+    CHECK_NE(coordinator.Log().find("server.auth is ignored"), std::string::npos);
   }
 
   // Clients first: a program waits for the open channels of its clients

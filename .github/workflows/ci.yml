@@ -816,32 +816,32 @@ jobs:
       - name: helm template smoke (TLS / cert-manager + External Secrets)
         if: steps.filter.outputs.gvdb-chart == 'true'
         run: |
-          # TLS on with cert-manager: a Certificate is emitted, the
-          # coordinator, the data node and the proxy mount the TLS secret at
-          # /etc/gvdb/tls, and the rendered server config carries the tls
-          # block. The query node serves no client, so it does not mount it.
+          # Client TLS on with cert-manager: a Certificate for the proxy is
+          # emitted, only the proxy mounts its Secret at /etc/gvdb/tls, and
+          # only proxy.yaml, which the proxy reads, carries server.tls.
           tls=$(helm template gvdb deploy/helm/gvdb \
-            --set tls.enabled=true \
-            --set tls.certManager.enabled=true)
-          echo "$tls" | grep -q '^  secretName: gvdb-tls$' || \
+            --set clientTls.enabled=true \
+            --set clientTls.certManager.enabled=true)
+          echo "$tls" | grep -q '^  secretName: gvdb-client-tls$' || \
             { echo "ERROR: cert-manager Certificate not emitted"; exit 1; }
           echo "$tls" | grep -q 'cert_path: /etc/gvdb/tls/tls.crt' || \
-            { echo "ERROR: server.tls block missing from config"; exit 1; }
-          mounts=$(echo "$tls" | grep -c 'mountPath: /etc/gvdb/tls')
-          if [ "$mounts" -ne 3 ]; then
-            echo "ERROR: expected TLS mount on 3 workloads (coordinator, data-node, proxy), got $mounts"; exit 1
+            { echo "ERROR: server.tls block missing from proxy.yaml"; exit 1; }
+          mounts=$(echo "$tls" | grep -c 'mountPath: /etc/gvdb/tls$')
+          if [ "$mounts" -ne 1 ]; then
+            echo "ERROR: expected the client TLS mount only on the proxy, got $mounts mounts"; exit 1
           fi
-          if helm template gvdb deploy/helm/gvdb \
-            --set tls.enabled=true \
-            --set tls.certManager.enabled=true \
-            --show-only templates/query-node-statefulset.yaml \
-            | grep -q 'mountPath: /etc/gvdb/tls$'; then
-            echo "ERROR: query-node must not mount the TLS secret of the clients"; exit 1
+          helm template gvdb deploy/helm/gvdb --show-only templates/proxy-deployment.yaml \
+            | grep -q '/etc/gvdb/proxy.yaml' || \
+            { echo "ERROR: the proxy must read proxy.yaml"; exit 1; }
+          if helm template gvdb deploy/helm/gvdb --set clientTls.enabled=true \
+            --show-only templates/configmap.yaml \
+            | sed -n '/config.yaml: |/,/proxy.yaml: |/p' | grep -q 'cert_path: /etc/gvdb/tls'; then
+            echo "ERROR: config.yaml of the cluster processes must not carry server.tls"; exit 1
           fi
           # A typo'd/empty issuer must fail fast rather than emit a dangling ref.
           if helm template gvdb deploy/helm/gvdb \
-            --set tls.certManager.enabled=true \
-            --set tls.certManager.issuerRef.name="" 2>/dev/null; then
+            --set clientTls.certManager.enabled=true \
+            --set clientTls.certManager.issuerRef.name="" 2>/dev/null; then
             echo "ERROR: empty cert-manager issuer should fail"; exit 1
           fi
           # External Secrets: an ExternalSecret on the GA v1 API is emitted.

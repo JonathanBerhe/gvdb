@@ -111,9 +111,6 @@ spec:
             - name: config
               mountPath: /etc/gvdb
             {{- include "gvdb.internalTls.volumeMount" . | nindent 12 }}
-            {{- if .Values.tls.enabled }}
-            {{- include "gvdb.tls.volumeMount" . | nindent 12 }}
-            {{- end }}
           readinessProbe:
             tcpSocket:
               port: 50060
@@ -131,9 +128,6 @@ spec:
           configMap:
             name: {{ include "gvdb.fullname" . }}-config
         {{- include "gvdb.internalTls.volume" . | nindent 8 }}
-        {{- if .Values.tls.enabled }}
-        {{- include "gvdb.tls.volume" . | nindent 8 }}
-        {{- end }}
   volumeClaimTemplates:
     - metadata:
         name: data

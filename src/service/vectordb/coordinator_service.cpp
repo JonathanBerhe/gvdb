@@ -12,17 +12,15 @@
 namespace gvdb::service {
 
 CoordinatorService::CoordinatorService(std::shared_ptr<cluster::Coordinator> coordinator,
-                                       std::shared_ptr<compute::QueryExecutor> query_executor,
-                                       std::shared_ptr<auth::RbacStore> rbac_store)
+                                       std::shared_ptr<compute::QueryExecutor> query_executor)
     : resolver_(MakeCoordinatorResolver(coordinator)),
-      guard_(std::move(rbac_store)),
+      guard_(/*rbac_store=*/nullptr),
       admin_(*resolver_, std::move(query_executor)),
       // Backups fan out to the shards through the coordinator, so the
       // coordinator needs no local managers or segment store.
       backup_(*resolver_, /*segment_store=*/nullptr, guard_, /*backup_manager=*/nullptr,
               /*restore_manager=*/nullptr, std::move(coordinator)) {
-  common::Logger::Instance().Info("CoordinatorService initialized (RBAC {})",
-                                  guard_.enabled() ? "enabled" : "disabled");
+  common::Logger::Instance().Info("CoordinatorService initialized");
 }
 
 CoordinatorService::~CoordinatorService() = default;
@@ -45,10 +43,8 @@ grpc::Status CoordinatorService::DropCollection(grpc::ServerContext* /*context*/
 grpc::Status CoordinatorService::ListCollections(grpc::ServerContext* /*context*/,
                                                  const proto::ListCollectionsRequest* /*request*/,
                                                  proto::ListCollectionsResponse* response) {
-  RETURN_IF_ERROR(guard_.Check(auth::Permission::LIST_COLLECTIONS, ""));
-  return admin_.ListCollections(
-      [this](const std::string& collection_name) { return guard_.CanSee(collection_name); },
-      response);
+  return admin_.ListCollections([](const std::string& /*collection_name*/) { return true; },
+                                response);
 }
 
 grpc::Status CoordinatorService::BackupCollection(grpc::ServerContext* /*context*/,

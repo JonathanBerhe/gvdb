@@ -1,0 +1,37 @@
+{{- if .Values.clientTls.certManager.enabled }}
+{{- $fullname := include "gvdb.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $domain := include "gvdb.clusterDomain" . -}}
+{{- $tls := .Values.clientTls.certManager -}}
+# cert-manager Certificate for the TLS of the proxy listener, which clients
+# connect to. The keypair lands in the <release>-client-tls Secret, which the
+# proxy mounts at /etc/gvdb/tls. Requires cert-manager and the referenced
+# issuer to exist.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "gvdb.clientTls.secretName" . }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "gvdb.labels" . | nindent 4 }}
+spec:
+  secretName: {{ include "gvdb.clientTls.secretName" . }}
+  duration: {{ $tls.duration | quote }}
+  renewBefore: {{ $tls.renewBefore | quote }}
+  privateKey:
+    algorithm: {{ $tls.privateKey.algorithm }}
+    size: {{ $tls.privateKey.size }}
+  # Clients reach the cluster through the proxy Service, or through the
+  # names in extraDnsNames (an ingress or a load balancer).
+  dnsNames:
+    - {{ $fullname }}-proxy
+    - {{ $fullname }}-proxy.{{ $ns }}.svc
+    - {{ $fullname }}-proxy.{{ $ns }}.svc.{{ $domain }}
+    {{- range $tls.extraDnsNames }}
+    - {{ . | quote }}
+    {{- end }}
+  issuerRef:
+    name: {{ required "clientTls.certManager.issuerRef.name is required" $tls.issuerRef.name }}
+    kind: {{ $tls.issuerRef.kind }}
+    group: cert-manager.io
+{{- end }}

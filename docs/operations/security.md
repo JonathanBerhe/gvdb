@@ -65,6 +65,8 @@ The [Helm chart](deploy-helm.md#internal-certificate) and the [operator](deploy-
 
 ## API keys
 
+`gvdb-single-node` and `gvdb-proxy` check the API key of each client request. In a cluster, only the proxy checks keys, because the other processes accept only cluster processes. The coordinator ignores `server.auth` and writes a warning to its log. See [RBAC](../features/rbac.md#where-gvdb-checks-the-role).
+
 Two ways to declare keys:
 
 ### 1. RBAC via `server.auth.roles` (recommended)

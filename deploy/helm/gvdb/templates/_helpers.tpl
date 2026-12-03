@@ -307,32 +307,30 @@ without losing the zone-spread default.
 {{- end }}
 
 {{/*
-Name of the Secret holding the TLS material (tls.crt / tls.key / ca.crt).
-cert-manager writes to <release>-tls when enabled; otherwise the operator-
-provided tls.existingSecret is used. Both the Certificate template and the
-per-workload volume mount resolve the name through here so they never drift.
+The Secret with the TLS keypair of the proxy listener (tls.crt / tls.key /
+ca.crt). When clientTls.certManager.enabled, client-certificate.yaml issues
+it. Otherwise it is clientTls.existingSecret.
 */}}
-{{- define "gvdb.tls.secretName" -}}
-{{- if .Values.tls.certManager.enabled -}}
-{{ include "gvdb.fullname" . }}-tls
+{{- define "gvdb.clientTls.secretName" -}}
+{{- if .Values.clientTls.certManager.enabled -}}
+{{ include "gvdb.fullname" . }}-client-tls
 {{- else -}}
-{{ .Values.tls.existingSecret }}
+{{ .Values.clientTls.existingSecret }}
 {{- end -}}
 {{- end }}
 
 {{/*
-TLS volume + volumeMount snippets, shared by every workload so the mount
-path and Secret reference are defined once. Emitted only when tls.enabled;
-the caller guards with `{{- if .Values.tls.enabled }}`.
+The volume and mount of the TLS keypair of the proxy listener. Only the
+proxy mounts it, when clientTls.enabled.
 */}}
-{{- define "gvdb.tls.volume" -}}
-- name: gvdb-tls
+{{- define "gvdb.clientTls.volume" -}}
+- name: gvdb-client-tls
   secret:
-    secretName: {{ include "gvdb.tls.secretName" . }}
+    secretName: {{ include "gvdb.clientTls.secretName" . }}
 {{- end }}
 
-{{- define "gvdb.tls.volumeMount" -}}
-- name: gvdb-tls
+{{- define "gvdb.clientTls.volumeMount" -}}
+- name: gvdb-client-tls
   mountPath: /etc/gvdb/tls
   readOnly: true
 {{- end }}

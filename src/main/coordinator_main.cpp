@@ -65,12 +65,18 @@ absl::Status Run(const Args& args) {
   // A configuration that does not load stops the program before Raft starts.
   ASSIGN_OR_RETURN(const config::GVDBConfig config, server::LoadConfig(args.config_file));
   ASSIGN_OR_RETURN(auto internal_tls, server::LoadInternalTls(config.cluster.internal_tls));
-  // Clients reach a cluster through the proxy. The coordinator serves only
-  // the other cluster processes, with the mutual TLS of the cluster.
+  // Clients reach a cluster through the proxy, which checks their API keys.
+  // The coordinator serves only the other cluster processes, with the mutual
+  // TLS of the cluster.
   if (config.server.tls.enabled) {
     common::Logger::Instance().Warn(
         "server.tls is ignored: the coordinator accepts only cluster processes with a "
         "certificate of the cluster CA (cluster.internal_tls)");
+  }
+  if (config.server.auth.enabled) {
+    common::Logger::Instance().Warn(
+        "server.auth is ignored: the proxy checks the API keys of the clients, and the "
+        "coordinator accepts only cluster processes");
   }
 
   consensus::RaftConfig raft_config;
@@ -142,13 +148,12 @@ absl::Status Run(const Args& args) {
           .node_registry = node_registry, .coordinator = coordinator, .raft_node = raft_ref});
 
   server::InterceptorFactories interceptors;
-  ASSIGN_OR_RETURN(auto rbac_store, server::AddAuthInterceptor(config.server.auth, interceptors));
   server::AddAuditInterceptor(config.logging.audit, interceptors);
 
   // Client backup and restore calls fan out to the shards through the
   // coordinator. Data operations go to the data nodes.
   auto vectordb_service =
-      std::make_unique<service::CoordinatorService>(coordinator, query_executor, rbac_store);
+      std::make_unique<service::CoordinatorService>(coordinator, query_executor);
 
   ASSIGN_OR_RETURN(
       auto grpc_server,

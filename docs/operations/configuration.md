@@ -37,6 +37,8 @@ server:
     ca_cert_path: ""          # for mutual TLS
     mutual_tls: false
 
+  # API keys of the clients: the single node and the proxy check them.
+  # The coordinator ignores this block.
   auth:
     enabled: false
     api_keys: []              # legacy: flat list, each key treated as admin

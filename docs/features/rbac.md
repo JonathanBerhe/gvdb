@@ -54,13 +54,12 @@ The client sends `authorization: Bearer <key>` as gRPC metadata.
 
 ## Where GVDB checks the role
 
-These programs authenticate the API key and check its role on each request:
+Two programs authenticate the API key and check its role on each request:
 
 - `gvdb-single-node`
 - `gvdb-proxy`, before it forwards the request into the cluster
-- `gvdb-coordinator`
 
-The data nodes and query nodes check no API key. In a cluster, clients must connect through the proxy. To stop clients from reaching the data and query nodes directly, enable the `NetworkPolicy` of the Helm chart (see [Security](../operations/security.md#network-isolation)).
+In a cluster, clients connect only to the proxy. The coordinators, the data nodes and the query nodes check no API key: they accept only the other cluster processes, with [mutual TLS](../operations/security.md#mutual-tls-between-cluster-processes). The coordinator ignores `server.auth` and writes a warning to its log.
 
 ## Legacy `api_keys` list
 
