@@ -337,3 +337,24 @@ the caller guards with `{{- if .Values.tls.enabled }}`.
   readOnly: true
 {{- end }}
 
+
+{{/*
+The Secret that holds the internal certificate (ca.crt, tls.crt, tls.key).
+internal-certificate.yaml issues it, and every workload mounts it with the
+two snippets below.
+*/}}
+{{- define "gvdb.internalTls.secretName" -}}
+{{ include "gvdb.fullname" . }}-internal-tls
+{{- end }}
+
+{{- define "gvdb.internalTls.volume" -}}
+- name: gvdb-internal-tls
+  secret:
+    secretName: {{ include "gvdb.internalTls.secretName" . }}
+{{- end }}
+
+{{- define "gvdb.internalTls.volumeMount" -}}
+- name: gvdb-internal-tls
+  mountPath: /etc/gvdb/internal-tls
+  readOnly: true
+{{- end }}

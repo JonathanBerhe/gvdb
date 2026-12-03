@@ -22,6 +22,9 @@ HELM_CHART       = deploy/helm/gvdb
 HELM_RELEASE    ?= gvdb
 HELM_NAMESPACE  ?= gvdb
 HELM_REGISTRY   ?= oci://ghcr.io/jonathanberhe/charts
+# The Helm chart issues its internal certificate with cert-manager.
+# `make kind-create` installs this release into the kind cluster.
+CERT_MANAGER_VERSION ?= v1.21.3
 # Extra cache settings for the configure step, for example
 # CMAKE_EXTRA="-DGVDB_WITH_S3=ON".
 CMAKE_EXTRA     ?=
@@ -225,6 +228,10 @@ helm-push: helm-package
 kind-create:
 	@kind get clusters 2>/dev/null | grep -q "^$(CLUSTER_NAME)$$" || \
 		kind create cluster --name $(CLUSTER_NAME) --config deploy/kind-config.yaml
+	kubectl --context kind-$(CLUSTER_NAME) apply --server-side -f \
+		https://github.com/cert-manager/cert-manager/releases/download/$(CERT_MANAGER_VERSION)/cert-manager.yaml
+	kubectl --context kind-$(CLUSTER_NAME) -n cert-manager wait --for=condition=Available \
+		deployment --all --timeout=180s
 
 kind-load:
 	kind load docker-image $(IMAGE_NAME) --name $(CLUSTER_NAME)

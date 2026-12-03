@@ -4,6 +4,15 @@ The official Helm chart is published to GitHub Container Registry as an OCI arti
 
 ## Install
 
+The chart issues a certificate with [cert-manager](https://cert-manager.io), so cert-manager must run in the cluster first. If it does not, install it:
+
+```bash
+kubectl apply --server-side -f https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.yaml
+kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=180s
+```
+
+Then install the chart:
+
 ```bash
 helm install gvdb oci://ghcr.io/jonathanberhe/charts/gvdb \
   --namespace gvdb --create-namespace
@@ -304,9 +313,37 @@ ingress:
 
 In both cases the chart routes traffic to the `<release>-proxy` Service on `proxy.service.port`. `ingress.host` is required when `ingress.enabled: true`; the render fails fast if it's empty.
 
+## Internal certificate
+
+The chart always issues one certificate for mutual TLS between the cluster processes: the coordinators, the data nodes, the query nodes and the proxy. cert-manager writes it into the `<release>-internal-tls` Secret (`ca.crt`, `tls.crt`, `tls.key`), and every workload mounts that Secret at `/etc/gvdb/internal-tls`. The rendered server config names the three files in a `cluster.internal_tls` block.
+
+The certificate is valid for server auth and client auth. Its SANs (the names that a certificate is valid for) cover the Services of the coordinators, the data nodes and the query nodes, and the DNS name of each of their pods.
+
+By default, the chart creates a self-signed CA for the release, in the `<release>-internal-ca` Secret, and signs the certificate with it. To sign with an issuer of your own, name it:
+
+```yaml
+internalTls:
+  issuerRef:
+    name: corp-internal-ca
+    kind: ClusterIssuer           # Issuer | ClusterIssuer
+  duration: 2160h0m0s             # 90d
+  renewBefore: 360h0m0s           # 15d
+```
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `internalTls.issuerRef.name` | `""` | The issuer that signs the certificate. Empty: a self-signed CA of the release |
+| `internalTls.issuerRef.kind` | `Issuer` | `Issuer` or `ClusterIssuer` |
+| `internalTls.duration` | `2160h0m0s` | The lifetime of the certificate |
+| `internalTls.renewBefore` | `360h0m0s` | When cert-manager renews it |
+| `internalTls.privateKey.algorithm` | `ECDSA` | `ECDSA` or `RSA` |
+| `internalTls.privateKey.size` | `256` | The key size |
+| `internalTls.ca.duration` | `87600h0m0s` | The lifetime of the self-signed CA |
+| `internalTls.ca.renewBefore` | `720h0m0s` | When cert-manager renews the self-signed CA |
+
 ## TLS (cert-manager or an existing Secret)
 
-Set `tls.enabled: true` to turn on TLS. Every workload then mounts a TLS Secret at `/etc/gvdb/tls` and starts with `--config /etc/gvdb/config.yaml`, and the rendered server config gains a `server.tls` block pointing at `tls.crt` / `tls.key` / `ca.crt`. Consensus and routing still come from CLI flags, so enabling TLS does not disturb distributed mode.
+Set `tls.enabled: true` to turn on TLS. Every workload then mounts a TLS Secret at `/etc/gvdb/tls`, and the rendered server config gains a `server.tls` block pointing at `tls.crt` / `tls.key` / `ca.crt`. Consensus and routing still come from CLI flags, so enabling TLS does not disturb distributed mode.
 
 Provide the keypair one of two ways. **cert-manager** (`tls.certManager.enabled: true`) emits a `Certificate` that a `ClusterIssuer`/`Issuer` you run signs into the `<release>-tls` Secret, with SANs covering every workload Service and the headless per-pod FQDNs (so one cert validates all inter-node connections):
 
@@ -329,7 +366,7 @@ tls:
   existingSecret: my-gvdb-tls     # must hold tls.crt / tls.key (+ ca.crt for mTLS)
 ```
 
-`tls.certManager.issuerRef.name` is required when cert-manager is enabled; the render fails fast if it's empty. cert-manager and its issuer must already be installed in the cluster.
+`tls.certManager.issuerRef.name` is required when cert-manager is enabled; the render fails fast if it's empty. The issuer must already exist in the cluster.
 
 ## External Secrets Operator
 
@@ -354,7 +391,7 @@ Requires the External Secrets Operator CRDs installed. `externalSecrets.secretSt
 
 ## Object storage (tiered storage)
 
-Set `objectStore.enabled: true` to render a `storage.object_store` block into the server config and start the config-consuming workloads (coordinator, data-node, proxy) with `--config`. Sealed segments then upload to the object store automatically; see [Tiered storage](../features/tiered-storage.md) for how the tiering works.
+Set `objectStore.enabled: true` to render a `storage.object_store` block into the server config, which the coordinator, the data nodes and the proxy read with `--config`. Sealed segments then upload to the object store automatically; see [Tiered storage](../features/tiered-storage.md) for how the tiering works.
 
 ```yaml
 objectStore:

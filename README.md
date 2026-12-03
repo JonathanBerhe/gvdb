@@ -54,13 +54,13 @@ for result in client.search("demo", [0.1, 0.2, 0.3], top_k=1):
 
 ## Deploy
 
-Install a cluster on Kubernetes with Helm:
+Install a cluster on Kubernetes with Helm. The chart needs [cert-manager](https://cert-manager.io) in the cluster:
 
 ```bash
 helm install gvdb oci://ghcr.io/jonathanberhe/charts/gvdb --namespace gvdb --create-namespace
 ```
 
-To try the chart on your machine, `make deploy` builds the image, creates a kind cluster and installs the chart. These pages give the details:
+To try the chart on your machine, `make deploy` builds the image, creates a kind cluster with cert-manager and installs the chart. These pages give the details:
 
 - [Deploy with Helm](docs/operations/deploy-helm.md): the chart values and the production settings.
 - [Deploy with the operator](docs/operations/deploy-operator.md): the `GVDBCluster`, `GVDBBackup` and `GVDBRestore` resources.

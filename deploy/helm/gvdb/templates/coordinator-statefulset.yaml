@@ -102,9 +102,7 @@ spec:
                 --raft-address 0.0.0.0:8300 \
                 --raft-advertise-address $RAFT_ADVERTISE \
                 --data-dir /data/gvdb/coordinator \
-                {{- if or .Values.tls.enabled .Values.objectStore.enabled }}
                 --config /etc/gvdb/config.yaml \
-                {{- end }}
                 {{- if le (int .Values.coordinator.replicas) 1 }}
                 --single-node
                 {{- else }}
@@ -122,6 +120,7 @@ spec:
               mountPath: /data/gvdb/coordinator
             - name: config
               mountPath: /etc/gvdb
+            {{- include "gvdb.internalTls.volumeMount" . | nindent 12 }}
             {{- if .Values.tls.enabled }}
             {{- include "gvdb.tls.volumeMount" . | nindent 12 }}
             {{- end }}
@@ -145,6 +144,7 @@ spec:
         - name: config
           configMap:
             name: {{ include "gvdb.fullname" . }}-config
+        {{- include "gvdb.internalTls.volume" . | nindent 8 }}
         {{- if .Values.tls.enabled }}
         {{- include "gvdb.tls.volume" . | nindent 8 }}
         {{- end }}
