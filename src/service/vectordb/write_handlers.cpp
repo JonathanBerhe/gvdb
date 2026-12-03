@@ -36,7 +36,6 @@ grpc::Status VectorDBService::Insert(grpc::ServerContext* context,
 
   response->set_inserted_count(inserted);
   response->set_message("Vectors inserted successfully");
-  write_path_.InvalidateCache(request->collection_name());
   return grpc::Status::OK;
 }
 
@@ -75,10 +74,6 @@ grpc::Status VectorDBService::StreamInsert(grpc::ServerContext* context,
     status = write_path_.Insert(header, chunk, &inserted);
     total_inserted += inserted;
   }
-
-  // The messages before a failed one, and part of the failed one, can be
-  // written, so the collection can change either way.
-  if (!collection_name.empty()) write_path_.InvalidateCache(collection_name);
   if (!status.ok()) return status;
 
   common::MetricsRegistry::Instance().RecordBatchSize(total_inserted);
@@ -169,7 +164,6 @@ grpc::Status VectorDBService::Delete(grpc::ServerContext* context,
                                      "'"));
 
   common::MetricsRegistry::Instance().RecordDelete(request->collection_name(), true);
-  write_path_.InvalidateCache(request->collection_name());
   return grpc::Status::OK;
 }
 

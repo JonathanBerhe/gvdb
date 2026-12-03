@@ -33,6 +33,11 @@ namespace service {
 // these functions. The functions take proto requests but no gRPC context,
 // so tests call them without a server.
 //
+// Each write function clears the cached query results of the collection
+// when it changed a segment, also when it fails after it wrote part of the
+// request. A search after the write then does not get a result that the
+// cache kept from before the write.
+//
 // The resolver and the locator must outlive the write path. The tracker and
 // the freeze gate are optional; VectorDBServiceOptions describes them.
 class WritePath {
@@ -91,10 +96,10 @@ class WritePath {
   [[nodiscard]] grpc::Status UpdateMetadata(const proto::UpdateMetadataRequest& request,
                                             proto::UpdateMetadataResponse* response);
 
-  // Drops the cached query results of the collection.
-  void InvalidateCache(const std::string& collection_name) const;
-
  private:
+  // Drops the cached query results of the collection.
+  void InvalidateCache(core::CollectionId collection_id) const;
+
   std::shared_ptr<storage::ISegmentStore> segment_store_;
   std::shared_ptr<compute::QueryExecutor> query_executor_;
   ICollectionResolver& resolver_;

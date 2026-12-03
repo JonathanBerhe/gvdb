@@ -8,6 +8,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "cluster/datanode/primary_term_tracker.h"
@@ -220,6 +221,9 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
   core::CollectionId collection_id = first_segment->GetCollectionId();
   const size_t max_segment_bytes = segment_store_->GetMaxSegmentSize();
   size_t total_inserted = 0;
+  // A range can fail after other ranges were written, so every return from
+  // here on clears the cache.
+  absl::Cleanup clear_cache = [this, collection_id] { InvalidateCache(collection_id); };
   for (uint32_t i = 0; i < num_shards; ++i) {
     auto& batch = shard_batches[i];
     if (batch.ids.empty()) continue;
@@ -376,10 +380,13 @@ grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
     }
   }
 
+  // UpsertVectors checks the whole request before it writes, so a failed
+  // upsert changes nothing.
   auto upsert_result = growing_segment->UpsertVectors(vectors, ids, metadata, expiry_entries);
   if (!upsert_result.ok()) {
     return rpc::ToGrpcStatus(upsert_result.status());
   }
+  InvalidateCache(growing_segment->GetCollectionId());
   *result = *upsert_result;
   return grpc::Status::OK;
 }
@@ -395,6 +402,12 @@ grpc::Status WritePath::Delete(const proto::DeleteRequest& request, DeleteOutcom
 
   auto remaining =
       request.ids() | std::views::transform(core::MakeVectorId) | std::ranges::to<std::vector>();
+
+  // A segment can fail after earlier segments deleted their ids, so every
+  // return from here on clears the cache.
+  absl::Cleanup clear_cache = [this, &segments] {
+    if (!segments.empty()) InvalidateCache(segments.front()->GetCollectionId());
+  };
 
   uint64_t deleted_count = 0;
   for (auto* segment : segments) {
@@ -470,19 +483,20 @@ grpc::Status WritePath::UpdateMetadata(const proto::UpdateMetadataRequest& reque
     return rpc::ToGrpcStatus(not_found);
   }
 
+  // A failed update changes nothing.
   auto status = owner->UpdateMetadata(vector_id, *metadata_result, request.merge());
   if (!status.ok()) {
     response->set_updated(false);
     response->set_message(std::string(status.message()));
     return rpc::ToGrpcStatus(status);
   }
+  InvalidateCache(owner->GetCollectionId());
   return grpc::Status::OK;
 }
 
-void WritePath::InvalidateCache(const std::string& collection_name) const {
+void WritePath::InvalidateCache(core::CollectionId collection_id) const {
   if (auto* cache = query_executor_->GetCache()) {
-    auto cid = resolver_.GetCollectionId(collection_name);
-    if (cid.ok()) cache->InvalidateCollection(core::ToUInt32(*cid));
+    cache->InvalidateCollection(core::ToUInt32(collection_id));
   }
 }
 
