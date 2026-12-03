@@ -991,10 +991,7 @@ class CachedWriteTest : public ServiceWriteServerTest {
 
 TEST_CASE_FIXTURE(CachedWriteTest, "A search after a write sees the write") {
   // Each row searches once, so the cache holds the result, then writes, then
-  // runs the same search again. The UpdateMetadata row filters with !=,
-  // because the segment evaluates != on the metadata of each vector. For =,
-  // it reads the scalar index of the field, and UpdateMetadata does not
-  // update that index.
+  // runs the same search again.
   struct Row {
     const char* write;
     const char* filter;
@@ -1022,7 +1019,7 @@ TEST_CASE_FIXTURE(CachedWriteTest, "A search after a write sees the write") {
        },
        2},
       {"Delete", "", 1, [&](const std::string& c) { return Delete(c, {1}); }, 2},
-      {"UpdateMetadata", "name != 'a'", 3, [&](const std::string& c) { return Rename(c, 1, "b"); },
+      {"UpdateMetadata", "name = 'b'", 3, [&](const std::string& c) { return Rename(c, 1, "b"); },
        1},
   };
 

@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <memory>
 #include <numbers>
+#include <set>
+#include <string>
 #include <thread>
 #include <unordered_map>
 
@@ -976,6 +978,62 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentUpdateMetadataSealedState") {
 
   CHECK_FALSE(status.ok());
   CHECK_EQ(status.code(), absl::StatusCode::kFailedPrecondition);
+}
+
+// A filtered search on a growing segment takes its candidates from the scalar
+// indexes of the metadata fields, then evaluates the filter on each candidate.
+// A vector that is missing from the index of its new value is not found.
+TEST_CASE_FIXTURE(StorageTest, "A filtered search sees the metadata that UpdateMetadata wrote") {
+  storage::Segment segment(core::MakeSegmentId(1), collection_id_, dimension_, metric_);
+  auto text = [](const char* value) { return core::MetadataValue(std::string(value)); };
+
+  // Vector 1 is Nike at 100, 2 is Adidas at 200 in blue, 3 is Puma at 300.
+  // Every field has a scalar index after the insert. The prices are doubles,
+  // so the filters compare them with double literals.
+  const std::vector<core::Metadata> metadata = {
+      {{"brand", text("Nike")}, {"price", core::MetadataValue(100.0)}},
+      {{"brand", text("Adidas")}, {"price", core::MetadataValue(200.0)}, {"color", text("blue")}},
+      {{"brand", text("Puma")}, {"price", core::MetadataValue(300.0)}},
+  };
+  REQUIRE(
+      segment.AddVectorsWithMetadata(CreateTestVectors(3), CreateTestVectorIds(3), metadata).ok());
+
+  const auto query = CreateTestVector();
+  auto matching = [&](const std::string& filter) {
+    auto result = segment.SearchWithFilter(query, 10, *Filter(filter));
+    REQUIRE(result.ok());
+    std::set<uint64_t> ids;
+    for (const auto& entry : result->entries) ids.insert(core::ToUInt64(entry.id));
+    return ids;
+  };
+  const auto vector_1 = core::MakeVectorId(1);
+
+  SUBCASE("Replace") {
+    REQUIRE(segment
+                .UpdateMetadata(vector_1,
+                                {{"brand", text("Reebok")}, {"price", core::MetadataValue(50.0)}},
+                                false)
+                .ok());
+    CHECK_EQ(matching("brand = 'Reebok'"), std::set<uint64_t>{1});
+    CHECK_EQ(matching("brand IN ('Reebok', 'Puma')"), std::set<uint64_t>{1, 3});
+    CHECK_EQ(matching("brand LIKE 'Ree%'"), std::set<uint64_t>{1});
+    CHECK_EQ(matching("price < 60.0"), std::set<uint64_t>{1});
+    CHECK_EQ(matching("brand = 'Nike'"), std::set<uint64_t>{});
+    CHECK_EQ(matching("price >= 100.0"), std::set<uint64_t>{2, 3});
+  }
+
+  SUBCASE("Merge") {
+    // The merge changes the price, adds a color and keeps the brand.
+    REQUIRE(segment
+                .UpdateMetadata(
+                    vector_1, {{"price", core::MetadataValue(80.0)}, {"color", text("red")}}, true)
+                .ok());
+    CHECK_EQ(matching("color = 'red'"), std::set<uint64_t>{1});
+    CHECK_EQ(matching("price < 90.0"), std::set<uint64_t>{1});
+    CHECK_EQ(matching("brand = 'Nike' AND color = 'red'"), std::set<uint64_t>{1});
+    CHECK_EQ(matching("color = 'blue'"), std::set<uint64_t>{2});
+    CHECK_EQ(matching("price = 100.0"), std::set<uint64_t>{});
+  }
 }
 
 // ========== Segment Serialization Tests ==========

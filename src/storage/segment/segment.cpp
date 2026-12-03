@@ -246,22 +246,20 @@ absl::Status Segment::UpdateMetadata(core::VectorId id, const core::Metadata& me
 
   uint64_t id_uint = core::ToUInt64(id);
 
+  // The scalar indexes list the vector under the values of its metadata. Take
+  // it out under the old values and add it under the new ones, or a filtered
+  // search does not find it by a new value.
+  core::Metadata& stored = metadata_map_[id_uint];
+  scalar_indexes_.RemoveVector(id_uint, stored);
   if (merge) {
-    // Merge with existing metadata
-    auto it = metadata_map_.find(id_uint);
-    if (it != metadata_map_.end()) {
-      // Merge: update existing fields and add new ones
-      for (const auto& [key, value] : metadata) {
-        it->second[key] = value;
-      }
-    } else {
-      // No existing metadata, just insert new
-      metadata_map_[id_uint] = metadata;
+    // Update the existing fields and add the new ones.
+    for (const auto& [key, value] : metadata) {
+      stored[key] = value;
     }
   } else {
-    // Replace existing metadata completely
-    metadata_map_[id_uint] = metadata;
+    stored = metadata;
   }
+  scalar_indexes_.IndexVector(id_uint, stored);
 
   return absl::OkStatus();
 }
