@@ -21,15 +21,19 @@
 namespace gvdb::consensus {
 
 absl::StatusOr<std::unique_ptr<RaftNode>> RaftNode::Create(
-    const RaftConfig& config, std::shared_ptr<IRaftPeerClient> peer_client) {
+    const RaftConfig& config, std::shared_ptr<IRaftPeerClient> peer_client, RaftTls tls) {
   if (!config.IsValid()) {
     return absl::InvalidArgumentError("Invalid Raft configuration");
   }
-  return std::unique_ptr<RaftNode>(new RaftNode(config, std::move(peer_client)));
+  if (!config.single_node_mode && (!tls.new_server_context || !tls.new_client_context)) {
+    return absl::InvalidArgumentError(
+        "A multi-node Raft needs TLS contexts: Raft traffic uses only mutual TLS");
+  }
+  return std::unique_ptr<RaftNode>(new RaftNode(config, std::move(peer_client), std::move(tls)));
 }
 
-RaftNode::RaftNode(RaftConfig config, std::shared_ptr<IRaftPeerClient> peer_client)
-    : config_(std::move(config)), peer_client_(std::move(peer_client)) {
+RaftNode::RaftNode(RaftConfig config, std::shared_ptr<IRaftPeerClient> peer_client, RaftTls tls)
+    : config_(std::move(config)), peer_client_(std::move(peer_client)), tls_(std::move(tls)) {
   common::Logger::Instance().Info("RaftNode created (node_id={}, single_node_mode={})",
                                   config_.node_id, config_.single_node_mode);
 }
@@ -440,9 +444,13 @@ absl::Status RaftNode::InitializeNuRaft() {
   params.client_req_timeout_ = 3000;                      // 3s timeout for client requests
   params.return_method_ = nuraft::raft_params::blocking;  // Blocking mode for simplicity
 
-  // Initialize Raft launcher
+  // Initialize Raft launcher. The listener and the connections to the
+  // other coordinators use mutual TLS.
   nuraft::asio_service::options asio_opts;
   asio_opts.thread_pool_size_ = 4;  // 4 threads for async I/O
+  asio_opts.enable_ssl_ = true;
+  asio_opts.ssl_context_provider_server_ = tls_.new_server_context;
+  asio_opts.ssl_context_provider_client_ = tls_.new_client_context;
 
   launcher_ = nuraft::cs_new<nuraft::raft_launcher>();
 

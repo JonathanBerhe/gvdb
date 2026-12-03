@@ -120,8 +120,10 @@ ClusterLayout MakeLayout(int count) {
   return l;
 }
 
-std::unique_ptr<TestCoordinator> StartCoordinator(int node_id, const ClusterLayout& layout,
-                                                  const std::filesystem::path& root_dir) {
+// Starts a coordinator whose Raft traffic and gRPC server use `tls`.
+std::unique_ptr<TestCoordinator> StartCoordinator(
+    int node_id, const ClusterLayout& layout, const std::filesystem::path& root_dir,
+    const std::shared_ptr<const rpc::InternalTls>& tls = gvdb::test::ClusterTls()) {
   auto c = std::make_unique<TestCoordinator>();
   c->node_id = node_id;
   c->raft_port = layout.raft_ports[node_id - 1];
@@ -138,8 +140,8 @@ std::unique_ptr<TestCoordinator> StartCoordinator(int node_id, const ClusterLayo
   cfg.coordinator_grpc_peers = layout.coordinator_grpc_peers;
   cfg.data_dir = c->data_dir.string();
 
-  auto created = RaftNode::Create(
-      cfg, std::make_shared<cluster::GrpcRaftPeerClient>(gvdb::test::ClusterTls()));
+  auto created = RaftNode::Create(cfg, std::make_shared<cluster::GrpcRaftPeerClient>(tls),
+                                  cluster::MakeRaftTls(tls));
   if (!created.ok()) return nullptr;
   c->raft = std::move(*created);
   auto status = c->raft->Start();
@@ -155,7 +157,7 @@ std::unique_ptr<TestCoordinator> StartCoordinator(int node_id, const ClusterLayo
       /*query_executor=*/nullptr, service::InternalServiceOptions{.raft_node = c->raft});
 
   grpc::ServerBuilder builder;
-  builder.AddListeningPort(c->grpc_endpoint(), gvdb::test::ClusterTls()->ServerCredentials());
+  builder.AddListeningPort(c->grpc_endpoint(), tls->ServerCredentials());
   builder.RegisterService(c->service.get());
   c->grpc_server = builder.BuildAndStart();
   if (!c->grpc_server) return nullptr;
@@ -307,6 +309,34 @@ TEST_CASE_FIXTURE(RaftAutoJoinFixture, "3NodeBootstrapElectsLeader") {
       },
       std::chrono::seconds(5));
   CHECK(converged);
+}
+
+// Raft traffic uses mutual TLS. Coordinator 3 holds the certificate of
+// another CA. It is in the declared peer list, but the other two refuse its
+// connections and it refuses theirs, so it never learns the leader.
+TEST_CASE_FIXTURE(RaftAutoJoinFixture,
+                  "A coordinator with a certificate of another CA gets no "
+                  "Raft traffic") {
+  auto layout = MakeLayout(/*count=*/3);
+  auto foreign = rpc::InternalTls::Create(gvdb::test::ForeignClusterTlsFiles());
+  REQUIRE(foreign.ok());
+  for (int id = 1; id <= 3; ++id) {
+    auto c = id == 3 ? StartCoordinator(id, layout, root_dir_.path(), *foreign)
+                     : StartCoordinator(id, layout, root_dir_.path());
+    REQUIRE(c != nullptr);
+    coords_.push_back(std::move(c));
+  }
+
+  // Coordinators 1 and 2 are a quorum of three, so they elect a leader.
+  REQUIRE(WaitFor(
+      [&]() {
+        const int32_t leader_id = coords_[0]->raft->GetLeaderId();
+        return leader_id > 0 && leader_id != 3 && coords_[1]->raft->GetLeaderId() == leader_id;
+      },
+      std::chrono::seconds(10)));
+  CHECK_FALSE(
+      WaitFor([&]() { return coords_[2]->raft->GetLeaderId() > 0; }, std::chrono::seconds(3)));
+  CHECK_FALSE(coords_[2]->raft->IsLeader());
 }
 
 TEST_CASE_FIXTURE(RaftAutoJoinFixture, "ScaleUpJoinsExistingCluster") {

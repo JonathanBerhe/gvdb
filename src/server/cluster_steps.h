@@ -21,9 +21,10 @@
 
 namespace gvdb::server {
 
-// Starts a Raft node. Its probe of the other coordinators uses the mutual
-// TLS of `tls`. A single node passes null: its Raft group has no other
-// coordinator. The error message starts with "Failed to start Raft: ".
+// Starts a Raft node. Its Raft traffic and its probe of the other
+// coordinators use the mutual TLS of `tls`. A single node passes null: its
+// Raft group has no other coordinator. The error message starts with
+// "Failed to start Raft: ".
 absl::StatusOr<std::unique_ptr<consensus::RaftNode>> StartRaft(
     const consensus::RaftConfig& config, std::shared_ptr<const rpc::InternalTls> tls);
 

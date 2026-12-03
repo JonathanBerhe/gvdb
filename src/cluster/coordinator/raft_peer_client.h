@@ -9,6 +9,7 @@
 #include <string>
 
 #include "absl/status/statusor.h"
+#include "consensus/raft_config.h"
 #include "consensus/raft_peer_client.h"
 #include "internal.grpc.pb.h"
 #include "rpc/internal_tls.h"
@@ -36,5 +37,10 @@ class GrpcRaftPeerClient : public consensus::IRaftPeerClient {
 
   std::shared_ptr<const rpc::InternalTls> tls_;
 };
+
+// The Raft TLS of a coordinator: the NuRaft contexts of the cluster
+// certificate in `tls`. The functions keep `tls` alive while NuRaft runs,
+// because the contexts use its certificate.
+consensus::RaftTls MakeRaftTls(const std::shared_ptr<const rpc::InternalTls>& tls);
 
 }  // namespace gvdb::cluster

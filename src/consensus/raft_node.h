@@ -72,12 +72,14 @@ absl::StatusOr<PeerListPlan> PrepareRaftPeerList(int self_id,
 // Thread-safe: All public methods are thread-safe
 class RaftNode {
  public:
-  // Creates a node. InvalidArgument when `config` is invalid. `peer_client`
-  // makes the startup peer probe and the join request. A multi-node config
-  // with coordinator_grpc_peers needs it: Start() fails without it. A single
-  // node needs none.
+  // Creates a node. InvalidArgument when `config` is invalid, or when a
+  // multi-node config has no `tls`: Raft traffic uses only mutual TLS.
+  // `peer_client` makes the startup peer probe and the join request. A
+  // multi-node config with coordinator_grpc_peers needs it: Start() fails
+  // without it. A single node needs neither.
   static absl::StatusOr<std::unique_ptr<RaftNode>> Create(
-      const RaftConfig& config, std::shared_ptr<IRaftPeerClient> peer_client = nullptr);
+      const RaftConfig& config, std::shared_ptr<IRaftPeerClient> peer_client = nullptr,
+      RaftTls tls = {});
   ~RaftNode();
 
   // Disable copy and move
@@ -143,10 +145,11 @@ class RaftNode {
   TimestampOracle* GetTimestampOracle() { return &tso_; }
 
  private:
-  RaftNode(RaftConfig config, std::shared_ptr<IRaftPeerClient> peer_client);
+  RaftNode(RaftConfig config, std::shared_ptr<IRaftPeerClient> peer_client, RaftTls tls);
 
   RaftConfig config_;
   std::shared_ptr<IRaftPeerClient> peer_client_;
+  RaftTls tls_;
   std::atomic<bool> running_{false};
   std::atomic<bool> is_leader_{false};
 

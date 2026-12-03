@@ -186,23 +186,6 @@ gvdb_fetch(prometheus-cpp
 )
 
 # ----------------------------------------------------------------------------
-# NuRaft (Raft consensus). Needs standalone asio headers from the system.
-# ----------------------------------------------------------------------------
-gvdb_fetch(NuRaft
-  GIT_REPOSITORY https://github.com/eBay/NuRaft.git
-  GIT_TAG        v3.0.0
-  # raft_server::shutdown cancels the timers and shuts down the peers without
-  # the server lock, while an RPC error handler can use the same peers. Same
-  # code on NuRaft master (2026-10).
-  PATCHES
-    ${CMAKE_CURRENT_LIST_DIR}/patches/nuraft-shutdown-lock.patch
-  OPTIONS
-    DISABLE_SSL=ON
-    ENABLE_RAFT_STATS=OFF
-    BUILD_TESTS=OFF
-)
-
-# ----------------------------------------------------------------------------
 # RocksDB (Raft log store), with every compression codec and tool disabled
 # ----------------------------------------------------------------------------
 gvdb_fetch(rocksdb
@@ -274,6 +257,50 @@ gvdb_fetch(grpc
     protobuf_INSTALL=OFF
     utf8_range_ENABLE_INSTALL=OFF
     ${gvdb_grpc_providers}
+)
+
+# ----------------------------------------------------------------------------
+# The OpenSSL API for NuRaft and src/consensus (Raft over TLS). A binary
+# links one TLS library: the BoringSSL that gRPC builds (targets ssl and
+# crypto), or the system OpenSSL of the GCS build, where gRPC uses it too.
+# For BoringSSL, a config file in CMAKE_FIND_PACKAGE_REDIRECTS_DIR makes every
+# later find_package(OpenSSL) find it, and OpenSSL::SSL and OpenSSL::Crypto
+# name its targets.
+# ----------------------------------------------------------------------------
+if(TARGET ssl)
+  FetchContent_GetProperties(grpc SOURCE_DIR gvdb_grpc_source_dir)
+  set(gvdb_boringssl_include_dir "${gvdb_grpc_source_dir}/third_party/boringssl-with-bazel/src/include")
+  add_library(OpenSSL::SSL ALIAS ssl)
+  add_library(OpenSSL::Crypto ALIAS crypto)
+  file(CONFIGURE OUTPUT "${CMAKE_FIND_PACKAGE_REDIRECTS_DIR}/openssl-config.cmake" CONTENT [=[
+# Written by cmake/GvdbDependencies.cmake. find_package(OpenSSL) finds the
+# BoringSSL that gRPC builds: the targets OpenSSL::SSL and OpenSSL::Crypto.
+set(OPENSSL_INCLUDE_DIR "@gvdb_boringssl_include_dir@")
+set(OPENSSL_SSL_LIBRARY OpenSSL::SSL)
+set(OPENSSL_CRYPTO_LIBRARY OpenSSL::Crypto)
+set(OPENSSL_LIBRARIES OpenSSL::SSL OpenSSL::Crypto)
+]=] @ONLY)
+else()
+  find_package(OpenSSL REQUIRED)
+endif()
+
+# ----------------------------------------------------------------------------
+# NuRaft (Raft consensus), with its bundled asio and with TLS through the
+# OpenSSL API above. DISABLE_SSL=OFF is explicit, because gvdb_fetch() keeps
+# its options in the cache.
+# ----------------------------------------------------------------------------
+gvdb_fetch(NuRaft
+  GIT_REPOSITORY https://github.com/eBay/NuRaft.git
+  GIT_TAG        v3.0.0
+  # raft_server::shutdown cancels the timers and shuts down the peers without
+  # the server lock, while an RPC error handler can use the same peers. Same
+  # code on NuRaft master (2026-10).
+  PATCHES
+    ${CMAKE_CURRENT_LIST_DIR}/patches/nuraft-shutdown-lock.patch
+  OPTIONS
+    DISABLE_SSL=OFF
+    ENABLE_RAFT_STATS=OFF
+    BUILD_TESTS=OFF
 )
 
 # ----------------------------------------------------------------------------

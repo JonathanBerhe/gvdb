@@ -59,7 +59,8 @@ The rules:
 - A cluster process does not start without all three files. It stops with "Invalid internal TLS configuration" and exit code 1. No setting turns mutual TLS off.
 - The coordinators, the data nodes and the query nodes accept only a client with a certificate that the cluster CA signed. A plaintext client or a client of another CA gets no answer.
 - A client accepts only a server certificate that the cluster CA signed and that is valid for the host name of its target. So the certificate must list the DNS names that the processes use for each other.
-- Each process reads the three files again every 60 seconds. When cert-manager renews the certificate, new connections use the new files without a restart.
+- The coordinators use the same certificate for Raft (port 8300 by default). The Raft listener accepts only a coordinator with a certificate that the cluster CA signed, and a coordinator connects only to a Raft peer with such a certificate. A Raft connection does not check the host name of the peer, because NuRaft uses one TLS context for all peers. Every cluster process has a certificate of the cluster CA for the names of all cluster services, so a host name check would refuse no cluster process.
+- Each process reads the three files again every 60 seconds. When cert-manager renews the certificate, new connections use the new files without a restart. This also applies to Raft.
 
 The [Helm chart](deploy-helm.md#internal-certificate) and the [operator](deploy-operator.md#internal-certificate) issue this certificate with cert-manager and mount it in every pod. The operator reads it from the `<cluster>-internal-tls` Secret to call the coordinators.
 
