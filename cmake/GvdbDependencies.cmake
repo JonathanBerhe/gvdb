@@ -303,6 +303,16 @@ gvdb_fetch(NuRaft
     BUILD_TESTS=OFF
 )
 
+# Without TLS, NuRaft compiles its TLS code to an assert, which a release
+# build drops, and Raft would run in plaintext. So stop here.
+FetchContent_GetProperties(NuRaft SOURCE_DIR gvdb_nuraft_source_dir)
+get_directory_property(gvdb_nuraft_definitions DIRECTORY "${gvdb_nuraft_source_dir}"
+                       COMPILE_DEFINITIONS)
+if("SSL_LIBRARY_NOT_FOUND=1" IN_LIST gvdb_nuraft_definitions)
+  message(FATAL_ERROR "NuRaft would build without TLS, but Raft traffic between the "
+                      "coordinators uses only mutual TLS")
+endif()
+
 # ----------------------------------------------------------------------------
 # AWS SDK, S3 client only. It uses the CRT's bundled aws-lc instead of the
 # system OpenSSL, because OpenSSL 3 on Ubuntu 24.04 breaks the s2n-tls build.
