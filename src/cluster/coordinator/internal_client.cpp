@@ -3,6 +3,7 @@
 
 #include "cluster/coordinator/internal_client.h"
 #include "common/logger.h"
+#include "rpc/internal_channel.h"
 
 namespace gvdb::cluster {
 
@@ -87,7 +88,7 @@ grpc::Status GrpcInternalServiceClient::UnfreezeWrites(
 std::unique_ptr<IInternalServiceClient> GrpcInternalServiceClientFactory::CreateClient(
     core::NodeId node_id, const std::string& address) {
   // Create gRPC channel
-  auto channel = grpc::CreateChannel(address, grpc::InsecureChannelCredentials());
+  auto channel = rpc::MakeInternalChannel(address);
 
   // Create stub
   auto stub = proto::internal::InternalService::NewStub(channel);

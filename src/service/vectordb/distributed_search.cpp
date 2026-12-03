@@ -12,6 +12,7 @@
 #include "common/logger.h"
 #include "common/timer.h"
 #include "internal.grpc.pb.h"
+#include "rpc/internal_channel.h"
 #include "rpc/proto_conversions.h"
 #include "rpc/replica_fallback.h"
 #include "service/vectordb/collection_resolver.h"
@@ -102,7 +103,7 @@ grpc::Status ReadPath::SearchDistributed(const proto::SearchRequest* request,
                 // duplicate entries from multiple successful retries.
                 result.entries.clear();
 
-                auto channel = grpc::CreateChannel(addr, grpc::InsecureChannelCredentials());
+                auto channel = rpc::MakeInternalChannel(addr);
                 auto stub = proto::internal::InternalService::NewStub(channel);
 
                 proto::internal::ExecuteShardQueryRequest shard_req;
@@ -246,7 +247,7 @@ grpc::Status ReadPath::RangeSearchDistributed(const proto::RangeSearchRequest* r
       NodeResult result;
       result.addr = addr;
 
-      auto channel = grpc::CreateChannel(addr, grpc::InsecureChannelCredentials());
+      auto channel = rpc::MakeInternalChannel(addr);
       auto stub = proto::VectorDBService::NewStub(channel);
 
       grpc::ClientContext ctx;

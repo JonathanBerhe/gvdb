@@ -11,6 +11,7 @@
 #include "core/status.h"
 #include "core/types.h"
 #include "rpc/dns_channel_args.h"
+#include "rpc/internal_channel.h"
 #include "rpc/primary_term_header.h"
 #include "rpc/replica_fallback.h"
 
@@ -61,7 +62,7 @@ proto::VectorDBService::Stub* ProxyService::GetCoordinatorClient() {
   if (coordinator_addrs_.empty()) {
     return nullptr;
   }
-  auto channel = grpc::CreateChannel(coordinator_addrs_[0], grpc::InsecureChannelCredentials());
+  auto channel = rpc::MakeInternalChannel(coordinator_addrs_[0]);
   coordinator_client_ = proto::VectorDBService::NewStub(channel);
   coordinator_client_ready_.store(true, std::memory_order_release);
   return coordinator_client_.get();
@@ -82,14 +83,13 @@ proto::VectorDBService::Stub* ProxyService::GetQueryNodeClient() {
   // Single channel, DNS-resolved headless service, round_robin LB across all
   // live pods. gRPC re-resolves DNS every ~5s (see BuildDnsChannelArgs) so
   // `kubectl scale query-node` is picked up without proxy restart.
-  // Non-dns targets (single-node / legacy) still work via a bare insecure
-  // channel without the extra args.
+  // Non-dns targets (single-node / legacy) still work via a channel without
+  // the extra args.
   std::shared_ptr<grpc::Channel> channel;
   if (rpc::IsDnsUri(query_node_uri_)) {
-    channel = grpc::CreateCustomChannel(query_node_uri_, grpc::InsecureChannelCredentials(),
-                                        rpc::BuildDnsChannelArgs());
+    channel = rpc::MakeInternalChannel(query_node_uri_, rpc::BuildDnsChannelArgs());
   } else {
-    channel = grpc::CreateChannel(query_node_uri_, grpc::InsecureChannelCredentials());
+    channel = rpc::MakeInternalChannel(query_node_uri_);
   }
   query_node_client_ = proto::VectorDBService::NewStub(channel);
   query_node_client_ready_.store(true, std::memory_order_release);
@@ -107,7 +107,7 @@ proto::internal::InternalService::Stub* ProxyService::GetCoordinatorInternalClie
   if (coordinator_addrs_.empty()) {
     return nullptr;
   }
-  auto channel = grpc::CreateChannel(coordinator_addrs_[0], grpc::InsecureChannelCredentials());
+  auto channel = rpc::MakeInternalChannel(coordinator_addrs_[0]);
   coordinator_internal_client_ = proto::internal::InternalService::NewStub(channel);
   coordinator_internal_client_ready_.store(true, std::memory_order_release);
   return coordinator_internal_client_.get();
@@ -156,7 +156,7 @@ proto::VectorDBService::Stub* ProxyService::GetOrCreateDataClient(const std::str
   std::scoped_lock lock(clients_mutex_);
   auto it = data_client_by_addr_.find(address);
   if (it == data_client_by_addr_.end()) {
-    auto channel = grpc::CreateChannel(address, grpc::InsecureChannelCredentials());
+    auto channel = rpc::MakeInternalChannel(address);
     data_client_by_addr_[address] = proto::VectorDBService::NewStub(channel);
     return data_client_by_addr_[address].get();
   }

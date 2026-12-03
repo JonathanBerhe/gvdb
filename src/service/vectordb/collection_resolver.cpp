@@ -19,6 +19,7 @@
 #include "core/status.h"
 #include "core/type_names.h"
 #include "internal.grpc.pb.h"
+#include "rpc/internal_channel.h"
 #include "rpc/proto_conversions.h"
 #include "service/vectordb/collection_metadata_cache.h"
 #include "storage/segment/segment_store.h"
@@ -334,7 +335,7 @@ class CachedCoordinatorResolver : public ICollectionResolver {
  public:
   explicit CachedCoordinatorResolver(const std::string& coordinator_address)
       : cache_(std::make_unique<CollectionMetadataCache>()) {
-    auto channel = grpc::CreateChannel(coordinator_address, grpc::InsecureChannelCredentials());
+    auto channel = rpc::MakeInternalChannel(coordinator_address);
     stub_ = proto::internal::InternalService::NewStub(channel);
     common::Logger::Instance().Info("CachedCoordinatorResolver connected to {}",
                                     coordinator_address);

@@ -7,6 +7,7 @@
 #include <utility>
 #include "cluster/datanode/primary_term_tracker.h"
 #include "common/logger.h"
+#include "rpc/internal_channel.h"
 
 namespace gvdb::cluster {
 
@@ -35,7 +36,7 @@ void HeartbeatSender::Stop() {
 }
 
 bool HeartbeatSender::SendDrainHeartbeatOnce() {
-  auto channel = grpc::CreateChannel(coordinator_address_, grpc::InsecureChannelCredentials());
+  auto channel = rpc::MakeInternalChannel(coordinator_address_);
   auto stub = proto::internal::InternalService::NewStub(channel);
 
   proto::internal::HeartbeatRequest request;
@@ -75,7 +76,7 @@ bool HeartbeatSender::DrainAndStop() {
 }
 
 void HeartbeatSender::SendLoop() {
-  auto channel = grpc::CreateChannel(coordinator_address_, grpc::InsecureChannelCredentials());
+  auto channel = rpc::MakeInternalChannel(coordinator_address_);
   auto stub = proto::internal::InternalService::NewStub(channel);
 
   common::Logger::Instance().Info("Heartbeat sender started (coordinator={})",

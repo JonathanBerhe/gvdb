@@ -6,6 +6,7 @@
 #include <grpcpp/grpcpp.h>
 
 #include "internal.grpc.pb.h"
+#include "rpc/internal_channel.h"
 #include "rpc/proto_conversions.h"
 
 namespace gvdb::cluster {
@@ -13,8 +14,7 @@ namespace gvdb::cluster {
 namespace {
 
 std::unique_ptr<proto::internal::InternalService::Stub> NewStub(const std::string& address) {
-  return proto::internal::InternalService::NewStub(
-      grpc::CreateChannel(address, grpc::InsecureChannelCredentials()));
+  return proto::internal::InternalService::NewStub(rpc::MakeInternalChannel(address));
 }
 
 }  // namespace
