@@ -116,6 +116,10 @@ graph TB
 === "Helm"
 
     ```bash
+    # The chart needs cert-manager in the cluster.
+    kubectl apply --server-side -f https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.yaml
+    kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=180s
+
     helm install gvdb oci://ghcr.io/jonathanberhe/charts/gvdb \
       --namespace gvdb --create-namespace
 

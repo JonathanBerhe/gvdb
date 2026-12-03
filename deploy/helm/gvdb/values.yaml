@@ -207,10 +207,36 @@ objectStore:
   accessKey: ""
   secretKey: ""
 
-# Inter-node / client TLS. Default off — the dev/kind install stays plaintext.
-# When enabled, every workload mounts a TLS Secret at /etc/gvdb/tls and is
-# started with --config /etc/gvdb/config.yaml so the server reads the rendered
-# server.tls block. Consensus/routing still come from CLI flags, so enabling
+# The certificate for mutual TLS between the cluster processes: the
+# coordinators, the data nodes, the query nodes and the proxy. The chart
+# always issues it, so cert-manager (https://cert-manager.io) must run in the
+# cluster before you install the chart.
+#
+# The certificate goes into the <release>-internal-tls Secret (ca.crt,
+# tls.crt, tls.key), and every workload mounts it at /etc/gvdb/internal-tls.
+# Its SANs cover the Services of the coordinators, the data nodes and the
+# query nodes, and the DNS name of each of their pods. It is valid for server
+# auth and client auth.
+internalTls:
+  # The issuer that signs the certificate. If the name is empty, the chart
+  # creates a self-signed CA for the release: an Issuer, a CA Certificate in
+  # the <release>-internal-ca Secret, and a CA Issuer.
+  issuerRef:
+    name: ""
+    kind: Issuer            # Issuer | ClusterIssuer
+  duration: 2160h0m0s       # 90d
+  renewBefore: 360h0m0s     # 15d
+  privateKey:
+    algorithm: ECDSA        # ECDSA | RSA
+    size: 256
+  # The self-signed CA. The chart uses it only when issuerRef.name is empty.
+  ca:
+    duration: 87600h0m0s    # 10 years
+    renewBefore: 720h0m0s   # 30d
+
+# Inter-node / client TLS. Default off, so the dev/kind install stays plaintext.
+# When enabled, every workload mounts a TLS Secret at /etc/gvdb/tls, and the
+# server reads the rendered server.tls block from /etc/gvdb/config.yaml. Consensus/routing still come from CLI flags, so enabling
 # this does not disturb distributed mode.
 #
 # The mounted Secret must carry tls.crt + tls.key (+ ca.crt for mutualTls).

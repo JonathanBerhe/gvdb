@@ -17,6 +17,15 @@ Clients always talk to the proxy.
 
 ## Deploy with Helm
 
+The chart needs [cert-manager](https://cert-manager.io) in the cluster, for the certificate of the cluster processes. If cert-manager does not run there yet, install it:
+
+```bash
+kubectl apply --server-side -f https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.yaml
+kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=180s
+```
+
+Then install the chart:
+
 ```bash
 helm install gvdb oci://ghcr.io/jonathanberhe/charts/gvdb \
   --namespace gvdb --create-namespace \

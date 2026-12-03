@@ -25,7 +25,7 @@ The server listens on `localhost:50051`. Connect with the [Python SDK](../python
 
 ## Helm (Kubernetes)
 
-For distributed production deployments. Installs coordinator, data nodes, query nodes, and proxy as a single release.
+For distributed production deployments. Installs coordinator, data nodes, query nodes, and proxy as a single release. The chart needs [cert-manager](https://cert-manager.io) in the cluster: see [Deploy with Helm](../operations/deploy-helm.md#install).
 
 ```bash
 helm install gvdb oci://ghcr.io/jonathanberhe/charts/gvdb \
@@ -43,7 +43,7 @@ For testing the distributed topology on your laptop:
 ```bash
 git clone https://github.com/JonathanBerhe/gvdb.git
 cd gvdb
-make deploy   # builds image, creates kind cluster, installs via Helm
+make deploy   # builds image, creates kind cluster with cert-manager, installs via Helm
 make status   # check pods
 ```
 

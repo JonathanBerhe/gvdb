@@ -1,0 +1,92 @@
+{{- $fullname := include "gvdb.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $domain := include "gvdb.clusterDomain" . -}}
+{{- $tls := .Values.internalTls -}}
+{{- $services := list (include "gvdb.coordinator.serviceName" .) (include "gvdb.dataNode.serviceName" .) (include "gvdb.queryNode.serviceName" .) -}}
+{{- if not $tls.issuerRef.name }}
+# A self-signed CA for this release. It signs the internal certificate below.
+# Set internalTls.issuerRef.name to use an issuer of your own instead.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $fullname }}-internal-selfsigned
+  namespace: {{ $ns }}
+  labels:
+    {{- include "gvdb.labels" . | nindent 4 }}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $fullname }}-internal-ca
+  namespace: {{ $ns }}
+  labels:
+    {{- include "gvdb.labels" . | nindent 4 }}
+spec:
+  isCA: true
+  commonName: {{ printf "%s-internal-ca" $fullname | trunc 64 | trimSuffix "-" }}
+  secretName: {{ $fullname }}-internal-ca
+  duration: {{ $tls.ca.duration | quote }}
+  renewBefore: {{ $tls.ca.renewBefore | quote }}
+  privateKey:
+    algorithm: {{ $tls.privateKey.algorithm }}
+    size: {{ $tls.privateKey.size }}
+  issuerRef:
+    name: {{ $fullname }}-internal-selfsigned
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $fullname }}-internal-ca
+  namespace: {{ $ns }}
+  labels:
+    {{- include "gvdb.labels" . | nindent 4 }}
+spec:
+  ca:
+    secretName: {{ $fullname }}-internal-ca
+---
+{{- end }}
+# The certificate for mutual TLS between the cluster processes. Every
+# workload mounts its Secret at /etc/gvdb/internal-tls. A process uses it as
+# its server certificate and as its client certificate, so the usages hold
+# both.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "gvdb.internalTls.secretName" . }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "gvdb.labels" . | nindent 4 }}
+spec:
+  secretName: {{ include "gvdb.internalTls.secretName" . }}
+  duration: {{ $tls.duration | quote }}
+  renewBefore: {{ $tls.renewBefore | quote }}
+  privateKey:
+    algorithm: {{ $tls.privateKey.algorithm }}
+    size: {{ $tls.privateKey.size }}
+  usages:
+    - digital signature
+    - key encipherment
+    - server auth
+    - client auth
+  # A process connects to a coordinator or a data node by the DNS name of
+  # its pod, and to the query nodes by the name of their Service.
+  dnsNames:
+    {{- range $services }}
+    - {{ . }}
+    - {{ . }}.{{ $ns }}.svc
+    - {{ . }}.{{ $ns }}.svc.{{ $domain }}
+    - "*.{{ . }}.{{ $ns }}.svc.{{ $domain }}"
+    {{- end }}
+  issuerRef:
+    {{- if $tls.issuerRef.name }}
+    name: {{ $tls.issuerRef.name }}
+    kind: {{ $tls.issuerRef.kind }}
+    {{- else }}
+    name: {{ $fullname }}-internal-ca
+    kind: Issuer
+    {{- end }}
+    group: cert-manager.io

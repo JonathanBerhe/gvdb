@@ -68,3 +68,8 @@ data:
       election_timeout_ms: 5000
       heartbeat_interval_ms: 1000
       peers: []
+    cluster:
+      internal_tls:
+        ca_cert_path: /etc/gvdb/internal-tls/ca.crt
+        cert_path: /etc/gvdb/internal-tls/tls.crt
+        key_path: /etc/gvdb/internal-tls/tls.key

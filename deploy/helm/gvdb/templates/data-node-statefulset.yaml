@@ -85,16 +85,14 @@ spec:
             - |
               ORDINAL=${HOSTNAME##*-}
               NODE_ID=$((101 + ORDINAL))
-              ADVERTISE="${HOSTNAME}.{{ include "gvdb.dataNode.serviceName" . }}.{{ .Release.Namespace }}.svc.cluster.local:50060"
+              ADVERTISE="${HOSTNAME}.{{ include "gvdb.dataNode.serviceName" . }}.{{ .Release.Namespace }}.svc.{{ include "gvdb.clusterDomain" . }}:50060"
               exec /usr/local/bin/gvdb-data-node \
                 --node-id $NODE_ID \
                 --bind-address 0.0.0.0:50060 \
                 --advertise-address $ADVERTISE \
                 --data-dir /data/gvdb/data_node \
                 --coordinator {{ include "gvdb.coordinator.address" . }} \
-                {{- if or .Values.tls.enabled .Values.objectStore.enabled }}
                 --config /etc/gvdb/config.yaml \
-                {{- end }}
                 --memory-limit-gb {{ .Values.dataNode.memoryLimitGb }}
           ports:
             - containerPort: 50060
@@ -112,6 +110,7 @@ spec:
               mountPath: /data/gvdb/data_node
             - name: config
               mountPath: /etc/gvdb
+            {{- include "gvdb.internalTls.volumeMount" . | nindent 12 }}
             {{- if .Values.tls.enabled }}
             {{- include "gvdb.tls.volumeMount" . | nindent 12 }}
             {{- end }}
@@ -131,6 +130,7 @@ spec:
         - name: config
           configMap:
             name: {{ include "gvdb.fullname" . }}-config
+        {{- include "gvdb.internalTls.volume" . | nindent 8 }}
         {{- if .Values.tls.enabled }}
         {{- include "gvdb.tls.volume" . | nindent 8 }}
         {{- end }}
