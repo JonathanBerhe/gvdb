@@ -343,14 +343,14 @@ internalTls:
 
 `helm uninstall` removes the `Certificate` and `Issuer` objects. cert-manager keeps the `<release>-internal-ca` and `<release>-internal-tls` Secrets, unless it runs with `--enable-certificate-owner-ref`. Delete them by hand, or delete the namespace.
 
-## TLS (cert-manager or an existing Secret)
+## Client TLS (cert-manager or an existing Secret)
 
-Set `tls.enabled: true` to turn on TLS for the clients of the proxy. Every workload then mounts a TLS Secret at `/etc/gvdb/tls`, and the rendered server config gains a `server.tls` block pointing at `tls.crt` / `tls.key` / `ca.crt`. Only the proxy serves clients with it. The other workloads accept only the cluster processes, with the [internal certificate](#internal-certificate).
+Set `clientTls.enabled: true` to turn on TLS for the clients of the proxy. The proxy then mounts a TLS Secret at `/etc/gvdb/tls` and starts with `--config /etc/gvdb/proxy.yaml`, which adds a `server.tls` block pointing at `tls.crt` / `tls.key` / `ca.crt`. Only the proxy serves clients. The other workloads read `config.yaml`, without `server.tls`, and accept only the cluster processes, with the [internal certificate](#internal-certificate).
 
-Provide the keypair one of two ways. **cert-manager** (`tls.certManager.enabled: true`) emits a `Certificate` that a `ClusterIssuer`/`Issuer` you run signs into the `<release>-tls` Secret, with SANs covering every workload Service and the headless per-pod FQDNs (so one cert validates all inter-node connections):
+Provide the keypair one of two ways. **cert-manager** (`clientTls.certManager.enabled: true`) emits a `Certificate` that a `ClusterIssuer`/`Issuer` you run signs into the `<release>-client-tls` Secret. Its SANs cover the proxy Service. Add the names that clients use from outside, for example of a load balancer, in `clientTls.certManager.extraDnsNames`:
 
 ```yaml
-tls:
+clientTls:
   enabled: true
   mutualTls: true                 # require + verify client certs
   certManager:
@@ -358,21 +358,22 @@ tls:
     issuerRef:
       name: gvdb-ca
       kind: ClusterIssuer
+    extraDnsNames: ["gvdb.example.com"]
 ```
 
 Or point at a **Secret you manage** (from any source) and skip cert-manager:
 
 ```yaml
-tls:
+clientTls:
   enabled: true
   existingSecret: my-gvdb-tls     # must hold tls.crt / tls.key (+ ca.crt for mTLS)
 ```
 
-`tls.certManager.issuerRef.name` is required when cert-manager is enabled; the render fails fast if it's empty. The issuer must already exist in the cluster.
+`clientTls.certManager.issuerRef.name` is required when cert-manager is enabled; the render fails fast if it's empty. The issuer must already exist in the cluster.
 
 ## External Secrets Operator
 
-Set `externalSecrets.enabled: true` to emit an `ExternalSecret` (`external-secrets.io/v1`) that syncs secrets from AWS Secrets Manager / GCP Secret Manager / Azure Key Vault / Vault into a Kubernetes Secret, via a `(Cluster)SecretStore` you configure. Common uses: supply the TLS keypair (point `tls.existingSecret` at `externalSecrets.target.name`) or an API-key file.
+Set `externalSecrets.enabled: true` to emit an `ExternalSecret` (`external-secrets.io/v1`) that syncs secrets from AWS Secrets Manager / GCP Secret Manager / Azure Key Vault / Vault into a Kubernetes Secret, via a `(Cluster)SecretStore` you configure. Common uses: supply the TLS keypair of the proxy (point `clientTls.existingSecret` at `externalSecrets.target.name`) or an API-key file.
 
 ```yaml
 externalSecrets:
@@ -381,7 +382,7 @@ externalSecrets:
     name: aws-secrets-manager
     kind: ClusterSecretStore
   target:
-    name: gvdb-tls               # consumed by tls.existingSecret, or mounted yourself
+    name: gvdb-tls               # consumed by clientTls.existingSecret, or mounted yourself
   data:
     - secretKey: tls.crt
       remoteRef: { key: prod/gvdb/tls, property: cert }

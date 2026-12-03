@@ -7,7 +7,6 @@
 
 #include <memory>
 
-#include "auth/rbac.h"
 #include "compute/query_executor.h"
 #include "service/vectordb/backup_ops.h"
 #include "service/vectordb/collection_admin.h"
@@ -28,14 +27,17 @@ namespace service {
 // of proto::VectorDBService keeps the generated default and returns
 // UNIMPLEMENTED: clients send data operations to the data nodes, through
 // the proxy.
+//
+// The coordinator serves only cluster processes, with mutual TLS. The proxy
+// checks the API key and the role of each client request before it forwards
+// the request, so this service checks no API key. Its request guard only
+// records the collection of a request for the audit log.
 class CoordinatorService final : public proto::VectorDBService::Service {
  public:
   // `query_executor` is the executor of the coordinator's own segment
-  // store; a collection drop invalidates its query cache. A null
-  // `rbac_store` turns off RBAC.
+  // store; a collection drop invalidates its query cache.
   CoordinatorService(std::shared_ptr<cluster::Coordinator> coordinator,
-                     std::shared_ptr<compute::QueryExecutor> query_executor,
-                     std::shared_ptr<auth::RbacStore> rbac_store = nullptr);
+                     std::shared_ptr<compute::QueryExecutor> query_executor);
 
   ~CoordinatorService() override;
 

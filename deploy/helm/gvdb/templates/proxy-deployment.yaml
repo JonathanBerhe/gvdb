@@ -103,8 +103,9 @@ spec:
             # picks up scale-up without a helm upgrade.
             - "--query-nodes"
             - {{ include "gvdb.queryNode.dnsUri" . | quote }}
+            # proxy.yaml adds server.tls for the clients (clientTls).
             - "--config"
-            - "/etc/gvdb/config.yaml"
+            - "/etc/gvdb/proxy.yaml"
           ports:
             - containerPort: 50050
               name: grpc
@@ -126,14 +127,14 @@ spec:
             - name: config
               mountPath: /etc/gvdb
             {{- include "gvdb.internalTls.volumeMount" . | nindent 12 }}
-            {{- if .Values.tls.enabled }}
-            {{- include "gvdb.tls.volumeMount" . | nindent 12 }}
+            {{- if .Values.clientTls.enabled }}
+            {{- include "gvdb.clientTls.volumeMount" . | nindent 12 }}
             {{- end }}
       volumes:
         - name: config
           configMap:
             name: {{ include "gvdb.fullname" . }}-config
         {{- include "gvdb.internalTls.volume" . | nindent 8 }}
-        {{- if .Values.tls.enabled }}
-        {{- include "gvdb.tls.volume" . | nindent 8 }}
+        {{- if .Values.clientTls.enabled }}
+        {{- include "gvdb.clientTls.volume" . | nindent 8 }}
         {{- end }}

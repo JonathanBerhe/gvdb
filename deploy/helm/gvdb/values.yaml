@@ -234,19 +234,18 @@ internalTls:
     duration: 87600h0m0s    # 10 years
     renewBefore: 720h0m0s   # 30d
 
-# TLS for the clients of the proxy. Default off. When enabled, every workload
-# mounts a TLS Secret at /etc/gvdb/tls, and the rendered server.tls block in
-# /etc/gvdb/config.yaml names its files. Only the proxy serves clients with
-# it: the other workloads accept only the cluster processes, with the
-# internal certificate above.
+# TLS for the clients of the proxy. Default off. When enabled, the proxy
+# mounts a TLS Secret at /etc/gvdb/tls and serves its clients with it
+# (server.tls in /etc/gvdb/proxy.yaml). The other workloads accept only the
+# cluster processes, with the internal certificate above.
 #
 # The mounted Secret must carry tls.crt + tls.key (+ ca.crt for mutualTls).
 # Source it one of two ways:
 #   - certManager.enabled=true  -> the chart emits a cert-manager Certificate
-#     that writes <release>-tls.
+#     that writes <release>-client-tls.
 #   - existingSecret: <name>    -> you (or the ExternalSecret below, or any
 #     other tool) provide the Secret.
-tls:
+clientTls:
   enabled: false
   # Require and verify client certificates (mTLS) rather than server-only TLS.
   mutualTls: false
@@ -255,8 +254,8 @@ tls:
   existingSecret: ""
   certManager:
     enabled: false
-    # Issuer that signs the cert. Point at a ClusterIssuer/Issuer you run
-    # (e.g. a self-signed CA for inter-node mTLS, or a real CA).
+    # The issuer that signs the certificate of the proxy, for example a CA
+    # that your clients trust.
     issuerRef:
       name: gvdb-ca
       kind: ClusterIssuer   # ClusterIssuer | Issuer
@@ -265,13 +264,15 @@ tls:
     privateKey:
       algorithm: ECDSA      # ECDSA | RSA
       size: 256
-    # Extra SANs beyond the chart-generated service DNS names.
+    # Extra SANs beyond the names of the proxy Service, for example the
+    # host name of a load balancer.
     extraDnsNames: []
 
 # External Secrets Operator (external-secrets.io) integration. Default off.
 # Syncs secrets from AWS Secrets Manager / GCP Secret Manager / Azure Key
 # Vault / Vault into a Kubernetes Secret. Common uses: provide the TLS keypair
-# (point tls.existingSecret at target.name) or an API-key file. Requires ESO
+# of the proxy (point clientTls.existingSecret at target.name) or an API-key
+# file. Requires ESO
 # installed and a (Cluster)SecretStore already configured.
 externalSecrets:
   enabled: false
