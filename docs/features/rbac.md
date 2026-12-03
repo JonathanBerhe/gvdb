@@ -1,6 +1,6 @@
 # RBAC
 
-Role-based access control with per-collection scoping. Configured via the server YAML, enforced by a gRPC interceptor.
+Role-based access control with per-collection scoping. You configure it in the server YAML. The server checks the API key and its role at the start of each request.
 
 ## Roles
 
@@ -39,7 +39,7 @@ Wildcards (`["*"]`) grant access to every collection.
 
 Each entry must have a `key` and a `role`. A role other than `admin` must also list its `collections`. If an entry breaks one of these rules, the server does not start and logs "Invalid auth config".
 
-`ListCollections` returns only the collections that the role of the key reaches. `GetBackupStatus` and `CancelBackup` need the `BACKUP` permission on the collection of the backup. `GetRestoreStatus` needs the `RESTORE` permission on the target collection of the restore.
+`ListCollections` returns only the collections that the role of the key reaches. `ListBackups` needs the `BACKUP` permission. `GetBackupStatus` and `CancelBackup` need the `BACKUP` permission on the collection of the backup. `GetRestoreStatus` needs the `RESTORE` permission on the target collection of the restore. `GetImportStatus` needs the `SEARCH` permission and `CancelImport` the `INSERT` permission, on the collection of the import.
 
 ## Connect with an API key
 
@@ -51,6 +51,18 @@ Each entry must have a `key` and a `role`. A role other than `admin` must also l
     ```
 
 The client sends `authorization: Bearer <key>` as gRPC metadata.
+
+## Errors
+
+If the request has no valid key, the server returns `UNAUTHENTICATED` with one of these messages:
+
+| Message | Cause |
+|---------|-------|
+| `Missing authorization header. Use: authorization: Bearer <api-key>` | The request has no `authorization` metadata. |
+| `Invalid authorization format. Expected: Bearer <api-key>` | The metadata does not start with `Bearer `, or has no key after it. |
+| `Invalid API key` | The configuration has no such key. |
+
+If the role of the key does not allow the operation or the collection, the server returns `PERMISSION_DENIED`.
 
 ## Where GVDB checks the role
 

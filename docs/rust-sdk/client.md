@@ -245,7 +245,7 @@ Use `get_backup_status`, `get_restore_status`, and `cancel_backup` for manual jo
 
 ## Errors
 
-All client methods return `gvdb::Result<T>`. Server rejections arrive as `Error::Status(tonic::Status)`:
+All client methods return `gvdb::Result<T>`. Server rejections arrive as `Error::Status(tonic::Status)`. A missing or unknown API key gives `Code::Unauthenticated`, and a role without the permission gives `Code::PermissionDenied`.
 
 ```rust
 use tonic::Code;

@@ -459,7 +459,7 @@ TEST_CASE("A coordinator, a data node, a query node and a proxy serve a collecti
     InsertAndSearch(*client, "smoke", kAdminKey);
 
     // The proxy refuses a client without a key.
-    CHECK_FALSE(CreateCollection(*client, "no_key").ok());
+    CHECK_EQ(CreateCollection(*client, "no_key").error_code(), grpc::StatusCode::UNAUTHENTICATED);
     CHECK_NE(coordinator.Log().find("server.auth is ignored"), std::string::npos);
   }
 

@@ -242,6 +242,8 @@ try:
 except grpc.RpcError as e:
     if e.code() == grpc.StatusCode.NOT_FOUND:
         pass                          # collection didn't exist
+    elif e.code() == grpc.StatusCode.UNAUTHENTICATED:
+        raise                         # missing or unknown API key
     elif e.code() == grpc.StatusCode.PERMISSION_DENIED:
         raise                         # RBAC rejection
     else:
