@@ -99,6 +99,7 @@ func CoordinatorStatefulSet(cluster *gvdbv1alpha1.GVDBCluster, opts Options) *ap
 			VolumeMounts: []corev1.VolumeMount{
 				{Name: "data", MountPath: "/data/gvdb/coordinator"},
 				{Name: "config", MountPath: "/etc/gvdb"},
+				internalTLSVolumeMount(),
 			},
 			ReadinessProbe: tcpProbe(CoordinatorGRPCPort, 5, 10),
 			// Liveness has a 90s initialDelay to give Raft election runway
@@ -106,14 +107,7 @@ func CoordinatorStatefulSet(cluster *gvdbv1alpha1.GVDBCluster, opts Options) *ap
 			LivenessProbe: tcpProbe(CoordinatorGRPCPort, 90, 20),
 			Resources:     spec.Resources,
 		}},
-		Volumes: []corev1.Volume{{
-			Name: "config",
-			VolumeSource: corev1.VolumeSource{
-				ConfigMap: &corev1.ConfigMapVolumeSource{
-					LocalObjectReference: corev1.LocalObjectReference{Name: ConfigMapName(cluster)},
-				},
-			},
-		}},
+		Volumes: []corev1.Volume{configVolume(cluster), internalTLSVolume(cluster)},
 	}
 	applyWorkloadCommon(&podSpec, spec.WorkloadCommon, SelectorLabels(cluster, CoordinatorComponent), cluster, CoordinatorComponent)
 

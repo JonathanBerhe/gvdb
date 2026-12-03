@@ -46,15 +46,21 @@ func ProxyDeployment(cluster *gvdbv1alpha1.GVDBCluster, opts Options) *appsv1.De
 				// gRPC's built-in round_robin LB fans out across all live
 				// pods and re-resolves on scale / restart (roadmap 1.7).
 				"--query-nodes", QueryNodeDNSURI(cluster),
+				"--config", "/etc/gvdb/config.yaml",
 			},
 			Ports: []corev1.ContainerPort{
 				{Name: "grpc", ContainerPort: ProxyGRPCPort},
 				{Name: "metrics", ContainerPort: ProxyMetricsPort},
 			},
+			VolumeMounts: []corev1.VolumeMount{
+				{Name: "config", MountPath: "/etc/gvdb"},
+				internalTLSVolumeMount(),
+			},
 			ReadinessProbe: tcpProbe(ProxyGRPCPort, 5, 10),
 			LivenessProbe:  tcpProbe(ProxyGRPCPort, 10, 20),
 			Resources:      spec.Resources,
 		}},
+		Volumes: []corev1.Volume{configVolume(cluster), internalTLSVolume(cluster)},
 	}
 	applyWorkloadCommon(&podSpec, spec.WorkloadCommon, SelectorLabels(cluster, ProxyComponent), cluster, ProxyComponent)
 

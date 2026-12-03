@@ -820,6 +820,40 @@ spec:
                       release version (lockstep with GVDB core).
                     type: string
                 type: object
+              internalTls:
+                description: |-
+                  internalTls configures the certificate for mutual TLS between the
+                  cluster processes. The operator issues it with cert-manager, which
+                  must run in the cluster.
+                properties:
+                  duration:
+                    default: 2160h0m0s
+                    description: duration is the lifetime of the certificate.
+                    type: string
+                  issuerRef:
+                    description: issuerRef names the cert-manager issuer that signs
+                      the certificate.
+                    properties:
+                      kind:
+                        default: Issuer
+                        description: kind of the issuer.
+                        enum:
+                        - Issuer
+                        - ClusterIssuer
+                        type: string
+                      name:
+                        description: |-
+                          name of the issuer. If it is empty, the operator creates a
+                          self-signed CA for the cluster and signs the certificate with it.
+                        type: string
+                    type: object
+                  renewBefore:
+                    default: 360h0m0s
+                    description: |-
+                      renewBefore is the time before the end of its lifetime at which
+                      cert-manager renews the certificate.
+                    type: string
+                type: object
               priorityClasses:
                 description: priorityClasses opts into cluster-scoped PriorityClass
                   creation.

@@ -31,7 +31,10 @@ func All(cluster *gvdbv1alpha1.GVDBCluster, opts Options) ([]client.Object, erro
 	cm := ConfigMap(cluster)
 	opts.ConfigHash = hashConfigData(cm.Data)
 
-	objs := []client.Object{
+	// The internal certificate comes first, so cert-manager can issue its
+	// Secret while the workloads that mount it are created.
+	objs := InternalCertificates(cluster)
+	objs = append(objs,
 		cm,
 		CoordinatorService(cluster),
 		DataNodeService(cluster),
@@ -41,7 +44,7 @@ func All(cluster *gvdbv1alpha1.GVDBCluster, opts Options) ([]client.Object, erro
 		DataNodeStatefulSet(cluster, opts),
 		QueryNodeStatefulSet(cluster, opts),
 		ProxyDeployment(cluster, opts),
-	}
+	)
 	for _, sa := range ServiceAccounts(cluster) {
 		objs = append(objs, sa)
 	}

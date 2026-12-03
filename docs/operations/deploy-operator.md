@@ -15,6 +15,15 @@ The two paths are not exclusive: the operator chart only installs the controller
 
 ## Install the operator
 
+The operator issues a certificate for each cluster with [cert-manager](https://cert-manager.io), so cert-manager must run in the Kubernetes cluster first. If it does not, install it:
+
+```bash
+kubectl apply --server-side -f https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.yaml
+kubectl -n cert-manager wait --for=condition=Available deployment --all --timeout=180s
+```
+
+Then install the operator:
+
 ```bash
 helm install gvdb-operator oci://ghcr.io/jonathanberhe/charts/gvdb-operator \
   --namespace gvdb-operator-system --create-namespace
@@ -67,6 +76,26 @@ spec:
 kubectl create namespace gvdb
 kubectl apply -f gvdb-cluster.yaml
 ```
+
+### Internal certificate
+
+For each `GVDBCluster`, the operator issues one certificate for mutual TLS between the cluster processes: the coordinators, the data nodes, the query nodes and the proxy. cert-manager writes it into the `<cluster>-internal-tls` Secret (`ca.crt`, `tls.crt`, `tls.key`), and every workload mounts that Secret at `/etc/gvdb/internal-tls`. The rendered server config names the three files in a `cluster.internal_tls` block.
+
+The certificate is valid for server auth and client auth. Its SANs (the names that a certificate is valid for) cover the Services of the coordinators, the data nodes and the query nodes, and the DNS name of each of their pods.
+
+By default, the operator creates a self-signed CA for the cluster, in the `<cluster>-internal-ca` Secret, and signs the certificate with it. To sign with an issuer of your own, set `spec.internalTls`:
+
+```yaml
+spec:
+  internalTls:
+    issuerRef:
+      name: corp-internal-ca
+      kind: ClusterIssuer        # Issuer (default) | ClusterIssuer
+    duration: 2160h0m0s          # 90d, the default
+    renewBefore: 360h0m0s        # 15d, the default
+```
+
+The `Certificate` and `Issuer` objects belong to the `GVDBCluster`, so they go away with it. cert-manager keeps the `<cluster>-internal-ca` and `<cluster>-internal-tls` Secrets, unless it runs with `--enable-certificate-owner-ref`. Delete them by hand, or delete the namespace. The `internalTls` field matches the `internalTls` values of the [Helm chart](deploy-helm.md#internal-certificate).
 
 ## Verify the cluster is healthy
 

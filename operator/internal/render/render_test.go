@@ -220,9 +220,10 @@ func TestAll_RendersAllCoreObjects(t *testing.T) {
 	if err != nil {
 		t.Fatalf("All() error: %v", err)
 	}
-	// With no hardening opt-ins: ConfigMap + 4 Services + 3 StatefulSets + 1 Deployment = 9.
-	if len(objs) != 9 {
-		t.Fatalf("All(): got %d objects, want 9", len(objs))
+	// With no hardening opt-ins: 4 internal certificate objects (self-signed
+	// CA) + ConfigMap + 4 Services + 3 StatefulSets + 1 Deployment = 13.
+	if len(objs) != 13 {
+		t.Fatalf("All(): got %d objects, want 13", len(objs))
 	}
 }
 
@@ -241,9 +242,9 @@ func TestAll_WithHardeningEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("All() error: %v", err)
 	}
-	// Base 9 + 2 SAs + 2 PDBs + 4 PriorityClasses = 17.
-	if len(objs) != 17 {
-		t.Fatalf("All() with hardening: got %d objects, want 17", len(objs))
+	// Base 13 + 2 SAs + 2 PDBs + 4 PriorityClasses = 21.
+	if len(objs) != 21 {
+		t.Fatalf("All() with hardening: got %d objects, want 21", len(objs))
 	}
 }
 

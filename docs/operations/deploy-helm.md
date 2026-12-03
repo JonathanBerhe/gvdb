@@ -341,6 +341,8 @@ internalTls:
 | `internalTls.ca.duration` | `87600h0m0s` | The lifetime of the self-signed CA |
 | `internalTls.ca.renewBefore` | `720h0m0s` | When cert-manager renews the self-signed CA |
 
+`helm uninstall` removes the `Certificate` and `Issuer` objects. cert-manager keeps the `<release>-internal-ca` and `<release>-internal-tls` Secrets, unless it runs with `--enable-certificate-owner-ref`. Delete them by hand, or delete the namespace.
+
 ## TLS (cert-manager or an existing Secret)
 
 Set `tls.enabled: true` to turn on TLS. Every workload then mounts a TLS Secret at `/etc/gvdb/tls`, and the rendered server config gains a `server.tls` block pointing at `tls.crt` / `tls.key` / `ca.crt`. Consensus and routing still come from CLI flags, so enabling TLS does not disturb distributed mode.
