@@ -157,13 +157,11 @@ class ImportServiceFixtureBase {
   }
 
   grpc::Status StartImport(const std::string& collection, const std::string& source_uri,
-                           proto::BulkImportResponse* response,
-                           proto::ImportFormat format = proto::NUMPY) {
+                           proto::BulkImportResponse* response) {
     grpc::ServerContext context;
     proto::BulkImportRequest request;
     request.set_collection_name(collection);
     request.set_source_uri(source_uri);
-    request.set_format(format);
     return service_->BulkImport(&context, &request, response);
   }
 
@@ -292,14 +290,19 @@ TEST_CASE_FIXTURE(ImportServiceTest, "BulkImportUnknownCollectionIsNotFound") {
   CHECK(response.import_id().empty());
 }
 
-TEST_CASE_FIXTURE(ImportServiceTest, "BulkImportRejectsUnsupportedFormat") {
+// The server reads NumPy files only. A Parquet file fails the job, and the
+// error names the client-side importers.
+TEST_CASE_FIXTURE(ImportServiceTest, "BulkImportFailsAFileThatIsNotNumPy") {
   CreateCollection("coll", kDim);
-  PutNpy("data/vectors.npy", 10, kDim);
+  REQUIRE(object_store_->PutObject("data/vectors.parquet", "PAR1 not a NumPy file").ok());
   proto::BulkImportResponse response;
-  auto status = StartImport("coll", "s3://bucket/data/vectors.npy", &response,
-                            static_cast<proto::ImportFormat>(42));
-  CHECK_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
-  CHECK(response.import_id().empty());
+  auto status = StartImport("coll", "s3://bucket/data/vectors.parquet", &response);
+  INFO(status.error_message());
+  REQUIRE(status.ok());
+
+  auto final_status = WaitForTerminal(response.import_id());
+  CHECK_EQ(final_status.state(), proto::IMPORT_FAILED);
+  CHECK_NE(final_status.error_message().find("NumPy .npy files only"), std::string::npos);
 }
 
 TEST_CASE_FIXTURE(ImportServiceTest, "BulkImportRejectsNonS3SourceUri") {

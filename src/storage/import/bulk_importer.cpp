@@ -33,10 +33,10 @@ BulkImporter::BulkImporter(std::shared_ptr<ISegmentStore> segment_store, IObject
 // Public API
 // ============================================================================
 
-absl::StatusOr<std::string> BulkImporter::StartImport(
-    const std::string& collection_name, core::CollectionId collection_id, core::Dimension dimension,
-    const std::string& source_uri, ImportFormat format, const std::string& vector_column,
-    const std::string& id_column) {
+absl::StatusOr<std::string> BulkImporter::StartImport(const std::string& collection_name,
+                                                      core::CollectionId collection_id,
+                                                      core::Dimension dimension,
+                                                      const std::string& source_uri) {
   if (!object_store_) {
     return absl::FailedPreconditionError(
         "Bulk import requires object storage (S3/MinIO). "
@@ -95,14 +95,12 @@ absl::StatusOr<std::string> BulkImporter::StartImport(
     fingerprint_to_job_[fingerprint] = job->id;
   }
 
-  common::Logger::Instance().Info(
-      "Bulk import job {} created: collection='{}', uri='{}', format={}", job->id, collection_name,
-      source_uri, std::to_underlying(format));
+  common::Logger::Instance().Info("Bulk import job {} created: collection='{}', uri='{}'", job->id,
+                                  collection_name, source_uri);
 
   // Submit to thread pool
-  import_pool_->Enqueue([this, job, collection_id, dimension, format, vector_column, id_column]() {
-    ExecuteImport(job, collection_id, dimension, format, vector_column, id_column);
-  });
+  import_pool_->Enqueue(
+      [this, job, collection_id, dimension]() { ExecuteImport(job, collection_id, dimension); });
 
   return job->id;
 }
@@ -160,9 +158,7 @@ absl::Status BulkImporter::CancelImport(const std::string& import_id) {
 // ============================================================================
 
 void BulkImporter::ExecuteImport(const std::shared_ptr<ImportJob>& job,
-                                 core::CollectionId collection_id, core::Dimension dimension,
-                                 ImportFormat format, const std::string& /*vector_column*/,
-                                 const std::string& /*id_column*/) {
+                                 core::CollectionId collection_id, core::Dimension dimension) {
   // active_imports_ already incremented in StartImport
   job->state.store(ImportState::RUNNING);
 
@@ -195,15 +191,7 @@ void BulkImporter::ExecuteImport(const std::shared_ptr<ImportJob>& job,
     return;
   }
 
-  // Execute format-specific import
-  switch (format) {
-    case ImportFormat::NUMPY:
-      status = ImportNpy(job, temp_path, collection_id, dimension);
-      break;
-    case ImportFormat::PARQUET:
-      status = absl::UnimplementedError("Parquet import is not yet available. Use NUMPY format.");
-      break;
-  }
+  status = ImportNpy(job, temp_path, collection_id, dimension);
 
   // Clean up temp file
   std::error_code ec;
@@ -233,7 +221,10 @@ absl::Status BulkImporter::ImportNpy(const std::shared_ptr<ImportJob>& job,
   // Parse header
   auto header_result = NpyReader::ReadHeader(local_path);
   if (!header_result.ok()) {
-    return header_result.status();
+    return absl::Status(header_result.status().code(),
+                        absl::StrCat(header_result.status().message(),
+                                     ". The server-side import reads NumPy .npy files only: "
+                                     "import other files with a client-side importer"));
   }
   auto header = *header_result;
 
