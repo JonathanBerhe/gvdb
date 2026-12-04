@@ -661,6 +661,14 @@ async fn every_rpc_sends_bearer_auth_and_maps_fields() -> TestResult {
             .text_field,
         "description"
     );
+    // Only the weights that the caller set reach the server.
+    let hybrid_req = lock_state(&state)?
+        .last_hybrid
+        .clone()
+        .ok_or("missing last_hybrid")?;
+    assert_eq!(hybrid_req.sparse_weight, Some(0.2));
+    assert_eq!(hybrid_req.vector_weight, None);
+    assert_eq!(hybrid_req.text_weight, None);
 
     let imp_id = client.bulk_import("docs", "s3://bkt/data.npy").await?;
     assert_eq!(imp_id, "imp-1");

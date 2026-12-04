@@ -36,16 +36,13 @@ client.insert(
 
 ## Search
 
-Sparse-only search is not exposed as a dedicated method in the Python SDK. Use `hybrid_search` with `sparse_weight=1.0` and `vector_weight=0.0` to effectively do sparse-only retrieval:
+Sparse-only search is not exposed as a dedicated method in the Python SDK. Call `hybrid_search` with only a `sparse_query`:
 
 ```python
 results = client.hybrid_search(
     "docs",
     sparse_query={42: 0.7, 137: 0.5},
     top_k=10,
-    vector_weight=0.0,
-    text_weight=0.0,
-    sparse_weight=1.0,
 )
 ```
 

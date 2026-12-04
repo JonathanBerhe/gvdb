@@ -1052,6 +1052,26 @@ TEST_CASE_FIXTURE(HybridSearchTest, "HybridSearchArgumentErrors") {
     CHECK_EQ(HybridSearch(request, &response).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
   }
 
+  SUBCASE("a negative weight") {
+    auto request = MakeRequest();
+    request.set_text_query("running");
+    request.set_text_weight(-1.0f);
+    request.set_top_k(5);
+    proto::HybridSearchResponse response;
+    CHECK_EQ(HybridSearch(request, &response).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  }
+
+  SUBCASE("every query with a weight of 0") {
+    auto request = MakeRequest();
+    SetProtoVector({1, 0, 0, 0}, request.mutable_query_vector());
+    request.set_text_query("running");
+    request.set_vector_weight(0.0f);
+    request.set_text_weight(0.0f);
+    request.set_top_k(5);
+    proto::HybridSearchResponse response;
+    CHECK_EQ(HybridSearch(request, &response).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  }
+
   SUBCASE("sparse query with unsorted indices") {
     auto request = MakeRequest();
     SetSparse({5, 0}, {1.0f, 1.0f}, request.mutable_sparse_query());
@@ -1085,6 +1105,52 @@ class SparseSearchTest : public SearchServiceTest {
     return request;
   }
 };
+
+// A set weight of 0 turns a query off: with the text weight at 0, the text
+// match of doc 4 does not lift it, and the ranking is the one of the vector
+// query alone. Before the fix, a weight of 0 meant the default of 0.5.
+TEST_CASE_FIXTURE(HybridSearchTest, "HybridSearchUsesAWeightOfZero") {
+  auto request = MakeRequest();
+  SetProtoVector({1, 0, 0, 0}, request.mutable_query_vector());
+  request.set_top_k(2);
+  proto::HybridSearchResponse vector_only;
+  REQUIRE(HybridSearch(request, &vector_only).ok());
+  REQUIRE_EQ(vector_only.results_size(), 2);
+  CHECK_EQ(vector_only.results(1).id(), 5);
+
+  request.set_text_query("running");
+  request.set_text_weight(0.0f);
+  proto::HybridSearchResponse with_text;
+  auto status = HybridSearch(request, &with_text);
+  INFO(status.error_message());
+  REQUIRE(status.ok());
+  REQUIRE_EQ(with_text.results_size(), 2);
+  for (int i = 0; i < 2; ++i) {
+    CHECK_EQ(with_text.results(i).id(), vector_only.results(i).id());
+    CHECK(with_text.results(i).distance() == doctest::Approx(vector_only.results(i).distance()));
+  }
+}
+
+// A sparse query without a weight gets the default weight. Before the fix,
+// it got 0, so the sparse query did not rank anything.
+TEST_CASE_FIXTURE(SparseSearchTest, "A sparse query without a weight ranks by the default weight") {
+  auto weighted = SparseOnly({0, 5, 10}, {1.0f, 0.8f, 0.3f}, 3);
+  proto::HybridSearchResponse expected;
+  REQUIRE(HybridSearch(weighted, &expected).ok());
+  REQUIRE_EQ(expected.results_size(), 3);
+
+  auto unweighted = weighted;
+  unweighted.clear_sparse_weight();
+  proto::HybridSearchResponse response;
+  auto status = HybridSearch(unweighted, &response);
+  INFO(status.error_message());
+  REQUIRE(status.ok());
+  REQUIRE_EQ(response.results_size(), 3);
+  for (int i = 0; i < 3; ++i) {
+    CHECK_EQ(response.results(i).id(), expected.results(i).id());
+  }
+  CHECK(response.results(0).distance() > 0.0f);
+}
 
 TEST_CASE_FIXTURE(SparseSearchTest, "SparseSearchRanksByDotProduct") {
   SUBCASE("single dimension") {

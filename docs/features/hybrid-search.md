@@ -50,15 +50,15 @@ results = client.hybrid_search(
 
 ## Weight tuning
 
-Weights are linear scalars, not RRF `k`. Any combination that's non-negative works; the defaults are:
+Weights are linear scalars, not RRF `k`. A weight that you do not set is `0.5` for each query in the request:
 
 | Parameter | Default | Meaning |
 |-----------|---------|---------|
 | `vector_weight` | `0.5` | Dense vector contribution |
 | `text_weight` | `0.5` | BM25 contribution |
-| `sparse_weight` | `0.0` | Sparse contribution (off by default) |
+| `sparse_weight` | `0.5` | Sparse contribution |
 
-Set any weight to `0.0` to disable that modality. You can omit the corresponding input entirely in that case.
+A weight of `0.0` turns its query off. A weight must be `0` or more, and at least one query in the request needs a weight above `0`. The server refuses other weights with `INVALID_ARGUMENT`.
 
 Typical starting points:
 
