@@ -179,12 +179,14 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
     batch.ids.push_back(vid);
     batch.vectors.push_back(std::move(vec_result->second));
 
+    // Each vector gets one metadata entry, empty when it has none, so the
+    // metadata stays parallel to the vectors in any order of the batch.
     if (proto_vec.has_metadata()) {
       batch.has_metadata = true;
       auto meta_result = rpc::FromProto(proto_vec.metadata());
       if (!meta_result.ok()) return rpc::ToGrpcStatus(meta_result.status());
       batch.metadata.push_back(std::move(*meta_result));
-    } else if (batch.has_metadata) {
+    } else {
       batch.metadata.emplace_back();
     }
 
@@ -259,14 +261,7 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
       if (!single_range) {
         sliced_vectors.assign(batch.vectors.begin() + begin, batch.vectors.begin() + end);
         sliced_ids.assign(batch.ids.begin() + begin, batch.ids.begin() + end);
-        if (batch.metadata.size() == batch.ids.size()) {
-          sliced_metadata.assign(batch.metadata.begin() + begin, batch.metadata.begin() + end);
-        } else {
-          // Malformed parallel arrays (metadata missing on leading vectors).
-          // Pass as-is so the segment's size-mismatch validation rejects it,
-          // matching the unsplit path.
-          sliced_metadata = batch.metadata;
-        }
+        sliced_metadata.assign(batch.metadata.begin() + begin, batch.metadata.begin() + end);
         for (const auto& vid : sliced_ids) {
           uint64_t key = core::ToUInt64(vid);
           if (auto it = batch.sparse_map.find(key); it != batch.sparse_map.end()) {

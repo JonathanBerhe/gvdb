@@ -77,31 +77,24 @@ let result = client
 
 ## Server-side bulk import
 
-Create the collection first, then start the server-side job:
+Create the collection first, then start the server-side job. The server reads a float32 NumPy file (`.npy`) of shape `(rows, dimension)`, and row `r` gets the id `r + 1`:
 
 ```rust
-use gvdb::{BulkImportFormat, BulkImportOptions, CreateCollectionOptions, PollOptions};
+use gvdb::{CreateCollectionOptions, PollOptions};
 
 client
     .create_collection("catalog", 768, CreateCollectionOptions::default())
     .await?;
 
 let import_id = client
-    .bulk_import(
-        "catalog",
-        "s3://my-bucket/embeddings.parquet",
-        BulkImportOptions::default()
-            .format(BulkImportFormat::Parquet)
-            .vector_column("vector")
-            .id_column("id"),
-    )
+    .bulk_import("catalog", "s3://my-bucket/embeddings.npy")
     .await?;
 
 let status = client.wait_for_import(&import_id, PollOptions::default()).await?;
 println!("state={:?} imported={}", status.state, status.imported_vectors);
 ```
 
-Unlike client-side importers, `bulk_import` requires the target collection to already exist.
+Unlike client-side importers, `bulk_import` requires the target collection to already exist. The server reads `.npy` files only. For Parquet or CSV files, use the client-side importers above.
 
 ## See also
 
