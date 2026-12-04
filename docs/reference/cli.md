@@ -40,7 +40,6 @@ gvdb-coordinator \
 |------|-------------|
 | `--node-id ID` | Node ID. Unique per coordinator. Default `1`. |
 | `--bind-address ADDR` | gRPC bind address. Default `0.0.0.0:50051`. |
-| `--advertise-address ADDR` | The coordinator reads this flag but does not use it. |
 | `--raft-address ADDR` | Raft bind address. Only the port is used, because NuRaft binds `0.0.0.0`. Default `0.0.0.0:8300`. Raft traffic uses the mutual TLS of `cluster.internal_tls`. |
 | `--raft-advertise-address ADDR` | The Raft address that peers dial. In Kubernetes, set it to the pod FQDN. Default: `--raft-address`. |
 | `--raft-peers LIST` | Raft peers as `id:host:port`. The flag turns on multi-node mode. |
@@ -120,7 +119,7 @@ The cluster programs read these environment variables. When a variable is set an
 | Variable | Read by | Replaces |
 |----------|---------|----------|
 | `GVDB_BIND_ADDRESS` | coordinator, data node, query node, proxy | `--bind-address` |
-| `GVDB_ADVERTISE_ADDRESS` | coordinator, data node, query node | `--advertise-address` |
+| `GVDB_ADVERTISE_ADDRESS` | data node, query node | `--advertise-address` |
 | `GVDB_DATA_DIR` | coordinator, data node, query node, proxy | `--data-dir` |
 | `GVDB_RAFT_ADDRESS` | coordinator | `--raft-address` |
 | `GVDB_RAFT_ADVERTISE_ADDRESS` | coordinator | `--raft-advertise-address` |
