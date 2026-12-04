@@ -37,7 +37,6 @@ namespace {
 struct Args {
   int node_id = 1;
   std::string bind_address = "0.0.0.0:50051";
-  std::string advertise_address;
   std::string raft_address = "0.0.0.0:8300";
   // The Raft address that peers dial. Empty means raft_address. In
   // Kubernetes it is the pod FQDN, so peers reach the pod after its IP
@@ -209,9 +208,6 @@ int main(int argc, char** argv) {
   flags.AddInt("--node-id", "ID", "Node ID (default: 1)", &args.node_id);
   flags.AddString("--bind-address", "ADDR", "gRPC bind address (default: 0.0.0.0:50051)",
                   &args.bind_address, "GVDB_BIND_ADDRESS");
-  flags.AddString("--advertise-address", "ADDR",
-                  "Address advertised to peers (default: bind-address)", &args.advertise_address,
-                  "GVDB_ADVERTISE_ADDRESS");
   flags.AddString("--raft-address", "ADDR",
                   "Raft BIND address (default: 0.0.0.0:8300).\n"
                   "Only the port is used; NuRaft binds 0.0.0.0.",
