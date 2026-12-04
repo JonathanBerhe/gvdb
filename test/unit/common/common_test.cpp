@@ -14,6 +14,7 @@
 
 #include "common/file_util.h"
 #include "common/logger.h"
+#include "common/stop_wait.h"
 #include "common/thread_pool.h"
 #include "common/timer.h"
 #include "support/temp_dir.h"
@@ -27,6 +28,28 @@ namespace fs = std::filesystem;
 
 namespace gvdb::common::test {
 namespace {
+
+// A loop that waits for its next round wakes up within one step after the
+// shutdown flag is set, instead of after its whole interval.
+TEST_CASE("SleepUnlessStopped returns soon after the flag is set") {
+  std::atomic<bool> stop{false};
+  std::thread setter([&stop] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    stop = true;
+  });
+  const auto start = std::chrono::steady_clock::now();
+  CHECK(SleepUnlessStopped(stop, std::chrono::seconds(30)));
+  const auto waited = std::chrono::steady_clock::now() - start;
+  setter.join();
+  CHECK(waited < std::chrono::seconds(2));
+}
+
+TEST_CASE("SleepUnlessStopped sleeps the whole duration when the flag stays false") {
+  std::atomic<bool> stop{false};
+  const auto start = std::chrono::steady_clock::now();
+  CHECK_FALSE(SleepUnlessStopped(stop, std::chrono::milliseconds(250)));
+  CHECK(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(250));
+}
 
 // ============================================================================
 // Logger Tests

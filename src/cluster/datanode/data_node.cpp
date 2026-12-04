@@ -6,6 +6,7 @@
 #include <utility>
 #include "absl/strings/str_cat.h"
 #include "common/logger.h"
+#include "common/stop_wait.h"
 #include "core/config.h"
 
 namespace gvdb::cluster {
@@ -108,7 +109,10 @@ void DataNode::RunBuildLoop(const std::atomic<bool>& shutdown) {
   while (!shutdown.load(std::memory_order_relaxed)) {
     {
       std::unique_lock lock(queue_mutex_);
-      build_cv_.wait_for(lock, std::chrono::seconds(5), [this, &shutdown] {
+      // A new task wakes the loop at once. The shutdown flag has no
+      // notification (common/stop_wait.h), so the wait ends after
+      // kStopCheckInterval at most.
+      build_cv_.wait_for(lock, common::kStopCheckInterval, [this, &shutdown] {
         return shutdown.load(std::memory_order_relaxed) || !build_queue_.empty();
       });
     }
