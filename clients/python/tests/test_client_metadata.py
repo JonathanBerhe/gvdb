@@ -46,7 +46,7 @@ CALLS = {
     "range_search": lambda c: c.range_search("docs", VEC, radius=1.0),
     "get": lambda c: c.get("docs", [1]),
     "delete": lambda c: c.delete("docs", [1]),
-    "bulk_import": lambda c: c.bulk_import("docs", "s3://bucket/vectors.parquet"),
+    "bulk_import": lambda c: c.bulk_import("docs", "s3://bucket/vectors.npy"),
     "get_import_status": lambda c: c.get_import_status("imp-1"),
     "cancel_import": lambda c: c.cancel_import("imp-1"),
     "backup_collection": lambda c: c.backup_collection("docs", local_path="/bk"),

@@ -27,11 +27,13 @@ namespace {
 
 constexpr int kMaxMessageBytes = 256 * 1024 * 1024;
 
+// A signal handler may only do async-signal-safe work. A store to a
+// lock-free atomic is safe, a write to std::cout is not.
 std::atomic<bool> g_shutdown{false};
+static_assert(std::atomic<bool>::is_always_lock_free);
 
 void SignalHandler(int signal) {
   if (signal == SIGINT || signal == SIGTERM) {
-    std::cout << "\nReceived shutdown signal, gracefully shutting down..." << std::endl;
     g_shutdown.store(true);
   }
 }
@@ -145,7 +147,7 @@ void WaitForShutdown(const std::function<void()>& every_second) {
     std::this_thread::sleep_for(std::chrono::seconds(1));
     if (every_second) every_second();
   }
-  std::cout << "\nShutting down gracefully..." << std::endl;
+  std::cout << "\nReceived a shutdown signal. Shutting down gracefully..." << std::endl;
 }
 
 void StopServing(grpc::Server& server, std::chrono::milliseconds grace) {

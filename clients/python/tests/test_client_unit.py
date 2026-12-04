@@ -129,36 +129,25 @@ class TestGetReturnMetadata:
             assert req.return_metadata is False
 
 
-class TestBulkImportFormat:
-    @pytest.mark.parametrize(
-        ("fmt_str", "expected"),
-        [
-            ("parquet", pb.PARQUET),
-            ("PARQUET", pb.PARQUET),
-            ("Parquet", pb.PARQUET),
-            ("numpy", pb.NUMPY),
-            ("NUMPY", pb.NUMPY),
-        ],
-    )
-    def test_valid_formats_case_insensitive(self, fmt_str, expected):
+class TestBulkImport:
+    def test_sends_the_collection_and_the_uri(self):
         with GVDBClient("localhost:1") as client:
             client._stub = MagicMock()
             client._stub.BulkImport.return_value = pb.BulkImportResponse(
                 import_id="imp-1"
             )
-            assert (
-                client.bulk_import("docs", "s3://bucket/data", format=fmt_str)
-                == "imp-1"
-            )
+            assert client.bulk_import("docs", "s3://bucket/vectors.npy") == "imp-1"
             req = client._stub.BulkImport.call_args.args[0]
-            assert req.format == expected
+            assert req.collection_name == "docs"
+            assert req.source_uri == "s3://bucket/vectors.npy"
 
-    @pytest.mark.parametrize("bad_fmt", ["csv", "json", "npy", ""])
-    def test_invalid_format_raises_value_error(self, bad_fmt):
+    def test_takes_no_format(self):
+        # The server reads NumPy files only. Other files go through the
+        # client-side importers.
         with GVDBClient("localhost:1") as client:
             client._stub = MagicMock()
-            with pytest.raises(ValueError, match="is not supported"):
-                client.bulk_import("docs", "s3://bucket/data", format=bad_fmt)
+            with pytest.raises(TypeError):
+                client.bulk_import("docs", "s3://bucket/data", format="parquet")
             client._stub.BulkImport.assert_not_called()
 
 

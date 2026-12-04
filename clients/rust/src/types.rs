@@ -549,61 +549,6 @@ impl HybridSearchOptions {
     }
 }
 
-/// File format for server-side `bulk_import`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BulkImportFormat {
-    #[default]
-    Parquet,
-    Numpy,
-}
-
-impl BulkImportFormat {
-    pub(crate) fn to_proto(self) -> i32 {
-        match self {
-            Self::Parquet => pb::ImportFormat::Parquet as i32,
-            Self::Numpy => pb::ImportFormat::Numpy as i32,
-        }
-    }
-}
-
-/// Configuration for server-side `bulk_import`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BulkImportOptions {
-    pub format: BulkImportFormat,
-    pub vector_column: String,
-    pub id_column: String,
-}
-
-impl Default for BulkImportOptions {
-    fn default() -> Self {
-        Self {
-            format: BulkImportFormat::Parquet,
-            vector_column: "vector".to_owned(),
-            id_column: "id".to_owned(),
-        }
-    }
-}
-
-impl BulkImportOptions {
-    /// Set the input file format.
-    pub fn format(mut self, format: BulkImportFormat) -> Self {
-        self.format = format;
-        self
-    }
-
-    /// Set the Parquet column name that holds vectors.
-    pub fn vector_column(mut self, column: impl Into<String>) -> Self {
-        self.vector_column = column.into();
-        self
-    }
-
-    /// Set the Parquet column name that holds vector IDs.
-    pub fn id_column(mut self, column: impl Into<String>) -> Self {
-        self.id_column = column.into();
-        self
-    }
-}
-
 /// State of a server-side bulk import job.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportState {

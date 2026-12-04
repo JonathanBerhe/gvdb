@@ -236,8 +236,7 @@ TEST_SUITE("BulkImporter") {
 
     gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
 
-    auto result = importer.StartImport("test", cid, 4, "http://not-s3/file.npy",
-                                       gvdb::storage::ImportFormat::NUMPY);
+    auto result = importer.StartImport("test", cid, 4, "http://not-s3/file.npy");
     CHECK(!result.ok());
     CHECK(result.status().code() == absl::StatusCode::kInvalidArgument);
   }
@@ -251,13 +250,11 @@ TEST_SUITE("BulkImporter") {
     gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
     for (int i = 0; i < 3; ++i) {
       auto refused =
-          importer.StartImport("test", cid, 4, "http://not-s3/file-" + std::to_string(i) + ".npy",
-                               gvdb::storage::ImportFormat::NUMPY);
+          importer.StartImport("test", cid, 4, "http://not-s3/file-" + std::to_string(i) + ".npy");
       CHECK_EQ(refused.status().code(), absl::StatusCode::kInvalidArgument);
     }
 
-    auto started = importer.StartImport("test", cid, 4, "s3://bucket/data/vectors.npy",
-                                        gvdb::storage::ImportFormat::NUMPY);
+    auto started = importer.StartImport("test", cid, 4, "s3://bucket/data/vectors.npy");
     INFO(started.status().message());
     REQUIRE(started.ok());
     REQUIRE(WaitForTerminalState(importer, *started));
@@ -268,7 +265,7 @@ TEST_SUITE("BulkImporter") {
 
     gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
 
-    auto result = importer.StartImport("test", cid, 4, "", gvdb::storage::ImportFormat::NUMPY);
+    auto result = importer.StartImport("test", cid, 4, "");
     CHECK(!result.ok());
   }
 
@@ -278,8 +275,7 @@ TEST_SUITE("BulkImporter") {
 
     gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
 
-    auto job_result = importer.StartImport("test", cid, 4, "s3://bucket/nonexistent/file.npy",
-                                           gvdb::storage::ImportFormat::NUMPY);
+    auto job_result = importer.StartImport("test", cid, 4, "s3://bucket/nonexistent/file.npy");
     REQUIRE(job_result.ok());
 
     // Wait for failure
@@ -297,8 +293,7 @@ TEST_SUITE("BulkImporter") {
 
     gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
 
-    auto job_result = importer.StartImport("test", cid, 8, "s3://bucket/test/wrong_dim.npy",
-                                           gvdb::storage::ImportFormat::NUMPY);
+    auto job_result = importer.StartImport("test", cid, 8, "s3://bucket/test/wrong_dim.npy");
     REQUIRE(job_result.ok());
 
     // Wait for failure
@@ -316,13 +311,11 @@ TEST_SUITE("BulkImporter") {
 
     gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
 
-    auto job1 = importer.StartImport("test", cid, 4, "s3://bucket/test/idem.npy",
-                                     gvdb::storage::ImportFormat::NUMPY);
+    auto job1 = importer.StartImport("test", cid, 4, "s3://bucket/test/idem.npy");
     REQUIRE(job1.ok());
 
     // Second call with same URI + collection should return same job
-    auto job2 = importer.StartImport("test", cid, 4, "s3://bucket/test/idem.npy",
-                                     gvdb::storage::ImportFormat::NUMPY);
+    auto job2 = importer.StartImport("test", cid, 4, "s3://bucket/test/idem.npy");
     REQUIRE(job2.ok());
     CHECK(*job1 == *job2);
   }
@@ -342,8 +335,7 @@ TEST_SUITE("BulkImporter") {
 
     gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
 
-    auto job_result = importer.StartImport("test", cid, 4, "s3://bucket/test/big.npy",
-                                           gvdb::storage::ImportFormat::NUMPY);
+    auto job_result = importer.StartImport("test", cid, 4, "s3://bucket/test/big.npy");
     REQUIRE(job_result.ok());
 
     // Wait until a worker has picked the job up
@@ -383,18 +375,15 @@ TEST_SUITE("BulkImporter") {
     // max_concurrent = 2
     gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
 
-    auto job1 = importer.StartImport("test", cid, 4, "s3://bucket/test/a.npy",
-                                     gvdb::storage::ImportFormat::NUMPY);
+    auto job1 = importer.StartImport("test", cid, 4, "s3://bucket/test/a.npy");
     REQUIRE(job1.ok());
 
-    auto job2 = importer.StartImport("test2", cid, 4, "s3://bucket/test/b.npy",
-                                     gvdb::storage::ImportFormat::NUMPY);
+    auto job2 = importer.StartImport("test2", cid, 4, "s3://bucket/test/b.npy");
     REQUIRE(job2.ok());
 
     // Third should fail with RESOURCE_EXHAUSTED. StartImport reserves the
     // concurrency slot before it returns, so no wait is needed here.
-    auto job3 = importer.StartImport("test3", cid, 4, "s3://bucket/test/c.npy",
-                                     gvdb::storage::ImportFormat::NUMPY);
+    auto job3 = importer.StartImport("test3", cid, 4, "s3://bucket/test/c.npy");
     // May succeed if first two completed fast, or fail with RESOURCE_EXHAUSTED
     if (!job3.ok()) {
       CHECK(job3.status().code() == absl::StatusCode::kResourceExhausted);
@@ -410,8 +399,8 @@ TEST_SUITE("BulkImporter") {
 
     gvdb::storage::BulkImporter importer(segment_store, nullptr, dir + "/tmp");
 
-    auto result = importer.StartImport("test", gvdb::core::CollectionId(1), 4,
-                                       "s3://bucket/test.npy", gvdb::storage::ImportFormat::NUMPY);
+    auto result =
+        importer.StartImport("test", gvdb::core::CollectionId(1), 4, "s3://bucket/test.npy");
     CHECK(!result.ok());
     CHECK(result.status().code() == absl::StatusCode::kFailedPrecondition);
   }
@@ -422,8 +411,7 @@ TEST_SUITE("BulkImporter") {
 
     gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
 
-    auto job_result = importer.StartImport("test", cid, 4, "s3://bucket/test/progress.npy",
-                                           gvdb::storage::ImportFormat::NUMPY);
+    auto job_result = importer.StartImport("test", cid, 4, "s3://bucket/test/progress.npy");
     REQUIRE(job_result.ok());
 
     // Wait for completion and check progress fields
