@@ -1,4 +1,10 @@
-from gvdb.client import BackupInfo, BackupStatus, GVDBClient, RestoreStatus
+from gvdb.client import (
+    BackupInfo,
+    BackupStatus,
+    GVDBClient,
+    ListVectorsResult,
+    RestoreStatus,
+)
 from gvdb.importers import ImportResult
 
 __all__ = [
@@ -6,5 +12,6 @@ __all__ = [
     "BackupInfo",
     "BackupStatus",
     "ImportResult",
+    "ListVectorsResult",
     "RestoreStatus",
 ]
