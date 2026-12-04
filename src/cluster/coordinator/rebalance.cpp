@@ -119,6 +119,19 @@ absl::Status Coordinator::ExecuteSingleMove(const ShardManager::RebalanceMove& m
   // 2. Set shard to MIGRATING
   RETURN_IF_ERROR(shard_manager_->SetShardState(move.shard_id, ShardState::MIGRATING));
 
+  // Puts the shard back to ACTIVE after a failed step and returns the error
+  // of that step. When the shard map refuses the state too, the shard stays
+  // MIGRATING until RecoverMigratingShards at the next start.
+  auto abort_move = [&](absl::Status cause) {
+    if (auto status = shard_manager_->SetShardState(move.shard_id, ShardState::ACTIVE);
+        !status.ok()) {
+      common::Logger::Instance().Error(
+          "Rebalance: shard {} stays MIGRATING after a failed move: {}", shard_key,
+          status.message());
+    }
+    return cause;
+  };
+
   // 3. Compute segment ID
   core::SegmentId seg_id = core::ShardSegmentId(collection_id, shard_index);
 
@@ -131,8 +144,7 @@ absl::Status Coordinator::ExecuteSingleMove(const ShardManager::RebalanceMove& m
   if (!rep_status.ok()) {
     common::Logger::Instance().Error("Rebalance: replication failed for shard {}: {}", shard_key,
                                      rep_status.message());
-    shard_manager_->SetShardState(move.shard_id, ShardState::ACTIVE).IgnoreError();
-    return rep_status;
+    return abort_move(rep_status);
   }
 
   // 5. Update shard mapping. Primary moves go through the two-phase
@@ -145,14 +157,28 @@ absl::Status Coordinator::ExecuteSingleMove(const ShardManager::RebalanceMove& m
       common::Logger::Instance().Warn(
           "Rebalance: primary swap failed for shard {}: {} (will retry next cycle)",
           core::ToUInt16(move.shard_id), xfer_status.message());
-      shard_manager_->SetShardState(move.shard_id, ShardState::ACTIVE).IgnoreError();
-      return xfer_status;
+      return abort_move(xfer_status);
     }
   } else {
-    shard_manager_->AddReplica(move.shard_id, move.target_node).IgnoreError();
+    // A replica move changes the map before it deletes any data. When the
+    // map refuses a change, the source keeps its segment.
+    if (auto status = shard_manager_->AddReplica(move.shard_id, move.target_node); !status.ok()) {
+      common::Logger::Instance().Error("Rebalance: shard {} did not get the replica on node {}: {}",
+                                       shard_key, core::ToUInt32(move.target_node),
+                                       status.message());
+      return abort_move(status);
+    }
+    if (auto status = shard_manager_->RemoveReplica(move.shard_id, move.source_node);
+        !status.ok()) {
+      common::Logger::Instance().Error(
+          "Rebalance: shard {} kept the replica on node {}: {}. The node keeps its segment",
+          shard_key, core::ToUInt32(move.source_node), status.message());
+      return abort_move(status);
+    }
   }
 
-  // 6. Delete segment from source (best-effort)
+  // 6. Delete segment from source (best-effort). The shard map no longer
+  //    names the source for this shard.
   auto* client = GetOrCreateDataNodeClient(move.source_node);
   if (client) {
     proto::internal::DeleteSegmentRequest del_req;
@@ -168,17 +194,17 @@ absl::Status Coordinator::ExecuteSingleMove(const ShardManager::RebalanceMove& m
     }
   }
 
-  // 7. Remove source from shard mapping (only for replica moves:
-  //    for primary moves, SetPrimaryNode already replaced the old primary)
-  if (!move.is_primary) {
-    shard_manager_->RemoveReplica(move.shard_id, move.source_node).IgnoreError();
+  // 7. Set shard back to ACTIVE. The map already holds the move, so it is
+  //    saved also when the shard stays MIGRATING.
+  auto active_status = shard_manager_->SetShardState(move.shard_id, ShardState::ACTIVE);
+  PersistRegistry();
+  if (!active_status.ok()) {
+    common::Logger::Instance().Error("Rebalance: shard {} stays MIGRATING after its move: {}",
+                                     shard_key, active_status.message());
+    return active_status;
   }
 
-  // 8. Set shard back to ACTIVE
-  shard_manager_->SetShardState(move.shard_id, ShardState::ACTIVE).IgnoreError();
-
   common::Logger::Instance().Info("Rebalance: shard {} migration complete", shard_key);
-  PersistRegistry();
   return absl::OkStatus();
 }
 
@@ -191,7 +217,11 @@ void Coordinator::RecoverMigratingShards() {
     if (shard.state == ShardState::MIGRATING) {
       common::Logger::Instance().Warn("Recovering shard {} from MIGRATING state (crash recovery)",
                                       core::ToUInt16(shard.shard_id));
-      shard_manager_->SetShardState(shard.shard_id, ShardState::ACTIVE).IgnoreError();
+      if (auto status = shard_manager_->SetShardState(shard.shard_id, ShardState::ACTIVE);
+          !status.ok()) {
+        common::Logger::Instance().Error("Shard {} stays MIGRATING: {}",
+                                         core::ToUInt16(shard.shard_id), status.message());
+      }
     }
   }
 }
