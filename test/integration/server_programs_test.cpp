@@ -108,10 +108,10 @@ class Program {
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
   }
 
-  // Sends SIGTERM, then waits like Wait(). The TTL sweep loop of the single
-  // node and the data node sleeps 30 s and reads the shutdown flag only
-  // after each sleep, so their exit can take that long.
-  int Stop(seconds timeout = seconds(60)) {
+  // Sends SIGTERM, then waits like Wait(). The background loops read the
+  // shutdown flag at least every 100 ms (common/stop_wait.h), so a program
+  // that needs longer than `timeout` to stop fails the test.
+  int Stop(seconds timeout = seconds(20)) {
     ::kill(pid_, SIGTERM);
     return Wait(timeout);
   }
