@@ -3,6 +3,7 @@
 
 #include "common/logger.h"
 
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 
@@ -107,6 +108,13 @@ absl::Status Logger::Initialize(const LogConfig& config) {
     instance_.reset();
     return absl::InternalError(std::string("Failed to initialize logger: ") + ex.what());
   }
+
+  // The sinks use static objects of spdlog, such as the console mutex, that
+  // the program destroys at exit in an order that it does not control. A
+  // function that std::atexit registers now runs before the destructors of
+  // the static objects that exist already, so the last flush finds them.
+  static std::once_flag shutdown_at_exit;
+  std::call_once(shutdown_at_exit, [] { std::atexit(&Logger::Shutdown); });
 
   return absl::OkStatus();
 }
