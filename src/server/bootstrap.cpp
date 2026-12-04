@@ -150,8 +150,8 @@ void WaitForShutdown(const std::function<void()>& every_second) {
   std::cout << "\nReceived a shutdown signal. Shutting down gracefully..." << std::endl;
 }
 
-void StopServing(grpc::Server& server) {
-  server.Shutdown();
+void StopServing(grpc::Server& server, std::chrono::milliseconds grace) {
+  server.Shutdown(std::chrono::system_clock::now() + grace);
   common::MetricsRegistry::Instance().StopMetricsServer();
 }
 
