@@ -78,7 +78,7 @@ The C++ code follows these conventions:
 - Use a C++23 library feature only when the libc++ of LLVM 22 and the Apple libc++ of the CI macOS job (Apple clang 17) both ship it. CI builds both. In use: `std::to_underlying`, `contains()`, `std::ranges::to` with views, and `std::println`. Not in use:
   - `std::expected` and `std::flat_map`: absl::Status and the absl containers fill these roles.
   - `std::move_only_function`: Apple libc++ does not ship it.
-  - `std::jthread`: each thread owner joins its threads in a set order, and an implicit join at member destruction would depend on the order of the members.
+  - `std::jthread`: each thread owner joins its threads in a set order, and an implicit join at member destruction depends on the order of the members. A server program starts its background loops through `server::BackgroundThreads`, which sets the shutdown flag and joins the loops on any exit, also after an exception.
   - `std::unreachable`: the enum switches can see values that come from disk or the network.
   - `std::byteswap`: the on-disk formats copy host-order bytes, and every supported host is little-endian.
   - `mdspan`, `generator` and `stacktrace`.

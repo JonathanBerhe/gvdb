@@ -7,7 +7,6 @@
 #include <chrono>
 #include <memory>
 #include <string>
-#include <thread>
 #include <utility>
 
 #include "absl/strings/str_cat.h"
@@ -22,6 +21,7 @@
 #include "consensus/raft_config.h"
 #include "consensus/raft_node.h"
 #include "core/status.h"
+#include "server/background_threads.h"
 #include "server/bootstrap.h"
 #include "server/builders.h"
 #include "server/cluster_steps.h"
@@ -113,8 +113,8 @@ absl::Status Run(const Args& args) {
                    server::StartGrpcServer(address, {vectordb_service.get()}, *credentials,
                                            std::move(interceptors)));
 
-  std::thread ttl_sweep_thread(
-      [segment_store] { segment_store->RunTTLSweepLoop(server::ShutdownFlag()); });
+  server::BackgroundThreads background(server::ShutdownFlag());
+  background.Start([segment_store] { segment_store->RunTTLSweepLoop(server::ShutdownFlag()); });
 
   server::PrintBanner("GVDB All-in-One Server", {
                                                     "gRPC Service: " + address,
@@ -124,7 +124,7 @@ absl::Status Run(const Args& args) {
                                                 });
   server::WaitForShutdown();
 
-  ttl_sweep_thread.join();
+  background.StopAndJoin();
   server::StopServing(*grpc_server);
   (void)raft_node->Shutdown();
   return absl::OkStatus();
