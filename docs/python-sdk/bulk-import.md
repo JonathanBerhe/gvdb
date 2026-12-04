@@ -167,6 +167,8 @@ client.cancel_import(import_id)      # -> True if accepted
 
 **The collection must already exist** when you call `bulk_import` — unlike client-side importers, the server-side path does not auto-create collections.
 
+In a cluster, the proxy sends the import to the data node of the collection, and that node writes every vector. So the collection must have one shard, which is the default. The proxy refuses a collection with more shards with `FAILED_PRECONDITION`: use a client-side importer for it.
+
 ## See also
 
 - [Client API](client.md)

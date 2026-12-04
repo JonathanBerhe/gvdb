@@ -123,6 +123,20 @@ class ProxyService final : public proto::VectorDBService::Service {
   grpc::Status CancelBackup(grpc::ServerContext* context, const proto::CancelBackupRequest* request,
                             proto::CancelBackupResponse* response) override;
 
+  // Server-side bulk import → the data node of the collection. The data node
+  // writes every vector of the file into its own segments, so the proxy
+  // refuses a collection with more than one shard. The status and cancel
+  // calls find the collection in the import id (storage/import/import_id.h).
+  grpc::Status BulkImport(grpc::ServerContext* context, const proto::BulkImportRequest* request,
+                          proto::BulkImportResponse* response) override;
+
+  grpc::Status GetImportStatus(grpc::ServerContext* context,
+                               const proto::GetImportStatusRequest* request,
+                               proto::GetImportStatusResponse* response) override;
+
+  grpc::Status CancelImport(grpc::ServerContext* context, const proto::CancelImportRequest* request,
+                            proto::CancelImportResponse* response) override;
+
  private:
   // The same permission check as VectorDBService, per handler.
   RequestGuard guard_;
@@ -165,12 +179,19 @@ class ProxyService final : public proto::VectorDBService::Service {
     core::CollectionId collection_id{};
     // The primary_term of the shard, or 0 when the coordinator sent none.
     uint64_t primary_term = 0;
+    // The number of shards of the collection.
+    int num_shards = 0;
 
     // Stamps the gvdb-shard-term header, so the data node refuses a write
     // that races a primary swap, and the gvdb-collection-id header.
     void Stamp(grpc::ClientContext* context) const;
   };
   WriteRoute RouteWriteToDataNode(const std::string& collection_name);
+  // The data node of the import job `import_id`, after the check of
+  // `permission` on the collection that the id names. An id without a
+  // collection gets NOT_FOUND.
+  grpc::Status RouteImportJob(const std::string& import_id, auth::Permission permission,
+                              WriteRoute* route);
   proto::VectorDBService::Stub* GetOrCreateDataClient(const std::string& address);
 };
 

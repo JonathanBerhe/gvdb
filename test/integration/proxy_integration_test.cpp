@@ -22,9 +22,13 @@
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/coordinator_service.h"
 #include "service/vectordb/vectordb_service.h"
+#include "storage/import/bulk_importer.h"
+#include "storage/objstore/object_store.h"
 #include "storage/segment/segment_manager.h"
 #include "support/cluster_tls.h"
+#include "support/npy.h"
 #include "support/temp_dir.h"
+#include "support/wait.h"
 #include "vectordb.grpc.pb.h"
 
 namespace gvdb::test {
@@ -96,11 +100,16 @@ class ProxyIntegrationTest {
     dn_internal_service_ = std::make_unique<service::InternalService>(
         dn_shard_manager, dn_segment_store_, dn_query_executor_);
 
+    // The data node runs server-side imports from an in-memory object store.
+    dn_bulk_importer_ = std::make_shared<storage::BulkImporter>(dn_segment_store_, &object_store_,
+                                                                (dir_ / "import_tmp").string());
+
     // Data node's VectorDBService uses CachedCoordinatorResolver -> can resolve collection names
     auto dn_resolver =
         service::MakeCachedCoordinatorResolver(coord_address_, *gvdb::test::ClusterTls());
     dn_vectordb_service_ = std::make_unique<service::VectorDBService>(
-        dn_segment_store_, dn_query_executor_, std::move(dn_resolver));
+        dn_segment_store_, dn_query_executor_, std::move(dn_resolver),
+        service::VectorDBServiceOptions{.bulk_importer = dn_bulk_importer_});
 
     dn_server_ =
         StartServer({dn_internal_service_.get(), dn_vectordb_service_.get()}, &dn_address_);
@@ -170,8 +179,10 @@ class ProxyIntegrationTest {
   std::unique_ptr<grpc::Server> coord_server_;
   std::string coord_address_;
 
+  storage::InMemoryObjectStore object_store_;
   std::shared_ptr<storage::ISegmentStore> dn_segment_store_;
   std::shared_ptr<compute::QueryExecutor> dn_query_executor_;
+  std::shared_ptr<storage::BulkImporter> dn_bulk_importer_;
   std::unique_ptr<service::InternalService> dn_internal_service_;
   std::unique_ptr<service::VectorDBService> dn_vectordb_service_;
   std::unique_ptr<grpc::Server> dn_server_;
@@ -363,6 +374,86 @@ TEST_CASE_FIXTURE(ProxyIntegrationTest,
     CHECK(status.ok());
     REQUIRE_GT(resp.results_size(), 0);
     CHECK_EQ(resp.results(0).id(), 11);
+  }
+}
+
+// The proxy sends an import to the data node of the collection. The status
+// call carries only the import id, which names the collection.
+TEST_CASE_FIXTURE(ProxyIntegrationTest, "A server-side bulk import works through the proxy") {
+  {
+    proto::CreateCollectionRequest req;
+    req.set_collection_name("imported");
+    req.set_dimension(4);
+    req.set_metric(proto::CreateCollectionRequest::L2);
+    req.set_index_type(proto::CreateCollectionRequest::FLAT);
+    proto::CreateCollectionResponse resp;
+    grpc::ClientContext ctx;
+    REQUIRE(client_->CreateCollection(&ctx, req, &resp).ok());
+  }
+  // Row r is (r, r, r, r). The importer gives row r the id r + 1.
+  constexpr size_t kRows = 20;
+  REQUIRE(object_store_
+              .PutObject("data/vectors.npy", BuildNpy(kRows, 4,
+                                                      [](size_t row, size_t /*column*/) {
+                                                        return static_cast<float>(row);
+                                                      }))
+              .ok());
+
+  std::string import_id;
+  {
+    proto::BulkImportRequest req;
+    req.set_collection_name("imported");
+    req.set_source_uri("s3://bucket/data/vectors.npy");
+    req.set_format(proto::NUMPY);
+    proto::BulkImportResponse resp;
+    grpc::ClientContext ctx;
+    auto status = client_->BulkImport(&ctx, req, &resp);
+    INFO(status.error_message());
+    REQUIRE(status.ok());
+    import_id = resp.import_id();
+  }
+
+  proto::GetImportStatusResponse import_status;
+  REQUIRE(WaitFor([&] {
+    proto::GetImportStatusRequest req;
+    req.set_import_id(import_id);
+    grpc::ClientContext ctx;
+    import_status.Clear();
+    return client_->GetImportStatus(&ctx, req, &import_status).ok() &&
+           import_status.state() != proto::IMPORT_PENDING &&
+           import_status.state() != proto::IMPORT_RUNNING;
+  }));
+  INFO(import_status.error_message());
+  REQUIRE_EQ(import_status.state(), proto::IMPORT_COMPLETED);
+  CHECK_EQ(import_status.imported_vectors(), kRows);
+
+  {
+    proto::GetRequest req;
+    req.set_collection_name("imported");
+    req.add_ids(1);
+    req.add_ids(kRows);
+    proto::GetResponse resp;
+    grpc::ClientContext ctx;
+    REQUIRE(client_->Get(&ctx, req, &resp).ok());
+    CHECK_EQ(resp.vectors_size(), 2);
+  }
+
+  // A cancel of a finished job is accepted and changes nothing.
+  {
+    proto::CancelImportRequest req;
+    req.set_import_id(import_id);
+    proto::CancelImportResponse resp;
+    grpc::ClientContext ctx;
+    auto status = client_->CancelImport(&ctx, req, &resp);
+    INFO(status.error_message());
+    CHECK(status.ok());
+  }
+  {
+    proto::GetImportStatusRequest req;
+    req.set_import_id(import_id);
+    grpc::ClientContext ctx;
+    REQUIRE(client_->GetImportStatus(&ctx, req, &import_status).ok());
+    CHECK_EQ(import_status.state(), proto::IMPORT_COMPLETED);
   }
 }
 
