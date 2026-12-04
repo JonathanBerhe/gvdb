@@ -3,6 +3,7 @@
 gvdb_add_test(server_tests DISCOVER
   SOURCES
     server_flags_test.cpp
+    server_shutdown_test.cpp
     server_tls_test.cpp
   DEPS gvdb::server
   TIMEOUT 30 LABELS unit)
