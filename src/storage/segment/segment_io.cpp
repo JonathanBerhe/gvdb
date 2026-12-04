@@ -370,6 +370,11 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::DeserializeFromBytes(
     }
   }
 
+  // A filtered search takes its candidates from the scalar indexes, so they
+  // must list every loaded vector. A replicated or restored growing segment
+  // takes writes, and each write adds to these indexes.
+  segment->scalar_indexes_.BuildFromMetadata(segment->metadata_map_);
+
   common::Logger::Instance().Info("Deserialized segment {} ({} vectors, {} bytes)", seg_id,
                                   vector_count, bytes_data.size());
 
