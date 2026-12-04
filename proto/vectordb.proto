@@ -278,11 +278,6 @@ message HybridSearchResponse {
 // Server-Side Bulk Import
 // ============================================================================
 
-enum ImportFormat {
-  PARQUET = 0;
-  NUMPY = 1;
-}
-
 enum ImportState {
   IMPORT_PENDING = 0;
   IMPORT_RUNNING = 1;
@@ -291,12 +286,14 @@ enum ImportState {
   IMPORT_CANCELLED = 4;
 }
 
+// The server reads a float32 NumPy file (.npy) of shape (rows, dimension),
+// and row r gets the id r + 1. Parquet, CSV and other files go through the
+// client-side importers of the SDKs.
 message BulkImportRequest {
   string collection_name = 1;
-  string source_uri = 2;       // s3://bucket/path/file.parquet or s3://bucket/path/vectors.npy
-  ImportFormat format = 3;
-  string vector_column = 4;    // Parquet only. Default: "vector"
-  string id_column = 5;        // Parquet only. Default: "id"
+  string source_uri = 2;  // s3://bucket/path/vectors.npy
+  reserved 3, 4, 5;
+  reserved "format", "vector_column", "id_column";
 }
 
 message BulkImportResponse {
