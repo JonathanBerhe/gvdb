@@ -3,10 +3,22 @@
 
 #pragma once
 
+#include <memory>
+
 #include "index/faiss/faiss_base.h"
 #include "index/index_factory.h"
 
+namespace faiss {
+struct IndexIVF;
+}  // namespace faiss
+
 namespace gvdb::index {
+
+// A FAISS IVF index of the given quantization, with a flat coarse quantizer
+// that the index owns and deletes.
+std::unique_ptr<faiss::IndexIVF> MakeIVFIndex(core::Dimension dimension, core::MetricType metric,
+                                              int nlist, IVFQuantizationType quantization, int pq_m,
+                                              int pq_nbits);
 
 // IVF (Inverted File) index: partitions vectors into clusters
 // Best for large datasets where memory is a concern
@@ -29,11 +41,6 @@ class FaissIVFIndex : public FaissIndexBase {
   [[nodiscard]] bool SupportsGpu() const override { return true; }
 
  private:
-  static std::unique_ptr<faiss::Index> CreateIVFIndex(core::Dimension dimension,
-                                                      core::MetricType metric, int nlist,
-                                                      IVFQuantizationType quantization, int pq_m,
-                                                      int pq_nbits);
-
   int nprobe_;
   IVFQuantizationType quantization_;
 };
