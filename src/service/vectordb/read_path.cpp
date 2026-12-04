@@ -396,38 +396,44 @@ grpc::Status ReadPath::HybridSearch(const proto::HybridSearchRequest& request,
   }
   std::string text_field = request.text_field().empty() ? "text" : request.text_field();
 
-  // Build text index on-the-fly for segments that don't have one
+  // Build text index on-the-fly for segments that don't have one. A search
+  // without the index would miss the matches of the segment, so a failed
+  // build fails the request.
   for (auto* segment : *segments) {
     // Build text index from metadata if not already built
     auto bm25 = std::make_unique<index::BM25Index>();
-    segment->BuildTextIndex(std::move(bm25), text_field).IgnoreError();
+    if (auto status = segment->BuildTextIndex(std::move(bm25), text_field); !status.ok()) {
+      return rpc::ToGrpcStatus(status);
+    }
 
     // Build sparse index from stored sparse vectors if query needs it
     if (has_sparse) {
       auto sparse_idx = std::make_unique<index::SparseIndex>();
-      segment->BuildSparseIndex(std::move(sparse_idx)).IgnoreError();
+      if (auto status = segment->BuildSparseIndex(std::move(sparse_idx)); !status.ok()) {
+        return rpc::ToGrpcStatus(status);
+      }
     }
   }
 
   // Search each segment
   std::vector<core::SearchResultEntry> all_entries;
   for (const auto* segment : *segments) {
-    absl::StatusOr<core::SearchResult> result;
-
     const core::SparseVector* sq_ptr = sparse_query ? &*sparse_query : nullptr;
 
-    if (has_vector || has_text || has_sparse) {
-      // Hybrid: any combination of vector + text + sparse with RRF fusion
-      core::Vector qv = has_vector ? *query_vector : core::ZeroVector(segment->GetDimension());
+    // Any combination of vector, text and sparse, with RRF fusion. The
+    // handler makes sure that the request has at least one of them.
+    core::Vector qv = has_vector ? *query_vector : core::ZeroVector(segment->GetDimension());
 
-      result = segment->SearchHybrid(qv, request.text_query(), request.top_k(), vw, tw, text_field,
-                                     sq_ptr, sw, filter->get());
+    auto result = segment->SearchHybrid(qv, request.text_query(), request.top_k(), vw, tw,
+                                        text_field, sq_ptr, sw, filter->get());
+
+    // A segment that fails would drop its matches from the result, so its
+    // error fails the request.
+    if (!result.ok()) {
+      return rpc::ToGrpcStatus(result.status());
     }
-
-    if (result.ok()) {
-      for (auto& entry : result->entries) {
-        all_entries.push_back(entry);
-      }
+    for (auto& entry : result->entries) {
+      all_entries.push_back(entry);
     }
   }
 

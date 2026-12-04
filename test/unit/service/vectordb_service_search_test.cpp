@@ -17,6 +17,8 @@
 
 #include "compute/query_cache.h"
 #include "compute/query_executor.h"
+#include "core/config.h"
+#include "core/interfaces.h"
 #include "core/types.h"
 #include "index/index_factory.h"
 #include "service/vectordb/collection_resolver.h"
@@ -755,6 +757,79 @@ TEST_CASE_FIXTURE(HybridSearchTest, "HybridSearchRanksTheCombinedMatchFirst") {
     REQUIRE(r.has_metadata());
     CHECK_EQ(r.metadata().fields().at("text").string_value(), text_by_id.at(r.id()));
   }
+}
+
+// A vector index whose searches fail. Every other call goes to a real index.
+class FailingSearchIndex : public core::IVectorIndex {
+ public:
+  explicit FailingSearchIndex(std::unique_ptr<core::IVectorIndex> inner)
+      : inner_(std::move(inner)) {}
+
+  absl::Status Build(const std::vector<core::Vector>& vectors,
+                     const std::vector<core::VectorId>& ids) override {
+    return inner_->Build(vectors, ids);
+  }
+  absl::Status Add(const core::Vector& vector, core::VectorId id) override {
+    return inner_->Add(vector, id);
+  }
+  absl::Status AddBatch(const std::vector<core::Vector>& vectors,
+                        const std::vector<core::VectorId>& ids) override {
+    return inner_->AddBatch(vectors, ids);
+  }
+  absl::Status Remove(core::VectorId id) override { return inner_->Remove(id); }
+  absl::StatusOr<core::SearchResult> Search(const core::Vector& /*query*/, int /*k*/) override {
+    return absl::InternalError("the index is broken");
+  }
+  absl::StatusOr<core::SearchResult> SearchRange(const core::Vector& query, float radius) override {
+    return inner_->SearchRange(query, radius);
+  }
+  absl::StatusOr<std::vector<core::SearchResult>> SearchBatch(
+      const std::vector<core::Vector>& queries, int k) override {
+    return inner_->SearchBatch(queries, k);
+  }
+  size_t GetMemoryUsage() const override { return inner_->GetMemoryUsage(); }
+  size_t GetVectorCount() const override { return inner_->GetVectorCount(); }
+  core::Dimension GetDimension() const override { return inner_->GetDimension(); }
+  core::MetricType GetMetricType() const override { return inner_->GetMetricType(); }
+  absl::Status Train(const std::vector<core::Vector>& training_data) override {
+    return inner_->Train(training_data);
+  }
+  bool IsTrained() const override { return inner_->IsTrained(); }
+  absl::Status Serialize(const std::string& path) const override { return inner_->Serialize(path); }
+  absl::Status Deserialize(const std::string& path) override { return inner_->Deserialize(path); }
+  core::IndexType GetIndexType() const override { return inner_->GetIndexType(); }
+
+ private:
+  std::unique_ptr<core::IVectorIndex> inner_;
+};
+
+// A segment whose search fails must fail the request. Before the fix, the
+// read path dropped the segment and returned the other results with OK.
+TEST_CASE_FIXTURE(HybridSearchTest, "HybridSearchReturnsTheErrorOfASegment") {
+  proto::ListCollectionsResponse collections;
+  REQUIRE(ListCollections(&collections).ok());
+  REQUIRE_EQ(collections.collections_size(), 1);
+  const auto collection_id = core::MakeCollectionId(collections.collections(0).collection_id());
+  const auto segment_ids = segment_store_->GetCollectionSegments(collection_id);
+  REQUIRE_EQ(segment_ids.size(), 1);
+
+  core::IndexConfig flat;
+  flat.index_type = core::IndexType::FLAT;
+  flat.dimension = 4;
+  flat.metric_type = core::MetricType::L2;
+  auto inner = index_factory_->CreateIndex(flat);
+  REQUIRE(inner.ok());
+  auto* segment = segment_store_->GetSegment(segment_ids[0]);
+  REQUIRE(segment != nullptr);
+  REQUIRE(segment->Seal(new FailingSearchIndex(std::move(*inner))).ok());
+
+  auto request = MakeRequest();
+  SetProtoVector({1, 0, 0, 0}, request.mutable_query_vector());
+  request.set_top_k(3);
+  proto::HybridSearchResponse response;
+  auto status = HybridSearch(request, &response);
+  CHECK_EQ(status.error_code(), grpc::StatusCode::INTERNAL);
+  CHECK_NE(status.error_message().find("the index is broken"), std::string::npos);
 }
 
 // A filter keeps only the matching documents, in fused order. Before the

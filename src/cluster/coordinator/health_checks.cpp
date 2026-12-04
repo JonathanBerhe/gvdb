@@ -444,8 +444,16 @@ void Coordinator::HandleFailedNode(core::NodeId failed_node_id) {
     }
   }
 
-  // Remove failed node from shard manager
-  shard_manager_->UnregisterNode(failed_node_id, false).IgnoreError();
+  // Remove failed node from shard manager. NOT_FOUND means that the shard
+  // manager did not know the node, so there is nothing to remove.
+  if (auto status = shard_manager_->UnregisterNode(failed_node_id, false);
+      absl::IsNotFound(status)) {
+    common::Logger::Instance().Debug("Failed node {} was not in the shard manager",
+                                     core::ToUInt32(failed_node_id));
+  } else if (!status.ok()) {
+    common::Logger::Instance().Warn("Could not remove failed node {} from the shard manager: {}",
+                                    core::ToUInt32(failed_node_id), status.message());
+  }
   {
     // Same pruning as the drain path: allow a future rejoin to be detected
     // as a scale-up event.
