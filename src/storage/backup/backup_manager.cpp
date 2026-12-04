@@ -322,7 +322,7 @@ absl::Status BackupManager::FinalizeTopManifest(const std::shared_ptr<BackupJob>
     return put_status;
   }
   job->bytes_uploaded.fetch_add(top_json.size());
-  job->manifest_uri = absl::StrCat(rt.display_prefix, "/", rel_top_key);
+  job->SetManifestUri(absl::StrCat(rt.display_prefix, "/", rel_top_key));
   return absl::OkStatus();
 }
 
@@ -475,7 +475,7 @@ absl::StatusOr<BackupJobStatus> BackupManager::GetStatus(const std::string& back
   s.shards_completed = job->shards_completed.load();
   s.bytes_uploaded = job->bytes_uploaded.load();
   s.error_message = job->GetError();
-  s.manifest_uri = job->manifest_uri;
+  s.manifest_uri = job->GetManifestUri();
   auto now = std::chrono::steady_clock::now();
   s.elapsed_seconds = std::chrono::duration<float>(now - job->start_time).count();
   return s;

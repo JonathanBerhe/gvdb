@@ -165,6 +165,31 @@ TEST_SUITE("BackupManager") {
     CHECK_EQ(parsed->shards[0].manifest_key, shard_key);
   }
 
+  // The worker thread sets the manifest URI while GetStatus reads it. The
+  // test reads the status while the backup runs, so the two happen at the
+  // same time, and the reads return the URI once the backup completes.
+  TEST_CASE_FIXTURE(BackupFixture, "GetStatus can read a backup while it completes") {
+    // Enough vectors that the backup runs while the test reads its status.
+    SeedGrowingSegment(20000);
+    BackupManager mgr(MakeBackupOptions());
+    auto id_or =
+        mgr.StartBackupSingleShard("products", collection_id, dimension, metric, index_type,
+                                   /*num_shards=*/1, /*replication_factor=*/1, core::MakeShardId(0),
+                                   /*primary_term=*/1, MakeS3Target("bk"), store, "bk-polled");
+    REQUIRE(id_or.ok());
+
+    std::string manifest_uri;
+    REQUIRE(gvdb::test::WaitFor(
+        [&] {
+          auto status = mgr.GetStatus(*id_or);
+          if (!status.ok() || status->state != BackupState::COMPLETED) return false;
+          manifest_uri = status->manifest_uri;
+          return true;
+        },
+        std::chrono::seconds(30), std::chrono::milliseconds(0)));
+    CHECK_EQ(manifest_uri, "s3://test-bucket/bk/" + BackupManifest::TopManifestKey("bk-polled"));
+  }
+
   TEST_CASE_FIXTURE(BackupFixture, "requested_backup_id is idempotent") {
     SeedGrowingSegment(2);
 
