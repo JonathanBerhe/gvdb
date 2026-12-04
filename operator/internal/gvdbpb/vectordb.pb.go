@@ -2287,13 +2287,17 @@ type HybridSearchRequest struct {
 	TopK           uint32                 `protobuf:"varint,4,opt,name=top_k,json=topK,proto3" json:"top_k,omitempty"`
 	Filter         string                 `protobuf:"bytes,5,opt,name=filter,proto3" json:"filter,omitempty"` // Optional metadata filter
 	ReturnMetadata bool                   `protobuf:"varint,6,opt,name=return_metadata,json=returnMetadata,proto3" json:"return_metadata,omitempty"`
-	VectorWeight   float32                `protobuf:"fixed32,7,opt,name=vector_weight,json=vectorWeight,proto3" json:"vector_weight,omitempty"`  // 0.0-1.0 (default: 0.5 if both set)
-	TextWeight     float32                `protobuf:"fixed32,8,opt,name=text_weight,json=textWeight,proto3" json:"text_weight,omitempty"`        // 0.0-1.0 (default: 0.5 if both set)
-	TextField      string                 `protobuf:"bytes,9,opt,name=text_field,json=textField,proto3" json:"text_field,omitempty"`             // Metadata field for BM25 (default: "text")
-	SparseQuery    *SparseVector          `protobuf:"bytes,10,opt,name=sparse_query,json=sparseQuery,proto3" json:"sparse_query,omitempty"`      // Optional sparse query vector
-	SparseWeight   float32                `protobuf:"fixed32,11,opt,name=sparse_weight,json=sparseWeight,proto3" json:"sparse_weight,omitempty"` // Weight for sparse results in RRF (0 = disabled)
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// The weight of each query in the fused ranking. A weight that the
+	// request does not set is 0.5. A set weight, also 0, is used as given.
+	// A weight must be 0 or more, and at least one query of the request must
+	// have a weight above 0.
+	VectorWeight  *float32      `protobuf:"fixed32,7,opt,name=vector_weight,json=vectorWeight,proto3,oneof" json:"vector_weight,omitempty"`
+	TextWeight    *float32      `protobuf:"fixed32,8,opt,name=text_weight,json=textWeight,proto3,oneof" json:"text_weight,omitempty"`
+	TextField     string        `protobuf:"bytes,9,opt,name=text_field,json=textField,proto3" json:"text_field,omitempty"`        // Metadata field for BM25 (default: "text")
+	SparseQuery   *SparseVector `protobuf:"bytes,10,opt,name=sparse_query,json=sparseQuery,proto3" json:"sparse_query,omitempty"` // Optional sparse query vector
+	SparseWeight  *float32      `protobuf:"fixed32,11,opt,name=sparse_weight,json=sparseWeight,proto3,oneof" json:"sparse_weight,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *HybridSearchRequest) Reset() {
@@ -2369,15 +2373,15 @@ func (x *HybridSearchRequest) GetReturnMetadata() bool {
 }
 
 func (x *HybridSearchRequest) GetVectorWeight() float32 {
-	if x != nil {
-		return x.VectorWeight
+	if x != nil && x.VectorWeight != nil {
+		return *x.VectorWeight
 	}
 	return 0
 }
 
 func (x *HybridSearchRequest) GetTextWeight() float32 {
-	if x != nil {
-		return x.TextWeight
+	if x != nil && x.TextWeight != nil {
+		return *x.TextWeight
 	}
 	return 0
 }
@@ -2397,8 +2401,8 @@ func (x *HybridSearchRequest) GetSparseQuery() *SparseVector {
 }
 
 func (x *HybridSearchRequest) GetSparseWeight() float32 {
-	if x != nil {
-		return x.SparseWeight
+	if x != nil && x.SparseWeight != nil {
+		return *x.SparseWeight
 	}
 	return 0
 }
@@ -3990,7 +3994,7 @@ const file_vectordb_proto_rawDesc = "" +
 	"\x15_similarity_threshold\"r\n" +
 	"\x13RangeSearchResponse\x127\n" +
 	"\aresults\x18\x01 \x03(\v2\x1d.gvdb.proto.SearchResultEntryR\aresults\x12\"\n" +
-	"\rquery_time_ms\x18\x02 \x01(\x02R\vqueryTimeMs\"\xb1\x03\n" +
+	"\rquery_time_ms\x18\x02 \x01(\x02R\vqueryTimeMs\"\xf4\x03\n" +
 	"\x13HybridSearchRequest\x12'\n" +
 	"\x0fcollection_name\x18\x01 \x01(\tR\x0ecollectionName\x125\n" +
 	"\fquery_vector\x18\x02 \x01(\v2\x12.gvdb.proto.VectorR\vqueryVector\x12\x1d\n" +
@@ -3998,15 +4002,18 @@ const file_vectordb_proto_rawDesc = "" +
 	"text_query\x18\x03 \x01(\tR\ttextQuery\x12\x13\n" +
 	"\x05top_k\x18\x04 \x01(\rR\x04topK\x12\x16\n" +
 	"\x06filter\x18\x05 \x01(\tR\x06filter\x12'\n" +
-	"\x0freturn_metadata\x18\x06 \x01(\bR\x0ereturnMetadata\x12#\n" +
-	"\rvector_weight\x18\a \x01(\x02R\fvectorWeight\x12\x1f\n" +
-	"\vtext_weight\x18\b \x01(\x02R\n" +
-	"textWeight\x12\x1d\n" +
+	"\x0freturn_metadata\x18\x06 \x01(\bR\x0ereturnMetadata\x12(\n" +
+	"\rvector_weight\x18\a \x01(\x02H\x00R\fvectorWeight\x88\x01\x01\x12$\n" +
+	"\vtext_weight\x18\b \x01(\x02H\x01R\n" +
+	"textWeight\x88\x01\x01\x12\x1d\n" +
 	"\n" +
 	"text_field\x18\t \x01(\tR\ttextField\x12;\n" +
 	"\fsparse_query\x18\n" +
-	" \x01(\v2\x18.gvdb.proto.SparseVectorR\vsparseQuery\x12#\n" +
-	"\rsparse_weight\x18\v \x01(\x02R\fsparseWeight\"s\n" +
+	" \x01(\v2\x18.gvdb.proto.SparseVectorR\vsparseQuery\x12(\n" +
+	"\rsparse_weight\x18\v \x01(\x02H\x02R\fsparseWeight\x88\x01\x01B\x10\n" +
+	"\x0e_vector_weightB\x0e\n" +
+	"\f_text_weightB\x10\n" +
+	"\x0e_sparse_weight\"s\n" +
 	"\x14HybridSearchResponse\x127\n" +
 	"\aresults\x18\x01 \x03(\v2\x1d.gvdb.proto.SearchResultEntryR\aresults\x12\"\n" +
 	"\rquery_time_ms\x18\x02 \x01(\x02R\vqueryTimeMs\"\xcf\x01\n" +
@@ -4327,6 +4334,7 @@ func file_vectordb_proto_init() {
 		(*MetadataValue_BoolValue)(nil),
 	}
 	file_vectordb_proto_msgTypes[31].OneofWrappers = []any{}
+	file_vectordb_proto_msgTypes[33].OneofWrappers = []any{}
 	file_vectordb_proto_msgTypes[41].OneofWrappers = []any{
 		(*BackupTarget_S3)(nil),
 		(*BackupTarget_Local)(nil),
