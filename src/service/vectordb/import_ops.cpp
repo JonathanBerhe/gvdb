@@ -31,18 +31,15 @@ grpc::Status ImportOps::BulkImport(const proto::BulkImportRequest& request,
                         "Build with -DGVDB_WITH_S3=ON and configure storage.object_store");
   }
 
-  // Resolve collection metadata
-  auto collections = resolver_.ListCollections();
-  const service::CollectionInfo* coll_info = nullptr;
-  for (const auto& c : collections) {
-    if (c.collection_name == request.collection_name()) {
-      coll_info = &c;
-      break;
-    }
+  // Look the collection up by name. A data node knows the collections only
+  // by name, from the coordinator, and has no list of them.
+  auto collection_id = resolver_.GetCollectionId(request.collection_name());
+  if (!collection_id.ok()) {
+    return rpc::ToGrpcStatus(collection_id.status());
   }
-  if (!coll_info) {
-    return grpc::Status(grpc::StatusCode::NOT_FOUND,
-                        "Collection not found: " + request.collection_name());
+  auto space = resolver_.GetVectorSpace(request.collection_name());
+  if (!space.ok()) {
+    return rpc::ToGrpcStatus(space.status());
   }
 
   // Map proto format to internal format
@@ -59,8 +56,7 @@ grpc::Status ImportOps::BulkImport(const proto::BulkImportRequest& request,
   }
 
   auto result = bulk_importer_->StartImport(
-      request.collection_name(), coll_info->collection_id, coll_info->dimension,
-      coll_info->metric_type, coll_info->index_type, request.source_uri(), format,
+      request.collection_name(), *collection_id, space->dimension, request.source_uri(), format,
       request.vector_column().empty() ? "vector" : request.vector_column(),
       request.id_column().empty() ? "id" : request.id_column());
 

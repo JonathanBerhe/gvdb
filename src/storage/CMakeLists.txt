@@ -15,6 +15,7 @@ gvdb_add_library(storage
     objstore/object_store.cpp
     objstore/object_store_factory.cpp
     objstore/filesystem_object_store.cpp
+    import/import_id.cpp
     import/npy_reader.cpp
     import/bulk_importer.cpp
     backup/backup_manifest.cpp

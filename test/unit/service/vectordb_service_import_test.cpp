@@ -7,7 +7,6 @@
 #include <cctype>
 #include <condition_variable>
 #include <cstdint>
-#include <cstring>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -20,6 +19,7 @@
 #include "storage/import/bulk_importer.h"
 #include "storage/objstore/object_store.h"
 #include "storage/segment/segment_manager.h"
+#include "support/npy.h"
 #include "support/temp_dir.h"
 #include "support/wait.h"
 
@@ -40,37 +40,6 @@ std::vector<float> Row(size_t row, size_t dimension) {
   std::vector<float> values(dimension);
   for (size_t d = 0; d < dimension; ++d) values[d] = RowValue(row, d);
   return values;
-}
-
-// Builds the bytes of a float32 .npy v1.0 file with shape
-// (num_vectors, dimension), filled with RowValue.
-std::string BuildNpy(size_t num_vectors, size_t dimension) {
-  std::string header_dict = "{'descr': '<f4', 'fortran_order': False, 'shape': (" +
-                            std::to_string(num_vectors) + ", " + std::to_string(dimension) + "), }";
-  // Pad so that the data starts on a 64 byte boundary. The preamble is the
-  // magic (6), the version (2) and the header length (2).
-  const size_t preamble = 10;
-  const size_t total_header = preamble + header_dict.size() + 1;
-  header_dict += std::string((64 - (total_header % 64)) % 64, ' ');
-  header_dict += '\n';
-  const auto header_len = static_cast<uint16_t>(header_dict.size());
-
-  std::string out;
-  out.append("\x93NUMPY", 6);
-  out.push_back(static_cast<char>(1));
-  out.push_back(static_cast<char>(0));
-  out.push_back(static_cast<char>(header_len & 0xFF));
-  out.push_back(static_cast<char>((header_len >> 8) & 0xFF));
-  out += header_dict;
-  for (size_t r = 0; r < num_vectors; ++r) {
-    for (size_t d = 0; d < dimension; ++d) {
-      float v = RowValue(r, d);
-      char bytes[sizeof(float)];
-      std::memcpy(bytes, &v, sizeof(float));
-      out.append(bytes, sizeof(float));
-    }
-  }
-  return out;
 }
 
 std::string ToLower(std::string s) {
@@ -183,7 +152,7 @@ class ImportServiceFixtureBase {
   }
 
   void PutNpy(const std::string& key, size_t num_vectors, size_t dimension) {
-    auto status = object_store_->PutObject(key, BuildNpy(num_vectors, dimension));
+    auto status = object_store_->PutObject(key, test::BuildNpy(num_vectors, dimension, RowValue));
     REQUIRE(status.ok());
   }
 
