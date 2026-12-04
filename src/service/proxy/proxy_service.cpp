@@ -7,6 +7,7 @@
 #include <thread>
 #include <utility>
 
+#include "absl/strings/str_cat.h"
 #include "common/logger.h"
 #include "core/status.h"
 #include "core/types.h"
@@ -14,6 +15,7 @@
 #include "rpc/dns_channel_args.h"
 #include "rpc/primary_term_header.h"
 #include "rpc/replica_fallback.h"
+#include "storage/import/import_id.h"
 
 namespace gvdb::service {
 
@@ -143,6 +145,7 @@ ProxyService::WriteRoute ProxyService::RouteWriteToDataNode(const std::string& c
   WriteRoute route;
   route.client = GetOrCreateDataClient(route_resp.target_node_addresses(0));
   route.collection_id = core::MakeCollectionId(route_resp.collection_id());
+  route.num_shards = route_resp.target_node_addresses_size();
   if (route_resp.per_shard_options_size() > 0 &&
       route_resp.per_shard_options(0).options_size() > 0) {
     route.primary_term = route_resp.per_shard_options(0).options(0).primary_term();
@@ -594,6 +597,71 @@ grpc::Status ProxyService::CancelBackup(grpc::ServerContext* /*context*/,
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::BACKUP, status.collection_name()));
   return Forward(GetCoordinatorClient(), kNoCoordinator,
                  &proto::VectorDBService::Stub::CancelBackup, *request, response);
+}
+
+// =============================================================================
+// Bulk import: forward to the data node of the collection
+// =============================================================================
+
+grpc::Status ProxyService::BulkImport(grpc::ServerContext* /*context*/,
+                                      const proto::BulkImportRequest* request,
+                                      proto::BulkImportResponse* response) {
+  RETURN_IF_ERROR(guard_.Authorize(auth::Permission::INSERT, request->collection_name()));
+  const auto route = RouteWriteToDataNode(request->collection_name());
+  if (!route.client) {
+    return grpc::Status(grpc::StatusCode::UNAVAILABLE, "No data node available");
+  }
+  if (route.num_shards > 1) {
+    return grpc::Status(
+        grpc::StatusCode::FAILED_PRECONDITION,
+        absl::StrCat("Server-side bulk import needs a collection with one shard. Collection '",
+                     request->collection_name(), "' has ", route.num_shards,
+                     " shards: use a client-side import"));
+  }
+  grpc::ClientContext client_ctx;
+  route.Stamp(&client_ctx);
+  return route.client->BulkImport(&client_ctx, *request, response);
+}
+
+grpc::Status ProxyService::GetImportStatus(grpc::ServerContext* /*context*/,
+                                           const proto::GetImportStatusRequest* request,
+                                           proto::GetImportStatusResponse* response) {
+  WriteRoute route;
+  RETURN_IF_ERROR(RouteImportJob(request->import_id(), auth::Permission::SEARCH, &route));
+  grpc::ClientContext client_ctx;
+  route.Stamp(&client_ctx);
+  return route.client->GetImportStatus(&client_ctx, *request, response);
+}
+
+grpc::Status ProxyService::CancelImport(grpc::ServerContext* /*context*/,
+                                        const proto::CancelImportRequest* request,
+                                        proto::CancelImportResponse* response) {
+  WriteRoute route;
+  RETURN_IF_ERROR(RouteImportJob(request->import_id(), auth::Permission::INSERT, &route));
+  grpc::ClientContext client_ctx;
+  route.Stamp(&client_ctx);
+  return route.client->CancelImport(&client_ctx, *request, response);
+}
+
+grpc::Status ProxyService::RouteImportJob(const std::string& import_id, auth::Permission permission,
+                                          WriteRoute* route) {
+  // The permissions are the ones of VectorDBService: SEARCH reads the status
+  // of a job, and INSERT cancels it.
+  RETURN_IF_ERROR(guard_.Check(permission, ""));
+  if (import_id.empty()) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "import_id is required");
+  }
+  const auto collection = storage::ImportIdCollection(import_id);
+  if (!collection) {
+    return grpc::Status(grpc::StatusCode::NOT_FOUND,
+                        absl::StrCat("Import job not found: ", import_id));
+  }
+  RETURN_IF_ERROR(guard_.Authorize(permission, *collection));
+  *route = RouteWriteToDataNode(*collection);
+  if (!route->client) {
+    return grpc::Status(grpc::StatusCode::UNAVAILABLE, "No data node available");
+  }
+  return grpc::Status::OK;
 }
 
 }  // namespace gvdb::service
