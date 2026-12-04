@@ -130,6 +130,17 @@ rows = client.get("my_collection", ids=[1, 2, 3], return_metadata=True)
 
 The method returns a list of dicts with `id`, `vector`, and `metadata`. The `metadata` key is present only if `return_metadata=True` and the vector has metadata.
 
+### List vectors
+
+```python
+page = client.list_vectors("my_collection", limit=20, offset=0, include_metadata=True)
+# page.vectors == [{"id": 1, "vector": [...], "metadata": {...}}, ...]
+# page.total_count == number of vectors in the collection
+# page.has_more is True when more vectors follow the page
+```
+
+The method returns one page of the vectors of the collection as a `ListVectorsResult`. To read every vector, add the length of each page to `offset` until `has_more` is `False`.
+
 ### Search
 
 ```python

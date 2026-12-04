@@ -45,6 +45,7 @@ CALLS = {
     "upsert": lambda c: c.upsert("docs", [1], [VEC]),
     "range_search": lambda c: c.range_search("docs", VEC, radius=1.0),
     "get": lambda c: c.get("docs", [1]),
+    "list_vectors": lambda c: c.list_vectors("docs"),
     "delete": lambda c: c.delete("docs", [1]),
     "bulk_import": lambda c: c.bulk_import("docs", "s3://bucket/vectors.parquet"),
     "get_import_status": lambda c: c.get_import_status("imp-1"),

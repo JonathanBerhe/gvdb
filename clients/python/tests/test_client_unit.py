@@ -129,6 +129,44 @@ class TestGetReturnMetadata:
             assert req.return_metadata is False
 
 
+class TestListVectors:
+    def test_sends_the_page_and_maps_the_response(self):
+        with GVDBClient("localhost:1") as client:
+            client._stub = MagicMock()
+            response = pb.ListVectorsResponse(total_count=3, has_more=True)
+            first = response.vectors.add(id=7)
+            first.vector.values.extend([0.5, 1.5])
+            first.metadata.fields["tag"].string_value = "a"
+            response.vectors.add(id=8).vector.values.extend([2.0, 3.0])
+            client._stub.ListVectors.return_value = response
+
+            page = client.list_vectors("docs", limit=2, offset=4, include_metadata=True)
+
+            req = client._stub.ListVectors.call_args.args[0]
+            assert req.collection_name == "docs"
+            assert req.limit == 2
+            assert req.offset == 4
+            assert req.include_metadata is True
+            assert page.total_count == 3
+            assert page.has_more is True
+            assert page.vectors == [
+                {"id": 7, "vector": [0.5, 1.5], "metadata": {"tag": "a"}},
+                {"id": 8, "vector": [2.0, 3.0]},
+            ]
+
+    def test_defaults(self):
+        with GVDBClient("localhost:1") as client:
+            client._stub = MagicMock()
+            client._stub.ListVectors.return_value = pb.ListVectorsResponse()
+            page = client.list_vectors("docs")
+            req = client._stub.ListVectors.call_args.args[0]
+            assert req.limit == 20
+            assert req.offset == 0
+            assert req.include_metadata is False
+            assert page.vectors == []
+            assert page.has_more is False
+
+
 class TestBulkImportFormat:
     @pytest.mark.parametrize(
         ("fmt_str", "expected"),

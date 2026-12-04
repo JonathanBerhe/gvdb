@@ -21,6 +21,19 @@ class SearchResult:
 
 
 @dataclass
+class ListVectorsResult:
+    """One page of :meth:`GVDBClient.list_vectors`.
+
+    Each vector is a dict with ``id`` and ``vector``, and ``metadata`` when the
+    page includes metadata and the vector has some.
+    """
+
+    vectors: list[dict]
+    total_count: int
+    has_more: bool
+
+
+@dataclass
 class CollectionInfo:
     """Collection metadata."""
 
@@ -496,6 +509,46 @@ class GVDBClient:
                 entry["metadata"] = _from_proto_metadata(v.metadata)
             results.append(entry)
         return results
+
+    def list_vectors(
+        self,
+        collection: str,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+        include_metadata: bool = False,
+    ) -> ListVectorsResult:
+        """List the vectors of a collection, one page at a time.
+
+        Args:
+            collection: Collection name.
+            limit: The most vectors in the page.
+            offset: The number of vectors to skip.
+            include_metadata: Return the metadata of each vector.
+
+        Returns:
+            The page, the number of vectors in the collection, and whether
+            more vectors follow the page.
+        """
+        resp = self._stub.ListVectors(
+            pb.ListVectorsRequest(
+                collection_name=collection,
+                limit=limit,
+                offset=offset,
+                include_metadata=include_metadata,
+            ),
+            timeout=self._timeout,
+            metadata=self._metadata,
+        )
+        vectors = []
+        for v in resp.vectors:
+            entry = {"id": v.id, "vector": list(v.vector.values)}
+            if v.metadata.fields:
+                entry["metadata"] = _from_proto_metadata(v.metadata)
+            vectors.append(entry)
+        return ListVectorsResult(
+            vectors=vectors, total_count=resp.total_count, has_more=resp.has_more
+        )
 
     def delete(self, collection: str, ids: list[int]) -> int:
         """Delete vectors by ID. Returns number deleted."""
