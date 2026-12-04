@@ -22,9 +22,8 @@ pub use importers::CsvImportOptions;
 pub use importers::ParquetImportOptions;
 pub use importers::{ImportMode, ImportOptions, ImportResult};
 pub use types::{
-    BackupInfo, BackupState, BackupStatus, BackupTarget, BulkImportFormat, BulkImportOptions,
-    CollectionInfo, CreateCollectionOptions, HybridSearchOptions, ImportState, ImportStatus,
-    IndexType, ListVectorsResult, Metadata, MetadataValue, Metric, PollOptions, RangeSearchOptions,
-    RestoreStatus, SearchOptions, SearchResult, ServerStats, SparseVector, UpsertResult,
-    VectorRecord,
+    BackupInfo, BackupState, BackupStatus, BackupTarget, CollectionInfo, CreateCollectionOptions,
+    HybridSearchOptions, ImportState, ImportStatus, IndexType, ListVectorsResult, Metadata,
+    MetadataValue, Metric, PollOptions, RangeSearchOptions, RestoreStatus, SearchOptions,
+    SearchResult, ServerStats, SparseVector, UpsertResult, VectorRecord,
 };
