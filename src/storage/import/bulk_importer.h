@@ -119,8 +119,7 @@ class BulkImporter {
   // The collection must already exist. The caller resolves metadata.
   [[nodiscard]] absl::StatusOr<std::string> StartImport(
       const std::string& collection_name, core::CollectionId collection_id,
-      core::Dimension dimension, core::MetricType metric, core::IndexType index_type,
-      const std::string& source_uri, ImportFormat format,
+      core::Dimension dimension, const std::string& source_uri, ImportFormat format,
       const std::string& vector_column = "vector", const std::string& id_column = "id");
 
   // Get current job status snapshot.
@@ -135,9 +134,8 @@ class BulkImporter {
  private:
   // Execute the import (runs on thread pool)
   void ExecuteImport(const std::shared_ptr<ImportJob>& job, core::CollectionId collection_id,
-                     core::Dimension dimension, core::MetricType metric, core::IndexType index_type,
-                     ImportFormat format, const std::string& vector_column,
-                     const std::string& id_column);
+                     core::Dimension dimension, ImportFormat format,
+                     const std::string& vector_column, const std::string& id_column);
 
   // Import a NumPy .npy file
   absl::Status ImportNpy(const std::shared_ptr<ImportJob>& job, const std::string& local_path,
@@ -149,8 +147,8 @@ class BulkImporter {
   // Download file from object store to local temp path
   absl::StatusOr<std::string> DownloadToTemp(const std::string& s3_key, const std::string& job_id);
 
-  // Generate a unique import ID
-  static std::string GenerateImportId();
+  // A unique import id of the form of FormatImportId (storage/import/import_id.h).
+  static std::string GenerateImportId(const std::string& collection_name);
 
   // Compute fingerprint for idempotency
   static std::string ComputeFingerprint(const std::string& source_uri,
