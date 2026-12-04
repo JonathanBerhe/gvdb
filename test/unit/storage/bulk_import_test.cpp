@@ -3,18 +3,21 @@
 
 #include <doctest/doctest.h>
 
-#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
+#include <string>
 
 #include "core/config.h"
 #include "core/types.h"
 #include "core/vector.h"
 #include "index/index_factory.h"
 #include "storage/import/bulk_importer.h"
+#include "storage/import/import_id.h"
 #include "storage/import/npy_reader.h"
 #include "storage/objstore/object_store.h"
 #include "storage/segment/segment_manager.h"
+#include "support/npy.h"
 #include "support/temp_dir.h"
 #include "support/wait.h"
 
@@ -23,44 +26,16 @@ namespace {
 namespace fs = std::filesystem;
 using gvdb::test::ScopedTempDir;
 
-// Helper: write a valid .npy float32 file with shape (num_vectors, dimension)
+// Helper: write a valid .npy float32 file with shape (num_vectors, dimension),
+// with sequential values for easy verification.
 std::string WriteTestNpy(const std::string& dir, size_t num_vectors, size_t dimension,
                          const std::string& name = "test.npy") {
   fs::create_directories(dir);
   std::string path = dir + "/" + name;
-
-  // Build header dict
-  std::string header_dict = "{'descr': '<f4', 'fortran_order': False, 'shape': (" +
-                            std::to_string(num_vectors) + ", " + std::to_string(dimension) + "), }";
-  // Pad to align data to 64 bytes (v1: preamble is 10 bytes + header_len)
-  size_t preamble = 10;                                     // magic(6) + version(2) + header_len(2)
-  size_t total_header = preamble + header_dict.size() + 1;  // +1 for newline
-  size_t padding = (64 - (total_header % 64)) % 64;
-  header_dict += std::string(padding, ' ');
-  header_dict += '\n';
-
-  auto header_len = static_cast<uint16_t>(header_dict.size());
-
   std::ofstream file(path, std::ios::binary);
-  // Magic
-  uint8_t magic[] = {0x93, 'N', 'U', 'M', 'P', 'Y'};
-  file.write(reinterpret_cast<char*>(magic), 6);
-  // Version 1.0
-  uint8_t version[] = {1, 0};
-  file.write(reinterpret_cast<char*>(version), 2);
-  // Header length (2 bytes LE)
-  file.write(reinterpret_cast<char*>(&header_len), 2);
-  // Header dict
-  file.write(header_dict.data(), static_cast<std::streamsize>(header_dict.size()));
-
-  // Write vector data: sequential floats for easy verification
-  for (size_t i = 0; i < num_vectors; ++i) {
-    for (size_t d = 0; d < dimension; ++d) {
-      float val = static_cast<float>(i * dimension + d) * 0.001f;
-      file.write(reinterpret_cast<char*>(&val), sizeof(float));
-    }
-  }
-  file.close();
+  file << gvdb::test::BuildNpy(num_vectors, dimension, [dimension](size_t row, size_t column) {
+    return static_cast<float>(row * dimension + column) * 0.001f;
+  });
   return path;
 }
 
@@ -261,8 +236,7 @@ TEST_SUITE("BulkImporter") {
 
     gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
 
-    auto result = importer.StartImport("test", cid, 4, gvdb::core::MetricType::L2,
-                                       gvdb::core::IndexType::FLAT, "http://not-s3/file.npy",
+    auto result = importer.StartImport("test", cid, 4, "http://not-s3/file.npy",
                                        gvdb::storage::ImportFormat::NUMPY);
     CHECK(!result.ok());
     CHECK(result.status().code() == absl::StatusCode::kInvalidArgument);
@@ -276,14 +250,13 @@ TEST_SUITE("BulkImporter") {
 
     gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
     for (int i = 0; i < 3; ++i) {
-      auto refused = importer.StartImport(
-          "test", cid, 4, gvdb::core::MetricType::L2, gvdb::core::IndexType::FLAT,
-          "http://not-s3/file-" + std::to_string(i) + ".npy", gvdb::storage::ImportFormat::NUMPY);
+      auto refused =
+          importer.StartImport("test", cid, 4, "http://not-s3/file-" + std::to_string(i) + ".npy",
+                               gvdb::storage::ImportFormat::NUMPY);
       CHECK_EQ(refused.status().code(), absl::StatusCode::kInvalidArgument);
     }
 
-    auto started = importer.StartImport("test", cid, 4, gvdb::core::MetricType::L2,
-                                        gvdb::core::IndexType::FLAT, "s3://bucket/data/vectors.npy",
+    auto started = importer.StartImport("test", cid, 4, "s3://bucket/data/vectors.npy",
                                         gvdb::storage::ImportFormat::NUMPY);
     INFO(started.status().message());
     REQUIRE(started.ok());
@@ -295,9 +268,7 @@ TEST_SUITE("BulkImporter") {
 
     gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
 
-    auto result =
-        importer.StartImport("test", cid, 4, gvdb::core::MetricType::L2,
-                             gvdb::core::IndexType::FLAT, "", gvdb::storage::ImportFormat::NUMPY);
+    auto result = importer.StartImport("test", cid, 4, "", gvdb::storage::ImportFormat::NUMPY);
     CHECK(!result.ok());
   }
 
@@ -307,9 +278,8 @@ TEST_SUITE("BulkImporter") {
 
     gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
 
-    auto job_result = importer.StartImport(
-        "test", cid, 4, gvdb::core::MetricType::L2, gvdb::core::IndexType::FLAT,
-        "s3://bucket/nonexistent/file.npy", gvdb::storage::ImportFormat::NUMPY);
+    auto job_result = importer.StartImport("test", cid, 4, "s3://bucket/nonexistent/file.npy",
+                                           gvdb::storage::ImportFormat::NUMPY);
     REQUIRE(job_result.ok());
 
     // Wait for failure
@@ -327,9 +297,8 @@ TEST_SUITE("BulkImporter") {
 
     gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
 
-    auto job_result = importer.StartImport(
-        "test", cid, 8, gvdb::core::MetricType::L2, gvdb::core::IndexType::FLAT,
-        "s3://bucket/test/wrong_dim.npy", gvdb::storage::ImportFormat::NUMPY);
+    auto job_result = importer.StartImport("test", cid, 8, "s3://bucket/test/wrong_dim.npy",
+                                           gvdb::storage::ImportFormat::NUMPY);
     REQUIRE(job_result.ok());
 
     // Wait for failure
@@ -347,14 +316,12 @@ TEST_SUITE("BulkImporter") {
 
     gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
 
-    auto job1 = importer.StartImport("test", cid, 4, gvdb::core::MetricType::L2,
-                                     gvdb::core::IndexType::FLAT, "s3://bucket/test/idem.npy",
+    auto job1 = importer.StartImport("test", cid, 4, "s3://bucket/test/idem.npy",
                                      gvdb::storage::ImportFormat::NUMPY);
     REQUIRE(job1.ok());
 
     // Second call with same URI + collection should return same job
-    auto job2 = importer.StartImport("test", cid, 4, gvdb::core::MetricType::L2,
-                                     gvdb::core::IndexType::FLAT, "s3://bucket/test/idem.npy",
+    auto job2 = importer.StartImport("test", cid, 4, "s3://bucket/test/idem.npy",
                                      gvdb::storage::ImportFormat::NUMPY);
     REQUIRE(job2.ok());
     CHECK(*job1 == *job2);
@@ -375,8 +342,7 @@ TEST_SUITE("BulkImporter") {
 
     gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
 
-    auto job_result = importer.StartImport("test", cid, 4, gvdb::core::MetricType::L2,
-                                           gvdb::core::IndexType::FLAT, "s3://bucket/test/big.npy",
+    auto job_result = importer.StartImport("test", cid, 4, "s3://bucket/test/big.npy",
                                            gvdb::storage::ImportFormat::NUMPY);
     REQUIRE(job_result.ok());
 
@@ -417,20 +383,17 @@ TEST_SUITE("BulkImporter") {
     // max_concurrent = 2
     gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
 
-    auto job1 = importer.StartImport("test", cid, 4, gvdb::core::MetricType::L2,
-                                     gvdb::core::IndexType::FLAT, "s3://bucket/test/a.npy",
+    auto job1 = importer.StartImport("test", cid, 4, "s3://bucket/test/a.npy",
                                      gvdb::storage::ImportFormat::NUMPY);
     REQUIRE(job1.ok());
 
-    auto job2 = importer.StartImport("test2", cid, 4, gvdb::core::MetricType::L2,
-                                     gvdb::core::IndexType::FLAT, "s3://bucket/test/b.npy",
+    auto job2 = importer.StartImport("test2", cid, 4, "s3://bucket/test/b.npy",
                                      gvdb::storage::ImportFormat::NUMPY);
     REQUIRE(job2.ok());
 
     // Third should fail with RESOURCE_EXHAUSTED. StartImport reserves the
     // concurrency slot before it returns, so no wait is needed here.
-    auto job3 = importer.StartImport("test3", cid, 4, gvdb::core::MetricType::L2,
-                                     gvdb::core::IndexType::FLAT, "s3://bucket/test/c.npy",
+    auto job3 = importer.StartImport("test3", cid, 4, "s3://bucket/test/c.npy",
                                      gvdb::storage::ImportFormat::NUMPY);
     // May succeed if first two completed fast, or fail with RESOURCE_EXHAUSTED
     if (!job3.ok()) {
@@ -448,7 +411,6 @@ TEST_SUITE("BulkImporter") {
     gvdb::storage::BulkImporter importer(segment_store, nullptr, dir + "/tmp");
 
     auto result = importer.StartImport("test", gvdb::core::CollectionId(1), 4,
-                                       gvdb::core::MetricType::L2, gvdb::core::IndexType::FLAT,
                                        "s3://bucket/test.npy", gvdb::storage::ImportFormat::NUMPY);
     CHECK(!result.ok());
     CHECK(result.status().code() == absl::StatusCode::kFailedPrecondition);
@@ -460,9 +422,8 @@ TEST_SUITE("BulkImporter") {
 
     gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
 
-    auto job_result = importer.StartImport(
-        "test", cid, 4, gvdb::core::MetricType::L2, gvdb::core::IndexType::FLAT,
-        "s3://bucket/test/progress.npy", gvdb::storage::ImportFormat::NUMPY);
+    auto job_result = importer.StartImport("test", cid, 4, "s3://bucket/test/progress.npy",
+                                           gvdb::storage::ImportFormat::NUMPY);
     REQUIRE(job_result.ok());
 
     // Wait for completion and check progress fields
@@ -479,6 +440,36 @@ TEST_SUITE("BulkImporter") {
     CHECK(status->segments_created >= 1);
     CHECK(status->error_message.empty());
   }
+}
+
+// The proxy sees only the import id in GetImportStatus and CancelImport, and
+// routes the call by the collection at the end of the id.
+TEST_CASE("An import id names its collection") {
+  CHECK_EQ(gvdb::storage::FormatImportId(1733290000000, 42, "docs"), "imp_1733290000000_42_docs");
+
+  struct Row {
+    const char* id;
+    std::optional<std::string> collection;
+  };
+  const Row rows[] = {
+      {"imp_1733290000000_42_docs", "docs"},
+      // A collection name can hold "_" and digits.
+      {"imp_1_2_my_collection_3", "my_collection_3"},
+      {"imp_1_2_3_4", "3_4"},
+      {"imp_1_2_", std::nullopt},
+      {"imp_1_2", std::nullopt},
+      {"imp_1__docs", std::nullopt},
+      {"imp__2_docs", std::nullopt},
+      {"imp_x_2_docs", std::nullopt},
+      {"job_1_2_docs", std::nullopt},
+      {"", std::nullopt},
+  };
+  for (const auto& row : rows) {
+    CAPTURE(row.id);
+    CHECK_EQ(gvdb::storage::ImportIdCollection(row.id), row.collection);
+  }
+  CHECK_EQ(gvdb::storage::ImportIdCollection(gvdb::storage::FormatImportId(7, 8, "a_b")),
+           std::optional<std::string>("a_b"));
 }
 
 }  // namespace

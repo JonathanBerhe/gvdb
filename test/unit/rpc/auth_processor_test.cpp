@@ -310,17 +310,12 @@ class ProxyAuthTest {
   std::string address_;
 };
 
-// The proxy does not implement the import RPCs, so they get the UNIMPLEMENTED
-// of the generated service, and no proxy code runs.
 TEST_CASE_FIXTURE(ProxyAuthTest,
                   "Every proxy RPC except HealthCheck and GetStats refuses a call without a valid "
                   "key before it forwards the call") {
-  CheckEveryMethodRefusesTheKeys(address_, proto::VectorDBService::service_full_name(),
-                                 {{"HealthCheck", grpc::StatusCode::OK},
-                                  {"GetStats", grpc::StatusCode::UNAVAILABLE},
-                                  {"BulkImport", grpc::StatusCode::UNIMPLEMENTED},
-                                  {"GetImportStatus", grpc::StatusCode::UNIMPLEMENTED},
-                                  {"CancelImport", grpc::StatusCode::UNIMPLEMENTED}});
+  CheckEveryMethodRefusesTheKeys(
+      address_, proto::VectorDBService::service_full_name(),
+      {{"HealthCheck", grpc::StatusCode::OK}, {"GetStats", grpc::StatusCode::UNAVAILABLE}});
 }
 
 // The handler reads each message after the interceptor checked the key, so

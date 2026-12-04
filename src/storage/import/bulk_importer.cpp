@@ -12,6 +12,7 @@
 
 #include "absl/strings/str_cat.h"
 #include "common/logger.h"
+#include "storage/import/import_id.h"
 #include "storage/import/npy_reader.h"
 #include "storage/segment/batch_splitter.h"
 
@@ -34,8 +35,8 @@ BulkImporter::BulkImporter(std::shared_ptr<ISegmentStore> segment_store, IObject
 
 absl::StatusOr<std::string> BulkImporter::StartImport(
     const std::string& collection_name, core::CollectionId collection_id, core::Dimension dimension,
-    core::MetricType metric, core::IndexType index_type, const std::string& source_uri,
-    ImportFormat format, const std::string& vector_column, const std::string& id_column) {
+    const std::string& source_uri, ImportFormat format, const std::string& vector_column,
+    const std::string& id_column) {
   if (!object_store_) {
     return absl::FailedPreconditionError(
         "Bulk import requires object storage (S3/MinIO). "
@@ -82,7 +83,7 @@ absl::StatusOr<std::string> BulkImporter::StartImport(
 
   // Create job
   auto job = std::make_shared<ImportJob>();
-  job->id = GenerateImportId();
+  job->id = GenerateImportId(collection_name);
   job->collection_name = collection_name;
   job->source_uri = source_uri;
   job->fingerprint = fingerprint;
@@ -99,10 +100,8 @@ absl::StatusOr<std::string> BulkImporter::StartImport(
       source_uri, std::to_underlying(format));
 
   // Submit to thread pool
-  import_pool_->Enqueue([this, job, collection_id, dimension, metric, index_type, format,
-                         vector_column, id_column]() {
-    ExecuteImport(job, collection_id, dimension, metric, index_type, format, vector_column,
-                  id_column);
+  import_pool_->Enqueue([this, job, collection_id, dimension, format, vector_column, id_column]() {
+    ExecuteImport(job, collection_id, dimension, format, vector_column, id_column);
   });
 
   return job->id;
@@ -162,7 +161,6 @@ absl::Status BulkImporter::CancelImport(const std::string& import_id) {
 
 void BulkImporter::ExecuteImport(const std::shared_ptr<ImportJob>& job,
                                  core::CollectionId collection_id, core::Dimension dimension,
-                                 core::MetricType /*metric*/, core::IndexType /*index_type*/,
                                  ImportFormat format, const std::string& /*vector_column*/,
                                  const std::string& /*id_column*/) {
   // active_imports_ already incremented in StartImport
@@ -378,7 +376,7 @@ absl::StatusOr<std::string> BulkImporter::DownloadToTemp(const std::string& s3_k
   return temp_path;
 }
 
-std::string BulkImporter::GenerateImportId() {
+std::string BulkImporter::GenerateImportId(const std::string& collection_name) {
   auto now = std::chrono::system_clock::now().time_since_epoch();
   auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
 
@@ -386,7 +384,7 @@ std::string BulkImporter::GenerateImportId() {
   static thread_local std::mt19937 rng(std::random_device{}());
   std::uniform_int_distribution<uint32_t> dist(0, 0xFFFF);
 
-  return absl::StrCat("imp_", ms, "_", dist(rng));
+  return FormatImportId(ms, dist(rng), collection_name);
 }
 
 std::string BulkImporter::ComputeFingerprint(const std::string& source_uri,

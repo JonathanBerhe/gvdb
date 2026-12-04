@@ -6,6 +6,7 @@
 #include <atomic>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -14,6 +15,7 @@
 #include "auth/rbac.h"
 #include "internal.grpc.pb.h"
 #include "service/proxy/proxy_service.h"
+#include "storage/import/import_id.h"
 #include "support/grpc_server.h"
 #include "vectordb.grpc.pb.h"
 
@@ -114,17 +116,21 @@ class MockCoordinatorInternalService : public proto::internal::InternalService::
  public:
   std::atomic<int> route_query_calls{0};
   std::string data_node_address;
+  // Every shard of the collection has its primary on data_node_address.
+  std::atomic<int> num_shards{1};
 
   grpc::Status RouteQuery(grpc::ServerContext* /*context*/,
                           const proto::internal::RouteQueryRequest* /*request*/,
                           proto::internal::RouteQueryResponse* response) override {
     route_query_calls++;
-    response->add_target_node_addresses(data_node_address);
-    auto* shard_opts = response->add_per_shard_options();
-    shard_opts->set_shard_id(0);
-    auto* opt = shard_opts->add_options();
-    opt->set_node_address(data_node_address);
-    opt->set_is_primary(true);
+    for (int shard = 0; shard < num_shards; ++shard) {
+      response->add_target_node_addresses(data_node_address);
+      auto* shard_opts = response->add_per_shard_options();
+      shard_opts->set_shard_id(static_cast<uint32_t>(shard));
+      auto* opt = shard_opts->add_options();
+      opt->set_node_address(data_node_address);
+      opt->set_is_primary(true);
+    }
     return grpc::Status::OK;
   }
 };
@@ -186,6 +192,37 @@ class MockDataNodeService : public proto::VectorDBService::Service {
                               proto::UpdateMetadataResponse* response) override {
     update_metadata_calls++;
     response->set_message("Metadata updated");
+    return grpc::Status::OK;
+  }
+
+  // The import calls record the id that reached the data node. A new import
+  // gets an id that names its collection, as a real data node gives.
+  std::atomic<int> import_calls{0};
+  std::string last_import_id;
+
+  grpc::Status BulkImport(grpc::ServerContext* /*context*/, const proto::BulkImportRequest* request,
+                          proto::BulkImportResponse* response) override {
+    import_calls++;
+    response->set_import_id(storage::FormatImportId(1, 2, request->collection_name()));
+    return grpc::Status::OK;
+  }
+
+  grpc::Status GetImportStatus(grpc::ServerContext* /*context*/,
+                               const proto::GetImportStatusRequest* request,
+                               proto::GetImportStatusResponse* response) override {
+    import_calls++;
+    last_import_id = request->import_id();
+    response->set_import_id(request->import_id());
+    response->set_state(proto::IMPORT_RUNNING);
+    return grpc::Status::OK;
+  }
+
+  grpc::Status CancelImport(grpc::ServerContext* /*context*/,
+                            const proto::CancelImportRequest* request,
+                            proto::CancelImportResponse* response) override {
+    import_calls++;
+    last_import_id = request->import_id();
+    response->set_success(true);
     return grpc::Status::OK;
   }
 };
@@ -444,6 +481,64 @@ TEST_CASE_FIXTURE(ProxyServiceTest, "UpdateMetadataRoutesToDataNode") {
   CHECK_EQ(mock_data_node_->update_metadata_calls.load(), 1);
 }
 
+TEST_CASE_FIXTURE(ProxyServiceTest, "Bulk import calls go to the data node of the collection") {
+  grpc::ServerContext context;
+  proto::BulkImportRequest import_request;
+  import_request.set_collection_name("test_collection");
+  import_request.set_source_uri("s3://bucket/vectors.npy");
+  import_request.set_format(proto::NUMPY);
+  proto::BulkImportResponse import_response;
+  REQUIRE(proxy_service_->BulkImport(&context, &import_request, &import_response).ok());
+  const std::string import_id = import_response.import_id();
+  CHECK_EQ(storage::ImportIdCollection(import_id), std::optional<std::string>("test_collection"));
+
+  proto::GetImportStatusRequest status_request;
+  status_request.set_import_id(import_id);
+  proto::GetImportStatusResponse status_response;
+  REQUIRE(proxy_service_->GetImportStatus(&context, &status_request, &status_response).ok());
+  CHECK_EQ(status_response.state(), proto::IMPORT_RUNNING);
+  CHECK_EQ(mock_data_node_->last_import_id, import_id);
+
+  proto::CancelImportRequest cancel_request;
+  cancel_request.set_import_id(import_id);
+  proto::CancelImportResponse cancel_response;
+  REQUIRE(proxy_service_->CancelImport(&context, &cancel_request, &cancel_response).ok());
+  CHECK(cancel_response.success());
+  CHECK_EQ(mock_data_node_->import_calls.load(), 3);
+}
+
+TEST_CASE_FIXTURE(ProxyServiceTest, "The proxy refuses an import id that names no collection") {
+  grpc::ServerContext context;
+  proto::GetImportStatusRequest status_request;
+  status_request.set_import_id("imp_12345");
+  proto::GetImportStatusResponse status_response;
+  CHECK_EQ(
+      proxy_service_->GetImportStatus(&context, &status_request, &status_response).error_code(),
+      grpc::StatusCode::NOT_FOUND);
+
+  proto::CancelImportRequest cancel_request;
+  proto::CancelImportResponse cancel_response;
+  CHECK_EQ(proxy_service_->CancelImport(&context, &cancel_request, &cancel_response).error_code(),
+           grpc::StatusCode::INVALID_ARGUMENT);
+  CHECK_EQ(mock_data_node_->import_calls.load(), 0);
+}
+
+// The data node writes every vector of the file into its own segments, so an
+// import into a collection with more than one shard would put vectors on the
+// wrong node.
+TEST_CASE_FIXTURE(ProxyServiceTest,
+                  "The proxy refuses a bulk import into a collection of 2 shards") {
+  mock_coordinator_internal_->num_shards = 2;
+  grpc::ServerContext context;
+  proto::BulkImportRequest request;
+  request.set_collection_name("test_collection");
+  request.set_source_uri("s3://bucket/vectors.npy");
+  proto::BulkImportResponse response;
+  auto status = proxy_service_->BulkImport(&context, &request, &response);
+  CHECK_EQ(status.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+  CHECK_EQ(mock_data_node_->import_calls.load(), 0);
+}
+
 // ============================================================================
 // Error Handling Tests
 // ============================================================================
@@ -572,7 +667,16 @@ struct ProxyRbacTest : ProxyServiceTest {
 
   ~ProxyRbacTest() { auth::AuthContext::Clear(); }
 
-  enum class Rpc { kCreateCollection, kDropCollection, kInsert, kDelete, kSearch };
+  enum class Rpc {
+    kCreateCollection,
+    kDropCollection,
+    kInsert,
+    kDelete,
+    kSearch,
+    kBulkImport,
+    kGetImportStatus,
+    kCancelImport
+  };
 
   grpc::Status Call(Rpc rpc, const std::string& collection) {
     grpc::ServerContext context;
@@ -617,6 +721,25 @@ struct ProxyRbacTest : ProxyServiceTest {
         proto::SearchResponse response;
         return proxy_service_->Search(&context, &request, &response);
       }
+      case Rpc::kBulkImport: {
+        proto::BulkImportRequest request;
+        request.set_collection_name(collection);
+        request.set_source_uri("s3://bucket/vectors.npy");
+        proto::BulkImportResponse response;
+        return proxy_service_->BulkImport(&context, &request, &response);
+      }
+      case Rpc::kGetImportStatus: {
+        proto::GetImportStatusRequest request;
+        request.set_import_id(storage::FormatImportId(1, 2, collection));
+        proto::GetImportStatusResponse response;
+        return proxy_service_->GetImportStatus(&context, &request, &response);
+      }
+      case Rpc::kCancelImport: {
+        proto::CancelImportRequest request;
+        request.set_import_id(storage::FormatImportId(1, 2, collection));
+        proto::CancelImportResponse response;
+        return proxy_service_->CancelImport(&context, &request, &response);
+      }
     }
     return grpc::Status(grpc::StatusCode::INTERNAL, "unknown rpc");
   }
@@ -625,7 +748,7 @@ struct ProxyRbacTest : ProxyServiceTest {
   int BackendCalls() const {
     return mock_coordinator_->create_collection_calls + mock_coordinator_->drop_collection_calls +
            mock_data_node_->insert_calls + mock_data_node_->delete_calls +
-           mock_query_node_->search_calls;
+           mock_data_node_->import_calls + mock_query_node_->search_calls;
   }
 };
 
@@ -648,6 +771,15 @@ TEST_CASE_FIXTURE(ProxyRbacTest, "Proxy checks the role before it forwards") {
       {"rw-key", Rpc::kDropCollection, "test_collection", Code::PERMISSION_DENIED},
       {"admin-key", Rpc::kCreateCollection, "new_coll", Code::OK},
       {"admin-key", Rpc::kDropCollection, "test_collection", Code::OK},
+      // An import needs INSERT, its status SEARCH, and its cancel INSERT, on
+      // the collection that the import id names.
+      {"rw-key", Rpc::kBulkImport, "test_collection", Code::OK},
+      {"ro-key", Rpc::kBulkImport, "test_collection", Code::PERMISSION_DENIED},
+      {"rw-key", Rpc::kBulkImport, "other_coll", Code::PERMISSION_DENIED},
+      {"ro-key", Rpc::kGetImportStatus, "test_collection", Code::OK},
+      {"rw-key", Rpc::kGetImportStatus, "other_coll", Code::PERMISSION_DENIED},
+      {"rw-key", Rpc::kCancelImport, "test_collection", Code::OK},
+      {"ro-key", Rpc::kCancelImport, "test_collection", Code::PERMISSION_DENIED},
       {"unknown-key", Rpc::kSearch, "test_collection", Code::UNAUTHENTICATED},
       {"", Rpc::kSearch, "test_collection", Code::UNAUTHENTICATED},
   };

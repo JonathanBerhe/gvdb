@@ -228,6 +228,8 @@ client.cancel_import(import_id)      # -> True if accepted
 | 3 | FAILED |
 | 4 | CANCELLED |
 
+In a cluster, a server-side import needs a collection with one shard (the default). See [bulk import](bulk-import.md#server-side-bulk-import).
+
 For client-side imports (Parquet, NumPy, pandas, CSV, h5ad) that go over the gRPC insert path, see [bulk import](bulk-import.md).
 
 ## Errors
