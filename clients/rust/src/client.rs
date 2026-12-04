@@ -12,10 +12,10 @@ use crate::importers::{self, ImportOptions, ImportResult};
 use crate::pb;
 use crate::pb::vector_db_service_client::VectorDbServiceClient;
 use crate::types::{
-    BackupInfo, BackupState, BackupStatus, BackupTarget, BulkImportOptions, CollectionInfo,
-    CreateCollectionOptions, HybridSearchOptions, ImportState, ImportStatus, ListVectorsResult,
-    Metadata, PollOptions, RangeSearchOptions, RestoreStatus, SearchOptions, SearchResult,
-    ServerStats, UpsertResult, VectorRecord, from_proto_metadata, to_proto_metadata,
+    BackupInfo, BackupState, BackupStatus, BackupTarget, CollectionInfo, CreateCollectionOptions,
+    HybridSearchOptions, ImportState, ImportStatus, ListVectorsResult, Metadata, PollOptions,
+    RangeSearchOptions, RestoreStatus, SearchOptions, SearchResult, ServerStats, UpsertResult,
+    VectorRecord, from_proto_metadata, to_proto_metadata,
 };
 
 #[cfg(feature = "csv")]
@@ -637,19 +637,19 @@ impl GvdbClient {
     // -----------------------------------------------------------------------
 
     /// Start a server-side bulk import from S3 or MinIO and return the job ID.
+    ///
+    /// The server reads the float32 NumPy file (`.npy`) at `source_uri`, and
+    /// row `r` gets the id `r + 1`. For Parquet or CSV files, use a
+    /// client-side importer such as `import_parquet`.
     pub async fn bulk_import(
         &self,
         collection: impl Into<String>,
         source_uri: impl Into<String>,
-        options: BulkImportOptions,
     ) -> Result<String> {
         let mut stub = self.stub.clone();
         let request = pb::BulkImportRequest {
             collection_name: collection.into(),
             source_uri: source_uri.into(),
-            format: options.format.to_proto(),
-            vector_column: options.vector_column,
-            id_column: options.id_column,
         };
         let response = stub
             .bulk_import(self.prepare_request(request))
