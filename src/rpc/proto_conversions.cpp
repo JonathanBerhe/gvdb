@@ -337,15 +337,24 @@ void ToProto(const meta::NodeInfo& info, proto::internal::NodeInfo* proto_info) 
 // Status Conversions
 // ============================================================================
 
+// absl::StatusCode and grpc::StatusCode both carry the canonical codes of
+// google.rpc.Code, with the same names and numbers. Each code maps to the
+// code of the same name. A code outside the canonical set becomes UNKNOWN.
 grpc::Status ToGrpcStatus(const absl::Status& status) {
   if (status.ok()) {
     return grpc::Status::OK;
   }
 
-  grpc::StatusCode grpc_code;
+  grpc::StatusCode grpc_code = grpc::StatusCode::UNKNOWN;
   switch (status.code()) {
+    case absl::StatusCode::kCancelled:
+      grpc_code = grpc::StatusCode::CANCELLED;
+      break;
     case absl::StatusCode::kInvalidArgument:
       grpc_code = grpc::StatusCode::INVALID_ARGUMENT;
+      break;
+    case absl::StatusCode::kDeadlineExceeded:
+      grpc_code = grpc::StatusCode::DEADLINE_EXCEEDED;
       break;
     case absl::StatusCode::kNotFound:
       grpc_code = grpc::StatusCode::NOT_FOUND;
@@ -353,16 +362,40 @@ grpc::Status ToGrpcStatus(const absl::Status& status) {
     case absl::StatusCode::kAlreadyExists:
       grpc_code = grpc::StatusCode::ALREADY_EXISTS;
       break;
+    case absl::StatusCode::kPermissionDenied:
+      grpc_code = grpc::StatusCode::PERMISSION_DENIED;
+      break;
     case absl::StatusCode::kResourceExhausted:
       grpc_code = grpc::StatusCode::RESOURCE_EXHAUSTED;
+      break;
+    case absl::StatusCode::kFailedPrecondition:
+      grpc_code = grpc::StatusCode::FAILED_PRECONDITION;
+      break;
+    case absl::StatusCode::kAborted:
+      grpc_code = grpc::StatusCode::ABORTED;
+      break;
+    case absl::StatusCode::kOutOfRange:
+      grpc_code = grpc::StatusCode::OUT_OF_RANGE;
       break;
     case absl::StatusCode::kUnimplemented:
       grpc_code = grpc::StatusCode::UNIMPLEMENTED;
       break;
     case absl::StatusCode::kInternal:
+      grpc_code = grpc::StatusCode::INTERNAL;
+      break;
+    case absl::StatusCode::kUnavailable:
+      grpc_code = grpc::StatusCode::UNAVAILABLE;
+      break;
+    case absl::StatusCode::kDataLoss:
+      grpc_code = grpc::StatusCode::DATA_LOSS;
+      break;
+    case absl::StatusCode::kUnauthenticated:
+      grpc_code = grpc::StatusCode::UNAUTHENTICATED;
+      break;
+    case absl::StatusCode::kOk:
     case absl::StatusCode::kUnknown:
     default:
-      grpc_code = grpc::StatusCode::INTERNAL;
+      grpc_code = grpc::StatusCode::UNKNOWN;
       break;
   }
 
@@ -374,10 +407,16 @@ absl::Status FromGrpcStatus(const grpc::Status& grpc_status) {
     return absl::OkStatus();
   }
 
-  absl::StatusCode absl_code;
+  absl::StatusCode absl_code = absl::StatusCode::kUnknown;
   switch (grpc_status.error_code()) {
+    case grpc::StatusCode::CANCELLED:
+      absl_code = absl::StatusCode::kCancelled;
+      break;
     case grpc::StatusCode::INVALID_ARGUMENT:
       absl_code = absl::StatusCode::kInvalidArgument;
+      break;
+    case grpc::StatusCode::DEADLINE_EXCEEDED:
+      absl_code = absl::StatusCode::kDeadlineExceeded;
       break;
     case grpc::StatusCode::NOT_FOUND:
       absl_code = absl::StatusCode::kNotFound;
@@ -385,19 +424,40 @@ absl::Status FromGrpcStatus(const grpc::Status& grpc_status) {
     case grpc::StatusCode::ALREADY_EXISTS:
       absl_code = absl::StatusCode::kAlreadyExists;
       break;
+    case grpc::StatusCode::PERMISSION_DENIED:
+      absl_code = absl::StatusCode::kPermissionDenied;
+      break;
     case grpc::StatusCode::RESOURCE_EXHAUSTED:
       absl_code = absl::StatusCode::kResourceExhausted;
+      break;
+    case grpc::StatusCode::FAILED_PRECONDITION:
+      absl_code = absl::StatusCode::kFailedPrecondition;
+      break;
+    case grpc::StatusCode::ABORTED:
+      absl_code = absl::StatusCode::kAborted;
+      break;
+    case grpc::StatusCode::OUT_OF_RANGE:
+      absl_code = absl::StatusCode::kOutOfRange;
       break;
     case grpc::StatusCode::UNIMPLEMENTED:
       absl_code = absl::StatusCode::kUnimplemented;
       break;
+    case grpc::StatusCode::INTERNAL:
+      absl_code = absl::StatusCode::kInternal;
+      break;
     case grpc::StatusCode::UNAVAILABLE:
       absl_code = absl::StatusCode::kUnavailable;
       break;
-    case grpc::StatusCode::INTERNAL:
+    case grpc::StatusCode::DATA_LOSS:
+      absl_code = absl::StatusCode::kDataLoss;
+      break;
+    case grpc::StatusCode::UNAUTHENTICATED:
+      absl_code = absl::StatusCode::kUnauthenticated;
+      break;
+    case grpc::StatusCode::OK:
     case grpc::StatusCode::UNKNOWN:
     default:
-      absl_code = absl::StatusCode::kInternal;
+      absl_code = absl::StatusCode::kUnknown;
       break;
   }
 
