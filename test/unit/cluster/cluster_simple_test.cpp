@@ -5,7 +5,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
 #include <thread>
+#include <vector>
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/coordinator/node_registry.h"
 #include "cluster/shard_manager.h"
@@ -879,6 +884,12 @@ class MockClient : public IInternalServiceClient {
   bool segment_missing = false;
   int get_segment_calls = 0;
   int replicate_segment_calls = 0;
+  // The factory hands out copies of a mock, and the coordinator keeps the
+  // copy that it got first. The counter and the hook are shared, so they
+  // reach the test through every copy. The hook runs inside
+  // ReplicateSegment, as a change that happens during a shard move.
+  std::shared_ptr<std::atomic<int>> delete_segment_calls = std::make_shared<std::atomic<int>>(0);
+  std::shared_ptr<std::function<void()>> on_replicate = std::make_shared<std::function<void()>>();
 
   grpc::Status CreateSegment(grpc::ClientContext*, const proto::internal::CreateSegmentRequest&,
                              proto::internal::CreateSegmentResponse* resp) override {
@@ -887,6 +898,7 @@ class MockClient : public IInternalServiceClient {
   }
   grpc::Status DeleteSegment(grpc::ClientContext*, const proto::internal::DeleteSegmentRequest&,
                              proto::internal::DeleteSegmentResponse* resp) override {
+    ++*delete_segment_calls;
     resp->set_success(true);
     return grpc::Status::OK;
   }
@@ -894,6 +906,7 @@ class MockClient : public IInternalServiceClient {
                                 const proto::internal::ReplicateSegmentRequest&,
                                 proto::internal::ReplicateSegmentResponse* resp) override {
     replicate_segment_calls++;
+    if (*on_replicate) (*on_replicate)();
     resp->set_success(true);
     return grpc::Status::OK;
   }
@@ -1065,6 +1078,105 @@ TEST_CASE_FIXTURE(ReadRepairTest, "ReadRepair_HandlesListSegmentsFailure") {
 // ============================================================================
 // Shard Rebalancing Tests
 // ============================================================================
+
+// Three data nodes and a collection of one shard S. S has its primary on
+// node 2 and a replica on node 1. Node 1 also holds shards A and B, so it
+// carries 800 of the load of 1200 and node 3 carries none. The rebalance
+// plan then has one move: the replica of S from node 1 to node 3.
+class RebalanceMoveTest {
+ public:
+  RebalanceMoveTest() {
+    shard_manager_ = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
+    node_registry_ = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
+    factory_ = std::make_shared<MockClientFactory>();
+    coordinator_ = std::make_unique<Coordinator>(shard_manager_, node_registry_,
+                                                 CoordinatorOptions{.client_factory = factory_});
+    // RegisterNode adds each node to the shard manager and the node registry.
+    for (uint32_t id = 1; id <= 3; ++id) {
+      meta::NodeInfo info;
+      info.node_id = core::MakeNodeId(id);
+      info.type = meta::NodeType::DATA_NODE;
+      info.status = meta::NodeStatus::HEALTHY;
+      info.address = "node" + std::to_string(id) + ":50051";
+      factory_->client_map[info.address] = &mocks_[id - 1];
+      REQUIRE(coordinator_->RegisterNode(info).ok());
+    }
+    REQUIRE(
+        coordinator_->CreateCollection("moved", 4, core::MetricType::L2, core::IndexType::FLAT, 1)
+            .ok());
+    auto metadata = coordinator_->GetCollectionMetadata("moved");
+    REQUIRE(metadata.ok());
+    REQUIRE_EQ(metadata->shard_ids.size(), 1);
+    shard_ = metadata->shard_ids[0];
+
+    REQUIRE(shard_manager_->SetPrimaryNode(shard_, node2_).ok());
+    auto replicas = shard_manager_->GetReplicaNodes(shard_);
+    REQUIRE(replicas.ok());
+    for (const auto& replica : *replicas) {
+      REQUIRE(shard_manager_->RemoveReplica(shard_, replica).ok());
+    }
+    REQUIRE(shard_manager_->AddReplica(shard_, node1_).ok());
+    REQUIRE(shard_manager_->UpdateShardMetrics(shard_, 400, 1, 0).ok());
+
+    int other_shards = 0;
+    for (uint16_t i = 0; i < 16 && other_shards < 2; ++i) {
+      const auto other = core::MakeShardId(i);
+      if (other == shard_) continue;
+      REQUIRE(shard_manager_->SetPrimaryNode(other, node1_).ok());
+      REQUIRE(shard_manager_->UpdateShardMetrics(other, 300, 1, 0).ok());
+      ++other_shards;
+    }
+  }
+
+  // The replica nodes of S.
+  std::vector<core::NodeId> Replicas() const {
+    auto replicas = shard_manager_->GetReplicaNodes(shard_);
+    REQUIRE(replicas.ok());
+    return *replicas;
+  }
+
+  bool HasReplica(core::NodeId node) const { return std::ranges::contains(Replicas(), node); }
+
+  const core::NodeId node1_ = core::MakeNodeId(1);
+  const core::NodeId node2_ = core::MakeNodeId(2);
+  const core::NodeId node3_ = core::MakeNodeId(3);
+  std::shared_ptr<ShardManager> shard_manager_;
+  std::shared_ptr<NodeRegistry> node_registry_;
+  std::shared_ptr<MockClientFactory> factory_;
+  MockClient mocks_[3];
+  std::unique_ptr<Coordinator> coordinator_;
+  core::ShardId shard_{};
+};
+
+TEST_CASE_FIXTURE(RebalanceMoveTest,
+                  "A rebalance move gives the replica of a shard to another node") {
+  auto moves = coordinator_->ExecuteRebalancePlan(core::CollectionId(0));
+  REQUIRE(moves.ok());
+  CHECK_EQ(*moves, 1);
+  CHECK(HasReplica(node3_));
+  CHECK_FALSE(HasReplica(node1_));
+  CHECK_EQ(mocks_[0].delete_segment_calls->load(), 1);
+  CHECK_EQ(shard_manager_->GetShardState(shard_).value(), ShardState::ACTIVE);
+}
+
+// The shard map changes while node 3 copies the segment, and then refuses
+// the step of the move. The move stops, and node 1 keeps its segment.
+TEST_CASE_FIXTURE(RebalanceMoveTest, "A rebalance move stops when the shard map refuses a step") {
+  SUBCASE("Node 3 is already a replica") {
+    *mocks_[2].on_replicate = [this] { REQUIRE(shard_manager_->AddReplica(shard_, node3_).ok()); };
+  }
+  SUBCASE("Node 1 is no longer a replica") {
+    *mocks_[2].on_replicate = [this] {
+      REQUIRE(shard_manager_->RemoveReplica(shard_, node1_).ok());
+    };
+  }
+
+  auto moves = coordinator_->ExecuteRebalancePlan(core::CollectionId(0));
+  REQUIRE(moves.ok());
+  CHECK_EQ(*moves, 0);
+  CHECK_EQ(mocks_[0].delete_segment_calls->load(), 0);
+  CHECK_EQ(shard_manager_->GetShardState(shard_).value(), ShardState::ACTIVE);
+}
 
 TEST_CASE_FIXTURE(ShardManagerTest, "CalculateRebalancePlan_Balanced_NoMoves") {
   core::NodeId n1 = core::MakeNodeId(1);
