@@ -8,6 +8,9 @@
 #include <doctest/doctest.h>
 
 #include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 #include "core/interfaces.h"
@@ -316,6 +319,53 @@ TEST_CASE("Metal: an index loaded from disk searches like the saved one") {
   for (size_t i = 0; i < got->entries.size(); ++i) {
     CHECK(got->entries[i].id == expected->entries[i].id);
     CHECK(got->entries[i].distance == doctest::Approx(expected->entries[i].distance));
+  }
+#endif
+}
+
+TEST_CASE("Metal: a short or foreign index file gives an error status") {
+  if (!MetalAvailable()) return;
+
+#ifdef GVDB_HAS_METAL
+  const core::Dimension DIM = 16;
+  test::ScopedTempDir dir("gvdb_metal_bad_load");
+  const std::string path = dir.str() + "/flat.index";
+  index::metal::MetalFlatIndex saved(DIM, core::MetricType::L2);
+  REQUIRE(saved.Build(RandomVectors(10, DIM, 4), SequentialIds(10)).ok());
+  REQUIRE(saved.Serialize(path).ok());
+  const auto full_size = std::filesystem::file_size(path);
+
+  auto load = [&](core::Dimension dim, core::MetricType metric) {
+    index::metal::MetalFlatIndex loaded(dim, metric);
+    auto status = loaded.Deserialize(path);
+    CHECK(loaded.GetVectorCount() == 0);
+    return status;
+  };
+
+  SUBCASE("A file cut inside the vectors") {
+    std::filesystem::resize_file(path, full_size - 100);
+    CHECK(load(DIM, core::MetricType::L2).code() == absl::StatusCode::kDataLoss);
+  }
+  SUBCASE("A file cut inside the header") {
+    std::filesystem::resize_file(path, 6);
+    CHECK(load(DIM, core::MetricType::L2).code() == absl::StatusCode::kDataLoss);
+  }
+  SUBCASE("A header that names more vectors than the file holds") {
+    std::fstream file(path, std::ios::binary | std::ios::in | std::ios::out);
+    file.seekp(8);
+    const uint64_t huge_count = uint64_t{1} << 60U;
+    file.write(reinterpret_cast<const char*>(&huge_count), sizeof(huge_count));
+    file.close();
+    CHECK(load(DIM, core::MetricType::L2).code() == absl::StatusCode::kDataLoss);
+  }
+  SUBCASE("A file of another index") {
+    std::ofstream(path, std::ios::binary | std::ios::trunc) << "GVDBFAISS, not a Metal index";
+    CHECK(load(DIM, core::MetricType::L2).code() != absl::StatusCode::kOk);
+  }
+  SUBCASE("A file of another dimension or metric") {
+    CHECK(load(DIM * 2, core::MetricType::L2).code() == absl::StatusCode::kFailedPrecondition);
+    CHECK(load(DIM, core::MetricType::INNER_PRODUCT).code() ==
+          absl::StatusCode::kFailedPrecondition);
   }
 #endif
 }
