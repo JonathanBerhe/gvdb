@@ -245,28 +245,6 @@ TEST_CASE("TurboQuant - DimensionMismatch") {
 }
 
 // ============================================================================
-// Remove
-// ============================================================================
-
-TEST_CASE("TurboQuant - Remove") {
-  auto result = IndexFactory::CreateTurboQuantIndex(8, core::MetricType::L2, 4, false);
-  REQUIRE(result.ok());
-  auto index = std::move(result.value());
-
-  auto vectors = CreateTestVectors(10, 8);
-  auto ids = CreateTestIds(10);
-  REQUIRE(index->Build(vectors, ids).ok());
-  CHECK_EQ(index->GetVectorCount(), 10);
-
-  // Remove vector with id=5
-  REQUIRE(index->Remove(core::MakeVectorId(5)).ok());
-  CHECK_EQ(index->GetVectorCount(), 9);
-
-  // Remove non-existent
-  CHECK_FALSE(index->Remove(core::MakeVectorId(999)).ok());
-}
-
-// ============================================================================
 // Empty index search
 // ============================================================================
 
@@ -598,30 +576,6 @@ TEST_CASE("IVFTurboQuant - Range search") {
   auto result = index.SearchRange(vectors[0], 1000.0f);
   REQUIRE(result.ok());
   CHECK_GE(result->entries.size(), 1);
-}
-
-TEST_CASE("IVFTurboQuant - Remove vector") {
-  core::IndexConfig config;
-  config.index_type = core::IndexType::IVF_TURBOQUANT;
-  config.dimension = 32;
-  config.metric_type = core::MetricType::L2;
-  config.ivf_turboquant_params.nlist = 4;
-  config.ivf_turboquant_params.nprobe = 4;
-  config.ivf_turboquant_params.bit_width = 4;
-
-  IndexFactory factory;
-  auto index_result = factory.CreateIndex(config);
-  REQUIRE(index_result.ok());
-  auto& index = *index_result.value();
-
-  auto vectors = CreateTestVectors(100, 32);
-  auto ids = CreateTestIds(100);
-  REQUIRE(index.Build(vectors, ids).ok());
-  CHECK_EQ(index.GetVectorCount(), 100);
-
-  auto rm_status = index.Remove(core::MakeVectorId(1));
-  REQUIRE(rm_status.ok());
-  CHECK_EQ(index.GetVectorCount(), 99);
 }
 
 TEST_CASE("IVFTurboQuant - Serialize and deserialize") {

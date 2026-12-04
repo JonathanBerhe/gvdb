@@ -214,6 +214,43 @@ TEST_CASE_FIXTURE(ProtoConversionTest, "StatusConversion") {
   CHECK_EQ(already_exists.error_code(), grpc::StatusCode::ALREADY_EXISTS);
 }
 
+// Each canonical code maps to the code of the same name, in both directions,
+// so a client can tell a precondition, an outage or a refused key from an
+// internal error.
+TEST_CASE("Every canonical status code keeps its name between absl and gRPC") {
+  struct Row {
+    absl::StatusCode absl_code;
+    grpc::StatusCode grpc_code;
+  };
+  const Row rows[] = {
+      {absl::StatusCode::kCancelled, grpc::StatusCode::CANCELLED},
+      {absl::StatusCode::kUnknown, grpc::StatusCode::UNKNOWN},
+      {absl::StatusCode::kInvalidArgument, grpc::StatusCode::INVALID_ARGUMENT},
+      {absl::StatusCode::kDeadlineExceeded, grpc::StatusCode::DEADLINE_EXCEEDED},
+      {absl::StatusCode::kNotFound, grpc::StatusCode::NOT_FOUND},
+      {absl::StatusCode::kAlreadyExists, grpc::StatusCode::ALREADY_EXISTS},
+      {absl::StatusCode::kPermissionDenied, grpc::StatusCode::PERMISSION_DENIED},
+      {absl::StatusCode::kResourceExhausted, grpc::StatusCode::RESOURCE_EXHAUSTED},
+      {absl::StatusCode::kFailedPrecondition, grpc::StatusCode::FAILED_PRECONDITION},
+      {absl::StatusCode::kAborted, grpc::StatusCode::ABORTED},
+      {absl::StatusCode::kOutOfRange, grpc::StatusCode::OUT_OF_RANGE},
+      {absl::StatusCode::kUnimplemented, grpc::StatusCode::UNIMPLEMENTED},
+      {absl::StatusCode::kInternal, grpc::StatusCode::INTERNAL},
+      {absl::StatusCode::kUnavailable, grpc::StatusCode::UNAVAILABLE},
+      {absl::StatusCode::kDataLoss, grpc::StatusCode::DATA_LOSS},
+      {absl::StatusCode::kUnauthenticated, grpc::StatusCode::UNAUTHENTICATED},
+  };
+  for (const auto& row : rows) {
+    CAPTURE(static_cast<int>(row.absl_code));
+    const auto to_grpc = rpc::ToGrpcStatus(absl::Status(row.absl_code, "message"));
+    CHECK_EQ(to_grpc.error_code(), row.grpc_code);
+    CHECK_EQ(to_grpc.error_message(), "message");
+    const auto to_absl = rpc::FromGrpcStatus(grpc::Status(row.grpc_code, "message"));
+    CHECK_EQ(to_absl.code(), row.absl_code);
+    CHECK_EQ(to_absl.message(), "message");
+  }
+}
+
 // ============================================================================
 // VectorDBService Tests
 // ============================================================================

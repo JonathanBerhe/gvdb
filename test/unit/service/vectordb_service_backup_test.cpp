@@ -493,20 +493,20 @@ TEST_CASE_FIXTURE(NoBackupStorageServiceTest, "BackupAndRestoreRejectedWithoutBa
   CreatePopulatedSource();
   const std::string local_path = (test_dir_ / "backups").string();
 
-  // Only the failure is checked, not the status code: the managers return
-  // FailedPrecondition, which ToGrpcStatus does not map yet.
+  // The managers refuse with FailedPrecondition, and the client gets that
+  // code.
   for (const auto& target : {S3Target(), LocalTarget(local_path)}) {
     CAPTURE(target.has_s3());
 
     proto::BackupCollectionResponse backup;
     auto backup_status = Backup(kSource, target, &backup);
-    CHECK_FALSE(backup_status.ok());
+    CHECK_EQ(backup_status.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
     CHECK(backup.backup_id().empty());
 
     proto::RestoreCollectionResponse restore;
     auto restore_status = Restore(target, "bk-any", kRestored,
                                   /*overwrite=*/false, &restore);
-    CHECK_FALSE(restore_status.ok());
+    CHECK_EQ(restore_status.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
     CHECK(restore.restore_id().empty());
     CHECK_FALSE(VectorCount(kRestored).has_value());
   }
