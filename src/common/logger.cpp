@@ -88,10 +88,10 @@ absl::Status Logger::Initialize(const LogConfig& config) {
 
     // Create logger (async or sync)
     if (config.async) {
-      // Initialize thread pool for async logging
-      spdlog::init_thread_pool(config.async_queue_size, 1);
+      instance_->thread_pool_ =
+          std::make_shared<spdlog::details::thread_pool>(config.async_queue_size, 1);
       instance_->logger_ = std::make_shared<spdlog::async_logger>(
-          "gvdb", sinks.begin(), sinks.end(), spdlog::thread_pool(),
+          "gvdb", sinks.begin(), sinks.end(), instance_->thread_pool_,
           spdlog::async_overflow_policy::block);
     } else {
       instance_->logger_ = std::make_shared<spdlog::logger>("gvdb", sinks.begin(), sinks.end());
@@ -131,11 +131,13 @@ void Logger::Flush() {
 }
 
 void Logger::Shutdown() {
+  // The registry of spdlog holds the logger as its default logger. Clear
+  // the registry first, while the thread pool of the logger is alive.
+  spdlog::shutdown();
   if (instance_) {
     instance_->Flush();
     instance_.reset();
   }
-  spdlog::shutdown();
 }
 
 // ============================================================================
