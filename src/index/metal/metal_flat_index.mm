@@ -9,9 +9,11 @@
 #include <Metal/Metal.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <fstream>
 #include <numeric>
+#include <utility>
 
 #include "absl/strings/str_cat.h"
 
@@ -246,33 +248,64 @@ absl::Status MetalFlatIndex::Serialize(const std::string& path) const {
   file.write(reinterpret_cast<const char*>(&count), sizeof(count));
   file.write(reinterpret_cast<const char*>(vectors_.data()), vectors_.size() * sizeof(float));
   file.write(reinterpret_cast<const char*>(ids_.data()), ids_.size() * sizeof(core::VectorId));
-
+  file.flush();
+  if (!file.good()) {
+    return absl::InternalError(absl::StrCat("Cannot write file: ", path));
+  }
   return absl::OkStatus();
 }
 
 absl::Status MetalFlatIndex::Deserialize(const std::string& path) {
-  std::unique_lock lock(mutex_);
-
-  std::ifstream file(path, std::ios::binary);
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
   if (!file.is_open()) {
     return absl::InternalError(absl::StrCat("Cannot open file: ", path));
   }
+  const std::streamoff end = file.tellg();
+  if (end < 0) {
+    return absl::InternalError(absl::StrCat("Cannot read file: ", path));
+  }
+  const auto file_size = static_cast<uint64_t>(end);
+  file.seekg(0);
 
-  uint32_t dim, metric;
-  uint64_t count;
+  // The file holds a header (dimension, metric, count), then count vectors
+  // of dimension floats, then count ids. Each value of the header is checked
+  // against the size of the file before anything is allocated, so a short
+  // or foreign file gives an error status.
+  uint32_t dim = 0;
+  uint32_t metric = 0;
+  uint64_t count = 0;
+  constexpr uint64_t kHeaderBytes = sizeof(dim) + sizeof(metric) + sizeof(count);
+  if (file_size < kHeaderBytes || !file.read(reinterpret_cast<char*>(&dim), sizeof(dim)) ||
+      !file.read(reinterpret_cast<char*>(&metric), sizeof(metric)) ||
+      !file.read(reinterpret_cast<char*>(&count), sizeof(count))) {
+    return absl::DataLossError(absl::StrCat("Index at ", path, " is truncated"));
+  }
+  if (dim != static_cast<uint32_t>(dimension_) || metric != static_cast<uint32_t>(metric_type_)) {
+    return absl::FailedPreconditionError(
+        absl::StrCat("Index at ", path, " has dimension ", dim, " and metric ", metric,
+                     ", but this index has dimension ", dimension_, " and metric ",
+                     static_cast<uint32_t>(metric_type_), "; rebuild it"));
+  }
+  const uint64_t bytes_per_vector = (uint64_t{dim} * sizeof(float)) + sizeof(core::VectorId);
+  const uint64_t body_bytes = file_size - kHeaderBytes;
+  if (count > body_bytes / bytes_per_vector || count * bytes_per_vector != body_bytes) {
+    return absl::DataLossError(absl::StrCat("Index at ", path, " holds ", body_bytes,
+                                            " bytes after its header, but the header names ", count,
+                                            " vectors"));
+  }
 
-  file.read(reinterpret_cast<char*>(&dim), sizeof(dim));
-  file.read(reinterpret_cast<char*>(&metric), sizeof(metric));
-  file.read(reinterpret_cast<char*>(&count), sizeof(count));
+  std::vector<float> vectors(count * dim);
+  std::vector<core::VectorId> ids(count);
+  if (!file.read(reinterpret_cast<char*>(vectors.data()),
+                 static_cast<std::streamsize>(vectors.size() * sizeof(float))) ||
+      !file.read(reinterpret_cast<char*>(ids.data()),
+                 static_cast<std::streamsize>(ids.size() * sizeof(core::VectorId)))) {
+    return absl::DataLossError(absl::StrCat("Index at ", path, " is truncated"));
+  }
 
-  dimension_ = static_cast<core::Dimension>(dim);
-  metric_type_ = static_cast<core::MetricType>(metric);
-  vectors_.resize(count * dimension_);
-  ids_.resize(count);
-
-  file.read(reinterpret_cast<char*>(vectors_.data()), vectors_.size() * sizeof(float));
-  file.read(reinterpret_cast<char*>(ids_.data()), ids_.size() * sizeof(core::VectorId));
-
+  std::unique_lock lock(mutex_);
+  vectors_ = std::move(vectors);
+  ids_ = std::move(ids);
   // Search reads the vectors from the GPU buffer, not from vectors_.
   RebuildGpuBuffer();
   return absl::OkStatus();
