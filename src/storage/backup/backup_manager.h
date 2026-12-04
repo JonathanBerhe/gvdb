@@ -34,19 +34,32 @@ struct BackupJob {
   std::atomic<uint32_t> shards_completed{0};
   std::atomic<uint64_t> bytes_uploaded{0};
   std::atomic<bool> cancelled{false};
-  mutable std::mutex error_mutex;
-  std::string error_message;
-  std::string manifest_uri;  // populated on success
   std::chrono::steady_clock::time_point start_time;
 
+  // The worker thread writes the error and the manifest URI while GetStatus
+  // reads them, so both go through these functions and their mutex.
   void SetError(const std::string& msg) {
-    std::scoped_lock lk(error_mutex);
-    error_message = msg;
+    std::scoped_lock lk(text_mutex_);
+    error_message_ = msg;
   }
   std::string GetError() const {
-    std::scoped_lock lk(error_mutex);
-    return error_message;
+    std::scoped_lock lk(text_mutex_);
+    return error_message_;
   }
+  // Set when the backup completes.
+  void SetManifestUri(const std::string& uri) {
+    std::scoped_lock lk(text_mutex_);
+    manifest_uri_ = uri;
+  }
+  std::string GetManifestUri() const {
+    std::scoped_lock lk(text_mutex_);
+    return manifest_uri_;
+  }
+
+ private:
+  mutable std::mutex text_mutex_;
+  std::string error_message_;
+  std::string manifest_uri_;
 };
 
 struct BackupJobStatus {
@@ -201,7 +214,7 @@ class BackupManager {
                              const ShardBackupExecutor& executor);
 
   // Write the top-level manifest after every shard succeeded. Shared by
-  // both single- and multi-shard paths. Sets `job->manifest_uri` and
+  // both single- and multi-shard paths. Sets the manifest URI of the job and
   // returns OK on success; on failure the partial upload is cleaned up
   // and the job is marked FAILED.
   absl::Status FinalizeTopManifest(const std::shared_ptr<BackupJob>& job, const ResolvedTarget& rt,
