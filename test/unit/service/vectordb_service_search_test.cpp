@@ -776,7 +776,6 @@ class FailingSearchIndex : public core::IVectorIndex {
                         const std::vector<core::VectorId>& ids) override {
     return inner_->AddBatch(vectors, ids);
   }
-  absl::Status Remove(core::VectorId id) override { return inner_->Remove(id); }
   absl::StatusOr<core::SearchResult> Search(const core::Vector& /*query*/, int /*k*/) override {
     return absl::InternalError("the index is broken");
   }
