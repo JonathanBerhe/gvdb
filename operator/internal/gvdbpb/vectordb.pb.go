@@ -24,52 +24,6 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
-type ImportFormat int32
-
-const (
-	ImportFormat_PARQUET ImportFormat = 0
-	ImportFormat_NUMPY   ImportFormat = 1
-)
-
-// Enum value maps for ImportFormat.
-var (
-	ImportFormat_name = map[int32]string{
-		0: "PARQUET",
-		1: "NUMPY",
-	}
-	ImportFormat_value = map[string]int32{
-		"PARQUET": 0,
-		"NUMPY":   1,
-	}
-)
-
-func (x ImportFormat) Enum() *ImportFormat {
-	p := new(ImportFormat)
-	*p = x
-	return p
-}
-
-func (x ImportFormat) String() string {
-	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
-}
-
-func (ImportFormat) Descriptor() protoreflect.EnumDescriptor {
-	return file_vectordb_proto_enumTypes[0].Descriptor()
-}
-
-func (ImportFormat) Type() protoreflect.EnumType {
-	return &file_vectordb_proto_enumTypes[0]
-}
-
-func (x ImportFormat) Number() protoreflect.EnumNumber {
-	return protoreflect.EnumNumber(x)
-}
-
-// Deprecated: Use ImportFormat.Descriptor instead.
-func (ImportFormat) EnumDescriptor() ([]byte, []int) {
-	return file_vectordb_proto_rawDescGZIP(), []int{0}
-}
-
 type ImportState int32
 
 const (
@@ -109,11 +63,11 @@ func (x ImportState) String() string {
 }
 
 func (ImportState) Descriptor() protoreflect.EnumDescriptor {
-	return file_vectordb_proto_enumTypes[1].Descriptor()
+	return file_vectordb_proto_enumTypes[0].Descriptor()
 }
 
 func (ImportState) Type() protoreflect.EnumType {
-	return &file_vectordb_proto_enumTypes[1]
+	return &file_vectordb_proto_enumTypes[0]
 }
 
 func (x ImportState) Number() protoreflect.EnumNumber {
@@ -122,7 +76,7 @@ func (x ImportState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ImportState.Descriptor instead.
 func (ImportState) EnumDescriptor() ([]byte, []int) {
-	return file_vectordb_proto_rawDescGZIP(), []int{1}
+	return file_vectordb_proto_rawDescGZIP(), []int{0}
 }
 
 type BackupState int32
@@ -164,11 +118,11 @@ func (x BackupState) String() string {
 }
 
 func (BackupState) Descriptor() protoreflect.EnumDescriptor {
-	return file_vectordb_proto_enumTypes[2].Descriptor()
+	return file_vectordb_proto_enumTypes[1].Descriptor()
 }
 
 func (BackupState) Type() protoreflect.EnumType {
-	return &file_vectordb_proto_enumTypes[2]
+	return &file_vectordb_proto_enumTypes[1]
 }
 
 func (x BackupState) Number() protoreflect.EnumNumber {
@@ -177,7 +131,7 @@ func (x BackupState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use BackupState.Descriptor instead.
 func (BackupState) EnumDescriptor() ([]byte, []int) {
-	return file_vectordb_proto_rawDescGZIP(), []int{2}
+	return file_vectordb_proto_rawDescGZIP(), []int{1}
 }
 
 type CreateCollectionRequest_MetricType int32
@@ -213,11 +167,11 @@ func (x CreateCollectionRequest_MetricType) String() string {
 }
 
 func (CreateCollectionRequest_MetricType) Descriptor() protoreflect.EnumDescriptor {
-	return file_vectordb_proto_enumTypes[3].Descriptor()
+	return file_vectordb_proto_enumTypes[2].Descriptor()
 }
 
 func (CreateCollectionRequest_MetricType) Type() protoreflect.EnumType {
-	return &file_vectordb_proto_enumTypes[3]
+	return &file_vectordb_proto_enumTypes[2]
 }
 
 func (x CreateCollectionRequest_MetricType) Number() protoreflect.EnumNumber {
@@ -277,11 +231,11 @@ func (x CreateCollectionRequest_IndexType) String() string {
 }
 
 func (CreateCollectionRequest_IndexType) Descriptor() protoreflect.EnumDescriptor {
-	return file_vectordb_proto_enumTypes[4].Descriptor()
+	return file_vectordb_proto_enumTypes[3].Descriptor()
 }
 
 func (CreateCollectionRequest_IndexType) Type() protoreflect.EnumType {
-	return &file_vectordb_proto_enumTypes[4]
+	return &file_vectordb_proto_enumTypes[3]
 }
 
 func (x CreateCollectionRequest_IndexType) Number() protoreflect.EnumNumber {
@@ -326,11 +280,11 @@ func (x HealthCheckResponse_Status) String() string {
 }
 
 func (HealthCheckResponse_Status) Descriptor() protoreflect.EnumDescriptor {
-	return file_vectordb_proto_enumTypes[5].Descriptor()
+	return file_vectordb_proto_enumTypes[4].Descriptor()
 }
 
 func (HealthCheckResponse_Status) Type() protoreflect.EnumType {
-	return &file_vectordb_proto_enumTypes[5]
+	return &file_vectordb_proto_enumTypes[4]
 }
 
 func (x HealthCheckResponse_Status) Number() protoreflect.EnumNumber {
@@ -2455,13 +2409,13 @@ func (x *HybridSearchResponse) GetQueryTimeMs() float32 {
 	return 0
 }
 
+// The server reads a float32 NumPy file (.npy) of shape (rows, dimension),
+// and row r gets the id r + 1. Parquet, CSV and other files go through the
+// client-side importers of the SDKs.
 type BulkImportRequest struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	CollectionName string                 `protobuf:"bytes,1,opt,name=collection_name,json=collectionName,proto3" json:"collection_name,omitempty"`
-	SourceUri      string                 `protobuf:"bytes,2,opt,name=source_uri,json=sourceUri,proto3" json:"source_uri,omitempty"` // s3://bucket/path/file.parquet or s3://bucket/path/vectors.npy
-	Format         ImportFormat           `protobuf:"varint,3,opt,name=format,proto3,enum=gvdb.proto.ImportFormat" json:"format,omitempty"`
-	VectorColumn   string                 `protobuf:"bytes,4,opt,name=vector_column,json=vectorColumn,proto3" json:"vector_column,omitempty"` // Parquet only. Default: "vector"
-	IdColumn       string                 `protobuf:"bytes,5,opt,name=id_column,json=idColumn,proto3" json:"id_column,omitempty"`             // Parquet only. Default: "id"
+	SourceUri      string                 `protobuf:"bytes,2,opt,name=source_uri,json=sourceUri,proto3" json:"source_uri,omitempty"` // s3://bucket/path/vectors.npy
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -2506,27 +2460,6 @@ func (x *BulkImportRequest) GetCollectionName() string {
 func (x *BulkImportRequest) GetSourceUri() string {
 	if x != nil {
 		return x.SourceUri
-	}
-	return ""
-}
-
-func (x *BulkImportRequest) GetFormat() ImportFormat {
-	if x != nil {
-		return x.Format
-	}
-	return ImportFormat_PARQUET
-}
-
-func (x *BulkImportRequest) GetVectorColumn() string {
-	if x != nil {
-		return x.VectorColumn
-	}
-	return ""
-}
-
-func (x *BulkImportRequest) GetIdColumn() string {
-	if x != nil {
-		return x.IdColumn
 	}
 	return ""
 }
@@ -4009,14 +3942,11 @@ const file_vectordb_proto_rawDesc = "" +
 	"\rsparse_weight\x18\v \x01(\x02R\fsparseWeight\"s\n" +
 	"\x14HybridSearchResponse\x127\n" +
 	"\aresults\x18\x01 \x03(\v2\x1d.gvdb.proto.SearchResultEntryR\aresults\x12\"\n" +
-	"\rquery_time_ms\x18\x02 \x01(\x02R\vqueryTimeMs\"\xcf\x01\n" +
+	"\rquery_time_ms\x18\x02 \x01(\x02R\vqueryTimeMs\"\x8f\x01\n" +
 	"\x11BulkImportRequest\x12'\n" +
 	"\x0fcollection_name\x18\x01 \x01(\tR\x0ecollectionName\x12\x1d\n" +
 	"\n" +
-	"source_uri\x18\x02 \x01(\tR\tsourceUri\x120\n" +
-	"\x06format\x18\x03 \x01(\x0e2\x18.gvdb.proto.ImportFormatR\x06format\x12#\n" +
-	"\rvector_column\x18\x04 \x01(\tR\fvectorColumn\x12\x1b\n" +
-	"\tid_column\x18\x05 \x01(\tR\bidColumn\"K\n" +
+	"source_uri\x18\x02 \x01(\tR\tsourceUriJ\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06R\x06formatR\rvector_columnR\tid_column\"K\n" +
 	"\x12BulkImportResponse\x12\x1b\n" +
 	"\timport_id\x18\x01 \x01(\tR\bimportId\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"5\n" +
@@ -4104,10 +4034,7 @@ const file_vectordb_proto_rawDesc = "" +
 	"\tbackup_id\x18\x01 \x01(\tR\bbackupId\"J\n" +
 	"\x14CancelBackupResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x18\n" +
-	"\amessage\x18\x02 \x01(\tR\amessage*&\n" +
-	"\fImportFormat\x12\v\n" +
-	"\aPARQUET\x10\x00\x12\t\n" +
-	"\x05NUMPY\x10\x01*t\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage*t\n" +
 	"\vImportState\x12\x12\n" +
 	"\x0eIMPORT_PENDING\x10\x00\x12\x12\n" +
 	"\x0eIMPORT_RUNNING\x10\x01\x12\x14\n" +
@@ -4159,160 +4086,158 @@ func file_vectordb_proto_rawDescGZIP() []byte {
 	return file_vectordb_proto_rawDescData
 }
 
-var file_vectordb_proto_enumTypes = make([]protoimpl.EnumInfo, 6)
+var file_vectordb_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
 var file_vectordb_proto_msgTypes = make([]protoimpl.MessageInfo, 58)
 var file_vectordb_proto_goTypes = []any{
-	(ImportFormat)(0),                       // 0: gvdb.proto.ImportFormat
-	(ImportState)(0),                        // 1: gvdb.proto.ImportState
-	(BackupState)(0),                        // 2: gvdb.proto.BackupState
-	(CreateCollectionRequest_MetricType)(0), // 3: gvdb.proto.CreateCollectionRequest.MetricType
-	(CreateCollectionRequest_IndexType)(0),  // 4: gvdb.proto.CreateCollectionRequest.IndexType
-	(HealthCheckResponse_Status)(0),         // 5: gvdb.proto.HealthCheckResponse.Status
-	(*Vector)(nil),                          // 6: gvdb.proto.Vector
-	(*SparseVector)(nil),                    // 7: gvdb.proto.SparseVector
-	(*MetadataValue)(nil),                   // 8: gvdb.proto.MetadataValue
-	(*Metadata)(nil),                        // 9: gvdb.proto.Metadata
-	(*VectorWithId)(nil),                    // 10: gvdb.proto.VectorWithId
-	(*SearchResultEntry)(nil),               // 11: gvdb.proto.SearchResultEntry
-	(*CreateCollectionRequest)(nil),         // 12: gvdb.proto.CreateCollectionRequest
-	(*CreateCollectionResponse)(nil),        // 13: gvdb.proto.CreateCollectionResponse
-	(*DropCollectionRequest)(nil),           // 14: gvdb.proto.DropCollectionRequest
-	(*DropCollectionResponse)(nil),          // 15: gvdb.proto.DropCollectionResponse
-	(*ListCollectionsRequest)(nil),          // 16: gvdb.proto.ListCollectionsRequest
-	(*CollectionInfo)(nil),                  // 17: gvdb.proto.CollectionInfo
-	(*ListCollectionsResponse)(nil),         // 18: gvdb.proto.ListCollectionsResponse
-	(*InsertRequest)(nil),                   // 19: gvdb.proto.InsertRequest
-	(*InsertResponse)(nil),                  // 20: gvdb.proto.InsertResponse
-	(*SearchRequest)(nil),                   // 21: gvdb.proto.SearchRequest
-	(*SearchResponse)(nil),                  // 22: gvdb.proto.SearchResponse
-	(*GetRequest)(nil),                      // 23: gvdb.proto.GetRequest
-	(*GetResponse)(nil),                     // 24: gvdb.proto.GetResponse
-	(*DeleteRequest)(nil),                   // 25: gvdb.proto.DeleteRequest
-	(*DeleteResponse)(nil),                  // 26: gvdb.proto.DeleteResponse
-	(*UpdateMetadataRequest)(nil),           // 27: gvdb.proto.UpdateMetadataRequest
-	(*UpdateMetadataResponse)(nil),          // 28: gvdb.proto.UpdateMetadataResponse
-	(*ListVectorsRequest)(nil),              // 29: gvdb.proto.ListVectorsRequest
-	(*ListVectorsResponse)(nil),             // 30: gvdb.proto.ListVectorsResponse
-	(*HealthCheckRequest)(nil),              // 31: gvdb.proto.HealthCheckRequest
-	(*HealthCheckResponse)(nil),             // 32: gvdb.proto.HealthCheckResponse
-	(*GetStatsRequest)(nil),                 // 33: gvdb.proto.GetStatsRequest
-	(*GetStatsResponse)(nil),                // 34: gvdb.proto.GetStatsResponse
-	(*UpsertRequest)(nil),                   // 35: gvdb.proto.UpsertRequest
-	(*UpsertResponse)(nil),                  // 36: gvdb.proto.UpsertResponse
-	(*RangeSearchRequest)(nil),              // 37: gvdb.proto.RangeSearchRequest
-	(*RangeSearchResponse)(nil),             // 38: gvdb.proto.RangeSearchResponse
-	(*HybridSearchRequest)(nil),             // 39: gvdb.proto.HybridSearchRequest
-	(*HybridSearchResponse)(nil),            // 40: gvdb.proto.HybridSearchResponse
-	(*BulkImportRequest)(nil),               // 41: gvdb.proto.BulkImportRequest
-	(*BulkImportResponse)(nil),              // 42: gvdb.proto.BulkImportResponse
-	(*GetImportStatusRequest)(nil),          // 43: gvdb.proto.GetImportStatusRequest
-	(*GetImportStatusResponse)(nil),         // 44: gvdb.proto.GetImportStatusResponse
-	(*CancelImportRequest)(nil),             // 45: gvdb.proto.CancelImportRequest
-	(*CancelImportResponse)(nil),            // 46: gvdb.proto.CancelImportResponse
-	(*BackupTarget)(nil),                    // 47: gvdb.proto.BackupTarget
-	(*S3Target)(nil),                        // 48: gvdb.proto.S3Target
-	(*LocalTarget)(nil),                     // 49: gvdb.proto.LocalTarget
-	(*BackupCollectionRequest)(nil),         // 50: gvdb.proto.BackupCollectionRequest
-	(*BackupCollectionResponse)(nil),        // 51: gvdb.proto.BackupCollectionResponse
-	(*RestoreCollectionRequest)(nil),        // 52: gvdb.proto.RestoreCollectionRequest
-	(*RestoreCollectionResponse)(nil),       // 53: gvdb.proto.RestoreCollectionResponse
-	(*GetBackupStatusRequest)(nil),          // 54: gvdb.proto.GetBackupStatusRequest
-	(*GetBackupStatusResponse)(nil),         // 55: gvdb.proto.GetBackupStatusResponse
-	(*GetRestoreStatusRequest)(nil),         // 56: gvdb.proto.GetRestoreStatusRequest
-	(*GetRestoreStatusResponse)(nil),        // 57: gvdb.proto.GetRestoreStatusResponse
-	(*ListBackupsRequest)(nil),              // 58: gvdb.proto.ListBackupsRequest
-	(*BackupInfo)(nil),                      // 59: gvdb.proto.BackupInfo
-	(*ListBackupsResponse)(nil),             // 60: gvdb.proto.ListBackupsResponse
-	(*CancelBackupRequest)(nil),             // 61: gvdb.proto.CancelBackupRequest
-	(*CancelBackupResponse)(nil),            // 62: gvdb.proto.CancelBackupResponse
-	nil,                                     // 63: gvdb.proto.Metadata.FieldsEntry
+	(ImportState)(0),                        // 0: gvdb.proto.ImportState
+	(BackupState)(0),                        // 1: gvdb.proto.BackupState
+	(CreateCollectionRequest_MetricType)(0), // 2: gvdb.proto.CreateCollectionRequest.MetricType
+	(CreateCollectionRequest_IndexType)(0),  // 3: gvdb.proto.CreateCollectionRequest.IndexType
+	(HealthCheckResponse_Status)(0),         // 4: gvdb.proto.HealthCheckResponse.Status
+	(*Vector)(nil),                          // 5: gvdb.proto.Vector
+	(*SparseVector)(nil),                    // 6: gvdb.proto.SparseVector
+	(*MetadataValue)(nil),                   // 7: gvdb.proto.MetadataValue
+	(*Metadata)(nil),                        // 8: gvdb.proto.Metadata
+	(*VectorWithId)(nil),                    // 9: gvdb.proto.VectorWithId
+	(*SearchResultEntry)(nil),               // 10: gvdb.proto.SearchResultEntry
+	(*CreateCollectionRequest)(nil),         // 11: gvdb.proto.CreateCollectionRequest
+	(*CreateCollectionResponse)(nil),        // 12: gvdb.proto.CreateCollectionResponse
+	(*DropCollectionRequest)(nil),           // 13: gvdb.proto.DropCollectionRequest
+	(*DropCollectionResponse)(nil),          // 14: gvdb.proto.DropCollectionResponse
+	(*ListCollectionsRequest)(nil),          // 15: gvdb.proto.ListCollectionsRequest
+	(*CollectionInfo)(nil),                  // 16: gvdb.proto.CollectionInfo
+	(*ListCollectionsResponse)(nil),         // 17: gvdb.proto.ListCollectionsResponse
+	(*InsertRequest)(nil),                   // 18: gvdb.proto.InsertRequest
+	(*InsertResponse)(nil),                  // 19: gvdb.proto.InsertResponse
+	(*SearchRequest)(nil),                   // 20: gvdb.proto.SearchRequest
+	(*SearchResponse)(nil),                  // 21: gvdb.proto.SearchResponse
+	(*GetRequest)(nil),                      // 22: gvdb.proto.GetRequest
+	(*GetResponse)(nil),                     // 23: gvdb.proto.GetResponse
+	(*DeleteRequest)(nil),                   // 24: gvdb.proto.DeleteRequest
+	(*DeleteResponse)(nil),                  // 25: gvdb.proto.DeleteResponse
+	(*UpdateMetadataRequest)(nil),           // 26: gvdb.proto.UpdateMetadataRequest
+	(*UpdateMetadataResponse)(nil),          // 27: gvdb.proto.UpdateMetadataResponse
+	(*ListVectorsRequest)(nil),              // 28: gvdb.proto.ListVectorsRequest
+	(*ListVectorsResponse)(nil),             // 29: gvdb.proto.ListVectorsResponse
+	(*HealthCheckRequest)(nil),              // 30: gvdb.proto.HealthCheckRequest
+	(*HealthCheckResponse)(nil),             // 31: gvdb.proto.HealthCheckResponse
+	(*GetStatsRequest)(nil),                 // 32: gvdb.proto.GetStatsRequest
+	(*GetStatsResponse)(nil),                // 33: gvdb.proto.GetStatsResponse
+	(*UpsertRequest)(nil),                   // 34: gvdb.proto.UpsertRequest
+	(*UpsertResponse)(nil),                  // 35: gvdb.proto.UpsertResponse
+	(*RangeSearchRequest)(nil),              // 36: gvdb.proto.RangeSearchRequest
+	(*RangeSearchResponse)(nil),             // 37: gvdb.proto.RangeSearchResponse
+	(*HybridSearchRequest)(nil),             // 38: gvdb.proto.HybridSearchRequest
+	(*HybridSearchResponse)(nil),            // 39: gvdb.proto.HybridSearchResponse
+	(*BulkImportRequest)(nil),               // 40: gvdb.proto.BulkImportRequest
+	(*BulkImportResponse)(nil),              // 41: gvdb.proto.BulkImportResponse
+	(*GetImportStatusRequest)(nil),          // 42: gvdb.proto.GetImportStatusRequest
+	(*GetImportStatusResponse)(nil),         // 43: gvdb.proto.GetImportStatusResponse
+	(*CancelImportRequest)(nil),             // 44: gvdb.proto.CancelImportRequest
+	(*CancelImportResponse)(nil),            // 45: gvdb.proto.CancelImportResponse
+	(*BackupTarget)(nil),                    // 46: gvdb.proto.BackupTarget
+	(*S3Target)(nil),                        // 47: gvdb.proto.S3Target
+	(*LocalTarget)(nil),                     // 48: gvdb.proto.LocalTarget
+	(*BackupCollectionRequest)(nil),         // 49: gvdb.proto.BackupCollectionRequest
+	(*BackupCollectionResponse)(nil),        // 50: gvdb.proto.BackupCollectionResponse
+	(*RestoreCollectionRequest)(nil),        // 51: gvdb.proto.RestoreCollectionRequest
+	(*RestoreCollectionResponse)(nil),       // 52: gvdb.proto.RestoreCollectionResponse
+	(*GetBackupStatusRequest)(nil),          // 53: gvdb.proto.GetBackupStatusRequest
+	(*GetBackupStatusResponse)(nil),         // 54: gvdb.proto.GetBackupStatusResponse
+	(*GetRestoreStatusRequest)(nil),         // 55: gvdb.proto.GetRestoreStatusRequest
+	(*GetRestoreStatusResponse)(nil),        // 56: gvdb.proto.GetRestoreStatusResponse
+	(*ListBackupsRequest)(nil),              // 57: gvdb.proto.ListBackupsRequest
+	(*BackupInfo)(nil),                      // 58: gvdb.proto.BackupInfo
+	(*ListBackupsResponse)(nil),             // 59: gvdb.proto.ListBackupsResponse
+	(*CancelBackupRequest)(nil),             // 60: gvdb.proto.CancelBackupRequest
+	(*CancelBackupResponse)(nil),            // 61: gvdb.proto.CancelBackupResponse
+	nil,                                     // 62: gvdb.proto.Metadata.FieldsEntry
 }
 var file_vectordb_proto_depIdxs = []int32{
-	63, // 0: gvdb.proto.Metadata.fields:type_name -> gvdb.proto.Metadata.FieldsEntry
-	6,  // 1: gvdb.proto.VectorWithId.vector:type_name -> gvdb.proto.Vector
-	9,  // 2: gvdb.proto.VectorWithId.metadata:type_name -> gvdb.proto.Metadata
-	7,  // 3: gvdb.proto.VectorWithId.sparse_vector:type_name -> gvdb.proto.SparseVector
-	9,  // 4: gvdb.proto.SearchResultEntry.metadata:type_name -> gvdb.proto.Metadata
-	3,  // 5: gvdb.proto.CreateCollectionRequest.metric:type_name -> gvdb.proto.CreateCollectionRequest.MetricType
-	4,  // 6: gvdb.proto.CreateCollectionRequest.index_type:type_name -> gvdb.proto.CreateCollectionRequest.IndexType
-	17, // 7: gvdb.proto.ListCollectionsResponse.collections:type_name -> gvdb.proto.CollectionInfo
-	10, // 8: gvdb.proto.InsertRequest.vectors:type_name -> gvdb.proto.VectorWithId
-	6,  // 9: gvdb.proto.SearchRequest.query_vector:type_name -> gvdb.proto.Vector
-	11, // 10: gvdb.proto.SearchResponse.results:type_name -> gvdb.proto.SearchResultEntry
-	10, // 11: gvdb.proto.GetResponse.vectors:type_name -> gvdb.proto.VectorWithId
-	9,  // 12: gvdb.proto.UpdateMetadataRequest.metadata:type_name -> gvdb.proto.Metadata
-	10, // 13: gvdb.proto.ListVectorsResponse.vectors:type_name -> gvdb.proto.VectorWithId
-	5,  // 14: gvdb.proto.HealthCheckResponse.status:type_name -> gvdb.proto.HealthCheckResponse.Status
-	10, // 15: gvdb.proto.UpsertRequest.vectors:type_name -> gvdb.proto.VectorWithId
-	6,  // 16: gvdb.proto.RangeSearchRequest.query_vector:type_name -> gvdb.proto.Vector
-	11, // 17: gvdb.proto.RangeSearchResponse.results:type_name -> gvdb.proto.SearchResultEntry
-	6,  // 18: gvdb.proto.HybridSearchRequest.query_vector:type_name -> gvdb.proto.Vector
-	7,  // 19: gvdb.proto.HybridSearchRequest.sparse_query:type_name -> gvdb.proto.SparseVector
-	11, // 20: gvdb.proto.HybridSearchResponse.results:type_name -> gvdb.proto.SearchResultEntry
-	0,  // 21: gvdb.proto.BulkImportRequest.format:type_name -> gvdb.proto.ImportFormat
-	1,  // 22: gvdb.proto.GetImportStatusResponse.state:type_name -> gvdb.proto.ImportState
-	48, // 23: gvdb.proto.BackupTarget.s3:type_name -> gvdb.proto.S3Target
-	49, // 24: gvdb.proto.BackupTarget.local:type_name -> gvdb.proto.LocalTarget
-	47, // 25: gvdb.proto.BackupCollectionRequest.target:type_name -> gvdb.proto.BackupTarget
-	47, // 26: gvdb.proto.RestoreCollectionRequest.source:type_name -> gvdb.proto.BackupTarget
-	2,  // 27: gvdb.proto.GetBackupStatusResponse.state:type_name -> gvdb.proto.BackupState
-	2,  // 28: gvdb.proto.GetRestoreStatusResponse.state:type_name -> gvdb.proto.BackupState
-	47, // 29: gvdb.proto.ListBackupsRequest.source:type_name -> gvdb.proto.BackupTarget
-	59, // 30: gvdb.proto.ListBackupsResponse.backups:type_name -> gvdb.proto.BackupInfo
-	8,  // 31: gvdb.proto.Metadata.FieldsEntry.value:type_name -> gvdb.proto.MetadataValue
-	12, // 32: gvdb.proto.VectorDBService.CreateCollection:input_type -> gvdb.proto.CreateCollectionRequest
-	14, // 33: gvdb.proto.VectorDBService.DropCollection:input_type -> gvdb.proto.DropCollectionRequest
-	16, // 34: gvdb.proto.VectorDBService.ListCollections:input_type -> gvdb.proto.ListCollectionsRequest
-	19, // 35: gvdb.proto.VectorDBService.Insert:input_type -> gvdb.proto.InsertRequest
-	19, // 36: gvdb.proto.VectorDBService.StreamInsert:input_type -> gvdb.proto.InsertRequest
-	35, // 37: gvdb.proto.VectorDBService.Upsert:input_type -> gvdb.proto.UpsertRequest
-	21, // 38: gvdb.proto.VectorDBService.Search:input_type -> gvdb.proto.SearchRequest
-	37, // 39: gvdb.proto.VectorDBService.RangeSearch:input_type -> gvdb.proto.RangeSearchRequest
-	23, // 40: gvdb.proto.VectorDBService.Get:input_type -> gvdb.proto.GetRequest
-	25, // 41: gvdb.proto.VectorDBService.Delete:input_type -> gvdb.proto.DeleteRequest
-	27, // 42: gvdb.proto.VectorDBService.UpdateMetadata:input_type -> gvdb.proto.UpdateMetadataRequest
-	29, // 43: gvdb.proto.VectorDBService.ListVectors:input_type -> gvdb.proto.ListVectorsRequest
-	39, // 44: gvdb.proto.VectorDBService.HybridSearch:input_type -> gvdb.proto.HybridSearchRequest
-	41, // 45: gvdb.proto.VectorDBService.BulkImport:input_type -> gvdb.proto.BulkImportRequest
-	43, // 46: gvdb.proto.VectorDBService.GetImportStatus:input_type -> gvdb.proto.GetImportStatusRequest
-	45, // 47: gvdb.proto.VectorDBService.CancelImport:input_type -> gvdb.proto.CancelImportRequest
-	50, // 48: gvdb.proto.VectorDBService.BackupCollection:input_type -> gvdb.proto.BackupCollectionRequest
-	52, // 49: gvdb.proto.VectorDBService.RestoreCollection:input_type -> gvdb.proto.RestoreCollectionRequest
-	54, // 50: gvdb.proto.VectorDBService.GetBackupStatus:input_type -> gvdb.proto.GetBackupStatusRequest
-	56, // 51: gvdb.proto.VectorDBService.GetRestoreStatus:input_type -> gvdb.proto.GetRestoreStatusRequest
-	58, // 52: gvdb.proto.VectorDBService.ListBackups:input_type -> gvdb.proto.ListBackupsRequest
-	61, // 53: gvdb.proto.VectorDBService.CancelBackup:input_type -> gvdb.proto.CancelBackupRequest
-	31, // 54: gvdb.proto.VectorDBService.HealthCheck:input_type -> gvdb.proto.HealthCheckRequest
-	33, // 55: gvdb.proto.VectorDBService.GetStats:input_type -> gvdb.proto.GetStatsRequest
-	13, // 56: gvdb.proto.VectorDBService.CreateCollection:output_type -> gvdb.proto.CreateCollectionResponse
-	15, // 57: gvdb.proto.VectorDBService.DropCollection:output_type -> gvdb.proto.DropCollectionResponse
-	18, // 58: gvdb.proto.VectorDBService.ListCollections:output_type -> gvdb.proto.ListCollectionsResponse
-	20, // 59: gvdb.proto.VectorDBService.Insert:output_type -> gvdb.proto.InsertResponse
-	20, // 60: gvdb.proto.VectorDBService.StreamInsert:output_type -> gvdb.proto.InsertResponse
-	36, // 61: gvdb.proto.VectorDBService.Upsert:output_type -> gvdb.proto.UpsertResponse
-	22, // 62: gvdb.proto.VectorDBService.Search:output_type -> gvdb.proto.SearchResponse
-	38, // 63: gvdb.proto.VectorDBService.RangeSearch:output_type -> gvdb.proto.RangeSearchResponse
-	24, // 64: gvdb.proto.VectorDBService.Get:output_type -> gvdb.proto.GetResponse
-	26, // 65: gvdb.proto.VectorDBService.Delete:output_type -> gvdb.proto.DeleteResponse
-	28, // 66: gvdb.proto.VectorDBService.UpdateMetadata:output_type -> gvdb.proto.UpdateMetadataResponse
-	30, // 67: gvdb.proto.VectorDBService.ListVectors:output_type -> gvdb.proto.ListVectorsResponse
-	40, // 68: gvdb.proto.VectorDBService.HybridSearch:output_type -> gvdb.proto.HybridSearchResponse
-	42, // 69: gvdb.proto.VectorDBService.BulkImport:output_type -> gvdb.proto.BulkImportResponse
-	44, // 70: gvdb.proto.VectorDBService.GetImportStatus:output_type -> gvdb.proto.GetImportStatusResponse
-	46, // 71: gvdb.proto.VectorDBService.CancelImport:output_type -> gvdb.proto.CancelImportResponse
-	51, // 72: gvdb.proto.VectorDBService.BackupCollection:output_type -> gvdb.proto.BackupCollectionResponse
-	53, // 73: gvdb.proto.VectorDBService.RestoreCollection:output_type -> gvdb.proto.RestoreCollectionResponse
-	55, // 74: gvdb.proto.VectorDBService.GetBackupStatus:output_type -> gvdb.proto.GetBackupStatusResponse
-	57, // 75: gvdb.proto.VectorDBService.GetRestoreStatus:output_type -> gvdb.proto.GetRestoreStatusResponse
-	60, // 76: gvdb.proto.VectorDBService.ListBackups:output_type -> gvdb.proto.ListBackupsResponse
-	62, // 77: gvdb.proto.VectorDBService.CancelBackup:output_type -> gvdb.proto.CancelBackupResponse
-	32, // 78: gvdb.proto.VectorDBService.HealthCheck:output_type -> gvdb.proto.HealthCheckResponse
-	34, // 79: gvdb.proto.VectorDBService.GetStats:output_type -> gvdb.proto.GetStatsResponse
-	56, // [56:80] is the sub-list for method output_type
-	32, // [32:56] is the sub-list for method input_type
-	32, // [32:32] is the sub-list for extension type_name
-	32, // [32:32] is the sub-list for extension extendee
-	0,  // [0:32] is the sub-list for field type_name
+	62, // 0: gvdb.proto.Metadata.fields:type_name -> gvdb.proto.Metadata.FieldsEntry
+	5,  // 1: gvdb.proto.VectorWithId.vector:type_name -> gvdb.proto.Vector
+	8,  // 2: gvdb.proto.VectorWithId.metadata:type_name -> gvdb.proto.Metadata
+	6,  // 3: gvdb.proto.VectorWithId.sparse_vector:type_name -> gvdb.proto.SparseVector
+	8,  // 4: gvdb.proto.SearchResultEntry.metadata:type_name -> gvdb.proto.Metadata
+	2,  // 5: gvdb.proto.CreateCollectionRequest.metric:type_name -> gvdb.proto.CreateCollectionRequest.MetricType
+	3,  // 6: gvdb.proto.CreateCollectionRequest.index_type:type_name -> gvdb.proto.CreateCollectionRequest.IndexType
+	16, // 7: gvdb.proto.ListCollectionsResponse.collections:type_name -> gvdb.proto.CollectionInfo
+	9,  // 8: gvdb.proto.InsertRequest.vectors:type_name -> gvdb.proto.VectorWithId
+	5,  // 9: gvdb.proto.SearchRequest.query_vector:type_name -> gvdb.proto.Vector
+	10, // 10: gvdb.proto.SearchResponse.results:type_name -> gvdb.proto.SearchResultEntry
+	9,  // 11: gvdb.proto.GetResponse.vectors:type_name -> gvdb.proto.VectorWithId
+	8,  // 12: gvdb.proto.UpdateMetadataRequest.metadata:type_name -> gvdb.proto.Metadata
+	9,  // 13: gvdb.proto.ListVectorsResponse.vectors:type_name -> gvdb.proto.VectorWithId
+	4,  // 14: gvdb.proto.HealthCheckResponse.status:type_name -> gvdb.proto.HealthCheckResponse.Status
+	9,  // 15: gvdb.proto.UpsertRequest.vectors:type_name -> gvdb.proto.VectorWithId
+	5,  // 16: gvdb.proto.RangeSearchRequest.query_vector:type_name -> gvdb.proto.Vector
+	10, // 17: gvdb.proto.RangeSearchResponse.results:type_name -> gvdb.proto.SearchResultEntry
+	5,  // 18: gvdb.proto.HybridSearchRequest.query_vector:type_name -> gvdb.proto.Vector
+	6,  // 19: gvdb.proto.HybridSearchRequest.sparse_query:type_name -> gvdb.proto.SparseVector
+	10, // 20: gvdb.proto.HybridSearchResponse.results:type_name -> gvdb.proto.SearchResultEntry
+	0,  // 21: gvdb.proto.GetImportStatusResponse.state:type_name -> gvdb.proto.ImportState
+	47, // 22: gvdb.proto.BackupTarget.s3:type_name -> gvdb.proto.S3Target
+	48, // 23: gvdb.proto.BackupTarget.local:type_name -> gvdb.proto.LocalTarget
+	46, // 24: gvdb.proto.BackupCollectionRequest.target:type_name -> gvdb.proto.BackupTarget
+	46, // 25: gvdb.proto.RestoreCollectionRequest.source:type_name -> gvdb.proto.BackupTarget
+	1,  // 26: gvdb.proto.GetBackupStatusResponse.state:type_name -> gvdb.proto.BackupState
+	1,  // 27: gvdb.proto.GetRestoreStatusResponse.state:type_name -> gvdb.proto.BackupState
+	46, // 28: gvdb.proto.ListBackupsRequest.source:type_name -> gvdb.proto.BackupTarget
+	58, // 29: gvdb.proto.ListBackupsResponse.backups:type_name -> gvdb.proto.BackupInfo
+	7,  // 30: gvdb.proto.Metadata.FieldsEntry.value:type_name -> gvdb.proto.MetadataValue
+	11, // 31: gvdb.proto.VectorDBService.CreateCollection:input_type -> gvdb.proto.CreateCollectionRequest
+	13, // 32: gvdb.proto.VectorDBService.DropCollection:input_type -> gvdb.proto.DropCollectionRequest
+	15, // 33: gvdb.proto.VectorDBService.ListCollections:input_type -> gvdb.proto.ListCollectionsRequest
+	18, // 34: gvdb.proto.VectorDBService.Insert:input_type -> gvdb.proto.InsertRequest
+	18, // 35: gvdb.proto.VectorDBService.StreamInsert:input_type -> gvdb.proto.InsertRequest
+	34, // 36: gvdb.proto.VectorDBService.Upsert:input_type -> gvdb.proto.UpsertRequest
+	20, // 37: gvdb.proto.VectorDBService.Search:input_type -> gvdb.proto.SearchRequest
+	36, // 38: gvdb.proto.VectorDBService.RangeSearch:input_type -> gvdb.proto.RangeSearchRequest
+	22, // 39: gvdb.proto.VectorDBService.Get:input_type -> gvdb.proto.GetRequest
+	24, // 40: gvdb.proto.VectorDBService.Delete:input_type -> gvdb.proto.DeleteRequest
+	26, // 41: gvdb.proto.VectorDBService.UpdateMetadata:input_type -> gvdb.proto.UpdateMetadataRequest
+	28, // 42: gvdb.proto.VectorDBService.ListVectors:input_type -> gvdb.proto.ListVectorsRequest
+	38, // 43: gvdb.proto.VectorDBService.HybridSearch:input_type -> gvdb.proto.HybridSearchRequest
+	40, // 44: gvdb.proto.VectorDBService.BulkImport:input_type -> gvdb.proto.BulkImportRequest
+	42, // 45: gvdb.proto.VectorDBService.GetImportStatus:input_type -> gvdb.proto.GetImportStatusRequest
+	44, // 46: gvdb.proto.VectorDBService.CancelImport:input_type -> gvdb.proto.CancelImportRequest
+	49, // 47: gvdb.proto.VectorDBService.BackupCollection:input_type -> gvdb.proto.BackupCollectionRequest
+	51, // 48: gvdb.proto.VectorDBService.RestoreCollection:input_type -> gvdb.proto.RestoreCollectionRequest
+	53, // 49: gvdb.proto.VectorDBService.GetBackupStatus:input_type -> gvdb.proto.GetBackupStatusRequest
+	55, // 50: gvdb.proto.VectorDBService.GetRestoreStatus:input_type -> gvdb.proto.GetRestoreStatusRequest
+	57, // 51: gvdb.proto.VectorDBService.ListBackups:input_type -> gvdb.proto.ListBackupsRequest
+	60, // 52: gvdb.proto.VectorDBService.CancelBackup:input_type -> gvdb.proto.CancelBackupRequest
+	30, // 53: gvdb.proto.VectorDBService.HealthCheck:input_type -> gvdb.proto.HealthCheckRequest
+	32, // 54: gvdb.proto.VectorDBService.GetStats:input_type -> gvdb.proto.GetStatsRequest
+	12, // 55: gvdb.proto.VectorDBService.CreateCollection:output_type -> gvdb.proto.CreateCollectionResponse
+	14, // 56: gvdb.proto.VectorDBService.DropCollection:output_type -> gvdb.proto.DropCollectionResponse
+	17, // 57: gvdb.proto.VectorDBService.ListCollections:output_type -> gvdb.proto.ListCollectionsResponse
+	19, // 58: gvdb.proto.VectorDBService.Insert:output_type -> gvdb.proto.InsertResponse
+	19, // 59: gvdb.proto.VectorDBService.StreamInsert:output_type -> gvdb.proto.InsertResponse
+	35, // 60: gvdb.proto.VectorDBService.Upsert:output_type -> gvdb.proto.UpsertResponse
+	21, // 61: gvdb.proto.VectorDBService.Search:output_type -> gvdb.proto.SearchResponse
+	37, // 62: gvdb.proto.VectorDBService.RangeSearch:output_type -> gvdb.proto.RangeSearchResponse
+	23, // 63: gvdb.proto.VectorDBService.Get:output_type -> gvdb.proto.GetResponse
+	25, // 64: gvdb.proto.VectorDBService.Delete:output_type -> gvdb.proto.DeleteResponse
+	27, // 65: gvdb.proto.VectorDBService.UpdateMetadata:output_type -> gvdb.proto.UpdateMetadataResponse
+	29, // 66: gvdb.proto.VectorDBService.ListVectors:output_type -> gvdb.proto.ListVectorsResponse
+	39, // 67: gvdb.proto.VectorDBService.HybridSearch:output_type -> gvdb.proto.HybridSearchResponse
+	41, // 68: gvdb.proto.VectorDBService.BulkImport:output_type -> gvdb.proto.BulkImportResponse
+	43, // 69: gvdb.proto.VectorDBService.GetImportStatus:output_type -> gvdb.proto.GetImportStatusResponse
+	45, // 70: gvdb.proto.VectorDBService.CancelImport:output_type -> gvdb.proto.CancelImportResponse
+	50, // 71: gvdb.proto.VectorDBService.BackupCollection:output_type -> gvdb.proto.BackupCollectionResponse
+	52, // 72: gvdb.proto.VectorDBService.RestoreCollection:output_type -> gvdb.proto.RestoreCollectionResponse
+	54, // 73: gvdb.proto.VectorDBService.GetBackupStatus:output_type -> gvdb.proto.GetBackupStatusResponse
+	56, // 74: gvdb.proto.VectorDBService.GetRestoreStatus:output_type -> gvdb.proto.GetRestoreStatusResponse
+	59, // 75: gvdb.proto.VectorDBService.ListBackups:output_type -> gvdb.proto.ListBackupsResponse
+	61, // 76: gvdb.proto.VectorDBService.CancelBackup:output_type -> gvdb.proto.CancelBackupResponse
+	31, // 77: gvdb.proto.VectorDBService.HealthCheck:output_type -> gvdb.proto.HealthCheckResponse
+	33, // 78: gvdb.proto.VectorDBService.GetStats:output_type -> gvdb.proto.GetStatsResponse
+	55, // [55:79] is the sub-list for method output_type
+	31, // [31:55] is the sub-list for method input_type
+	31, // [31:31] is the sub-list for extension type_name
+	31, // [31:31] is the sub-list for extension extendee
+	0,  // [0:31] is the sub-list for field type_name
 }
 
 func init() { file_vectordb_proto_init() }
@@ -4336,7 +4261,7 @@ func file_vectordb_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_vectordb_proto_rawDesc), len(file_vectordb_proto_rawDesc)),
-			NumEnums:      6,
+			NumEnums:      5,
 			NumMessages:   58,
 			NumExtensions: 0,
 			NumServices:   1,

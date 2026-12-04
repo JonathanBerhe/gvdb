@@ -37,8 +37,6 @@ class TurboQuantIndex : public core::IVectorIndex {
   [[nodiscard]] absl::Status AddBatch(const std::vector<core::Vector>& vectors,
                                       const std::vector<core::VectorId>& ids) override;
 
-  [[nodiscard]] absl::Status Remove(core::VectorId id) override;
-
   [[nodiscard]] absl::StatusOr<core::SearchResult> Search(const core::Vector& query,
                                                           int k) override;
 
@@ -77,7 +75,6 @@ class TurboQuantIndex : public core::IVectorIndex {
   std::vector<uint8_t> codes_;     // size = num_vectors * codec_.CodeBytesPerVector()
   std::vector<uint8_t> qjl_bits_;  // size = num_vectors * codec_.QJLBytesPerVector()
   std::vector<core::VectorId> ids_;
-  std::vector<bool> deleted_;
 
   size_t num_vectors_ = 0;
 

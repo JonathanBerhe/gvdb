@@ -40,8 +40,6 @@ class MetalFlatIndex : public core::IVectorIndex {
   [[nodiscard]] absl::Status AddBatch(const std::vector<core::Vector>& vectors,
                                       const std::vector<core::VectorId>& ids) override;
 
-  [[nodiscard]] absl::Status Remove(core::VectorId id) override;
-
   [[nodiscard]] absl::StatusOr<core::SearchResult> Search(const core::Vector& query,
                                                           int k) override;
 

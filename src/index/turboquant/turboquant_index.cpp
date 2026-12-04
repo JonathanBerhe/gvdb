@@ -18,7 +18,8 @@ namespace gvdb::index::turboquant {
 namespace {
 
 constexpr uint32_t kMagic = 0x54425154;  // "TBQT"
-constexpr uint32_t kVersion = 1;
+// Version 2 dropped the per-vector deleted flags of version 1.
+constexpr uint32_t kVersion = 2;
 
 template <typename T>
 void WriteValue(std::ofstream& out, const T& value) {
@@ -72,7 +73,6 @@ absl::Status TurboQuantIndex::Build(const std::vector<core::Vector>& vectors,
   codes_.clear();
   qjl_bits_.clear();
   ids_.clear();
-  deleted_.clear();
   num_vectors_ = 0;
 
   // Reserve storage
@@ -84,7 +84,6 @@ absl::Status TurboQuantIndex::Build(const std::vector<core::Vector>& vectors,
     qjl_bits_.reserve(n * codec_.QJLBytesPerVector());
   }
   ids_.reserve(n);
-  deleted_.reserve(n);
 
   lock.unlock();
 
@@ -122,17 +121,6 @@ absl::Status TurboQuantIndex::AddBatch(const std::vector<core::Vector>& vectors,
   return absl::OkStatus();
 }
 
-absl::Status TurboQuantIndex::Remove(core::VectorId id) {
-  std::unique_lock lock(mutex_);
-  for (size_t i = 0; i < num_vectors_; i++) {
-    if (ids_[i] == id && !deleted_[i]) {
-      deleted_[i] = true;
-      return absl::OkStatus();
-    }
-  }
-  return absl::NotFoundError("vector id not found");
-}
-
 // ============================================================================
 // Search
 // ============================================================================
@@ -162,8 +150,6 @@ absl::StatusOr<core::SearchResult> TurboQuantIndex::Search(const core::Vector& q
   size_t qjl_stride = codec_.QJLBytesPerVector();
 
   for (size_t i = 0; i < num_vectors_; i++) {
-    if (deleted_[i]) continue;
-
     const uint8_t* vec_codes = codes_.data() + i * code_stride;
     const uint8_t* vec_qjl = codec_.use_qjl() ? qjl_bits_.data() + i * qjl_stride : nullptr;
 
@@ -210,8 +196,6 @@ absl::StatusOr<core::SearchResult> TurboQuantIndex::SearchRange(const core::Vect
   size_t qjl_stride = codec_.QJLBytesPerVector();
 
   for (size_t i = 0; i < num_vectors_; i++) {
-    if (deleted_[i]) continue;
-
     const uint8_t* vec_codes = codes_.data() + i * code_stride;
     const uint8_t* vec_qjl = codec_.use_qjl() ? qjl_bits_.data() + i * qjl_stride : nullptr;
 
@@ -247,17 +231,12 @@ absl::StatusOr<std::vector<core::SearchResult>> TurboQuantIndex::SearchBatch(
 size_t TurboQuantIndex::GetMemoryUsage() const {
   std::shared_lock lock(mutex_);
   return codes_.size() + qjl_bits_.size() + norms_.size() * sizeof(float) +
-         residual_norms_.size() * sizeof(float) + ids_.size() * sizeof(core::VectorId) +
-         num_vectors_;  // deleted_ bitmap
+         residual_norms_.size() * sizeof(float) + ids_.size() * sizeof(core::VectorId);
 }
 
 size_t TurboQuantIndex::GetVectorCount() const {
   std::shared_lock lock(mutex_);
-  size_t count = 0;
-  for (size_t i = 0; i < num_vectors_; i++) {
-    if (!deleted_[i]) count++;
-  }
-  return count;
+  return num_vectors_;
 }
 
 core::Dimension TurboQuantIndex::GetDimension() const { return codec_.dimension(); }
@@ -310,12 +289,6 @@ absl::Status TurboQuantIndex::Serialize(const std::string& path) const {
   for (size_t i = 0; i < num_vectors_; i++) {
     auto raw_id = core::ToUInt64(ids_[i]);
     WriteValue(out, raw_id);
-  }
-
-  // Deleted flags
-  for (size_t i = 0; i < num_vectors_; i++) {
-    uint8_t d = deleted_[i] ? 1 : 0;
-    WriteValue(out, d);
   }
 
   if (!out.good()) {
@@ -396,14 +369,6 @@ absl::Status TurboQuantIndex::Deserialize(const std::string& path) {
     ids_[i] = core::MakeVectorId(raw_id);
   }
 
-  // Read deleted flags
-  deleted_.resize(num_vecs);
-  for (size_t i = 0; i < num_vecs; i++) {
-    uint8_t d;
-    ReadValue(in, d);
-    deleted_[i] = (d != 0);
-  }
-
   if (!in.good()) {
     return absl::InternalError("read error during deserialization");
   }
@@ -431,7 +396,6 @@ absl::Status TurboQuantIndex::EncodeAndStore(const core::Vector& vector, core::V
     qjl_bits_.insert(qjl_bits_.end(), vec_qjl.begin(), vec_qjl.end());
   }
   ids_.push_back(id);
-  deleted_.push_back(false);
   num_vectors_++;
 
   return absl::OkStatus();
