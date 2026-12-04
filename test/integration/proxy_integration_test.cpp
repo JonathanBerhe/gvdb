@@ -404,7 +404,6 @@ TEST_CASE_FIXTURE(ProxyIntegrationTest, "A server-side bulk import works through
     proto::BulkImportRequest req;
     req.set_collection_name("imported");
     req.set_source_uri("s3://bucket/data/vectors.npy");
-    req.set_format(proto::NUMPY);
     proto::BulkImportResponse resp;
     grpc::ClientContext ctx;
     auto status = client_->BulkImport(&ctx, req, &resp);
