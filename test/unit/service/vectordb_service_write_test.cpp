@@ -780,6 +780,47 @@ TEST_CASE_FIXTURE(ServiceWriteTest, "L2CollectionsAcceptZeroVectors") {
 
 // StreamInsert writes each message like an Insert request: with sparse
 // vectors and TTL, with the batch limit, the batch split and the write gate.
+// A vector of a batch can come without metadata, before or after vectors
+// with metadata, and with or without a sparse vector.
+TEST_CASE_FIXTURE(ServiceWriteTest, "An insert takes vectors without metadata in any order") {
+  CreateCollection("mixed_metadata");
+  auto sparse = [](proto::VectorWithId vector, uint32_t index) {
+    vector.mutable_sparse_vector()->add_indices(index);
+    vector.mutable_sparse_vector()->add_values(1.0F);
+    return vector;
+  };
+
+  SUBCASE("Dense vectors") {
+    InsertOk("mixed_metadata", {MakeVector(1, {1, 0, 0, 0}), MakeVector(2, {0, 1, 0, 0}, "two"),
+                                MakeVector(3, {0, 0, 1, 0})});
+  }
+  SUBCASE("Sparse vectors") {
+    InsertOk("mixed_metadata",
+             {sparse(MakeVector(1, {1, 0, 0, 0}), 1), sparse(MakeVector(2, {0, 1, 0, 0}, "two"), 2),
+              sparse(MakeVector(3, {0, 0, 1, 0}), 3)});
+  }
+
+  auto resp = Get("mixed_metadata", {1, 2, 3});
+  REQUIRE_EQ(resp.vectors_size(), 3);
+  for (const auto& v : resp.vectors()) {
+    CAPTURE(v.id());
+    CHECK_EQ(NameOf(v), v.id() == 2 ? std::optional<std::string>("two") : std::nullopt);
+  }
+}
+
+TEST_CASE_FIXTURE(ServiceWriteTest, "An insert of sparse vectors needs no metadata") {
+  CreateCollection("sparse_no_metadata");
+  std::vector<proto::VectorWithId> vectors;
+  for (uint64_t id = 1; id <= 3; ++id) {
+    auto v = MakeVector(id, {static_cast<float>(id), 0, 0, 0});
+    v.mutable_sparse_vector()->add_indices(static_cast<uint32_t>(id));
+    v.mutable_sparse_vector()->add_values(1.0F);
+    vectors.push_back(v);
+  }
+  InsertOk("sparse_no_metadata", vectors);
+  CHECK_EQ(TotalCount("sparse_no_metadata"), 3);
+}
+
 TEST_CASE_FIXTURE(ServiceWriteServerTest, "StreamInsertWritesSparseVectorsAndTtl") {
   const std::string coll = "stream_sparse_ttl";
   CreateCollection(coll);
@@ -790,7 +831,6 @@ TEST_CASE_FIXTURE(ServiceWriteServerTest, "StreamInsertWritesSparseVectorsAndTtl
   *with_extras = MakeVector(1, {1, 0, 0, 0}, "one", 1);
   with_extras->mutable_sparse_vector()->add_indices(3);
   with_extras->mutable_sparse_vector()->add_values(1.0F);
-  // A sparse batch needs metadata on every vector.
   *message.add_vectors() = MakeVector(2, {2, 0, 0, 0}, "two");
 
   proto::InsertResponse resp;
@@ -910,9 +950,8 @@ TEST_CASE_FIXTURE(ServiceWriteServerTest, "StreamInsertUnknownCollectionFails") 
 // nodes. A search result stays in the cache until a write clears it.
 class CachedWriteTest : public ServiceWriteServerTest {
  public:
-  CachedWriteTest()
-      : ServiceWriteServerTest(storage::Segment::kMaxSegmentSize, {},
-                               std::make_shared<compute::QueryCache>(100)) {}
+  explicit CachedWriteTest(size_t max_segment_bytes = storage::Segment::kMaxSegmentSize)
+      : ServiceWriteServerTest(max_segment_bytes, {}, std::make_shared<compute::QueryCache>(100)) {}
 
   // The query of the searches. Vector 1 is the nearest of the three vectors
   // of CreateThreeVectors, then 2, then 3.
@@ -1037,26 +1076,33 @@ TEST_CASE_FIXTURE(CachedWriteTest, "A search after a write sees the write") {
   }
 }
 
+// Segments of 512 bytes. A vector of dimension 4 costs 16 bytes, and 1040
+// bytes with metadata, because the write path counts 1024 bytes for the
+// metadata of a vector. So no vector with metadata fits a segment.
+class SmallSegmentCachedWriteTest : public CachedWriteTest {
+ public:
+  SmallSegmentCachedWriteTest() : CachedWriteTest(512) {}
+};
+
+TEST_CASE_FIXTURE(SmallSegmentCachedWriteTest,
+                  "An insert that fails after a partial write clears the cache") {
+  // With two shards, the write path writes the vectors of shard 0 (even
+  // ids) before the vectors of shard 1 (odd ids). Vector 11 of shard 1 has
+  // metadata, so it fits no segment, and its batch fails.
+  CreateCollection("insert_fails", kDim, proto::CreateCollectionRequest::L2, 2);
+  InsertOk("insert_fails", {MakeVector(1, {1, 0, 0, 0}), MakeVector(2, {0, 1, 0, 0})});
+  CHECK_EQ(Nearest("insert_fails"), 1);
+
+  proto::InsertResponse resp;
+  auto status =
+      Insert("insert_fails", {MakeVector(10, kQuery), MakeVector(11, {0, 0, 0, 1}, "c")}, &resp);
+  INFO(status.error_message());
+  REQUIRE_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  REQUIRE_EQ(IdsOf(Get("insert_fails", {10, 11})), std::set<uint64_t>{10});
+  CHECK_EQ(Nearest("insert_fails"), 10);
+}
+
 TEST_CASE_FIXTURE(CachedWriteTest, "A write that fails after a partial write clears the cache") {
-  SUBCASE("Insert") {
-    // With two shards, the write path writes the vectors of shard 0 (even
-    // ids) before the vectors of shard 1 (odd ids). The segment refuses the
-    // batch of shard 1, because its first vector has no metadata and its
-    // second one has, so the batch has fewer metadata entries than vectors.
-    CreateThreeVectors("insert_fails", 2);
-    CHECK_EQ(Nearest("insert_fails"), 1);
-
-    proto::InsertResponse resp;
-    auto status = Insert("insert_fails",
-                         {MakeVector(10, kQuery, "c"), MakeVector(11, {0, 0, 0, 1}),
-                          MakeVector(13, {0, 0, 0, 1}, "c")},
-                         &resp);
-    INFO(status.error_message());
-    REQUIRE_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
-    REQUIRE_EQ(IdsOf(Get("insert_fails", {10, 11, 13})), std::set<uint64_t>{10});
-    CHECK_EQ(Nearest("insert_fails"), 10);
-  }
-
   SUBCASE("Delete") {
     // A write goes to the newest writable segment of the collection. With
     // two shards, vector 1 goes to the second segment, which is then sealed,
