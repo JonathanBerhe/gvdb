@@ -13,7 +13,7 @@ Sparse vectors are stored in an **inverted posting-list index**. For each non-ze
 
 ## Insert
 
-In the Python SDK, sparse vectors are plain `dict[int, float]` — there is **no `SparseVector` class**. Pass them alongside dense vectors (or on their own) through `sparse_vectors=` on `insert`:
+In the Python SDK, sparse vectors are plain `dict[int, float]` — there is **no `SparseVector` class**. Pass them alongside dense vectors (or on their own) through `sparse_vectors=` on `insert` or `upsert`:
 
 ```python
 from gvdb import GVDBClient

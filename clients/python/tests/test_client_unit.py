@@ -129,6 +129,34 @@ class TestGetReturnMetadata:
             assert req.return_metadata is False
 
 
+class TestWriteVectors:
+    @pytest.mark.parametrize("method", ["insert", "upsert"])
+    def test_sends_sorted_sparse_vectors(self, method):
+        with GVDBClient("localhost:1") as client:
+            client._stub = MagicMock()
+            getattr(client, method)(
+                "docs",
+                [1, 2, 3],
+                [[0.1, 0.2]] * 3,
+                metadata=[{"tag": "a"}, {}, {}],
+                sparse_vectors=[{9: 0.5, 2: 1.5}, {}],
+            )
+            stub = client._stub.Insert if method == "insert" else client._stub.Upsert
+            first, empty, missing = stub.call_args.args[0].vectors
+            assert list(first.sparse_vector.indices) == [2, 9]
+            assert list(first.sparse_vector.values) == [1.5, 0.5]
+            assert first.metadata.fields["tag"].string_value == "a"
+            assert not empty.HasField("sparse_vector")
+            assert not missing.HasField("sparse_vector")
+
+    def test_insert_sends_the_ttl_of_each_vector(self):
+        with GVDBClient("localhost:1") as client:
+            client._stub = MagicMock()
+            client.insert("docs", [1, 2, 3], [[0.1]] * 3, ttl_seconds=[60, 0])
+            sent = client._stub.Insert.call_args.args[0].vectors
+            assert [v.ttl_seconds for v in sent] == [60, 0, 0]
+
+
 class TestBulkImport:
     def test_sends_the_collection_and_the_uri(self):
         with GVDBClient("localhost:1") as client:

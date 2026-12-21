@@ -113,6 +113,26 @@ class TestSDK:
         )
         assert result["upserted_count"] == 2
 
+    def test_12_upsert_sparse_vectors(self, client):
+        def sparse_ids(index):
+            results = client.hybrid_search(
+                COLLECTION, sparse_query={index: 1.0}, sparse_weight=1.0, top_k=5
+            )
+            # A vector without a value at the index has the score 0.
+            return [r.id for r in results if r.distance > 0]
+
+        ids = [1, 99999]
+        vectors = [_random_vector(), _random_vector()]
+        client.upsert(
+            COLLECTION, ids, vectors, sparse_vectors=[{70: 1.0}, {90: 0.5, 70: 2.0}]
+        )
+        assert sparse_ids(70) == [99999, 1]
+        assert sparse_ids(90) == [99999]
+
+        # An upsert without a sparse vector removes the old one.
+        client.upsert(COLLECTION, ids[1:], vectors[1:])
+        assert sparse_ids(70) == [1]
+
     def test_13_update_metadata(self, client):
         # update_metadata should succeed without error
         client.update_metadata(COLLECTION, 5, {"tag": "updated", "price": 42.0})
