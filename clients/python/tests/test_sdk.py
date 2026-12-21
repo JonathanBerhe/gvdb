@@ -105,6 +105,27 @@ class TestSDK:
         assert len(fetched_no_meta) == 1
         assert "metadata" not in fetched_no_meta[0]
 
+    def test_11_list_vectors(self, client):
+        # 100 vectors from insert and 200 from stream_insert.
+        page = client.list_vectors(COLLECTION, limit=10)
+        assert len(page.vectors) == 10
+        assert page.total_count == NUM_VECTORS + 200
+        assert page.has_more
+        assert all("id" in v and "vector" in v for v in page.vectors)
+        assert all("metadata" not in v for v in page.vectors)
+
+        ids = []
+        offset = 0
+        while True:
+            page = client.list_vectors(
+                COLLECTION, limit=128, offset=offset, include_metadata=True
+            )
+            ids.extend(v["id"] for v in page.vectors)
+            offset += len(page.vectors)
+            if not page.has_more:
+                break
+        assert sorted(ids) == list(range(1, NUM_VECTORS + 201))
+
     def test_12_upsert(self, client):
         result = client.upsert(
             COLLECTION,
