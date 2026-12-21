@@ -125,14 +125,6 @@ absl::Status FaissIndexBase::AddBatch(const std::vector<core::Vector>& vectors,
   return AddRowsUnlocked(VectorsToFloatArray(vectors), vectors.size(), ids, "AddBatch");
 }
 
-absl::Status FaissIndexBase::Remove(core::VectorId /*id*/) {
-  std::unique_lock lock(mutex_);
-
-  // Faiss doesn't support direct removal in all index types
-  // This would need to be implemented per-index-type
-  return absl::UnimplementedError("Remove not supported for this index type");
-}
-
 absl::StatusOr<core::SearchResult> FaissIndexBase::Search(const core::Vector& query, int k) {
   if (k <= 0) {
     return absl::InvalidArgumentError(absl::StrCat("k must be positive, got ", k));

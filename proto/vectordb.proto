@@ -262,11 +262,15 @@ message HybridSearchRequest {
   uint32 top_k = 4;
   string filter = 5;           // Optional metadata filter
   bool return_metadata = 6;
-  float vector_weight = 7;     // 0.0-1.0 (default: 0.5 if both set)
-  float text_weight = 8;       // 0.0-1.0 (default: 0.5 if both set)
-  string text_field = 9;       // Metadata field for BM25 (default: "text")
+  // The weight of each query in the fused ranking. A weight that the
+  // request does not set is 0.5. A set weight, also 0, is used as given.
+  // A weight must be 0 or more, and at least one query of the request must
+  // have a weight above 0.
+  optional float vector_weight = 7;
+  optional float text_weight = 8;
+  string text_field = 9;           // Metadata field for BM25 (default: "text")
   SparseVector sparse_query = 10;  // Optional sparse query vector
-  float sparse_weight = 11;        // Weight for sparse results in RRF (0 = disabled)
+  optional float sparse_weight = 11;
 }
 
 message HybridSearchResponse {
