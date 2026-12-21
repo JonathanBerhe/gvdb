@@ -11,6 +11,10 @@
 // Include spdlog for template implementations
 #include "spdlog/spdlog.h"
 
+namespace spdlog::details {
+class thread_pool;
+}  // namespace spdlog::details
+
 namespace gvdb::common {
 
 // ============================================================================
@@ -109,6 +113,10 @@ class Logger {
  private:
   Logger();
 
+  // The thread pool of the async logger. The logger owns it, instead of the
+  // registry of spdlog, so the final flush at exit still finds it. Declared
+  // before logger_, so it is destroyed after logger_.
+  std::shared_ptr<spdlog::details::thread_pool> thread_pool_;
   std::shared_ptr<spdlog::logger> logger_;
   static std::unique_ptr<Logger> instance_;
 };
