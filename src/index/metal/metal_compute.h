@@ -6,9 +6,10 @@
 #ifdef GVDB_HAS_METAL
 
 #include <cstddef>
+#include <functional>
+#include <map>
 #include <string>
-#include <unordered_map>
-#include <vector>
+#include <string_view>
 
 // Forward declarations: avoid exposing Metal types in the header
 namespace MTL {
@@ -18,9 +19,7 @@ class ComputePipelineState;
 class Buffer;
 }  // namespace MTL
 
-namespace gvdb {
-namespace index {
-namespace metal {
+namespace gvdb::index::metal {
 
 // Low-level Metal compute wrapper.
 // Manages device, command queue, pipeline states, and buffer allocation.
@@ -39,7 +38,7 @@ class MetalCompute {
   // vec_buf: persistent Metal buffer holding [nb * dim] floats
   // queries: [nq * dim] float array (copied per call, small)
   // distances: output [nq * nb] float array (caller-allocated)
-  void ComputeDistances(const std::string& kernel_name, const float* queries, size_t nq,
+  void ComputeDistances(std::string_view kernel_name, const float* queries, size_t nq,
                         MTL::Buffer* vec_buf, size_t nb, size_t dim, float* distances);
 
   // Get the Metal device (for external buffer creation)
@@ -52,12 +51,10 @@ class MetalCompute {
 
   MTL::Device* device_ = nullptr;
   MTL::CommandQueue* queue_ = nullptr;
-  std::unordered_map<std::string, MTL::ComputePipelineState*> pipelines_;
+  std::map<std::string, MTL::ComputePipelineState*, std::less<>> pipelines_;
   bool initialized_ = false;
 };
 
-}  // namespace metal
-}  // namespace index
-}  // namespace gvdb
+}  // namespace gvdb::index::metal
 
 #endif  // GVDB_HAS_METAL
