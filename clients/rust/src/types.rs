@@ -462,9 +462,13 @@ pub struct HybridSearchOptions {
     pub text_query: Option<String>,
     pub sparse_query: Option<SparseVector>,
     pub top_k: u32,
-    pub vector_weight: f32,
-    pub text_weight: f32,
-    pub sparse_weight: f32,
+    /// The share of each query in the fused ranking. The server uses 0.5
+    /// for a query whose weight is `None`, and uses a set weight as given,
+    /// also 0. A weight must be 0 or more, and at least one query needs a
+    /// weight above 0.
+    pub vector_weight: Option<f32>,
+    pub text_weight: Option<f32>,
+    pub sparse_weight: Option<f32>,
     pub text_field: String,
     pub filter: Option<String>,
     pub return_metadata: bool,
@@ -477,9 +481,9 @@ impl Default for HybridSearchOptions {
             text_query: None,
             sparse_query: None,
             top_k: 10,
-            vector_weight: 0.5,
-            text_weight: 0.5,
-            sparse_weight: 0.0,
+            vector_weight: None,
+            text_weight: None,
+            sparse_weight: None,
             text_field: "text".to_owned(),
             filter: None,
             return_metadata: false,
@@ -512,21 +516,23 @@ impl HybridSearchOptions {
         self
     }
 
-    /// Set the weight for dense vector similarity.
+    /// Set the weight for dense vector similarity. A weight of 0 turns the
+    /// query off.
     pub fn vector_weight(mut self, weight: f32) -> Self {
-        self.vector_weight = weight;
+        self.vector_weight = Some(weight);
         self
     }
 
-    /// Set the weight for BM25 text search.
+    /// Set the weight for BM25 text search. A weight of 0 turns the query off.
     pub fn text_weight(mut self, weight: f32) -> Self {
-        self.text_weight = weight;
+        self.text_weight = Some(weight);
         self
     }
 
-    /// Set the weight for sparse vector search.
+    /// Set the weight for sparse vector search. A weight of 0 turns the query
+    /// off.
     pub fn sparse_weight(mut self, weight: f32) -> Self {
-        self.sparse_weight = weight;
+        self.sparse_weight = Some(weight);
         self
     }
 
