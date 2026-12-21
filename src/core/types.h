@@ -36,6 +36,13 @@ inline SegmentId MakeSegmentId(uint32_t value) { return SegmentId{value}; }
 inline SegmentId ShardSegmentId(CollectionId cid, uint32_t shard_index) {
   return static_cast<SegmentId>(ToUInt32(cid) * 1000 + shard_index);
 }
+
+// A segment store numbers the segments that it makes itself, for example when
+// a segment is full, from this id up. ShardSegmentId gives lower ids for the
+// first two million collections, so such a segment never takes the id of a
+// shard.
+inline constexpr uint32_t kFirstStoreSegmentId = 0x8000'0000;
+
 // The shard of a vector in a collection: the vector id modulo the shard
 // count. The proxy, the write gate and the write handlers must route a
 // vector to the same shard, so they all use this.

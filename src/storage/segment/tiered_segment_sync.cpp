@@ -325,6 +325,8 @@ absl::Status TieredSegmentManager::LoadManifestLocked() {
   std::unique_lock lock(remote_mutex_);
   for (const auto& e : entries) {
     const auto segment_id = static_cast<core::SegmentId>(e.segment_id);
+    // A new segment with this id would replace the uploaded one.
+    local_->ReserveSegmentId(segment_id);
     if (const auto* segment = local_->GetSegment(segment_id)) {
       // A segment that differs from its entry needs a new upload, so it
       // does not count as remote.
