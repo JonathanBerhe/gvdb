@@ -245,10 +245,9 @@ class GVDBClient:
             sparse_vectors: Optional list of sparse vectors as {dim_index: value} dicts.
             ttl_seconds: Optional per-vector TTL in seconds (0 = no expiration).
         """
-        proto_vectors = _to_proto_vectors(ids, vectors, metadata, sparse_vectors)
-        for v, ttl in zip(proto_vectors, ttl_seconds or []):
-            if ttl > 0:
-                v.ttl_seconds = ttl
+        proto_vectors = _to_proto_vectors(
+            ids, vectors, metadata, sparse_vectors, ttl_seconds
+        )
 
         resp = self._stub.Insert(
             pb.InsertRequest(collection_name=collection, vectors=proto_vectors),
@@ -265,21 +264,24 @@ class GVDBClient:
         *,
         batch_size: int = 10000,
         metadata: Optional[list[dict]] = None,
+        ttl_seconds: Optional[list[int]] = None,
     ) -> int:
-        """Stream insert vectors in batches. Returns total number inserted."""
+        """Stream insert vectors in batches. Returns total number inserted.
+
+        Args:
+            ttl_seconds: Optional per-vector TTL in seconds (0 = no expiration).
+        """
 
         def _chunks():
             for start in range(0, len(ids), batch_size):
                 end = min(start + batch_size, len(ids))
-                proto_vectors = []
-                for i in range(start, end):
-                    v = pb.VectorWithId(
-                        id=ids[i],
-                        vector=pb.Vector(values=vectors[i], dimension=len(vectors[i])),
-                    )
-                    if metadata and i < len(metadata) and metadata[i]:
-                        v.metadata.CopyFrom(_to_proto_metadata(metadata[i]))
-                    proto_vectors.append(v)
+                proto_vectors = _to_proto_vectors(
+                    ids[start:end],
+                    # An index, not a slice: too few vectors must be an error.
+                    [vectors[i] for i in range(start, end)],
+                    metadata=metadata[start:end] if metadata else None,
+                    ttl_seconds=ttl_seconds[start:end] if ttl_seconds else None,
+                )
                 yield pb.InsertRequest(
                     collection_name=collection, vectors=proto_vectors
                 )
@@ -382,16 +384,20 @@ class GVDBClient:
         vectors: list[list[float]],
         metadata: Optional[list[dict]] = None,
         sparse_vectors: Optional[list[dict[int, float]]] = None,
+        ttl_seconds: Optional[list[int]] = None,
     ) -> dict:
         """Upsert vectors (insert or replace). Returns counts.
 
         An upsert replaces the whole record. An existing vector loses its old
-        metadata and sparse vector when the call does not give new ones.
+        metadata, sparse vector and TTL when the call does not give new ones.
 
         Args:
             sparse_vectors: Optional list of sparse vectors as {dim_index: value} dicts.
+            ttl_seconds: Optional per-vector TTL in seconds (0 = no expiration).
         """
-        proto_vectors = _to_proto_vectors(ids, vectors, metadata, sparse_vectors)
+        proto_vectors = _to_proto_vectors(
+            ids, vectors, metadata, sparse_vectors, ttl_seconds
+        )
         resp = self._stub.Upsert(
             pb.UpsertRequest(collection_name=collection, vectors=proto_vectors),
             timeout=self._timeout,
@@ -922,10 +928,11 @@ def _to_backup_target(
 def _to_proto_vectors(
     ids: list[int],
     vectors: list[list[float]],
-    metadata: Optional[list[dict]],
-    sparse_vectors: Optional[list[dict[int, float]]],
+    metadata: Optional[list[dict]] = None,
+    sparse_vectors: Optional[list[dict[int, float]]] = None,
+    ttl_seconds: Optional[list[int]] = None,
 ) -> list[pb.VectorWithId]:
-    """Build the proto vectors of an insert or an upsert."""
+    """Build the proto vectors of an insert, a stream insert or an upsert."""
     proto_vectors = []
     for i, (vid, vec) in enumerate(zip(ids, vectors)):
         v = pb.VectorWithId(
@@ -936,6 +943,8 @@ def _to_proto_vectors(
             v.metadata.CopyFrom(_to_proto_metadata(metadata[i]))
         if sparse_vectors and i < len(sparse_vectors) and sparse_vectors[i]:
             v.sparse_vector.CopyFrom(_to_proto_sparse(sparse_vectors[i]))
+        if ttl_seconds and i < len(ttl_seconds) and ttl_seconds[i] > 0:
+            v.ttl_seconds = ttl_seconds[i]
         proto_vectors.append(v)
     return proto_vectors
 

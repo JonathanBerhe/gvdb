@@ -79,11 +79,12 @@ result = client.upsert(
     vectors=[[0.1]*768, [0.2]*768],
     metadata=[{"cat": "a"}, {"cat": "b"}],     # optional
     sparse_vectors=[{42: 0.8}, {137: 0.3}],    # optional, dict[int, float]
+    ttl_seconds=[3600, 0],                     # optional; 0 = no expiration
 )
 # result == {"upserted_count": 2, "inserted_count": 1, "updated_count": 1}
 ```
 
-`upsert` replaces an existing id in the segment that holds it, and adds a new id. The new record replaces the whole old one. An existing vector loses its old metadata and sparse vector when the call does not give new ones, and it always loses its TTL. When an id comes twice in one call, the last entry wins. When a sealed segment holds one of the ids, the call fails with `FAILED_PRECONDITION` and writes nothing. See [Segment lifecycle](../features/persistence.md#segment-lifecycle).
+`upsert` replaces an existing id in the segment that holds it, and adds a new id. The new record replaces the whole old one. An existing vector loses its old metadata, sparse vector and TTL when the call does not give new ones. When an id comes twice in one call, the last entry wins. When a sealed segment holds one of the ids, the call fails with `FAILED_PRECONDITION` and writes nothing. See [Segment lifecycle](../features/persistence.md#segment-lifecycle).
 
 ### Stream insert
 
@@ -96,6 +97,7 @@ total = client.stream_insert(
     vectors=big_vector_list,
     batch_size=10_000,
     metadata=None,
+    ttl_seconds=None,   # optional, one value per vector
 )
 ```
 

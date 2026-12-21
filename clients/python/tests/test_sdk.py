@@ -5,6 +5,7 @@ Set GVDB_SERVER_ADDR to run against an external server (e.g. kind proxy).
 """
 
 import random
+import time
 
 from gvdb import GVDBClient
 
@@ -132,6 +133,20 @@ class TestSDK:
         # An upsert without a sparse vector removes the old one.
         client.upsert(COLLECTION, ids[1:], vectors[1:])
         assert sparse_ids(70) == [1]
+
+    def test_12_ttl(self, client):
+        ids = [90001, 90002, 90003, 90004]
+        vectors = [_random_vector() for _ in ids]
+        client.stream_insert(COLLECTION, ids[:2], vectors[:2], ttl_seconds=[1, 0])
+        client.upsert(COLLECTION, ids[2:], vectors[2:], ttl_seconds=[1, 0])
+
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            left = [v["id"] for v in client.get(COLLECTION, ids)]
+            if len(left) <= 2:
+                break
+            time.sleep(0.1)
+        assert left == [90002, 90004]
 
     def test_13_update_metadata(self, client):
         # update_metadata should succeed without error
