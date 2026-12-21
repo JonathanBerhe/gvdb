@@ -347,23 +347,32 @@ class GVDBClient:
         text_query: str = "",
         sparse_query: Optional[dict[int, float]] = None,
         top_k: int = 10,
-        vector_weight: float = 0.5,
-        text_weight: float = 0.5,
-        sparse_weight: float = 0.0,
+        vector_weight: Optional[float] = None,
+        text_weight: Optional[float] = None,
+        sparse_weight: Optional[float] = None,
         text_field: str = "text",
         filter_expression: str = "",
         return_metadata: bool = False,
     ) -> list[SearchResult]:
-        """Hybrid search combining vector similarity, BM25 text, and sparse retrieval."""
+        """Hybrid search combining vector similarity, BM25 text, and sparse retrieval.
+
+        Each weight sets the share of its query in the fused ranking. The
+        server uses 0.5 for a query whose weight is ``None``, and uses a set
+        weight as given, also 0. A weight must be 0 or more, and at least one
+        query needs a weight above 0.
+        """
         req = pb.HybridSearchRequest(
             collection_name=collection,
             text_query=text_query,
             top_k=top_k,
-            vector_weight=vector_weight,
-            text_weight=text_weight,
             text_field=text_field,
-            sparse_weight=sparse_weight,
         )
+        if vector_weight is not None:
+            req.vector_weight = vector_weight
+        if text_weight is not None:
+            req.text_weight = text_weight
+        if sparse_weight is not None:
+            req.sparse_weight = sparse_weight
         if query_vector:
             req.query_vector.CopyFrom(
                 pb.Vector(values=query_vector, dimension=len(query_vector))
@@ -540,48 +549,24 @@ class GVDBClient:
 
     # -- Server-Side Bulk Import ----------------------------------------------
 
-    def bulk_import(
-        self,
-        collection: str,
-        source_uri: str,
-        *,
-        format: str = "parquet",
-        vector_column: str = "vector",
-        id_column: str = "id",
-    ) -> str:
+    def bulk_import(self, collection: str, source_uri: str) -> str:
         """Start a server-side bulk import from S3/MinIO.
 
-        The server downloads the file from ``source_uri`` and creates
-        segments directly, bypassing gRPC overhead for 3-5x throughput
-        improvement over streaming insert.
+        The server downloads the float32 NumPy file (``.npy``) at
+        ``source_uri`` and writes its rows into the collection, without
+        sending the vectors over gRPC. Row ``r`` gets the id ``r + 1``. For
+        Parquet, CSV, pandas or AnnData files, use a client-side importer such
+        as :meth:`import_parquet`.
 
         Args:
             collection: Target collection name (must exist).
-            source_uri: S3 URI, e.g. ``s3://bucket/path/file.parquet``.
-            format: ``"parquet"`` or ``"numpy"``.
-            vector_column: Parquet column name for vectors (default ``"vector"``).
-            id_column: Parquet column name for IDs (default ``"id"``).
+            source_uri: S3 URI of a ``.npy`` file, e.g. ``s3://bucket/path/vectors.npy``.
 
         Returns:
             Import job ID (string). Poll with :meth:`get_import_status`.
         """
-        format_map = {
-            "parquet": pb.PARQUET,
-            "numpy": pb.NUMPY,
-        }
-        fmt = format_map.get(format.lower())
-        if fmt is None:
-            raise ValueError(
-                f"Format {format!r} is not supported. Pass 'parquet' or 'numpy'."
-            )
         resp = self._stub.BulkImport(
-            pb.BulkImportRequest(
-                collection_name=collection,
-                source_uri=source_uri,
-                format=fmt,
-                vector_column=vector_column,
-                id_column=id_column,
-            ),
+            pb.BulkImportRequest(collection_name=collection, source_uri=source_uri),
             timeout=self._timeout,
             metadata=self._metadata,
         )

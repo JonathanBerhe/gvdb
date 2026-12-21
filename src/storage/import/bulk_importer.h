@@ -32,14 +32,6 @@ enum class ImportState {
 };
 
 // ============================================================================
-// Import format (mirrors proto ImportFormat)
-// ============================================================================
-enum class ImportFormat {
-  PARQUET = 0,
-  NUMPY = 1,
-};
-
-// ============================================================================
 // ImportJob - Tracks the lifecycle of a single bulk import operation
 // ============================================================================
 struct ImportJob {
@@ -101,8 +93,9 @@ struct ImportJobStatus {
 // ============================================================================
 // BulkImporter - Async engine for server-side bulk import from object storage
 // ============================================================================
-// Downloads files from S3/MinIO, parses them (NumPy .npy or Parquet), and
-// creates segments via ISegmentStore. Jobs run asynchronously on a thread pool
+// Downloads a float32 NumPy file (.npy) from S3/MinIO and writes its rows
+// into the segments of a collection through ISegmentStore. Row r gets the
+// id r + 1. Jobs run asynchronously on a thread pool
 // with cancellation support and failure cleanup.
 //
 // Thread-safety: All public methods are thread-safe.
@@ -117,10 +110,10 @@ class BulkImporter {
 
   // Start an async import job. Returns job_id immediately.
   // The collection must already exist. The caller resolves metadata.
-  [[nodiscard]] absl::StatusOr<std::string> StartImport(
-      const std::string& collection_name, core::CollectionId collection_id,
-      core::Dimension dimension, const std::string& source_uri, ImportFormat format,
-      const std::string& vector_column = "vector", const std::string& id_column = "id");
+  [[nodiscard]] absl::StatusOr<std::string> StartImport(const std::string& collection_name,
+                                                        core::CollectionId collection_id,
+                                                        core::Dimension dimension,
+                                                        const std::string& source_uri);
 
   // Get current job status snapshot.
   [[nodiscard]] absl::StatusOr<ImportJobStatus> GetStatus(const std::string& import_id) const;
@@ -134,8 +127,7 @@ class BulkImporter {
  private:
   // Execute the import (runs on thread pool)
   void ExecuteImport(const std::shared_ptr<ImportJob>& job, core::CollectionId collection_id,
-                     core::Dimension dimension, ImportFormat format,
-                     const std::string& vector_column, const std::string& id_column);
+                     core::Dimension dimension);
 
   // Import a NumPy .npy file
   absl::Status ImportNpy(const std::shared_ptr<ImportJob>& job, const std::string& local_path,

@@ -36,9 +36,6 @@ class IVectorIndex {
   [[nodiscard]] virtual absl::Status AddBatch(const std::vector<Vector>& vectors,
                                               const std::vector<VectorId>& ids) = 0;
 
-  // Remove a vector from the index
-  [[nodiscard]] virtual absl::Status Remove(VectorId id) = 0;
-
   // Search operations
 
   // Search for k nearest neighbors

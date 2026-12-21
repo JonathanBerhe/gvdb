@@ -6,10 +6,9 @@ use std::time::Duration;
 
 use gvdb::pb::vector_db_service_server::{VectorDbService, VectorDbServiceServer};
 use gvdb::{
-    BackupState, BackupTarget, BulkImportFormat, BulkImportOptions, ClientConfig,
-    CreateCollectionOptions, Error, GvdbClient, HybridSearchOptions, ImportState, IndexType,
-    Metadata, MetadataValue, Metric, PollOptions, RangeSearchOptions, SearchOptions, SparseVector,
-    VectorRecord, pb,
+    BackupState, BackupTarget, ClientConfig, CreateCollectionOptions, Error, GvdbClient,
+    HybridSearchOptions, ImportState, IndexType, Metadata, MetadataValue, Metric, PollOptions,
+    RangeSearchOptions, SearchOptions, SparseVector, VectorRecord, pb,
 };
 use tokio::net::TcpListener;
 use tokio_stream::StreamExt;
@@ -662,22 +661,24 @@ async fn every_rpc_sends_bearer_auth_and_maps_fields() -> TestResult {
             .text_field,
         "description"
     );
+    // Only the weights that the caller set reach the server.
+    let hybrid_req = lock_state(&state)?
+        .last_hybrid
+        .clone()
+        .ok_or("missing last_hybrid")?;
+    assert_eq!(hybrid_req.sparse_weight, Some(0.2));
+    assert_eq!(hybrid_req.vector_weight, None);
+    assert_eq!(hybrid_req.text_weight, None);
 
-    let imp_id = client
-        .bulk_import(
-            "docs",
-            "s3://bkt/data.npy",
-            BulkImportOptions::default().format(BulkImportFormat::Numpy),
-        )
-        .await?;
+    let imp_id = client.bulk_import("docs", "s3://bkt/data.npy").await?;
     assert_eq!(imp_id, "imp-1");
     assert_eq!(
         lock_state(&state)?
             .last_bulk_import
             .as_ref()
             .ok_or("missing last_bulk_import")?
-            .format,
-        pb::ImportFormat::Numpy as i32
+            .source_uri,
+        "s3://bkt/data.npy"
     );
     assert_eq!(
         client.get_import_status("imp-1").await?.state,
