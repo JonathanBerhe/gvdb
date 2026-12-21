@@ -34,15 +34,16 @@ std::atomic<bool>& ShutdownFlag();
 // because a signal handler may only do async-signal-safe work.
 void InstallSignalHandlers();
 
-// The log level for a level name from the configuration: "debug", "warn",
-// "warning" or "error", in any case. Any other name gives INFO.
+// The log level for a level name that Config::Validate accepts. Any other
+// name gives INFO.
 common::LogLevel ParseLogLevel(const std::string& name);
 
-// Starts the logger. It writes to the console and to
-// <data_dir>/logs/<file_name>. When the logger does not start, the function
-// prints a warning to stderr and the program continues.
-void StartLogging(const std::string& data_dir, const std::string& file_name,
-                  common::LogLevel level = common::LogLevel::INFO);
+// Starts the logger with the logging block of the configuration. Without a
+// logging.file_path, the log file is <data_dir>/logs/<file_name>. When the
+// logger does not start, the function prints a warning to stderr and the
+// program continues.
+void StartLogging(const config::LoggingConfig& logging, const std::string& data_dir,
+                  const std::string& file_name);
 
 // Starts the Prometheus endpoint on all interfaces. When the port is in
 // use, the error goes to the log and the program continues.
@@ -63,9 +64,12 @@ absl::StatusOr<std::shared_ptr<grpc::ServerCredentials>> MakeServerCredentials(
 absl::StatusOr<std::shared_ptr<const rpc::InternalTls>> LoadInternalTls(
     const rpc::InternalTlsFiles& files);
 
-// Starts a gRPC server with 256 MB message limits for large vector batches.
+// Starts a gRPC server with the message size and the number of concurrent
+// streams in `config`. It listens on `address`, not on the address in
+// `config`, because only the single node takes its address from there.
 absl::StatusOr<std::unique_ptr<grpc::Server>> StartGrpcServer(
-    const std::string& bind_address, const std::vector<grpc::Service*>& services,
+    const std::string& address, const config::ServerConfig& config,
+    const std::vector<grpc::Service*>& services,
     std::shared_ptr<grpc::ServerCredentials> credentials, InterceptorFactories interceptors = {});
 
 // Prints the startup banner to stdout.

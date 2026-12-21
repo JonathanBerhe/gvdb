@@ -440,14 +440,6 @@ config:
     maxConcurrentStreams: 1000
   storage:
     segmentMaxSizeMb: 512
-    walBufferSizeMb: 64
-    enableCompression: true
-    compactionThreads: 2
-  index:
-    defaultIndexType: "HNSW"
-    hnswM: 16
-    hnswEfConstruction: 200
-    hnswEfSearch: 100
   logging:
     level: "info"
     consoleEnabled: true

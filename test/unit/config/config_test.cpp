@@ -170,5 +170,149 @@ storage:
   CHECK(auth.roles.empty());
 }
 
+// config.example.yaml shows every key with its default, and the docs include
+// that file.
+TEST_CASE("ConfigTest - The example file holds the defaults") {
+  const auto config = Config::LoadFromFile(GVDB_EXAMPLE_CONFIG);
+  INFO(config.status().message());
+  REQUIRE(config.ok());
+  const GVDBConfig defaults = Config::GetDefault();
+
+  CHECK_EQ(config->server.bind_address, defaults.server.bind_address);
+  CHECK_EQ(config->server.grpc_port, defaults.server.grpc_port);
+  CHECK_EQ(config->server.metrics_port, defaults.server.metrics_port);
+  CHECK_EQ(config->server.max_message_size_mb, defaults.server.max_message_size_mb);
+  CHECK_EQ(config->server.max_concurrent_streams, defaults.server.max_concurrent_streams);
+  CHECK_EQ(config->server.tls.enabled, defaults.server.tls.enabled);
+  CHECK_EQ(config->server.auth.enabled, defaults.server.auth.enabled);
+  CHECK_EQ(config->storage.data_dir, defaults.storage.data_dir);
+  CHECK_EQ(config->storage.segment_max_size_mb, defaults.storage.segment_max_size_mb);
+  CHECK_EQ(config->storage.object_store.type, defaults.storage.object_store.type);
+  CHECK_EQ(config->storage.object_store.region, defaults.storage.object_store.region);
+  CHECK_EQ(config->storage.object_store.prefix, defaults.storage.object_store.prefix);
+  CHECK_EQ(config->storage.object_store.use_ssl, defaults.storage.object_store.use_ssl);
+  CHECK_EQ(config->storage.object_store_cache_size_mb, defaults.storage.object_store_cache_size_mb);
+  CHECK_EQ(config->storage.object_store_upload_threads,
+           defaults.storage.object_store_upload_threads);
+  CHECK_EQ(config->storage.local_backup_dir, defaults.storage.local_backup_dir);
+  CHECK_EQ(config->logging.level, defaults.logging.level);
+  CHECK_EQ(config->logging.console_enabled, defaults.logging.console_enabled);
+  CHECK_EQ(config->logging.file_enabled, defaults.logging.file_enabled);
+  CHECK_EQ(config->logging.file_path, defaults.logging.file_path);
+  CHECK_EQ(config->logging.max_file_size_mb, defaults.logging.max_file_size_mb);
+  CHECK_EQ(config->logging.max_files, defaults.logging.max_files);
+  CHECK_EQ(config->logging.audit.enabled, defaults.logging.audit.enabled);
+  CHECK_EQ(config->logging.audit.file_path, defaults.logging.audit.file_path);
+  CHECK_EQ(config->logging.audit.max_file_size_mb, defaults.logging.audit.max_file_size_mb);
+  CHECK_EQ(config->logging.audit.max_files, defaults.logging.audit.max_files);
+  CHECK_EQ(config->consensus.node_id, defaults.consensus.node_id);
+  CHECK_EQ(config->consensus.election_timeout_ms, defaults.consensus.election_timeout_ms);
+  CHECK_EQ(config->consensus.heartbeat_interval_ms, defaults.consensus.heartbeat_interval_ms);
+}
+
+TEST_CASE_FIXTURE(ConfigFileTest, "ConfigTest - Each server, logging and consensus key is read") {
+  const auto config = Load(R"(
+server:
+  bind_address: 127.0.0.1
+  grpc_port: 1001
+  metrics_port: 1002
+  max_message_size_mb: 3
+  max_concurrent_streams: 4
+logging:
+  level: trace
+  console_enabled: false
+  file_enabled: false
+  file_path: /var/log/gvdb.log
+  max_file_size_mb: 5
+  max_files: 6
+consensus:
+  node_id: 7
+  election_timeout_ms: 900
+  heartbeat_interval_ms: 800
+cluster:
+  internal_tls:
+    ca_cert_path: ca
+    cert_path: cert
+    key_path: key
+)");
+  INFO(config.status().message());
+  REQUIRE(config.ok());
+  CHECK_EQ(config->server.bind_address, "127.0.0.1");
+  CHECK_EQ(config->server.grpc_port, 1001);
+  CHECK_EQ(config->server.metrics_port, 1002);
+  CHECK_EQ(config->server.max_message_size_mb, 3);
+  CHECK_EQ(config->server.max_concurrent_streams, 4);
+  CHECK_EQ(config->logging.level, "trace");
+  CHECK_FALSE(config->logging.console_enabled);
+  CHECK_FALSE(config->logging.file_enabled);
+  CHECK_EQ(config->logging.file_path, "/var/log/gvdb.log");
+  CHECK_EQ(config->logging.max_file_size_mb, 5U);
+  CHECK_EQ(config->logging.max_files, 6U);
+  CHECK_EQ(config->consensus.node_id, 7);
+  CHECK_EQ(config->consensus.election_timeout_ms, 900);
+  CHECK_EQ(config->consensus.heartbeat_interval_ms, 800);
+  CHECK_EQ(config->cluster.internal_tls.ca_cert_path, "ca");
+  CHECK_EQ(config->cluster.internal_tls.cert_path, "cert");
+  CHECK_EQ(config->cluster.internal_tls.key_path, "key");
+}
+
+TEST_CASE_FIXTURE(ConfigFileTest, "ConfigTest - An empty file or block keeps the defaults") {
+  for (const char* yaml : {"", "server:\n", "server:\n  tls:\n  grpc_port:\n"}) {
+    CAPTURE(yaml);
+    const auto config = Load(yaml);
+    INFO(config.status().message());
+    REQUIRE(config.ok());
+    CHECK_EQ(config->server.grpc_port, 50051);
+    CHECK_FALSE(config->server.tls.enabled);
+  }
+}
+
+TEST_CASE_FIXTURE(ConfigFileTest, "ConfigTest - A bad key or value is an error that names it") {
+  struct Row {
+    const char* yaml;
+    const char* message;
+  };
+  const Row rows[] = {
+      // Unknown keys.
+      {"sever:\n  grpc_port: 1\n", "Unknown key sever"},
+      {"index:\n  hnsw_m: 16\n", "Unknown key index"},
+      {"server:\n  port: 1\n", "Unknown key server.port"},
+      {"server:\n  tls:\n    cert: a\n", "Unknown key server.tls.cert"},
+      {"server:\n  auth:\n    roles:\n      - key: a\n        role: admin\n"
+       "      - key: b\n        role: readonly\n        collection: [c]\n",
+       "Unknown key server.auth.roles[1].collection"},
+      {"storage:\n  enable_compression: true\n", "Unknown key storage.enable_compression"},
+      {"storage:\n  object_store_type: s3\n", "Unknown key storage.object_store_type"},
+      {"logging:\n  audit:\n    path: a\n", "Unknown key logging.audit.path"},
+      {"consensus:\n  peers: []\n", "Unknown key consensus.peers"},
+      {"server:\n  grpc_port: 1\nserver:\n  metrics_port: 2\n", "More than one key server"},
+      // Values of the wrong type.
+      {"server:\n  grpc_port: abc\n", "Invalid value for server.grpc_port"},
+      {"server: 5\n", "server must hold keys with values"},
+      {"- server\n", "The file must hold keys with values"},
+      {"server:\n  auth:\n    api_keys: one-key\n", "Invalid value for server.auth.api_keys"},
+      {"server:\n  auth:\n    roles: admin\n", "server.auth.roles must be a list"},
+      {"storage:\n  segment_max_size_mb: -1\n", "Invalid value for storage.segment_max_size_mb"},
+      // Values out of range.
+      {"server:\n  metrics_port: 70000\n",
+       "server.metrics_port must be between 1 and 65535, not 70000"},
+      {"server:\n  max_message_size_mb: 2048\n",
+       "server.max_message_size_mb must be between 1 and 2047"},
+      {"server:\n  max_concurrent_streams: 0\n",
+       "server.max_concurrent_streams must be greater than 0"},
+      {"logging:\n  level: verbose\n", "logging.level must be trace, debug, info, warn or error"},
+      {"logging:\n  max_files: 0\n", "logging.max_files must be greater than 0"},
+      {"consensus:\n  election_timeout_ms: 100\n",
+       "consensus.election_timeout_ms must be greater than consensus.heartbeat_interval_ms"},
+  };
+  for (const Row& row : rows) {
+    const std::string yaml = row.yaml;
+    CAPTURE(yaml);
+    const auto config = Load(yaml);
+    CHECK_EQ(config.status().code(), absl::StatusCode::kInvalidArgument);
+    CHECK_EQ(config.status().message(), row.message);
+  }
+}
+
 }  // namespace
 }  // namespace gvdb::config::test

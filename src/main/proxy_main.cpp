@@ -35,12 +35,12 @@ struct Args {
 
 absl::Status Run(const Args& args) {
   server::InstallSignalHandlers();
-  server::StartLogging(args.data_dir, "proxy.log");
+  ASSIGN_OR_RETURN(const config::GVDBConfig config, server::LoadConfig(args.config_file));
+  server::StartLogging(config.logging, args.data_dir, "proxy.log");
   common::Logger::Instance().Info("Starting GVDB Proxy (ID: {})", args.node_id);
   const int metrics_port = 9050;
   server::StartMetricsServer(metrics_port);
 
-  ASSIGN_OR_RETURN(const config::GVDBConfig config, server::LoadConfig(args.config_file));
   auto credentials = server::MakeServerCredentials(config.server.tls);
   if (!credentials.ok())
     return server::WithPrefix("Invalid TLS configuration: ", credentials.status());
@@ -55,8 +55,8 @@ absl::Status Run(const Args& args) {
   auto proxy_service = std::make_unique<service::ProxyService>(
       args.coordinator_addresses, args.query_node_uri, internal_tls, std::move(rbac_store));
   ASSIGN_OR_RETURN(auto grpc_server,
-                   server::StartGrpcServer(args.bind_address, {proxy_service.get()}, *credentials,
-                                           std::move(interceptors)));
+                   server::StartGrpcServer(args.bind_address, config.server, {proxy_service.get()},
+                                           *credentials, std::move(interceptors)));
 
   std::vector<std::string> banner_lines = {
       "Node ID: " + std::to_string(args.node_id),

@@ -433,11 +433,22 @@ func TestConfigMap_Defaults(t *testing.T) {
 	for _, want := range []string{
 		`max_message_size_mb: 256`,
 		`segment_max_size_mb: 512`,
-		`default_index_type: "HNSW"`,
 		`level: "info"`,
+		`console_enabled: true`,
+		`file_enabled: false`,
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("ConfigMap missing default %q\nfull data:\n%s", want, got)
 		}
+	}
+}
+
+func TestConfigMap_ConsoleLogOff(t *testing.T) {
+	c := testCluster("dev", "gvdb", 1, 1, 1)
+	off := false
+	c.Spec.Config.Logging.ConsoleEnabled = &off
+	got := ConfigMap(c).Data["config.yaml"]
+	if want := "console_enabled: false"; !strings.Contains(got, want) {
+		t.Fatalf("ConfigMap missing %q\nfull data:\n%s", want, got)
 	}
 }

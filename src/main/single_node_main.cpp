@@ -56,9 +56,9 @@ absl::Status Run(const Args& args) {
   const std::string data_dir = config.storage.data_dir;
   const int node_id = config.consensus.node_id;
 
-  server::StartLogging(data_dir, "gvdb.log", server::ParseLogLevel(config.logging.level));
+  server::StartLogging(config.logging, data_dir, "gvdb.log");
   common::Logger::Instance().Info("Starting GVDB All-in-One Server");
-  server::StartMetricsServer(9090);
+  server::StartMetricsServer(config.server.metrics_port);
 
   consensus::RaftConfig raft_config;
   raft_config.node_id = node_id;
@@ -108,20 +108,23 @@ absl::Status Run(const Args& args) {
                                       .restore_manager = backup.restore,
                                       .shard_write_gate = &shard_write_gate});
 
-  const std::string address = absl::StrCat("0.0.0.0:", config.server.grpc_port);
+  const std::string address =
+      absl::StrCat(config.server.bind_address, ":", config.server.grpc_port);
   ASSIGN_OR_RETURN(auto grpc_server,
-                   server::StartGrpcServer(address, {vectordb_service.get()}, *credentials,
-                                           std::move(interceptors)));
+                   server::StartGrpcServer(address, config.server, {vectordb_service.get()},
+                                           *credentials, std::move(interceptors)));
 
   std::thread ttl_sweep_thread(
       [segment_store] { segment_store->RunTTLSweepLoop(server::ShutdownFlag()); });
 
-  server::PrintBanner("GVDB All-in-One Server", {
-                                                    "gRPC Service: " + address,
-                                                    "Metrics: http://0.0.0.0:9090/metrics",
-                                                    "Node ID: " + std::to_string(node_id),
-                                                    "Data Directory: " + data_dir,
-                                                });
+  server::PrintBanner(
+      "GVDB All-in-One Server",
+      {
+          "gRPC Service: " + address,
+          "Metrics: http://0.0.0.0:" + std::to_string(config.server.metrics_port) + "/metrics",
+          "Node ID: " + std::to_string(node_id),
+          "Data Directory: " + data_dir,
+      });
   server::WaitForShutdown();
 
   ttl_sweep_thread.join();

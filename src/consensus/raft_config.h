@@ -40,6 +40,12 @@ struct RaftConfig {
   // Data directory
   std::string data_dir = "/tmp/gvdb/raft";  // Directory for Raft logs and snapshots
 
+  // A follower starts an election when it hears nothing from the leader for
+  // a random time between election_timeout_ms and twice that value. The
+  // leader sends a heartbeat every heartbeat_interval_ms.
+  int election_timeout_ms = 200;
+  int heartbeat_interval_ms = 100;
+
   // Single-node mode (for testing/development)
   bool single_node_mode = false;  // Disable leader election, always be leader
 
@@ -47,6 +53,7 @@ struct RaftConfig {
   bool IsValid() const {
     if (node_id < 0) return false;
     if (!single_node_mode && peers.empty()) return false;
+    if (heartbeat_interval_ms <= 0 || election_timeout_ms <= heartbeat_interval_ms) return false;
     return true;
   }
 };

@@ -91,13 +91,6 @@ The chart is intentionally minimal. Exposed keys mirror [`deploy/helm/gvdb/value
 | `config.server.maxMessageSizeMb` | `256` |
 | `config.server.maxConcurrentStreams` | `1000` |
 | `config.storage.segmentMaxSizeMb` | `512` |
-| `config.storage.walBufferSizeMb` | `64` |
-| `config.storage.enableCompression` | `true` |
-| `config.storage.compactionThreads` | `2` |
-| `config.index.defaultIndexType` | `"HNSW"` |
-| `config.index.hnswM` | `16` |
-| `config.index.hnswEfConstruction` | `200` |
-| `config.index.hnswEfSearch` | `100` |
 | `config.logging.level` | `"info"` |
 | `config.logging.consoleEnabled` | `true` |
 | `config.logging.fileEnabled` | `false` |

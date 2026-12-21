@@ -37,12 +37,12 @@ struct Args {
 
 absl::Status Run(const Args& args) {
   server::InstallSignalHandlers();
-  server::StartLogging(args.data_dir, "query_node.log");
+  ASSIGN_OR_RETURN(const config::GVDBConfig config, server::LoadConfig(args.config_file));
+  server::StartLogging(config.logging, args.data_dir, "query_node.log");
   common::Logger::Instance().Info("Starting GVDB Query Node (ID: {})", args.node_id);
   const int metrics_port = 9200 + (args.node_id - 200);
   server::StartMetricsServer(metrics_port);
 
-  ASSIGN_OR_RETURN(const config::GVDBConfig config, server::LoadConfig(args.config_file));
   ASSIGN_OR_RETURN(auto internal_tls, server::LoadInternalTls(config.cluster.internal_tls));
 
   auto index_factory = std::make_unique<index::IndexFactory>();
@@ -62,9 +62,9 @@ absl::Status Run(const Args& args) {
       segment_manager, query_executor, std::move(resolver),
       service::VectorDBServiceOptions{.fan_out_tls = internal_tls});
 
-  ASSIGN_OR_RETURN(auto grpc_server,
-                   server::StartGrpcServer(args.bind_address, {vectordb_service.get()},
-                                           internal_tls->ServerCredentials()));
+  ASSIGN_OR_RETURN(auto grpc_server, server::StartGrpcServer(args.bind_address, config.server,
+                                                             {vectordb_service.get()},
+                                                             internal_tls->ServerCredentials()));
 
   server::PrintBanner("GVDB Query Node",
                       {

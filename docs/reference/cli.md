@@ -24,7 +24,7 @@ A flag replaces the value from the YAML file, and the YAML file replaces the bui
 
 ## `gvdb-coordinator`
 
-A cluster program (`gvdb-coordinator`, `gvdb-data-node`, `gvdb-query-node` and `gvdb-proxy`) needs `--config` with a `cluster.internal_tls` block: the certificate for mutual TLS between the cluster processes. Without it, the program stops at startup. See [Security](../operations/security.md#mutual-tls-between-cluster-processes).
+A cluster program (`gvdb-coordinator`, `gvdb-data-node`, `gvdb-query-node` and `gvdb-proxy`) needs `--config` with a `cluster.internal_tls` block: the certificate for mutual TLS between the cluster processes. Without it, the program stops at startup. The program also takes the limits of its gRPC server and the `logging` block from this file. See [Configuration](../operations/configuration.md) and [Security](../operations/security.md#mutual-tls-between-cluster-processes).
 
 ```bash
 gvdb-coordinator \
@@ -46,7 +46,7 @@ gvdb-coordinator \
 | `--raft-peers LIST` | Raft peers as `id:host:port`. The flag turns on multi-node mode. |
 | `--coordinator-grpc-peers LIST` | Coordinator gRPC addresses for the startup peer probe and for the self-remove at shutdown. List them in the same order as `--raft-peers`: node ID 1 is the first. |
 | `--data-dir PATH` | Data folder. Default `/tmp/gvdb/coordinator`. |
-| `--config FILE` | YAML configuration file: the cluster certificate (`cluster.internal_tls`), the object store, auth and the audit log. Required. |
+| `--config FILE` | YAML configuration file: the cluster certificate (`cluster.internal_tls`), the object store and the Raft timeouts. Required. |
 | `--single-node` | Run Raft in single-node mode. This is the default when `--raft-peers` is not given. |
 | `--help`, `-h` | Show the usage text. |
 

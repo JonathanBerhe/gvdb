@@ -5,8 +5,6 @@
 
 #include <csignal>
 
-#include <algorithm>
-#include <cctype>
 #include <chrono>
 #include <exception>
 #include <iostream>
@@ -24,8 +22,6 @@
 namespace gvdb::server {
 
 namespace {
-
-constexpr int kMaxMessageBytes = 256 * 1024 * 1024;
 
 // A signal handler may only do async-signal-safe work. A store to a
 // lock-free atomic is safe, a write to std::cout is not.
@@ -55,22 +51,23 @@ void InstallSignalHandlers() {
 }
 
 common::LogLevel ParseLogLevel(const std::string& name) {
-  std::string lower = name;
-  std::ranges::transform(lower, lower.begin(),
-                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  if (lower == "debug") return common::LogLevel::DEBUG;
-  if (lower == "warn" || lower == "warning") return common::LogLevel::WARN;
-  if (lower == "error") return common::LogLevel::ERROR;
+  if (name == "trace") return common::LogLevel::TRACE;
+  if (name == "debug") return common::LogLevel::DEBUG;
+  if (name == "warn") return common::LogLevel::WARN;
+  if (name == "error") return common::LogLevel::ERROR;
   return common::LogLevel::INFO;
 }
 
-void StartLogging(const std::string& data_dir, const std::string& file_name,
-                  common::LogLevel level) {
+void StartLogging(const config::LoggingConfig& logging, const std::string& data_dir,
+                  const std::string& file_name) {
   common::LogConfig log_config;
-  log_config.file_path = data_dir + "/logs/" + file_name;
-  log_config.console_enabled = true;
-  log_config.file_enabled = true;
-  log_config.level = level;
+  log_config.level = ParseLogLevel(logging.level);
+  log_config.console_enabled = logging.console_enabled;
+  log_config.file_enabled = logging.file_enabled;
+  log_config.file_path =
+      logging.file_path.empty() ? data_dir + "/logs/" + file_name : logging.file_path;
+  log_config.max_file_size = logging.max_file_size_mb * 1024 * 1024;
+  log_config.max_files = logging.max_files;
 
   auto status = common::Logger::Initialize(log_config);
   if (!status.ok()) {
@@ -111,22 +108,25 @@ absl::StatusOr<std::shared_ptr<const rpc::InternalTls>> LoadInternalTls(
 }
 
 absl::StatusOr<std::unique_ptr<grpc::Server>> StartGrpcServer(
-    const std::string& bind_address, const std::vector<grpc::Service*>& services,
+    const std::string& address, const config::ServerConfig& config,
+    const std::vector<grpc::Service*>& services,
     std::shared_ptr<grpc::ServerCredentials> credentials, InterceptorFactories interceptors) {
   grpc::ServerBuilder builder;
-  builder.AddListeningPort(bind_address, std::move(credentials));
+  builder.AddListeningPort(address, std::move(credentials));
   for (auto* service : services) {
     builder.RegisterService(service);
   }
-  builder.SetMaxReceiveMessageSize(kMaxMessageBytes);
-  builder.SetMaxSendMessageSize(kMaxMessageBytes);
+  const int max_message_bytes = config.max_message_size_mb * 1024 * 1024;
+  builder.SetMaxReceiveMessageSize(max_message_bytes);
+  builder.SetMaxSendMessageSize(max_message_bytes);
+  builder.AddChannelArgument(GRPC_ARG_MAX_CONCURRENT_STREAMS, config.max_concurrent_streams);
   if (!interceptors.empty()) {
     builder.experimental().SetInterceptorCreators(std::move(interceptors));
   }
 
   auto server = builder.BuildAndStart();
   if (!server) {
-    return absl::UnavailableError(absl::StrCat("Failed to start gRPC server on ", bind_address));
+    return absl::UnavailableError(absl::StrCat("Failed to start gRPC server on ", address));
   }
   return server;
 }

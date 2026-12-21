@@ -1,74 +1,69 @@
-# GVDB Configuration File
-# This is an example configuration file showing all available options with their defaults
+# Every key of the GVDB configuration file with its default value.
+#
+# All five programs read this file with --config. A key that a file leaves out
+# keeps its default. A key that GVDB does not know stops the program.
 
 server:
+  # Single node only. A cluster program has the flag --bind-address, and its
+  # metrics port follows from its role and its node ID.
   bind_address: "0.0.0.0"
   grpc_port: 50051
   metrics_port: 9090
+
+  # The limits of the gRPC server of every program.
   max_message_size_mb: 256
-  max_concurrent_streams: 1000
+  max_concurrent_streams: 1000  # calls at the same time on one connection
+
+  # The listener that clients connect to: the single node and the proxy.
+  tls:
+    enabled: false
+    cert_path: ""
+    key_path: ""
+    ca_cert_path: ""            # needed for mutual_tls
+    mutual_tls: false           # true: a client needs a certificate
+
+  # The API keys of the clients: the single node and the proxy check them.
+  auth:
+    enabled: false
+    api_keys: []                # keys with the role admin
+    roles: []
+    # roles:
+    #   - key: "admin-key"
+    #     role: admin           # admin, readwrite, readonly or collection_admin
+    #     collections: ["*"]    # "*" means all collections
+    #   - key: "reader-key"
+    #     role: readonly
+    #     collections: ["products", "reviews"]
 
 storage:
-  data_dir: "/tmp/gvdb"
-  segment_max_size_mb: 512
-  wal_buffer_size_mb: 64
-  enable_compression: true
-  compaction_threads: 4
+  data_dir: "/tmp/gvdb"         # single node only, a cluster program has --data-dir
+  segment_max_size_mb: 512      # a segment of this size is sealed
 
-  # Object storage — uncomment to enable tiered storage.
-  # Sealed segments are uploaded to object storage asynchronously after local flush.
-  # Remote segments are lazily downloaded on first access.
-  #
-  # Filesystem (always available, no build flag). "bucket" is a directory; use a
-  # shared/NFS mount for a real cold tier, or a local path for dev and testing:
-  # object_store:
-  #   type: "filesystem"
-  #   bucket: "/var/lib/gvdb/object-store"               # root directory for uploads
-  #   prefix: "gvdb"                                      # object key prefix
-  #   local_cache_size_mb: 256                            # LRU cache for downloaded segments
-  #   upload_threads: 2                                   # async upload concurrency
-  #
-  # S3 / MinIO (build with -DGVDB_WITH_S3=ON):
-  # object_store:
-  #   type: "s3"                                        # "s3" or "minio"
-  #   endpoint: "https://s3.us-east-1.amazonaws.com"    # for MinIO: "http://localhost:9000"
-  #   access_key: ""
-  #   secret_key: ""
-  #   bucket: "gvdb-segments"
-  #   region: "us-east-1"
-  #   prefix: "gvdb"                                    # object key prefix
-  #   use_ssl: true                                     # false for local MinIO
-  #   local_cache_size_mb: 256                           # LRU cache for downloaded segments
-  #   upload_threads: 2                                  # async upload concurrency
-  #
-  # Google Cloud Storage (build with -DGVDB_WITH_GCS=ON):
-  # object_store:
-  #   type: "gcs"
-  #   bucket: "gvdb-segments"
-  #   prefix: "gvdb"
-  #   # Auth is Application Default Credentials. On GKE, bind a Google service
-  #   # account via Workload Identity and leave the fields below empty. For
-  #   # local/dev, set credentials_path (or the GOOGLE_APPLICATION_CREDENTIALS
-  #   # env var) to a service-account JSON key.
-  #   project: ""                                        # optional; ADC usually supplies it
-  #   credentials_path: ""                               # optional service-account JSON
-  #   # endpoint: "http://localhost:4443"                # only to target a fake-gcs-server emulator
-  #   local_cache_size_mb: 256
-  #   upload_threads: 2
+  # The object store for tiered storage. An empty type turns it off. The
+  # program uploads sealed segments after it writes them to the local disk,
+  # and it downloads a remote segment at the first access.
+  object_store:
+    type: ""                    # s3, minio, gcs or filesystem
+    endpoint: ""                # for example "http://minio:9000", or a GCS emulator
+    access_key: ""              # S3 and MinIO only
+    secret_key: ""              # S3 and MinIO only
+    bucket: ""                  # for filesystem: the root directory
+    region: "us-east-1"         # S3 only
+    prefix: "gvdb"              # the start of every object key
+    use_ssl: true               # S3 and MinIO only
+    project: ""                 # GCS only, usually from the default credentials
+    credentials_path: ""        # GCS only, a service account file (JSON)
+    local_cache_size_mb: 256    # local cache for downloaded segments
+    upload_threads: 2
 
-index:
-  default_index_type: "HNSW"
-  hnsw_m: 16
-  hnsw_ef_construction: 200
-  hnsw_ef_search: 100
-  ivf_nlist: 100
-  use_gpu: false
+  # The folder that local backups must be in. Empty turns local backups off.
+  local_backup_dir: ""
 
 logging:
-  level: "info"  # trace, debug, info, warn, error
+  level: "info"                 # trace, debug, info, warn or error
   console_enabled: true
   file_enabled: true
-  file_path: "/tmp/gvdb/logs/gvdb.log"
+  file_path: ""                 # empty: <data folder>/logs/<program>.log
   max_file_size_mb: 100
   max_files: 10
   audit:
@@ -78,13 +73,19 @@ logging:
     max_files: 10
 
 consensus:
-  node_id: 1
-  single_node_mode: true
-  election_timeout_ms: 5000
-  heartbeat_interval_ms: 1000
-  peers: []
-  # Example multi-node configuration:
-  # single_node_mode: false
-  # peers:
-  #   - "node2:50052"
-  #   - "node3:50053"
+  node_id: 1                    # single node only, a cluster program has --node-id
+
+  # Coordinator only. A follower starts an election when it hears nothing from
+  # the leader for a random time between election_timeout_ms and twice that
+  # value.
+  election_timeout_ms: 200
+  heartbeat_interval_ms: 100
+
+# The certificate for mutual TLS between the cluster processes. The
+# coordinator, the data node, the query node and the proxy need all three
+# files. The single node ignores this block.
+cluster:
+  internal_tls:
+    ca_cert_path: ""            # the CA that signs every cluster certificate
+    cert_path: ""               # the certificate of this process
+    key_path: ""                # its private key

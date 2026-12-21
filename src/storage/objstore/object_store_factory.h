@@ -23,8 +23,8 @@ struct ObjectStoreConfig {
   std::string access_key;  // S3/MinIO only
   std::string secret_key;  // S3/MinIO only
   std::string bucket;
-  std::string region;  // S3 only (GCS location is bucket-scoped)
-  std::string prefix;
+  std::string region = "us-east-1";  // S3 only (GCS location is bucket-scoped)
+  std::string prefix = "gvdb";
   // GCS only. project id is usually supplied by ADC; credentials_path points
   // at a service-account JSON for local/dev (equivalently set via the
   // GOOGLE_APPLICATION_CREDENTIALS env var). Both empty on GKE Workload
