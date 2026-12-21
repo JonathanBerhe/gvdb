@@ -42,23 +42,8 @@ grpc::Status ImportOps::BulkImport(const proto::BulkImportRequest& request,
     return rpc::ToGrpcStatus(space.status());
   }
 
-  // Map proto format to internal format
-  storage::ImportFormat format;
-  switch (request.format()) {
-    case proto::PARQUET:
-      format = storage::ImportFormat::PARQUET;
-      break;
-    case proto::NUMPY:
-      format = storage::ImportFormat::NUMPY;
-      break;
-    default:
-      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Unsupported import format");
-  }
-
-  auto result = bulk_importer_->StartImport(
-      request.collection_name(), *collection_id, space->dimension, request.source_uri(), format,
-      request.vector_column().empty() ? "vector" : request.vector_column(),
-      request.id_column().empty() ? "id" : request.id_column());
+  auto result = bulk_importer_->StartImport(request.collection_name(), *collection_id,
+                                            space->dimension, request.source_uri());
 
   if (!result.ok()) {
     return rpc::ToGrpcStatus(result.status());

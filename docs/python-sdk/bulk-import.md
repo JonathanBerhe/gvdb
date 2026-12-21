@@ -3,7 +3,7 @@
 Two paths for loading many vectors:
 
 1. **Client-side importers** — Python reads the file, streams over gRPC. Good for most workloads up to a few million rows.
-2. **Server-side bulk import** — the server reads directly from S3/MinIO. 3–5× faster for billion-scale loads.
+2. **Server-side bulk import** — the server reads a NumPy file directly from S3/MinIO. 3–5× faster for billion-scale loads.
 
 ## Client-side importers
 
@@ -132,16 +132,10 @@ ImportResult(
 
 ## Server-side bulk import
 
-For S3/MinIO-backed loads, skip gRPC entirely — the server downloads the file and writes segments directly:
+For S3/MinIO-backed loads, skip gRPC entirely. The server downloads a float32 NumPy file (`.npy`) of shape `(rows, dimension)` and writes its rows into the collection. Row `r` gets the id `r + 1`:
 
 ```python
-import_id = client.bulk_import(
-    "my_collection",
-    source_uri="s3://my-bucket/embeddings.parquet",
-    format="parquet",           # "parquet" or "numpy"
-    vector_column="vector",
-    id_column="id",
-)
+import_id = client.bulk_import("my_collection", source_uri="s3://my-bucket/embeddings.npy")
 
 status = client.wait_for_import(import_id, poll_interval=2.0, timeout=3600.0)
 # status == {"state": 2, "total_vectors": 1_000_000, "imported_vectors": 1_000_000,
@@ -166,6 +160,8 @@ client.cancel_import(import_id)      # -> True if accepted
 | 4 | CANCELLED |
 
 **The collection must already exist** when you call `bulk_import` — unlike client-side importers, the server-side path does not auto-create collections.
+
+The server reads `.npy` files only. For Parquet, CSV, pandas or AnnData files, or to keep your own ids and metadata, use a client-side importer. The job of a file that is not `.npy` fails, and `error_message` says so.
 
 In a cluster, the proxy sends the import to the data node of the collection, and that node writes every vector. So the collection must have one shard, which is the default. The proxy refuses a collection with more shards with `FAILED_PRECONDITION`: use a client-side importer for it.
 

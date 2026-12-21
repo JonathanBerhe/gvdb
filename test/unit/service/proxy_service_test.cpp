@@ -486,7 +486,6 @@ TEST_CASE_FIXTURE(ProxyServiceTest, "Bulk import calls go to the data node of th
   proto::BulkImportRequest import_request;
   import_request.set_collection_name("test_collection");
   import_request.set_source_uri("s3://bucket/vectors.npy");
-  import_request.set_format(proto::NUMPY);
   proto::BulkImportResponse import_response;
   REQUIRE(proxy_service_->BulkImport(&context, &import_request, &import_response).ok());
   const std::string import_id = import_response.import_id();

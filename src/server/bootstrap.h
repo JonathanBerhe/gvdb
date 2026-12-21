@@ -30,7 +30,8 @@ using InterceptorFactories =
 // The flag that SIGINT and SIGTERM set. Background loops stop when it is true.
 std::atomic<bool>& ShutdownFlag();
 
-// Makes SIGINT and SIGTERM set ShutdownFlag().
+// Makes SIGINT and SIGTERM set ShutdownFlag(). The handler sets only the flag,
+// because a signal handler may only do async-signal-safe work.
 void InstallSignalHandlers();
 
 // The log level for a level name from the configuration: "debug", "warn",

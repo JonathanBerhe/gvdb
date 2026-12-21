@@ -255,7 +255,10 @@ void StopCleanly(Program& program, const std::string& name) {
   const int exit_code = program.Stop();
   INFO(name << " log:\n" << program.Log());
   CHECK_EQ(exit_code, 0);
+  CHECK_NE(program.Log().find("Received a shutdown signal"), std::string::npos);
   CHECK_NE(program.Log().find("Shutdown complete. Goodbye!"), std::string::npos);
+  // The final flush of the logger at exit finds its thread pool.
+  CHECK_EQ(program.Log().find("thread pool doesn't exist anymore"), std::string::npos);
 }
 
 }  // namespace

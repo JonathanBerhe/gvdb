@@ -180,9 +180,9 @@ results = client.hybrid_search(
     text_query="running shoes",       # optional
     sparse_query={42: 0.7, 137: 0.5}, # optional; dict[int, float]
     top_k=10,
-    vector_weight=0.5,                # weights are linear, not RRF
+    vector_weight=0.5,                # optional, 0.5 when not set; 0 turns a query off
     text_weight=0.5,
-    sparse_weight=0.0,
+    sparse_weight=0.5,
     text_field="text",                # metadata field for BM25
     filter_expression="",
     return_metadata=True,
@@ -193,16 +193,10 @@ Any combination of `query_vector`, `text_query`, and `sparse_query` may be provi
 
 ## Server-side bulk import
 
-For large-scale loads, the server can read directly from S3/MinIO — much faster than streaming bytes over gRPC:
+For large-scale loads, the server can read a float32 NumPy file (`.npy`) directly from S3/MinIO — much faster than streaming bytes over gRPC. Row `r` gets the id `r + 1`:
 
 ```python
-import_id = client.bulk_import(
-    "my_collection",
-    source_uri="s3://my-bucket/embeddings.parquet",
-    format="parquet",                # "parquet" or "numpy"
-    vector_column="vector",
-    id_column="id",
-)
+import_id = client.bulk_import("my_collection", source_uri="s3://my-bucket/embeddings.npy")
 
 status = client.wait_for_import(import_id, poll_interval=2.0, timeout=3600.0)
 # status["state"] -> 2 (COMPLETED) on success; see ImportState below
