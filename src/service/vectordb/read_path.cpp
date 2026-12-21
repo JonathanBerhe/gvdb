@@ -366,7 +366,6 @@ grpc::Status ReadPath::HybridSearch(const proto::HybridSearchRequest& request,
     if (!sq.ok()) return rpc::ToGrpcStatus(sq.status());
     sparse_query = std::move(*sq);
   }
-  float sparse_weight = request.sparse_weight() > 0 ? request.sparse_weight() : 0.0f;
 
   // Every segment of the collection, with the ones that replaced a full
   // shard segment.
@@ -375,9 +374,26 @@ grpc::Status ReadPath::HybridSearch(const proto::HybridSearchRequest& request,
     return rpc::ToGrpcStatus(segments.status());
   }
 
-  // Determine weights
-  float vector_weight = request.vector_weight() > 0 ? request.vector_weight() : 0.5f;
-  float text_weight = request.text_weight() > 0 ? request.text_weight() : 0.5f;
+  // A query that the request has gets its weight, or 0.5 when the request
+  // sets none. A missing query gets 0.
+  constexpr float kDefaultWeight = 0.5f;
+  auto weight_of = [](bool has_query, bool has_weight, float weight) {
+    if (!has_query) return 0.0f;
+    return has_weight ? weight : kDefaultWeight;
+  };
+  const float vw = weight_of(has_vector, request.has_vector_weight(), request.vector_weight());
+  const float tw = weight_of(has_text, request.has_text_weight(), request.text_weight());
+  const float sw = weight_of(has_sparse, request.has_sparse_weight(), request.sparse_weight());
+  for (const float weight : {vw, tw, sw}) {
+    if (!std::isfinite(weight) || weight < 0.0f) {
+      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                          "Each hybrid search weight must be a finite number of 0 or more");
+    }
+  }
+  if (vw == 0.0f && tw == 0.0f && sw == 0.0f) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                        "At least one query of a hybrid search needs a weight above 0");
+  }
   std::string text_field = request.text_field().empty() ? "text" : request.text_field();
 
   // Build text index on-the-fly for segments that don't have one. A search
@@ -407,9 +423,6 @@ grpc::Status ReadPath::HybridSearch(const proto::HybridSearchRequest& request,
     // Any combination of vector, text and sparse, with RRF fusion. The
     // handler makes sure that the request has at least one of them.
     core::Vector qv = has_vector ? *query_vector : core::ZeroVector(segment->GetDimension());
-    float vw = has_vector ? vector_weight : 0.0f;
-    float tw = has_text ? text_weight : 0.0f;
-    float sw = has_sparse ? sparse_weight : 0.0f;
 
     auto result = segment->SearchHybrid(qv, request.text_query(), request.top_k(), vw, tw,
                                         text_field, sq_ptr, sw, filter->get());
