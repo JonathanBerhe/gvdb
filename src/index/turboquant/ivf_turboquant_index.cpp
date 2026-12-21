@@ -158,52 +158,6 @@ absl::Status IVFTurboQuantIndex::AddBatch(const std::vector<core::Vector>& vecto
 }
 
 // ============================================================================
-// Remove
-// ============================================================================
-
-absl::Status IVFTurboQuantIndex::Remove(core::VectorId id) {
-  std::unique_lock lock(mutex_);
-
-  uint64_t target = core::ToUInt64(id);
-  for (auto& cluster : clusters_) {
-    for (size_t i = 0; i < cluster.ids.size(); ++i) {
-      if (core::ToUInt64(cluster.ids[i]) == target) {
-        // Swap-and-pop removal
-        size_t last = cluster.num_vectors - 1;
-        if (i != last) {
-          // Swap codes
-          size_t code_bytes = codec_->CodeBytesPerVector();
-          std::memcpy(cluster.codes.data() + i * code_bytes,
-                      cluster.codes.data() + last * code_bytes, code_bytes);
-          cluster.norms[i] = cluster.norms[last];
-          cluster.residual_norms[i] = cluster.residual_norms[last];
-          if (codec_->use_qjl()) {
-            size_t qjl_bytes = codec_->QJLBytesPerVector();
-            std::memcpy(cluster.qjl_bits.data() + i * qjl_bytes,
-                        cluster.qjl_bits.data() + last * qjl_bytes, qjl_bytes);
-          }
-          cluster.ids[i] = cluster.ids[last];
-        }
-
-        // Pop last
-        cluster.codes.resize(last * codec_->CodeBytesPerVector());
-        cluster.norms.pop_back();
-        cluster.residual_norms.pop_back();
-        if (codec_->use_qjl()) {
-          cluster.qjl_bits.resize(last * codec_->QJLBytesPerVector());
-        }
-        cluster.ids.pop_back();
-        cluster.num_vectors--;
-        total_vectors_--;
-        return absl::OkStatus();
-      }
-    }
-  }
-
-  return absl::NotFoundError(absl::StrCat("Vector ID ", core::ToUInt64(id), " not found in index"));
-}
-
-// ============================================================================
 // Search
 // ============================================================================
 

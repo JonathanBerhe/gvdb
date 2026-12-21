@@ -117,10 +117,6 @@ absl::Status MetalFlatIndex::AddBatch(const std::vector<core::Vector>& vectors,
   return absl::OkStatus();
 }
 
-absl::Status MetalFlatIndex::Remove(core::VectorId /*id*/) {
-  return absl::UnimplementedError("Remove not supported for MetalFlatIndex");
-}
-
 absl::StatusOr<core::SearchResult> MetalFlatIndex::Search(const core::Vector& query, int k) {
   if (k <= 0) {
     return absl::InvalidArgumentError(absl::StrCat("k must be positive, got ", k));
