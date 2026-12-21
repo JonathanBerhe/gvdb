@@ -180,7 +180,7 @@ class TestWriteVectors:
             sent = stub.call_args.args[0].vectors
             assert [v.ttl_seconds for v in sent] == [60, 0, 0]
 
-    def test_stream_insert_splits_the_metadata_and_the_ttl(self):
+    def test_stream_insert_splits_every_list(self):
         with GVDBClient("localhost:1") as client:
             client._stub = MagicMock()
             client.stream_insert(
@@ -189,6 +189,7 @@ class TestWriteVectors:
                 [[float(i)] for i in range(1, 6)],
                 batch_size=2,
                 metadata=[{"n": 1}, {"n": 2}, {"n": 3}],
+                sparse_vectors=[{1: 1.0}, {}, {3: 3.0}, {4: 4.0}],
                 ttl_seconds=[10, 0, 30, 40],
             )
             chunks = list(client._stub.StreamInsert.call_args.args[0])
@@ -196,6 +197,8 @@ class TestWriteVectors:
             sent = [v for c in chunks for v in c.vectors]
             assert [v.vector.values[0] for v in sent] == [1, 2, 3, 4, 5]
             assert [v.metadata.fields["n"].int_value for v in sent] == [1, 2, 3, 0, 0]
+            sparse = [list(v.sparse_vector.indices) for v in sent]
+            assert sparse == [[1], [], [3], [4], []]
             assert [v.ttl_seconds for v in sent] == [10, 0, 30, 40, 0]
 
     def test_stream_insert_refuses_fewer_vectors_than_ids(self):

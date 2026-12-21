@@ -264,11 +264,13 @@ class GVDBClient:
         *,
         batch_size: int = 10000,
         metadata: Optional[list[dict]] = None,
+        sparse_vectors: Optional[list[dict[int, float]]] = None,
         ttl_seconds: Optional[list[int]] = None,
     ) -> int:
         """Stream insert vectors in batches. Returns total number inserted.
 
         Args:
+            sparse_vectors: Optional list of sparse vectors as {dim_index: value} dicts.
             ttl_seconds: Optional per-vector TTL in seconds (0 = no expiration).
         """
 
@@ -280,6 +282,9 @@ class GVDBClient:
                     # An index, not a slice: too few vectors must be an error.
                     [vectors[i] for i in range(start, end)],
                     metadata=metadata[start:end] if metadata else None,
+                    sparse_vectors=sparse_vectors[start:end]
+                    if sparse_vectors
+                    else None,
                     ttl_seconds=ttl_seconds[start:end] if ttl_seconds else None,
                 )
                 yield pb.InsertRequest(

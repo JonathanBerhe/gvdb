@@ -114,7 +114,7 @@ class TestSDK:
         )
         assert result["upserted_count"] == 2
 
-    def test_12_upsert_sparse_vectors(self, client):
+    def test_12_write_sparse_vectors(self, client):
         def sparse_ids(index):
             results = client.hybrid_search(
                 COLLECTION, sparse_query={index: 1.0}, sparse_weight=1.0, top_k=5
@@ -133,6 +133,16 @@ class TestSDK:
         # An upsert without a sparse vector removes the old one.
         client.upsert(COLLECTION, ids[1:], vectors[1:])
         assert sparse_ids(70) == [1]
+
+        client.stream_insert(
+            COLLECTION,
+            [80001, 80002],
+            vectors,
+            batch_size=1,
+            sparse_vectors=[{70: 3.0}, {95: 1.0}],
+        )
+        assert sparse_ids(70) == [80001, 1]
+        assert sparse_ids(95) == [80002]
 
     def test_12_ttl(self, client):
         ids = [90001, 90002, 90003, 90004]

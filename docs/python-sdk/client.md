@@ -97,7 +97,8 @@ total = client.stream_insert(
     vectors=big_vector_list,
     batch_size=10_000,
     metadata=None,
-    ttl_seconds=None,   # optional, one value per vector
+    sparse_vectors=None,   # optional, dict[int, float] per vector
+    ttl_seconds=None,      # optional, one value per vector
 )
 ```
 
