@@ -63,6 +63,8 @@ class SegmentManager : public ISegmentStore {
 
   [[nodiscard]] absl::Status AddReplicatedSegment(std::unique_ptr<Segment> segment) override;
 
+  [[nodiscard]] core::SegmentId NewSegmentId() override;
+
   // ========== Data Operations ==========
 
   [[nodiscard]] absl::Status WriteVectors(core::SegmentId segment_id,

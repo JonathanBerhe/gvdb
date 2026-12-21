@@ -190,6 +190,11 @@ class Segment {
   // can occupy the original id space).
   void SetSegmentIdForRestore(core::SegmentId segment_id);
 
+  // Remove every vector that is not in `shard`. Same restore-only contract as
+  // SetCollectionIdForRestore. A segment that loses vectors also loses its
+  // indexes, and AddReplicatedSegment builds the vector index again.
+  void KeepShardForRestore(const core::ShardScope& shard);
+
   // Get all vector IDs in this segment
   [[nodiscard]] std::vector<core::VectorId> GetAllVectorIds() const;
 

@@ -552,6 +552,11 @@ core::SegmentId SegmentManager::AllocateSegmentId() {
   return core::MakeSegmentId(next_segment_id_++);
 }
 
+core::SegmentId SegmentManager::NewSegmentId() {
+  std::unique_lock lock(mutex_);
+  return AllocateSegmentId();
+}
+
 void SegmentManager::ReserveSegmentId(core::SegmentId id) {
   std::unique_lock lock(mutex_);
   ReserveSegmentIdLocked(id);
