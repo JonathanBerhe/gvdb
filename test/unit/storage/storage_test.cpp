@@ -2016,6 +2016,58 @@ TEST_CASE_FIXTURE(RotationTest, "RotationPreservesCollectionMapping") {
   CHECK_EQ(s2->GetId(), *seg2);
 }
 
+TEST_CASE_FIXTURE(RotationTest, "A rotated segment never takes the id of a shard") {
+  // Two shards of collection 2, of which this node holds the first one.
+  const auto other = core::MakeCollectionId(2);
+  const auto first_shard = core::ShardSegmentId(other, 0);
+  const auto second_shard = core::ShardSegmentId(other, 1);
+  const auto full = core::ShardSegmentId(collection_id_, 0);
+  const auto create = [&](core::SegmentId id, core::CollectionId collection) {
+    return manager_->CreateSegmentWithId(id, collection, dimension_, metric_,
+                                         core::IndexType::FLAT);
+  };
+  core::IndexConfig flat;
+  flat.index_type = core::IndexType::FLAT;
+  flat.dimension = dimension_;
+  flat.metric_type = metric_;
+  REQUIRE(create(full, collection_id_).ok());
+  REQUIRE(create(first_shard, other).ok());
+  for (const auto id : {full, first_shard}) {
+    REQUIRE(manager_->WriteVectors(id, MakeVectors(4), MakeIds(4)).ok());
+    REQUIRE(manager_->SealSegment(id, flat).ok());
+    REQUIRE(manager_->FlushSegment(id).ok());
+  }
+
+  // After a restart both segments are sealed, so a write to collection 1
+  // makes a new segment.
+  manager_ =
+      std::make_unique<storage::SegmentManager>(test_dir_, index_factory_.get(), kTinyMaxSize);
+  REQUIRE(manager_->LoadAllSegments().ok());
+  auto* rotated = manager_->GetWritableSegment(collection_id_);
+  REQUIRE(rotated != nullptr);
+  CHECK_GE(core::ToUInt32(rotated->GetId()), core::kFirstStoreSegmentId);
+
+  // The second shard of collection 2 moves to this node.
+  CHECK(create(second_shard, other).ok());
+}
+
+TEST_CASE_FIXTURE(RotationTest, "A new segment gets an id above every reserved id") {
+  const auto first = manager_->CreateSegment(collection_id_, dimension_, metric_);
+  REQUIRE(first.ok());
+  const auto reserved = core::MakeSegmentId(core::ToUInt32(*first) + 100);
+
+  manager_->ReserveSegmentId(reserved);
+  const auto second = manager_->CreateSegment(collection_id_, dimension_, metric_);
+  REQUIRE(second.ok());
+  CHECK_GT(core::ToUInt32(*second), core::ToUInt32(reserved));
+
+  // The id of a shard changes nothing.
+  manager_->ReserveSegmentId(core::ShardSegmentId(collection_id_, 0));
+  const auto third = manager_->CreateSegment(collection_id_, dimension_, metric_);
+  REQUIRE(third.ok());
+  CHECK_EQ(core::ToUInt32(*third), core::ToUInt32(*second) + 1);
+}
+
 TEST_CASE_FIXTURE(RotationTest, "SetSealCallback_ThreadSafe") {
   auto seg_result = manager_->CreateSegment(collection_id_, dimension_, metric_);
   REQUIRE(seg_result.ok());

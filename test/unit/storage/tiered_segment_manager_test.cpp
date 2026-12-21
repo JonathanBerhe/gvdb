@@ -265,6 +265,25 @@ TEST_CASE_FIXTURE(TieredTest, "ManifestDiscovery") {
   CHECK_EQ(entries[0].vector_count, 50);
 }
 
+TEST_CASE_FIXTURE(TieredTest, "A new segment does not take the id of an uploaded one") {
+  // The manifest lists a segment that is not on the local disk, for example
+  // because the disk is new.
+  ManifestEntry uploaded;
+  uploaded.segment_id = core::kFirstStoreSegmentId + 1'000'000'005;
+  uploaded.collection_id = core::ToUInt32(collection_id_);
+  uploaded.dimension = dimension_;
+  uploaded.vector_count = 50;
+  auto object_store = std::make_unique<InMemoryObjectStore>();
+  REQUIRE(object_store->PutObject(kManifestKey, SegmentManifest::Serialize({uploaded})).ok());
+
+  auto tiered =
+      MakeTieredOver(std::move(object_store), /*upload_threads=*/1, std::chrono::seconds(3)).tiered;
+  REQUIRE(tiered->LoadAllSegments().ok());
+  const auto created = tiered->CreateSegment(collection_id_, dimension_, metric_);
+  REQUIRE(created.ok());
+  CHECK_EQ(core::ToUInt32(*created), uploaded.segment_id + 1);
+}
+
 TEST_CASE_FIXTURE(TieredTest, "DropUploadedSegmentRemovesRemoteCopy") {
   // A long retry delay keeps the marker's failed upload in place for the
   // whole test.
