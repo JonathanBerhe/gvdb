@@ -7,7 +7,6 @@
 #include <chrono>
 #include <memory>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -22,6 +21,7 @@
 #include "core/status.h"
 #include "core/types.h"
 #include "internal.pb.h"
+#include "server/background_threads.h"
 #include "server/bootstrap.h"
 #include "server/builders.h"
 #include "server/cluster_steps.h"
@@ -113,8 +113,9 @@ absl::Status Run(const Args& args) {
       server::StartGrpcServer(args.bind_address, {internal_service.get(), vectordb_service.get()},
                               internal_tls->ServerCredentials(), std::move(interceptors)));
 
-  std::thread build_thread([data_node] { data_node->RunBuildLoop(server::ShutdownFlag()); });
-  std::thread ttl_sweep_thread([data_node] { data_node->RunTTLSweepLoop(server::ShutdownFlag()); });
+  server::BackgroundThreads background(server::ShutdownFlag());
+  background.Start([data_node] { data_node->RunBuildLoop(server::ShutdownFlag()); });
+  background.Start([data_node] { data_node->RunTTLSweepLoop(server::ShutdownFlag()); });
 
   server::PrintBanner("GVDB Data Node",
                       {
@@ -135,8 +136,7 @@ absl::Status Run(const Args& args) {
   // work at once. DrainAndStop joins the heartbeat loop first, so no READY
   // heartbeat can overwrite the DRAINING one.
   if (heartbeat) heartbeat->DrainAndStop();
-  build_thread.join();
-  ttl_sweep_thread.join();
+  background.StopAndJoin();
   heartbeat.reset();
 
   // Keep serving until the coordinator moved the shards off this node:

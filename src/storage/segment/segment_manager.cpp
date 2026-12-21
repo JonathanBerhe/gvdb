@@ -17,6 +17,7 @@
 #include "absl/strings/str_cat.h"
 #include "common/file_util.h"
 #include "common/logger.h"
+#include "common/stop_wait.h"
 #include "core/config.h"
 #include "core/status.h"
 
@@ -662,8 +663,10 @@ std::vector<core::SegmentId> SegmentManager::GetAllSegmentIds() const {
 void SegmentManager::RunTTLSweepLoop(const std::atomic<bool>& shutdown) {
   common::Logger::Instance().Info("TTL sweep loop started");
   while (!shutdown.load(std::memory_order_relaxed)) {
-    std::this_thread::sleep_for(std::chrono::seconds(Segment::kTTLSweepIntervalSeconds));
-    if (shutdown.load(std::memory_order_relaxed)) break;
+    if (common::SleepUnlessStopped(shutdown,
+                                   std::chrono::seconds(Segment::kTTLSweepIntervalSeconds))) {
+      break;
+    }
 
     auto all_seg_ids = GetAllSegmentIds();
     for (auto seg_id : all_seg_ids) {

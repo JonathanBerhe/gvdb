@@ -394,8 +394,6 @@ class CachedCoordinatorResolver : public ICollectionResolver {
     return ids;
   }
 
-  proto::internal::InternalService::Stub* GetCoordinatorStub() override { return stub_.get(); }
-
   absl::StatusOr<std::vector<ShardTarget>> GetShardTargets(
       const std::string& collection_name) override {
     grpc::ClientContext context;

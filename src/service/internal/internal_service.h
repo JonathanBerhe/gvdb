@@ -82,16 +82,16 @@ class InternalService final : public proto::internal::InternalService::Service {
                                proto::internal::RebalanceShardsResponse* response) override;
 
   // =========================================================================
-  // Segment Replication (Data Node → Data Node)
+  // Segment Replication (Coordinator → Data Nodes)
   // =========================================================================
 
   grpc::Status ReplicateSegment(grpc::ServerContext* context,
-                                const proto::internal::ReplicateSegmentRequest* request,
+                                grpc::ServerReader<proto::internal::SegmentPart>* reader,
                                 proto::internal::ReplicateSegmentResponse* response) override;
 
   grpc::Status GetSegment(grpc::ServerContext* context,
                           const proto::internal::GetSegmentRequest* request,
-                          proto::internal::GetSegmentResponse* response) override;
+                          grpc::ServerWriter<proto::internal::SegmentPart>* writer) override;
 
   grpc::Status ListSegments(grpc::ServerContext* context,
                             const proto::internal::ListSegmentsRequest* request,

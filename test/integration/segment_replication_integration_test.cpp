@@ -54,7 +54,7 @@ class SegmentReplicationIntegrationTest {
 
     coord_query_executor_ = std::make_shared<compute::QueryExecutor>(*coord_segment_store_);
 
-    // Create InternalService (serves GetSegment RPC)
+    // Create InternalService (serves GetCollectionMetadata and RouteQuery)
     internal_service_ = std::make_unique<service::InternalService>(
         shard_manager_, coord_segment_store_, coord_query_executor_,
         service::InternalServiceOptions{.coordinator = coordinator_});
@@ -71,30 +71,11 @@ class SegmentReplicationIntegrationTest {
     REQUIRE_GT(server_port_, 0);
 
     server_address_ = absl::StrFormat("localhost:%d", server_port_);
-
-    // Create data node's segment manager (separate storage, won't have segments initially)
-    data_segment_store_ = std::make_shared<storage::SegmentManager>((dir_ / "data_node").string(),
-                                                                    index_factory_.get());
-
-    data_query_executor_ = std::make_shared<compute::QueryExecutor>(*data_segment_store_);
-
-    // Create data node's VectorDBService in distributed mode
-    auto resolver =
-        service::MakeCachedCoordinatorResolver(server_address_, *gvdb::test::ClusterTls());
-    data_vectordb_service_ = std::make_unique<service::VectorDBService>(
-        data_segment_store_, data_query_executor_, std::move(resolver));
   }
 
   ~SegmentReplicationIntegrationTest() {
-    // The data node's resolver holds a channel to the server. Close it
-    // first: a graceful server shutdown waits until each open client
-    // connection answers the server's GOAWAY, and on macOS an idle
-    // in-process channel answers only at gRPC's next client backup poll
-    // (every 5 s).
-    data_vectordb_service_.reset();
     server_->Shutdown();
     coord_segment_store_->Clear();
-    data_segment_store_->Clear();
   }
 
   ScopedTempDir dir_{"gvdb_segment_replication"};
@@ -108,166 +89,10 @@ class SegmentReplicationIntegrationTest {
   std::shared_ptr<compute::QueryExecutor> coord_query_executor_;
   std::unique_ptr<service::InternalService> internal_service_;
 
-  // Data node components
-  std::shared_ptr<storage::ISegmentStore> data_segment_store_;
-  std::shared_ptr<compute::QueryExecutor> data_query_executor_;
-  std::unique_ptr<service::VectorDBService> data_vectordb_service_;
-
   std::unique_ptr<grpc::Server> server_;
   int server_port_ = 0;
   std::string server_address_;
 };
-
-// Test: Data node pulls segment from coordinator on search
-TEST_CASE_FIXTURE(SegmentReplicationIntegrationTest, "DataNodePullsSegmentOnSearch") {
-  // 1. Create collection on coordinator
-  auto collection_id = coordinator_->CreateCollection("test_collection", 128, core::MetricType::L2,
-                                                      core::IndexType::FLAT, 1);
-  REQUIRE(collection_id.ok());
-
-  // 2. Create segment on coordinator using ShardSegmentId scheme
-  core::SegmentId segment_id = core::ShardSegmentId(*collection_id, 0);
-  auto create_seg_status = coord_segment_store_->CreateSegmentWithId(
-      segment_id, *collection_id, 128, core::MetricType::L2, core::IndexType::FLAT);
-  REQUIRE(create_seg_status.ok());
-
-  // Insert some test vectors
-  std::vector<core::Vector> vectors;
-  std::vector<core::VectorId> ids;
-  for (int i = 0; i < 10; i++) {
-    std::vector<float> data(128);
-    for (int j = 0; j < 128; j++) {
-      data[j] = static_cast<float>(i * 128 + j);
-    }
-    vectors.emplace_back(data);
-    ids.push_back(core::MakeVectorId(i + 1));
-  }
-
-  auto insert_status = coord_segment_store_->WriteVectors(segment_id, vectors, ids);
-  REQUIRE(insert_status.ok());
-
-  // 3. Also create segment on data node (simulate coordinator push)
-  auto dn_create = data_segment_store_->CreateSegmentWithId(
-      segment_id, *collection_id, 128, core::MetricType::L2, core::IndexType::FLAT);
-  REQUIRE(dn_create.ok());
-  auto* dn_seg = data_segment_store_->GetSegment(segment_id);
-  REQUIRE_NE(dn_seg, nullptr);
-  auto dn_insert = dn_seg->AddVectors(vectors, ids);
-  REQUIRE(dn_insert.ok());
-  core::IndexConfig cfg;
-  cfg.index_type = core::IndexType::FLAT;
-  cfg.dimension = 128;
-  cfg.metric_type = core::MetricType::L2;
-  (void)data_segment_store_->SealSegment(segment_id, cfg);
-
-  // 4. Build gRPC Search request
-  proto::SearchRequest request;
-  request.set_collection_name("test_collection");
-  request.set_top_k(3);
-
-  // Query vector (similar to vector 0)
-  auto* query_proto = request.mutable_query_vector();
-  query_proto->set_dimension(128);
-  for (int j = 0; j < 128; j++) {
-    query_proto->add_values(static_cast<float>(j));
-  }
-
-  // 5. Execute search on data node (should trigger segment pull)
-  grpc::ServerContext context;
-  proto::SearchResponse response;
-
-  grpc::Status status = data_vectordb_service_->Search(&context, &request, &response);
-
-  // 6. Verify search succeeded
-  INFO("Search failed: " << status.error_message());
-  REQUIRE(status.ok());
-  CHECK_GT(response.results_size(), 0);
-  CHECK_LE(response.results_size(), 3);
-
-  // 7. Verify search results are reasonable (vector 0 should be closest)
-  CHECK_EQ(response.results(0).id(), 1);  // VectorId 1 (index 0)
-}
-
-// Test: Multiple searches reuse cached segment
-TEST_CASE_FIXTURE(SegmentReplicationIntegrationTest, "MultipleSearchesReuseCachedSegment") {
-  // Create collection and segment on coordinator
-  auto collection_id = coordinator_->CreateCollection("reuse_test", 64, core::MetricType::L2,
-                                                      core::IndexType::FLAT, 1);
-  REQUIRE(collection_id.ok());
-
-  core::SegmentId segment_id = core::ShardSegmentId(*collection_id, 0);
-
-  // Create segment on coordinator
-  if (!coord_segment_store_->GetSegment(segment_id)) {
-    auto cs = coord_segment_store_->CreateSegmentWithId(
-        segment_id, *collection_id, 64, core::MetricType::L2, core::IndexType::FLAT);
-    REQUIRE(cs.ok());
-  }
-
-  // Insert vectors
-  std::vector<core::Vector> vectors;
-  std::vector<core::VectorId> ids;
-  for (int i = 0; i < 5; i++) {
-    std::vector<float> data(64, static_cast<float>(i));
-    vectors.emplace_back(data);
-    ids.push_back(core::MakeVectorId(i + 1));
-  }
-  REQUIRE(coord_segment_store_->WriteVectors(segment_id, vectors, ids).ok());
-
-  // Create segment on data node too (simulate push replication)
-  if (!data_segment_store_->GetSegment(segment_id)) {
-    auto ds = data_segment_store_->CreateSegmentWithId(segment_id, *collection_id, 64,
-                                                       core::MetricType::L2, core::IndexType::FLAT);
-    REQUIRE(ds.ok());
-    auto* dn_seg = data_segment_store_->GetSegment(segment_id);
-    REQUIRE(dn_seg->AddVectors(vectors, ids).ok());
-    core::IndexConfig cfg;
-    cfg.index_type = core::IndexType::FLAT;
-    cfg.dimension = 64;
-    cfg.metric_type = core::MetricType::L2;
-    (void)data_segment_store_->SealSegment(segment_id, cfg);
-  }
-
-  // First search
-  proto::SearchRequest request1;
-  request1.set_collection_name("reuse_test");
-  request1.set_top_k(2);
-  auto* query1 = request1.mutable_query_vector();
-  query1->set_dimension(64);
-  for (int j = 0; j < 64; j++) {
-    query1->add_values(0.0f);
-  }
-
-  grpc::ServerContext context1;
-  proto::SearchResponse response1;
-  grpc::Status status1 = data_vectordb_service_->Search(&context1, &request1, &response1);
-  REQUIRE(status1.ok());
-
-  // Verify segment is now cached
-  auto* cached_segment = data_segment_store_->GetSegment(segment_id);
-  REQUIRE_NE(cached_segment, nullptr);
-
-  // Second search (should reuse cached segment)
-  proto::SearchRequest request2;
-  request2.set_collection_name("reuse_test");
-  request2.set_top_k(2);
-  auto* query2 = request2.mutable_query_vector();
-  query2->set_dimension(64);
-  for (int j = 0; j < 64; j++) {
-    query2->add_values(4.0f);  // Different query
-  }
-
-  grpc::ServerContext context2;
-  proto::SearchResponse response2;
-  grpc::Status status2 = data_vectordb_service_->Search(&context2, &request2, &response2);
-  REQUIRE(status2.ok());
-  REQUIRE_GT(response2.results_size(), 0);
-
-  // The cached search must still find the right neighbour: the all-4.0
-  // query equals vector index 4, which has id 5.
-  CHECK_EQ(response2.results(0).id(), 5);
-  CHECK(response2.results(0).distance() == doctest::Approx(0.0f));
-}
 
 // Test: Search against a registered backend that isn't actually listening.
 //

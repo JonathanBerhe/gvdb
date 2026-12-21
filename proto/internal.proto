@@ -98,10 +98,12 @@ message SegmentInfo {
   reserved "size_bytes", "is_sealed", "created_at", "sealed_at";
 }
 
-message ReplicateSegmentRequest {
-  SegmentInfo segment_info = 1;
-  uint32 target_node_id = 2;
-  bytes segment_data = 3;  // Serialized segment data
+// A piece of a serialized segment. A segment can be larger than the limit of
+// one gRPC message, so it travels as a stream of parts.
+message SegmentPart {
+  SegmentInfo segment_info = 1;  // Only in the first part
+  uint64 total_bytes = 2;        // The size of all data, only in the first part
+  bytes data = 3;                // The next bytes of the segment
 }
 
 message ReplicateSegmentResponse {
@@ -111,11 +113,6 @@ message ReplicateSegmentResponse {
 
 message GetSegmentRequest {
   uint64 segment_id = 1;
-}
-
-message GetSegmentResponse {
-  SegmentInfo segment_info = 1;
-  bytes segment_data = 2;
 }
 
 message ListSegmentsRequest {
@@ -596,9 +593,10 @@ service InternalService {
   rpc GetShardAssignments(GetShardAssignmentsRequest) returns (GetShardAssignmentsResponse);
   rpc RebalanceShards(RebalanceShardsRequest) returns (RebalanceShardsResponse);
 
-  // Segment replication (Data Node → Data Node)
-  rpc ReplicateSegment(ReplicateSegmentRequest) returns (ReplicateSegmentResponse);
-  rpc GetSegment(GetSegmentRequest) returns (GetSegmentResponse);
+  // Segment replication (Coordinator → Data Nodes). The coordinator reads the
+  // parts of a segment from one data node and writes them to another one.
+  rpc ReplicateSegment(stream SegmentPart) returns (ReplicateSegmentResponse);
+  rpc GetSegment(GetSegmentRequest) returns (stream SegmentPart);
   rpc ListSegments(ListSegmentsRequest) returns (ListSegmentsResponse);
   rpc DeleteSegment(DeleteSegmentRequest) returns (DeleteSegmentResponse);
 
