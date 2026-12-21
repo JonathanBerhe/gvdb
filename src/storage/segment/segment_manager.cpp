@@ -6,15 +6,18 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <mutex>
 #include <ranges>
+#include <system_error>
 #include <thread>
 #include <utility>
 
 #include "absl/strings/str_cat.h"
 #include "common/logger.h"
 #include "core/config.h"
+#include "core/status.h"
 
 namespace gvdb::storage {
 
@@ -32,6 +35,36 @@ uint32_t FirstSegmentIdOfThisRun() {
   const int64_t age = std::chrono::duration_cast<seconds>(system_clock::now() - kStart).count();
   return core::kFirstStoreSegmentId +
          static_cast<uint32_t>(std::clamp<int64_t>(age, 0, 1'000'000'000));
+}
+
+// The type, dimension and metric of the segment, with the default
+// parameters of the index type.
+core::IndexConfig DefaultIndexConfig(const Segment& segment) {
+  core::IndexConfig config;
+  config.index_type = segment.GetIndexType();
+  config.dimension = segment.GetDimension();
+  config.metric_type = segment.GetMetric();
+  return config;
+}
+
+// Reads the index file of a segment into `index` and makes sure that the
+// result fits the segment.
+absl::Status ReadIndexFile(const std::string& path, const Segment& segment,
+                           core::IVectorIndex& index) {
+  // The sizes in a damaged file can make an allocation throw.
+  try {
+    RETURN_IF_ERROR(index.Deserialize(path));
+  } catch (const std::exception& e) {
+    return absl::DataLossError(e.what());
+  }
+  if (index.GetVectorCount() != segment.GetVectorCount() ||
+      index.GetDimension() != segment.GetDimension() ||
+      index.GetMetricType() != segment.GetMetric()) {
+    return absl::DataLossError(absl::StrCat(
+        "the index has ", index.GetVectorCount(), " vectors of dimension ", index.GetDimension(),
+        ", the segment has ", segment.GetVectorCount(), " of dimension ", segment.GetDimension()));
+  }
+  return absl::OkStatus();
 }
 
 }  // namespace
@@ -190,6 +223,24 @@ absl::Status SegmentManager::DropSegment(core::SegmentId id, bool delete_files) 
   return absl::OkStatus();
 }
 
+void SegmentManager::LoadSavedIndex(Segment& segment) {
+  const std::string path = GetSegmentPath(segment.GetId()) + "/index.faiss";
+  std::error_code ec;
+  if (!index_factory_ || segment.GetVectorCount() == 0 || !std::filesystem::exists(path, ec)) {
+    return;
+  }
+  auto index = index_factory_->CreateIndex(DefaultIndexConfig(segment));
+  auto status = index.ok() ? ReadIndexFile(path, segment, **index) : index.status();
+  if (!status.ok()) {
+    common::Logger::Instance().Warn("Cannot use the saved index of segment {}, building it: {}",
+                                    core::ToUInt32(segment.GetId()), status.message());
+    return;
+  }
+  // The state is the same as after a rebuild.
+  segment.index_ = std::move(*index);
+  segment.state_ = core::SegmentState::SEALED;
+}
+
 void SegmentManager::RebuildIndexIfMissing(Segment* segment) {
   if (!segment || !index_factory_) return;
   if (segment->GetVectorCount() == 0 || segment->HasIndex()) return;
@@ -200,12 +251,7 @@ void SegmentManager::RebuildIndexIfMissing(Segment* segment) {
     return;
   }
 
-  core::IndexConfig config;
-  config.index_type = segment->GetIndexType();
-  config.dimension = segment->GetDimension();
-  config.metric_type = segment->GetMetric();
-
-  auto index_result = index_factory_->CreateIndex(config);
+  auto index_result = index_factory_->CreateIndex(DefaultIndexConfig(*segment));
   if (!index_result.ok()) {
     common::Logger::Instance().Warn("Failed to create index for segment {}: {}",
                                     core::ToUInt32(segment->GetId()),
@@ -232,7 +278,7 @@ absl::Status SegmentManager::LoadSegment(core::SegmentId id) {
 
   auto segment = std::move(segment_result.value());
 
-  // Rebuild index if segment has vectors (makes it searchable)
+  LoadSavedIndex(*segment);
   RebuildIndexIfMissing(segment.get());
 
   std::unique_lock lock(mutex_);
