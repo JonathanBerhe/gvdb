@@ -175,6 +175,64 @@ class TestBulkImport:
             client._stub.BulkImport.assert_not_called()
 
 
+class TestWriteVectors:
+    @pytest.mark.parametrize("method", ["insert", "upsert"])
+    def test_sends_sorted_sparse_vectors(self, method):
+        with GVDBClient("localhost:1") as client:
+            client._stub = MagicMock()
+            getattr(client, method)(
+                "docs",
+                [1, 2, 3],
+                [[0.1, 0.2]] * 3,
+                metadata=[{"tag": "a"}, {}, {}],
+                sparse_vectors=[{9: 0.5, 2: 1.5}, {}],
+            )
+            stub = client._stub.Insert if method == "insert" else client._stub.Upsert
+            first, empty, missing = stub.call_args.args[0].vectors
+            assert list(first.sparse_vector.indices) == [2, 9]
+            assert list(first.sparse_vector.values) == [1.5, 0.5]
+            assert first.metadata.fields["tag"].string_value == "a"
+            assert not empty.HasField("sparse_vector")
+            assert not missing.HasField("sparse_vector")
+
+    @pytest.mark.parametrize("method", ["insert", "upsert"])
+    def test_sends_the_ttl_of_each_vector(self, method):
+        with GVDBClient("localhost:1") as client:
+            client._stub = MagicMock()
+            getattr(client, method)("docs", [1, 2, 3], [[0.1]] * 3, ttl_seconds=[60, 0])
+            stub = client._stub.Insert if method == "insert" else client._stub.Upsert
+            sent = stub.call_args.args[0].vectors
+            assert [v.ttl_seconds for v in sent] == [60, 0, 0]
+
+    def test_stream_insert_splits_every_list(self):
+        with GVDBClient("localhost:1") as client:
+            client._stub = MagicMock()
+            client.stream_insert(
+                "docs",
+                [1, 2, 3, 4, 5],
+                [[float(i)] for i in range(1, 6)],
+                batch_size=2,
+                metadata=[{"n": 1}, {"n": 2}, {"n": 3}],
+                sparse_vectors=[{1: 1.0}, {}, {3: 3.0}, {4: 4.0}],
+                ttl_seconds=[10, 0, 30, 40],
+            )
+            chunks = list(client._stub.StreamInsert.call_args.args[0])
+            assert [[v.id for v in c.vectors] for c in chunks] == [[1, 2], [3, 4], [5]]
+            sent = [v for c in chunks for v in c.vectors]
+            assert [v.vector.values[0] for v in sent] == [1, 2, 3, 4, 5]
+            assert [v.metadata.fields["n"].int_value for v in sent] == [1, 2, 3, 0, 0]
+            sparse = [list(v.sparse_vector.indices) for v in sent]
+            assert sparse == [[1], [], [3], [4], []]
+            assert [v.ttl_seconds for v in sent] == [10, 0, 30, 40, 0]
+
+    def test_stream_insert_refuses_fewer_vectors_than_ids(self):
+        with GVDBClient("localhost:1") as client:
+            client._stub = MagicMock()
+            client.stream_insert("docs", [1, 2, 3], [[0.1]] * 2)
+            with pytest.raises(IndexError):
+                list(client._stub.StreamInsert.call_args.args[0])
+
+
 class TestToProtoMetadata:
     def test_unwraps_zero_dim_scalars_and_ignores_arrays(self):
         meta = _to_proto_metadata(
