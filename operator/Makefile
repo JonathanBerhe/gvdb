@@ -41,9 +41,14 @@ help: ## Display this help.
 
 ##@ Development
 
+# The Helm chart holds copies of the generated CRDs and of the generated role.
+CHART_DIR ?= ../deploy/helm/gvdb-operator
+
 .PHONY: manifests
-manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and CustomResourceDefinition objects.
+manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and CustomResourceDefinition objects, also for the Helm chart.
 	"$(CONTROLLER_GEN)" rbac:roleName=manager-role crd webhook paths="./..." output:crd:artifacts:config=config/crd/bases
+	cp config/crd/bases/*.yaml "$(CHART_DIR)/crds/"
+	cp config/rbac/role.yaml "$(CHART_DIR)/files/role.yaml"
 
 .PHONY: generate
 generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.
