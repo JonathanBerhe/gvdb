@@ -26,7 +26,6 @@ TEST_CASE("BackupManifest: top-level round-trip preserves every field") {
   m.size_bytes = 2147483648ULL;
   m.shards.push_back(BackupShardRef{0, "test/backups/bk/shards/0/shard.manifest.json"});
   m.shards.push_back(BackupShardRef{1, "test/backups/bk/shards/1/shard.manifest.json"});
-  m.incremental_from = "";
   m.gvdb_version = "1.3.0-rc.1";
 
   auto json = BackupManifest::SerializeTop(m);
@@ -116,7 +115,7 @@ TEST_CASE("BackupManifest: rejects unsupported version") {
                     R"("collection_id":0,"collection_name":"","dimension":0,"metric":0,)"
                     R"("index_type":0,"num_shards":0,"replication_factor":0},)"
                     R"("created_at_unix_ms":0,"vector_count":0,"size_bytes":0,"shards":[],)"
-                    R"("incremental_from":"","gvdb_version":""})";
+                    R"("gvdb_version":""})";
   auto r = BackupManifest::DeserializeTop(bad);
   CHECK_FALSE(r.ok());
   CHECK(std::string(r.status().message()).find("Unsupported") != std::string::npos);
