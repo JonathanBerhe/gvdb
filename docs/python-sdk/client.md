@@ -82,6 +82,8 @@ result = client.upsert(
 # result == {"upserted_count": 2, "inserted_count": 1, "updated_count": 1}
 ```
 
+`upsert` replaces an existing id in the segment that holds it, and adds a new id. The new vector and metadata replace the whole old record, so its sparse vector and its TTL go away. When an id comes twice in one call, the last entry wins. When a sealed segment holds one of the ids, the call fails with `FAILED_PRECONDITION` and writes nothing. See [Segment lifecycle](../features/persistence.md#segment-lifecycle).
+
 ### Stream insert
 
 For large batches, use `stream_insert` — it chunks the ids/vectors into `batch_size` pieces and uses a gRPC client-streaming RPC:
