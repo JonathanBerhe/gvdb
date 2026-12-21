@@ -141,13 +141,8 @@ client = GVDBClient("localhost:50051")
 # Create the target collection (bulk_import does NOT auto-create)
 client.create_collection("catalog", dimension=768)
 
-import_id = client.bulk_import(
-    "catalog",
-    source_uri="s3://my-bucket/embeddings.parquet",
-    format="parquet",
-    vector_column="vector",
-    id_column="id",
-)
+# The server reads a float32 .npy file; row r gets the id r + 1
+import_id = client.bulk_import("catalog", source_uri="s3://my-bucket/embeddings.npy")
 
 status = client.wait_for_import(import_id, poll_interval=2.0, timeout=3600.0)
 print(status)

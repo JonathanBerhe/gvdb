@@ -3,6 +3,7 @@
 
 #include "common/logger.h"
 
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 
@@ -88,10 +89,10 @@ absl::Status Logger::Initialize(const LogConfig& config) {
 
     // Create logger (async or sync)
     if (config.async) {
-      // Initialize thread pool for async logging
-      spdlog::init_thread_pool(config.async_queue_size, 1);
+      instance_->thread_pool_ =
+          std::make_shared<spdlog::details::thread_pool>(config.async_queue_size, 1);
       instance_->logger_ = std::make_shared<spdlog::async_logger>(
-          "gvdb", sinks.begin(), sinks.end(), spdlog::thread_pool(),
+          "gvdb", sinks.begin(), sinks.end(), instance_->thread_pool_,
           spdlog::async_overflow_policy::block);
     } else {
       instance_->logger_ = std::make_shared<spdlog::logger>("gvdb", sinks.begin(), sinks.end());
@@ -107,6 +108,13 @@ absl::Status Logger::Initialize(const LogConfig& config) {
     instance_.reset();
     return absl::InternalError(std::string("Failed to initialize logger: ") + ex.what());
   }
+
+  // The sinks use static objects of spdlog, such as the console mutex, that
+  // the program destroys at exit in an order that it does not control. A
+  // function that std::atexit registers now runs before the destructors of
+  // the static objects that exist already, so the last flush finds them.
+  static std::once_flag shutdown_at_exit;
+  std::call_once(shutdown_at_exit, [] { std::atexit(&Logger::Shutdown); });
 
   return absl::OkStatus();
 }
@@ -131,11 +139,13 @@ void Logger::Flush() {
 }
 
 void Logger::Shutdown() {
+  // The registry of spdlog holds the logger as its default logger. Clear
+  // the registry first, while the thread pool of the logger is alive.
+  spdlog::shutdown();
   if (instance_) {
     instance_->Flush();
     instance_.reset();
   }
-  spdlog::shutdown();
 }
 
 // ============================================================================
