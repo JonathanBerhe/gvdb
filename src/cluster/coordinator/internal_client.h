@@ -27,13 +27,14 @@ class IInternalServiceClient {
                                      const proto::internal::DeleteSegmentRequest& request,
                                      proto::internal::DeleteSegmentResponse* response) = 0;
 
-  virtual grpc::Status ReplicateSegment(grpc::ClientContext* context,
-                                        const proto::internal::ReplicateSegmentRequest& request,
-                                        proto::internal::ReplicateSegmentResponse* response) = 0;
+  // Writes the parts of a segment. The response is set after Finish.
+  virtual std::unique_ptr<grpc::ClientWriterInterface<proto::internal::SegmentPart>>
+  ReplicateSegment(grpc::ClientContext* context,
+                   proto::internal::ReplicateSegmentResponse* response) = 0;
 
-  virtual grpc::Status GetSegment(grpc::ClientContext* context,
-                                  const proto::internal::GetSegmentRequest& request,
-                                  proto::internal::GetSegmentResponse* response) = 0;
+  // Reads the parts of a segment.
+  virtual std::unique_ptr<grpc::ClientReaderInterface<proto::internal::SegmentPart>> GetSegment(
+      grpc::ClientContext* context, const proto::internal::GetSegmentRequest& request) = 0;
 
   virtual grpc::Status ListSegments(grpc::ClientContext* context,
                                     const proto::internal::ListSegmentsRequest& request,
@@ -98,13 +99,11 @@ class GrpcInternalServiceClient : public IInternalServiceClient {
                              const proto::internal::DeleteSegmentRequest& request,
                              proto::internal::DeleteSegmentResponse* response) override;
 
-  grpc::Status ReplicateSegment(grpc::ClientContext* context,
-                                const proto::internal::ReplicateSegmentRequest& request,
-                                proto::internal::ReplicateSegmentResponse* response) override;
+  std::unique_ptr<grpc::ClientWriterInterface<proto::internal::SegmentPart>> ReplicateSegment(
+      grpc::ClientContext* context, proto::internal::ReplicateSegmentResponse* response) override;
 
-  grpc::Status GetSegment(grpc::ClientContext* context,
-                          const proto::internal::GetSegmentRequest& request,
-                          proto::internal::GetSegmentResponse* response) override;
+  std::unique_ptr<grpc::ClientReaderInterface<proto::internal::SegmentPart>> GetSegment(
+      grpc::ClientContext* context, const proto::internal::GetSegmentRequest& request) override;
 
   grpc::Status ListSegments(grpc::ClientContext* context,
                             const proto::internal::ListSegmentsRequest& request,

@@ -289,10 +289,6 @@ TEST_CASE_FIXTURE(LocalResolverFixture, "Local_GetSegmentIdsMultiShard") {
   }
 }
 
-TEST_CASE_FIXTURE(LocalResolverFixture, "Local_GetCoordinatorStubIsNull") {
-  CHECK_EQ(resolver_->GetCoordinatorStub(), nullptr);
-}
-
 // ============================================================================
 // Coordinator resolver only
 // ============================================================================

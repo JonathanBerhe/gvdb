@@ -100,7 +100,8 @@ class Coordinator {
   void RunConsistencyCheck();
   size_t GetRepairQueueSize() const;
 
-  // Replicate segment data from source node to target node
+  // Copies a segment from the source node to the target node, part by part.
+  // The coordinator never holds the whole segment.
   absl::Status ReplicateSegmentData(core::SegmentId segment_id, core::NodeId source_node,
                                     core::NodeId target_node);
 

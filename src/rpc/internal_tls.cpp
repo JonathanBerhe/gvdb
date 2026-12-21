@@ -20,6 +20,7 @@
 #include "absl/strings/str_cat.h"
 #include "common/logger.h"
 #include "core/status.h"
+#include "rpc/message_limits.h"
 #include "rpc/tls_files.h"
 
 namespace gvdb::rpc {
@@ -224,12 +225,14 @@ std::shared_ptr<grpc::ServerCredentials> InternalTls::ServerCredentials() const 
 }
 
 std::shared_ptr<grpc::Channel> InternalTls::MakeChannel(const std::string& target) const {
-  return grpc::CreateChannel(target, channel_credentials_);
+  return MakeChannel(target, grpc::ChannelArguments());
 }
 
 std::shared_ptr<grpc::Channel> InternalTls::MakeChannel(const std::string& target,
                                                         const grpc::ChannelArguments& args) const {
-  return grpc::CreateCustomChannel(target, channel_credentials_, args);
+  grpc::ChannelArguments channel_args(args);
+  channel_args.SetMaxReceiveMessageSize(kMaxMessageBytes);
+  return grpc::CreateCustomChannel(target, channel_credentials_, channel_args);
 }
 
 SSL_CTX* InternalTls::NewServerSslContext() const {

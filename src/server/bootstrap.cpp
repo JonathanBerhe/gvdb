@@ -19,13 +19,12 @@
 #include "common/file_util.h"
 #include "common/metrics.h"
 #include "core/status.h"
+#include "rpc/message_limits.h"
 #include "rpc/tls_files.h"
 
 namespace gvdb::server {
 
 namespace {
-
-constexpr int kMaxMessageBytes = 256 * 1024 * 1024;
 
 // A signal handler may only do async-signal-safe work. A store to a
 // lock-free atomic is safe, a write to std::cout is not.
@@ -118,8 +117,8 @@ absl::StatusOr<std::unique_ptr<grpc::Server>> StartGrpcServer(
   for (auto* service : services) {
     builder.RegisterService(service);
   }
-  builder.SetMaxReceiveMessageSize(kMaxMessageBytes);
-  builder.SetMaxSendMessageSize(kMaxMessageBytes);
+  builder.SetMaxReceiveMessageSize(rpc::kMaxMessageBytes);
+  builder.SetMaxSendMessageSize(rpc::kMaxMessageBytes);
   if (!interceptors.empty()) {
     builder.experimental().SetInterceptorCreators(std::move(interceptors));
   }
