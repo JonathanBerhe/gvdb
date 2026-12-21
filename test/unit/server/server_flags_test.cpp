@@ -47,19 +47,15 @@ TEST_CASE("FlagSet stores values and keeps the defaults of flags that are not gi
   std::string address = "0.0.0.0:1";
   std::string data_dir = "/default";
   int node_id = 7;
-  size_t memory_gb = 8;
   FlagSet flags;
   flags.AddString("--bind-address", "ADDR", "", &address);
   flags.AddString("--data-dir", "PATH", "", &data_dir);
   flags.AddInt("--node-id", "ID", "", &node_id);
-  flags.AddSize("--memory-limit-gb", "SIZE", "", &memory_gb);
 
-  CHECK_FALSE(
-      ParseArgs(flags, {"--bind-address", "host:2", "--node-id", "42", "--memory-limit-gb", "16"}));
+  CHECK_FALSE(ParseArgs(flags, {"--bind-address", "host:2", "--node-id", "42"}));
   CHECK_EQ(address, "host:2");
   CHECK_EQ(data_dir, "/default");
   CHECK_EQ(node_id, 42);
-  CHECK_EQ(memory_gb, 16u);
 }
 
 TEST_CASE("FlagSet list flags append the items of each use") {

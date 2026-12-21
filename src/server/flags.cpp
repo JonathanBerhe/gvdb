@@ -4,6 +4,7 @@
 #include "server/flags.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <iostream>
 #include <print>
@@ -47,12 +48,6 @@ void FlagSet::AddString(std::string name, std::string value_name, std::string he
 void FlagSet::AddInt(std::string name, std::string value_name, std::string help, int* target) {
   AddValue(std::move(name), std::move(value_name), std::move(help),
            [target](const std::string& value) { *target = std::stoi(value); });
-}
-
-void FlagSet::AddSize(std::string name, std::string value_name, std::string help,
-                      std::size_t* target) {
-  AddValue(std::move(name), std::move(value_name), std::move(help),
-           [target](const std::string& value) { *target = std::stoull(value); });
 }
 
 void FlagSet::AddList(std::string name, std::string value_name, std::string help,

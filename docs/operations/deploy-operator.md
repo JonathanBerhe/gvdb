@@ -56,14 +56,12 @@ spec:
       size: 2Gi
   dataNode:
     replicas: 3
-    memoryLimitGb: 16
     terminationGracePeriodSeconds: 60
     storage:
       size: 50Gi
       storageClassName: gp3      # or premium-rwo (GKE) / managed-csi-premium (AKS)
   queryNode:
     replicas: 2
-    memoryLimitGb: 16
     storage:
       size: 10Gi
   proxy:

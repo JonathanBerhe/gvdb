@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include <cstddef>
 #include <functional>
 #include <optional>
 #include <ostream>
@@ -26,7 +25,6 @@ class FlagSet {
   void AddString(std::string name, std::string value_name, std::string help, std::string* target,
                  std::string env = "");
   void AddInt(std::string name, std::string value_name, std::string help, int* target);
-  void AddSize(std::string name, std::string value_name, std::string help, std::size_t* target);
   // A comma-separated list. Each use of the flag appends its items. The
   // environment variable replaces the whole list.
   void AddList(std::string name, std::string value_name, std::string help,
