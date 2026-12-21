@@ -93,12 +93,10 @@ spec:
               esac
               NODE_ID=$((ORDINAL + 1))
               CLUSTER_DOMAIN="{{ include "gvdb.clusterDomain" . }}"
-              ADVERTISE="${HOSTNAME}.{{ include "gvdb.coordinator.serviceName" . }}.{{ .Release.Namespace }}.svc.${CLUSTER_DOMAIN}:50051"
               RAFT_ADVERTISE="${HOSTNAME}.{{ include "gvdb.coordinator.serviceName" . }}.{{ .Release.Namespace }}.svc.${CLUSTER_DOMAIN}:8300"
               exec /usr/local/bin/gvdb-coordinator \
                 --node-id $NODE_ID \
                 --bind-address 0.0.0.0:50051 \
-                --advertise-address $ADVERTISE \
                 --raft-address 0.0.0.0:8300 \
                 --raft-advertise-address $RAFT_ADVERTISE \
                 --data-dir /data/gvdb/coordinator \
