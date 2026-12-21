@@ -108,10 +108,10 @@ class Program {
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
   }
 
-  // Sends SIGTERM, then waits like Wait(). The TTL sweep loop of the single
-  // node and the data node sleeps 30 s and reads the shutdown flag only
-  // after each sleep, so their exit can take that long.
-  int Stop(seconds timeout = seconds(60)) {
+  // Sends SIGTERM, then waits like Wait(). The background loops read the
+  // shutdown flag at least every 100 ms (common/stop_wait.h), so a program
+  // that needs longer than `timeout` to stop fails the test.
+  int Stop(seconds timeout = seconds(20)) {
     ::kill(pid_, SIGTERM);
     return Wait(timeout);
   }
@@ -263,7 +263,9 @@ void StopCleanly(Program& program, const std::string& name) {
 
 }  // namespace
 
-TEST_CASE("Every server program exits with 0 after --help and with 1 after an unknown flag") {
+TEST_CASE(
+    "Every server program exits with 0 after --help and with 1 after an unknown flag or a bad "
+    "value") {
   ScopedTempDir dir("gvdb_programs");
   for (const std::string path : {GVDB_SINGLE_NODE_BIN, GVDB_COORDINATOR_BIN, GVDB_DATA_NODE_BIN,
                                  GVDB_QUERY_NODE_BIN, GVDB_PROXY_BIN}) {
@@ -275,6 +277,11 @@ TEST_CASE("Every server program exits with 0 after --help and with 1 after an un
     Program unknown(path, {"--no-such-flag"}, dir / "unknown.log");
     CHECK_EQ(unknown.Wait(), 1);
     CHECK_NE(unknown.Log().find("Unknown argument: --no-such-flag"), std::string::npos);
+
+    Program not_a_number(path, {"--node-id", "abc"}, dir / "not_a_number.log");
+    CHECK_EQ(not_a_number.Wait(), 1);
+    CHECK_NE(not_a_number.Log().find("Invalid value for --node-id: abc is not an integer"),
+             std::string::npos);
   }
 }
 
