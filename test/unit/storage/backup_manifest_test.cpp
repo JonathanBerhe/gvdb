@@ -52,6 +52,19 @@ TEST_CASE("BackupManifest: top-level round-trip preserves every field") {
   CHECK_EQ(r.gvdb_version, "1.3.0-rc.1");
 }
 
+TEST_CASE("BackupManifest: loads a manifest with a field that it does not know") {
+  BackupManifestV1 m;
+  m.backup_id = "bk-old";
+  m.gvdb_version = "0.38.0";
+  auto json = BackupManifest::SerializeTop(m);
+  json.insert(1, R"("incremental_from":"",)");
+
+  auto loaded = BackupManifest::DeserializeTop(json);
+  REQUIRE(loaded.ok());
+  CHECK_EQ(loaded->backup_id, "bk-old");
+  CHECK_EQ(loaded->gvdb_version, "0.38.0");
+}
+
 TEST_CASE("BackupManifest: shard round-trip with nested files") {
   ShardManifestV1 m;
   m.manifest_version = 1;

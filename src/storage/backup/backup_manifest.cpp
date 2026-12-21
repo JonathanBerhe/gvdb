@@ -229,7 +229,7 @@ absl::StatusOr<BackupManifestV1> BackupManifest::DeserializeTop(const std::strin
     if (!s.ok()) return s.status();
     m.shards.push_back(std::move(*s));
   }
-  ParseString(json, "gvdb_version", m.gvdb_version);          // optional
+  ParseString(json, "gvdb_version", m.gvdb_version);  // optional
   return m;
 }
 
