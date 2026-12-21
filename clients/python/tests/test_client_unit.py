@@ -129,6 +129,30 @@ class TestGetReturnMetadata:
             assert req.return_metadata is False
 
 
+class TestHybridSearchWeights:
+    def test_sends_no_weight_that_the_caller_does_not_set(self):
+        with GVDBClient("localhost:1") as client:
+            client._stub = MagicMock()
+            client._stub.HybridSearch.return_value = pb.HybridSearchResponse()
+            client.hybrid_search("docs", text_query="running")
+            req = client._stub.HybridSearch.call_args.args[0]
+            assert not req.HasField("vector_weight")
+            assert not req.HasField("text_weight")
+            assert not req.HasField("sparse_weight")
+
+    def test_sends_a_weight_of_zero(self):
+        with GVDBClient("localhost:1") as client:
+            client._stub = MagicMock()
+            client._stub.HybridSearch.return_value = pb.HybridSearchResponse()
+            client.hybrid_search(
+                "docs", query_vector=[1.0, 0.0], text_query="running", text_weight=0.0
+            )
+            req = client._stub.HybridSearch.call_args.args[0]
+            assert req.HasField("text_weight")
+            assert req.text_weight == 0.0
+            assert not req.HasField("vector_weight")
+
+
 class TestBulkImport:
     def test_sends_the_collection_and_the_uri(self):
         with GVDBClient("localhost:1") as client:
