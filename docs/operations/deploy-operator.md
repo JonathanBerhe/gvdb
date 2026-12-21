@@ -31,6 +31,12 @@ helm install gvdb-operator oci://ghcr.io/jonathanberhe/charts/gvdb-operator \
 
 This installs the controller Deployment, the `GVDBCluster` / `GVDBBackup` / `GVDBRestore` CRDs, and the RBAC the operator needs to reconcile clusters across namespaces.
 
+`helm upgrade` does not install or change CRDs. Before you upgrade the operator, apply the CRDs of the new chart:
+
+```bash
+helm show crds oci://ghcr.io/jonathanberhe/charts/gvdb-operator | kubectl apply --server-side -f -
+```
+
 Verify:
 
 ```bash
