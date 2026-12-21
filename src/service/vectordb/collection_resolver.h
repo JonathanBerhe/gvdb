@@ -91,9 +91,6 @@ class ICollectionResolver {
   // List all collections
   virtual std::vector<CollectionInfo> ListCollections() = 0;
 
-  // Get the total number of collections (for metrics)
-  virtual size_t CollectionCount() = 0;
-
   // Get all segment IDs for a collection (for multi-shard search)
   // Coordinator: returns error (data ops not supported)
   virtual absl::StatusOr<std::vector<core::SegmentId>> GetSegmentIds(const std::string& name) = 0;

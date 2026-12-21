@@ -14,7 +14,6 @@
 #include "common/file_util.h"
 #include "common/json_util.h"
 #include "common/logger.h"
-#include "common/metrics.h"
 #include "core/collection_name.h"
 #include "core/status.h"
 #include "core/type_names.h"
@@ -107,7 +106,6 @@ class LocalCollectionResolver : public ICollectionResolver {
     }
 
     entries_[name] = entry;
-    common::MetricsRegistry::Instance().SetCollectionCount(entries_.size());
     PersistRegistryLocked();
     return id;
   }
@@ -119,17 +117,22 @@ class LocalCollectionResolver : public ICollectionResolver {
       return absl::NotFoundError("Collection not found: " + name);
     }
 
-    for (const auto& seg_id : it->second.segment_ids) {
+    // The store has more segments than the entry when a segment was full.
+    for (const auto& seg_id : segment_store_->GetCollectionSegments(it->second.id)) {
       (void)segment_store_->DropSegment(seg_id, true);
     }
 
     entries_.erase(it);
-    common::MetricsRegistry::Instance().SetCollectionCount(entries_.size());
     PersistRegistryLocked();
     return absl::OkStatus();
   }
 
   std::vector<CollectionInfo> ListCollections() override {
+    std::unordered_map<uint32_t, uint64_t> vectors;
+    for (const auto& segment : segment_store_->CountVectors()) {
+      vectors[core::ToUInt32(segment.collection_id)] += segment.vectors;
+    }
+
     std::shared_lock lock(mutex_);
     std::vector<CollectionInfo> result;
     result.reserve(entries_.size());
@@ -140,20 +143,10 @@ class LocalCollectionResolver : public ICollectionResolver {
       info.dimension = entry.dimension;
       info.metric_type = entry.metric;
       info.index_type = entry.index_type;
-      uint64_t total_vectors = 0;
-      for (const auto& seg_id : entry.segment_ids) {
-        auto* segment = segment_store_->GetSegment(seg_id);
-        if (segment) total_vectors += segment->GetVectorCount();
-      }
-      info.vector_count = total_vectors;
+      info.vector_count = vectors[core::ToUInt32(entry.id)];
       result.push_back(info);
     }
     return result;
-  }
-
-  size_t CollectionCount() override {
-    std::shared_lock lock(mutex_);
-    return entries_.size();
   }
 
   absl::StatusOr<std::vector<core::SegmentId>> GetSegmentIds(const std::string& name) override {
@@ -253,7 +246,6 @@ class LocalCollectionResolver : public ICollectionResolver {
       entries_[name] = std::move(entry);
       ++loaded;
     }
-    common::MetricsRegistry::Instance().SetCollectionCount(entries_.size());
     common::Logger::Instance().Info(
         "Loaded collection registry from {}: {} collection(s), next_id={}", registry_path_, loaded,
         next_id_);
@@ -316,8 +308,6 @@ class CoordinatorCollectionResolver : public ICollectionResolver {
     return result;
   }
 
-  size_t CollectionCount() override { return coordinator_->ListCollections().size(); }
-
   absl::StatusOr<std::vector<core::SegmentId>> GetSegmentIds(const std::string&) override {
     return absl::UnimplementedError("Data operations not supported on coordinator nodes");
   }
@@ -378,8 +368,6 @@ class CachedCoordinatorResolver : public ICollectionResolver {
     // Distributed nodes don't have a full collection list
     return {};
   }
-
-  size_t CollectionCount() override { return cache_->Size(); }
 
   absl::StatusOr<std::vector<core::SegmentId>> GetSegmentIds(const std::string& name) override {
     auto id_result = GetCollectionId(name);

@@ -145,6 +145,51 @@ func (NodeStatus) EnumDescriptor() ([]byte, []int) {
 	return file_internal_proto_rawDescGZIP(), []int{1}
 }
 
+// The vectors that a data node holds as the primary, by collection ID.
+type VectorCounts struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ByCollection  map[uint32]uint64      `protobuf:"bytes,1,rep,name=by_collection,json=byCollection,proto3" json:"by_collection,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *VectorCounts) Reset() {
+	*x = VectorCounts{}
+	mi := &file_internal_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VectorCounts) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VectorCounts) ProtoMessage() {}
+
+func (x *VectorCounts) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VectorCounts.ProtoReflect.Descriptor instead.
+func (*VectorCounts) Descriptor() ([]byte, []int) {
+	return file_internal_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *VectorCounts) GetByCollection() map[uint32]uint64 {
+	if x != nil {
+		return x.ByCollection
+	}
+	return nil
+}
+
 type NodeInfo struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	NodeId      uint32                 `protobuf:"varint,1,opt,name=node_id,json=nodeId,proto3" json:"node_id,omitempty"`
@@ -156,13 +201,16 @@ type NodeInfo struct {
 	MemoryTotalBytes uint64 `protobuf:"varint,7,opt,name=memory_total_bytes,json=memoryTotalBytes,proto3" json:"memory_total_bytes,omitempty"`
 	DiskUsedBytes    uint64 `protobuf:"varint,8,opt,name=disk_used_bytes,json=diskUsedBytes,proto3" json:"disk_used_bytes,omitempty"`
 	DiskTotalBytes   uint64 `protobuf:"varint,9,opt,name=disk_total_bytes,json=diskTotalBytes,proto3" json:"disk_total_bytes,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// Only the regular heartbeat of a data node sets it. Without it, the
+	// coordinator keeps the counts of the last heartbeat.
+	VectorCounts  *VectorCounts `protobuf:"bytes,13,opt,name=vector_counts,json=vectorCounts,proto3" json:"vector_counts,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *NodeInfo) Reset() {
 	*x = NodeInfo{}
-	mi := &file_internal_proto_msgTypes[0]
+	mi := &file_internal_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -174,7 +222,7 @@ func (x *NodeInfo) String() string {
 func (*NodeInfo) ProtoMessage() {}
 
 func (x *NodeInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[0]
+	mi := &file_internal_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -187,7 +235,7 @@ func (x *NodeInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NodeInfo.ProtoReflect.Descriptor instead.
 func (*NodeInfo) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{0}
+	return file_internal_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *NodeInfo) GetNodeId() uint32 {
@@ -246,6 +294,13 @@ func (x *NodeInfo) GetDiskTotalBytes() uint64 {
 	return 0
 }
 
+func (x *NodeInfo) GetVectorCounts() *VectorCounts {
+	if x != nil {
+		return x.VectorCounts
+	}
+	return nil
+}
+
 type ShardAssignment struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	ShardId       uint32                 `protobuf:"varint,1,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
@@ -257,7 +312,7 @@ type ShardAssignment struct {
 
 func (x *ShardAssignment) Reset() {
 	*x = ShardAssignment{}
-	mi := &file_internal_proto_msgTypes[1]
+	mi := &file_internal_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -269,7 +324,7 @@ func (x *ShardAssignment) String() string {
 func (*ShardAssignment) ProtoMessage() {}
 
 func (x *ShardAssignment) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[1]
+	mi := &file_internal_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -282,7 +337,7 @@ func (x *ShardAssignment) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShardAssignment.ProtoReflect.Descriptor instead.
 func (*ShardAssignment) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{1}
+	return file_internal_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *ShardAssignment) GetShardId() uint32 {
@@ -315,7 +370,7 @@ type GetShardAssignmentsRequest struct {
 
 func (x *GetShardAssignmentsRequest) Reset() {
 	*x = GetShardAssignmentsRequest{}
-	mi := &file_internal_proto_msgTypes[2]
+	mi := &file_internal_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -327,7 +382,7 @@ func (x *GetShardAssignmentsRequest) String() string {
 func (*GetShardAssignmentsRequest) ProtoMessage() {}
 
 func (x *GetShardAssignmentsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[2]
+	mi := &file_internal_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -340,7 +395,7 @@ func (x *GetShardAssignmentsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetShardAssignmentsRequest.ProtoReflect.Descriptor instead.
 func (*GetShardAssignmentsRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{2}
+	return file_internal_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *GetShardAssignmentsRequest) GetCollectionId() uint32 {
@@ -359,7 +414,7 @@ type GetShardAssignmentsResponse struct {
 
 func (x *GetShardAssignmentsResponse) Reset() {
 	*x = GetShardAssignmentsResponse{}
-	mi := &file_internal_proto_msgTypes[3]
+	mi := &file_internal_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -371,7 +426,7 @@ func (x *GetShardAssignmentsResponse) String() string {
 func (*GetShardAssignmentsResponse) ProtoMessage() {}
 
 func (x *GetShardAssignmentsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[3]
+	mi := &file_internal_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -384,7 +439,7 @@ func (x *GetShardAssignmentsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetShardAssignmentsResponse.ProtoReflect.Descriptor instead.
 func (*GetShardAssignmentsResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{3}
+	return file_internal_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *GetShardAssignmentsResponse) GetAssignments() []*ShardAssignment {
@@ -403,7 +458,7 @@ type RebalanceShardsRequest struct {
 
 func (x *RebalanceShardsRequest) Reset() {
 	*x = RebalanceShardsRequest{}
-	mi := &file_internal_proto_msgTypes[4]
+	mi := &file_internal_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -415,7 +470,7 @@ func (x *RebalanceShardsRequest) String() string {
 func (*RebalanceShardsRequest) ProtoMessage() {}
 
 func (x *RebalanceShardsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[4]
+	mi := &file_internal_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -428,7 +483,7 @@ func (x *RebalanceShardsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RebalanceShardsRequest.ProtoReflect.Descriptor instead.
 func (*RebalanceShardsRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{4}
+	return file_internal_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *RebalanceShardsRequest) GetCollectionId() uint32 {
@@ -448,7 +503,7 @@ type RebalanceShardsResponse struct {
 
 func (x *RebalanceShardsResponse) Reset() {
 	*x = RebalanceShardsResponse{}
-	mi := &file_internal_proto_msgTypes[5]
+	mi := &file_internal_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -460,7 +515,7 @@ func (x *RebalanceShardsResponse) String() string {
 func (*RebalanceShardsResponse) ProtoMessage() {}
 
 func (x *RebalanceShardsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[5]
+	mi := &file_internal_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -473,7 +528,7 @@ func (x *RebalanceShardsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RebalanceShardsResponse.ProtoReflect.Descriptor instead.
 func (*RebalanceShardsResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{5}
+	return file_internal_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *RebalanceShardsResponse) GetShardsMoved() uint32 {
@@ -502,7 +557,7 @@ type SegmentInfo struct {
 
 func (x *SegmentInfo) Reset() {
 	*x = SegmentInfo{}
-	mi := &file_internal_proto_msgTypes[6]
+	mi := &file_internal_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -514,7 +569,7 @@ func (x *SegmentInfo) String() string {
 func (*SegmentInfo) ProtoMessage() {}
 
 func (x *SegmentInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[6]
+	mi := &file_internal_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -527,7 +582,7 @@ func (x *SegmentInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SegmentInfo.ProtoReflect.Descriptor instead.
 func (*SegmentInfo) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{6}
+	return file_internal_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *SegmentInfo) GetSegmentId() uint64 {
@@ -569,7 +624,7 @@ type ReplicateSegmentRequest struct {
 
 func (x *ReplicateSegmentRequest) Reset() {
 	*x = ReplicateSegmentRequest{}
-	mi := &file_internal_proto_msgTypes[7]
+	mi := &file_internal_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -581,7 +636,7 @@ func (x *ReplicateSegmentRequest) String() string {
 func (*ReplicateSegmentRequest) ProtoMessage() {}
 
 func (x *ReplicateSegmentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[7]
+	mi := &file_internal_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -594,7 +649,7 @@ func (x *ReplicateSegmentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplicateSegmentRequest.ProtoReflect.Descriptor instead.
 func (*ReplicateSegmentRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{7}
+	return file_internal_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ReplicateSegmentRequest) GetSegmentInfo() *SegmentInfo {
@@ -628,7 +683,7 @@ type ReplicateSegmentResponse struct {
 
 func (x *ReplicateSegmentResponse) Reset() {
 	*x = ReplicateSegmentResponse{}
-	mi := &file_internal_proto_msgTypes[8]
+	mi := &file_internal_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -640,7 +695,7 @@ func (x *ReplicateSegmentResponse) String() string {
 func (*ReplicateSegmentResponse) ProtoMessage() {}
 
 func (x *ReplicateSegmentResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[8]
+	mi := &file_internal_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -653,7 +708,7 @@ func (x *ReplicateSegmentResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReplicateSegmentResponse.ProtoReflect.Descriptor instead.
 func (*ReplicateSegmentResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{8}
+	return file_internal_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *ReplicateSegmentResponse) GetSuccess() bool {
@@ -679,7 +734,7 @@ type GetSegmentRequest struct {
 
 func (x *GetSegmentRequest) Reset() {
 	*x = GetSegmentRequest{}
-	mi := &file_internal_proto_msgTypes[9]
+	mi := &file_internal_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -691,7 +746,7 @@ func (x *GetSegmentRequest) String() string {
 func (*GetSegmentRequest) ProtoMessage() {}
 
 func (x *GetSegmentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[9]
+	mi := &file_internal_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -704,7 +759,7 @@ func (x *GetSegmentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSegmentRequest.ProtoReflect.Descriptor instead.
 func (*GetSegmentRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{9}
+	return file_internal_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *GetSegmentRequest) GetSegmentId() uint64 {
@@ -724,7 +779,7 @@ type GetSegmentResponse struct {
 
 func (x *GetSegmentResponse) Reset() {
 	*x = GetSegmentResponse{}
-	mi := &file_internal_proto_msgTypes[10]
+	mi := &file_internal_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -736,7 +791,7 @@ func (x *GetSegmentResponse) String() string {
 func (*GetSegmentResponse) ProtoMessage() {}
 
 func (x *GetSegmentResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[10]
+	mi := &file_internal_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -749,7 +804,7 @@ func (x *GetSegmentResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSegmentResponse.ProtoReflect.Descriptor instead.
 func (*GetSegmentResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{10}
+	return file_internal_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *GetSegmentResponse) GetSegmentInfo() *SegmentInfo {
@@ -776,7 +831,7 @@ type ListSegmentsRequest struct {
 
 func (x *ListSegmentsRequest) Reset() {
 	*x = ListSegmentsRequest{}
-	mi := &file_internal_proto_msgTypes[11]
+	mi := &file_internal_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -788,7 +843,7 @@ func (x *ListSegmentsRequest) String() string {
 func (*ListSegmentsRequest) ProtoMessage() {}
 
 func (x *ListSegmentsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[11]
+	mi := &file_internal_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -801,7 +856,7 @@ func (x *ListSegmentsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSegmentsRequest.ProtoReflect.Descriptor instead.
 func (*ListSegmentsRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{11}
+	return file_internal_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *ListSegmentsRequest) GetCollectionId() uint32 {
@@ -827,7 +882,7 @@ type ListSegmentsResponse struct {
 
 func (x *ListSegmentsResponse) Reset() {
 	*x = ListSegmentsResponse{}
-	mi := &file_internal_proto_msgTypes[12]
+	mi := &file_internal_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -839,7 +894,7 @@ func (x *ListSegmentsResponse) String() string {
 func (*ListSegmentsResponse) ProtoMessage() {}
 
 func (x *ListSegmentsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[12]
+	mi := &file_internal_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -852,7 +907,7 @@ func (x *ListSegmentsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSegmentsResponse.ProtoReflect.Descriptor instead.
 func (*ListSegmentsResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{12}
+	return file_internal_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ListSegmentsResponse) GetSegments() []*SegmentInfo {
@@ -872,7 +927,7 @@ type DeleteSegmentRequest struct {
 
 func (x *DeleteSegmentRequest) Reset() {
 	*x = DeleteSegmentRequest{}
-	mi := &file_internal_proto_msgTypes[13]
+	mi := &file_internal_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -884,7 +939,7 @@ func (x *DeleteSegmentRequest) String() string {
 func (*DeleteSegmentRequest) ProtoMessage() {}
 
 func (x *DeleteSegmentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[13]
+	mi := &file_internal_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -897,7 +952,7 @@ func (x *DeleteSegmentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSegmentRequest.ProtoReflect.Descriptor instead.
 func (*DeleteSegmentRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{13}
+	return file_internal_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *DeleteSegmentRequest) GetSegmentId() uint64 {
@@ -924,7 +979,7 @@ type DeleteSegmentResponse struct {
 
 func (x *DeleteSegmentResponse) Reset() {
 	*x = DeleteSegmentResponse{}
-	mi := &file_internal_proto_msgTypes[14]
+	mi := &file_internal_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -936,7 +991,7 @@ func (x *DeleteSegmentResponse) String() string {
 func (*DeleteSegmentResponse) ProtoMessage() {}
 
 func (x *DeleteSegmentResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[14]
+	mi := &file_internal_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -949,7 +1004,7 @@ func (x *DeleteSegmentResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSegmentResponse.ProtoReflect.Descriptor instead.
 func (*DeleteSegmentResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{14}
+	return file_internal_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *DeleteSegmentResponse) GetSuccess() bool {
@@ -979,7 +1034,7 @@ type CreateSegmentRequest struct {
 
 func (x *CreateSegmentRequest) Reset() {
 	*x = CreateSegmentRequest{}
-	mi := &file_internal_proto_msgTypes[15]
+	mi := &file_internal_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -991,7 +1046,7 @@ func (x *CreateSegmentRequest) String() string {
 func (*CreateSegmentRequest) ProtoMessage() {}
 
 func (x *CreateSegmentRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[15]
+	mi := &file_internal_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1004,7 +1059,7 @@ func (x *CreateSegmentRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateSegmentRequest.ProtoReflect.Descriptor instead.
 func (*CreateSegmentRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{15}
+	return file_internal_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *CreateSegmentRequest) GetSegmentId() uint64 {
@@ -1052,7 +1107,7 @@ type CreateSegmentResponse struct {
 
 func (x *CreateSegmentResponse) Reset() {
 	*x = CreateSegmentResponse{}
-	mi := &file_internal_proto_msgTypes[16]
+	mi := &file_internal_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1064,7 +1119,7 @@ func (x *CreateSegmentResponse) String() string {
 func (*CreateSegmentResponse) ProtoMessage() {}
 
 func (x *CreateSegmentResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[16]
+	mi := &file_internal_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1077,7 +1132,7 @@ func (x *CreateSegmentResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateSegmentResponse.ProtoReflect.Descriptor instead.
 func (*CreateSegmentResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{16}
+	return file_internal_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *CreateSegmentResponse) GetSuccess() bool {
@@ -1108,7 +1163,7 @@ type CollectionMetadata struct {
 
 func (x *CollectionMetadata) Reset() {
 	*x = CollectionMetadata{}
-	mi := &file_internal_proto_msgTypes[17]
+	mi := &file_internal_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1120,7 +1175,7 @@ func (x *CollectionMetadata) String() string {
 func (*CollectionMetadata) ProtoMessage() {}
 
 func (x *CollectionMetadata) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[17]
+	mi := &file_internal_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1133,7 +1188,7 @@ func (x *CollectionMetadata) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CollectionMetadata.ProtoReflect.Descriptor instead.
 func (*CollectionMetadata) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{17}
+	return file_internal_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *CollectionMetadata) GetCollectionId() uint32 {
@@ -1191,7 +1246,7 @@ type GetCollectionMetadataRequest struct {
 
 func (x *GetCollectionMetadataRequest) Reset() {
 	*x = GetCollectionMetadataRequest{}
-	mi := &file_internal_proto_msgTypes[18]
+	mi := &file_internal_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1203,7 +1258,7 @@ func (x *GetCollectionMetadataRequest) String() string {
 func (*GetCollectionMetadataRequest) ProtoMessage() {}
 
 func (x *GetCollectionMetadataRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[18]
+	mi := &file_internal_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1216,7 +1271,7 @@ func (x *GetCollectionMetadataRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCollectionMetadataRequest.ProtoReflect.Descriptor instead.
 func (*GetCollectionMetadataRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{18}
+	return file_internal_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *GetCollectionMetadataRequest) GetIdentifier() isGetCollectionMetadataRequest_Identifier {
@@ -1270,7 +1325,7 @@ type GetCollectionMetadataResponse struct {
 
 func (x *GetCollectionMetadataResponse) Reset() {
 	*x = GetCollectionMetadataResponse{}
-	mi := &file_internal_proto_msgTypes[19]
+	mi := &file_internal_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1282,7 +1337,7 @@ func (x *GetCollectionMetadataResponse) String() string {
 func (*GetCollectionMetadataResponse) ProtoMessage() {}
 
 func (x *GetCollectionMetadataResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[19]
+	mi := &file_internal_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1295,7 +1350,7 @@ func (x *GetCollectionMetadataResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCollectionMetadataResponse.ProtoReflect.Descriptor instead.
 func (*GetCollectionMetadataResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{19}
+	return file_internal_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *GetCollectionMetadataResponse) GetMetadata() *CollectionMetadata {
@@ -1327,7 +1382,7 @@ type RouteQueryRequest struct {
 
 func (x *RouteQueryRequest) Reset() {
 	*x = RouteQueryRequest{}
-	mi := &file_internal_proto_msgTypes[20]
+	mi := &file_internal_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1339,7 +1394,7 @@ func (x *RouteQueryRequest) String() string {
 func (*RouteQueryRequest) ProtoMessage() {}
 
 func (x *RouteQueryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[20]
+	mi := &file_internal_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1352,7 +1407,7 @@ func (x *RouteQueryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteQueryRequest.ProtoReflect.Descriptor instead.
 func (*RouteQueryRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{20}
+	return file_internal_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *RouteQueryRequest) GetCollectionName() string {
@@ -1393,7 +1448,7 @@ type RouteQueryNodeOption struct {
 
 func (x *RouteQueryNodeOption) Reset() {
 	*x = RouteQueryNodeOption{}
-	mi := &file_internal_proto_msgTypes[21]
+	mi := &file_internal_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1405,7 +1460,7 @@ func (x *RouteQueryNodeOption) String() string {
 func (*RouteQueryNodeOption) ProtoMessage() {}
 
 func (x *RouteQueryNodeOption) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[21]
+	mi := &file_internal_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1418,7 +1473,7 @@ func (x *RouteQueryNodeOption) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteQueryNodeOption.ProtoReflect.Descriptor instead.
 func (*RouteQueryNodeOption) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{21}
+	return file_internal_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *RouteQueryNodeOption) GetNodeId() uint32 {
@@ -1464,7 +1519,7 @@ type RouteQueryShardOptions struct {
 
 func (x *RouteQueryShardOptions) Reset() {
 	*x = RouteQueryShardOptions{}
-	mi := &file_internal_proto_msgTypes[22]
+	mi := &file_internal_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1476,7 +1531,7 @@ func (x *RouteQueryShardOptions) String() string {
 func (*RouteQueryShardOptions) ProtoMessage() {}
 
 func (x *RouteQueryShardOptions) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[22]
+	mi := &file_internal_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1489,7 +1544,7 @@ func (x *RouteQueryShardOptions) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteQueryShardOptions.ProtoReflect.Descriptor instead.
 func (*RouteQueryShardOptions) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{22}
+	return file_internal_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *RouteQueryShardOptions) GetShardId() uint32 {
@@ -1525,7 +1580,7 @@ type RouteQueryResponse struct {
 
 func (x *RouteQueryResponse) Reset() {
 	*x = RouteQueryResponse{}
-	mi := &file_internal_proto_msgTypes[23]
+	mi := &file_internal_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1537,7 +1592,7 @@ func (x *RouteQueryResponse) String() string {
 func (*RouteQueryResponse) ProtoMessage() {}
 
 func (x *RouteQueryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[23]
+	mi := &file_internal_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1550,7 +1605,7 @@ func (x *RouteQueryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteQueryResponse.ProtoReflect.Descriptor instead.
 func (*RouteQueryResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{23}
+	return file_internal_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *RouteQueryResponse) GetTargetShardIds() []uint32 {
@@ -1606,7 +1661,7 @@ type ExecuteShardQueryRequest struct {
 
 func (x *ExecuteShardQueryRequest) Reset() {
 	*x = ExecuteShardQueryRequest{}
-	mi := &file_internal_proto_msgTypes[24]
+	mi := &file_internal_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1618,7 +1673,7 @@ func (x *ExecuteShardQueryRequest) String() string {
 func (*ExecuteShardQueryRequest) ProtoMessage() {}
 
 func (x *ExecuteShardQueryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[24]
+	mi := &file_internal_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1631,7 +1686,7 @@ func (x *ExecuteShardQueryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteShardQueryRequest.ProtoReflect.Descriptor instead.
 func (*ExecuteShardQueryRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{24}
+	return file_internal_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *ExecuteShardQueryRequest) GetCollectionId() uint32 {
@@ -1694,7 +1749,7 @@ type SearchResult struct {
 
 func (x *SearchResult) Reset() {
 	*x = SearchResult{}
-	mi := &file_internal_proto_msgTypes[25]
+	mi := &file_internal_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1706,7 +1761,7 @@ func (x *SearchResult) String() string {
 func (*SearchResult) ProtoMessage() {}
 
 func (x *SearchResult) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[25]
+	mi := &file_internal_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1719,7 +1774,7 @@ func (x *SearchResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SearchResult.ProtoReflect.Descriptor instead.
 func (*SearchResult) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{25}
+	return file_internal_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *SearchResult) GetId() uint64 {
@@ -1752,7 +1807,7 @@ type ExecuteShardQueryResponse struct {
 
 func (x *ExecuteShardQueryResponse) Reset() {
 	*x = ExecuteShardQueryResponse{}
-	mi := &file_internal_proto_msgTypes[26]
+	mi := &file_internal_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1764,7 +1819,7 @@ func (x *ExecuteShardQueryResponse) String() string {
 func (*ExecuteShardQueryResponse) ProtoMessage() {}
 
 func (x *ExecuteShardQueryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[26]
+	mi := &file_internal_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1777,7 +1832,7 @@ func (x *ExecuteShardQueryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteShardQueryResponse.ProtoReflect.Descriptor instead.
 func (*ExecuteShardQueryResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{26}
+	return file_internal_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *ExecuteShardQueryResponse) GetResults() []*SearchResult {
@@ -1796,7 +1851,7 @@ type HeartbeatRequest struct {
 
 func (x *HeartbeatRequest) Reset() {
 	*x = HeartbeatRequest{}
-	mi := &file_internal_proto_msgTypes[27]
+	mi := &file_internal_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1808,7 +1863,7 @@ func (x *HeartbeatRequest) String() string {
 func (*HeartbeatRequest) ProtoMessage() {}
 
 func (x *HeartbeatRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[27]
+	mi := &file_internal_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1821,7 +1876,7 @@ func (x *HeartbeatRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeartbeatRequest.ProtoReflect.Descriptor instead.
 func (*HeartbeatRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{27}
+	return file_internal_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *HeartbeatRequest) GetNodeInfo() *NodeInfo {
@@ -1844,7 +1899,7 @@ type ShardPrimaryAssignment struct {
 
 func (x *ShardPrimaryAssignment) Reset() {
 	*x = ShardPrimaryAssignment{}
-	mi := &file_internal_proto_msgTypes[28]
+	mi := &file_internal_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1856,7 +1911,7 @@ func (x *ShardPrimaryAssignment) String() string {
 func (*ShardPrimaryAssignment) ProtoMessage() {}
 
 func (x *ShardPrimaryAssignment) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[28]
+	mi := &file_internal_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1869,7 +1924,7 @@ func (x *ShardPrimaryAssignment) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShardPrimaryAssignment.ProtoReflect.Descriptor instead.
 func (*ShardPrimaryAssignment) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{28}
+	return file_internal_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *ShardPrimaryAssignment) GetShardId() uint32 {
@@ -1907,7 +1962,7 @@ type HeartbeatResponse struct {
 
 func (x *HeartbeatResponse) Reset() {
 	*x = HeartbeatResponse{}
-	mi := &file_internal_proto_msgTypes[29]
+	mi := &file_internal_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1919,7 +1974,7 @@ func (x *HeartbeatResponse) String() string {
 func (*HeartbeatResponse) ProtoMessage() {}
 
 func (x *HeartbeatResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[29]
+	mi := &file_internal_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1932,7 +1987,7 @@ func (x *HeartbeatResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeartbeatResponse.ProtoReflect.Descriptor instead.
 func (*HeartbeatResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{29}
+	return file_internal_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *HeartbeatResponse) GetAcknowledged() bool {
@@ -1957,7 +2012,7 @@ type GetClusterHealthRequest struct {
 
 func (x *GetClusterHealthRequest) Reset() {
 	*x = GetClusterHealthRequest{}
-	mi := &file_internal_proto_msgTypes[30]
+	mi := &file_internal_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1969,7 +2024,7 @@ func (x *GetClusterHealthRequest) String() string {
 func (*GetClusterHealthRequest) ProtoMessage() {}
 
 func (x *GetClusterHealthRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[30]
+	mi := &file_internal_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1982,7 +2037,7 @@ func (x *GetClusterHealthRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetClusterHealthRequest.ProtoReflect.Descriptor instead.
 func (*GetClusterHealthRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{30}
+	return file_internal_proto_rawDescGZIP(), []int{31}
 }
 
 type GetClusterHealthResponse struct {
@@ -2001,7 +2056,7 @@ type GetClusterHealthResponse struct {
 
 func (x *GetClusterHealthResponse) Reset() {
 	*x = GetClusterHealthResponse{}
-	mi := &file_internal_proto_msgTypes[31]
+	mi := &file_internal_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2013,7 +2068,7 @@ func (x *GetClusterHealthResponse) String() string {
 func (*GetClusterHealthResponse) ProtoMessage() {}
 
 func (x *GetClusterHealthResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[31]
+	mi := &file_internal_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2026,7 +2081,7 @@ func (x *GetClusterHealthResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetClusterHealthResponse.ProtoReflect.Descriptor instead.
 func (*GetClusterHealthResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{31}
+	return file_internal_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *GetClusterHealthResponse) GetNodes() []*NodeInfo {
@@ -2072,7 +2127,7 @@ type GetLeaderInfoRequest struct {
 
 func (x *GetLeaderInfoRequest) Reset() {
 	*x = GetLeaderInfoRequest{}
-	mi := &file_internal_proto_msgTypes[32]
+	mi := &file_internal_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2084,7 +2139,7 @@ func (x *GetLeaderInfoRequest) String() string {
 func (*GetLeaderInfoRequest) ProtoMessage() {}
 
 func (x *GetLeaderInfoRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[32]
+	mi := &file_internal_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2097,7 +2152,7 @@ func (x *GetLeaderInfoRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetLeaderInfoRequest.ProtoReflect.Descriptor instead.
 func (*GetLeaderInfoRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{32}
+	return file_internal_proto_rawDescGZIP(), []int{33}
 }
 
 type GetLeaderInfoResponse struct {
@@ -2118,7 +2173,7 @@ type GetLeaderInfoResponse struct {
 
 func (x *GetLeaderInfoResponse) Reset() {
 	*x = GetLeaderInfoResponse{}
-	mi := &file_internal_proto_msgTypes[33]
+	mi := &file_internal_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2130,7 +2185,7 @@ func (x *GetLeaderInfoResponse) String() string {
 func (*GetLeaderInfoResponse) ProtoMessage() {}
 
 func (x *GetLeaderInfoResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[33]
+	mi := &file_internal_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2143,7 +2198,7 @@ func (x *GetLeaderInfoResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetLeaderInfoResponse.ProtoReflect.Descriptor instead.
 func (*GetLeaderInfoResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{33}
+	return file_internal_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *GetLeaderInfoResponse) GetLeaderId() int32 {
@@ -2188,7 +2243,7 @@ type JoinClusterRequest struct {
 
 func (x *JoinClusterRequest) Reset() {
 	*x = JoinClusterRequest{}
-	mi := &file_internal_proto_msgTypes[34]
+	mi := &file_internal_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2200,7 +2255,7 @@ func (x *JoinClusterRequest) String() string {
 func (*JoinClusterRequest) ProtoMessage() {}
 
 func (x *JoinClusterRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[34]
+	mi := &file_internal_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2213,7 +2268,7 @@ func (x *JoinClusterRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use JoinClusterRequest.ProtoReflect.Descriptor instead.
 func (*JoinClusterRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{34}
+	return file_internal_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *JoinClusterRequest) GetNodeId() uint32 {
@@ -2243,7 +2298,7 @@ type JoinClusterResponse struct {
 
 func (x *JoinClusterResponse) Reset() {
 	*x = JoinClusterResponse{}
-	mi := &file_internal_proto_msgTypes[35]
+	mi := &file_internal_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2255,7 +2310,7 @@ func (x *JoinClusterResponse) String() string {
 func (*JoinClusterResponse) ProtoMessage() {}
 
 func (x *JoinClusterResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[35]
+	mi := &file_internal_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2268,7 +2323,7 @@ func (x *JoinClusterResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use JoinClusterResponse.ProtoReflect.Descriptor instead.
 func (*JoinClusterResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{35}
+	return file_internal_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *JoinClusterResponse) GetSuccess() bool {
@@ -2303,7 +2358,7 @@ type RemovePeerRequest struct {
 
 func (x *RemovePeerRequest) Reset() {
 	*x = RemovePeerRequest{}
-	mi := &file_internal_proto_msgTypes[36]
+	mi := &file_internal_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2315,7 +2370,7 @@ func (x *RemovePeerRequest) String() string {
 func (*RemovePeerRequest) ProtoMessage() {}
 
 func (x *RemovePeerRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[36]
+	mi := &file_internal_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2328,7 +2383,7 @@ func (x *RemovePeerRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemovePeerRequest.ProtoReflect.Descriptor instead.
 func (*RemovePeerRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{36}
+	return file_internal_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *RemovePeerRequest) GetNodeId() uint32 {
@@ -2349,7 +2404,7 @@ type RemovePeerResponse struct {
 
 func (x *RemovePeerResponse) Reset() {
 	*x = RemovePeerResponse{}
-	mi := &file_internal_proto_msgTypes[37]
+	mi := &file_internal_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2361,7 +2416,7 @@ func (x *RemovePeerResponse) String() string {
 func (*RemovePeerResponse) ProtoMessage() {}
 
 func (x *RemovePeerResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[37]
+	mi := &file_internal_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2374,7 +2429,7 @@ func (x *RemovePeerResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemovePeerResponse.ProtoReflect.Descriptor instead.
 func (*RemovePeerResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{37}
+	return file_internal_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *RemovePeerResponse) GetSuccess() bool {
@@ -2406,7 +2461,7 @@ type GetRaftMembershipRequest struct {
 
 func (x *GetRaftMembershipRequest) Reset() {
 	*x = GetRaftMembershipRequest{}
-	mi := &file_internal_proto_msgTypes[38]
+	mi := &file_internal_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2418,7 +2473,7 @@ func (x *GetRaftMembershipRequest) String() string {
 func (*GetRaftMembershipRequest) ProtoMessage() {}
 
 func (x *GetRaftMembershipRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[38]
+	mi := &file_internal_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2431,7 +2486,7 @@ func (x *GetRaftMembershipRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRaftMembershipRequest.ProtoReflect.Descriptor instead.
 func (*GetRaftMembershipRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{38}
+	return file_internal_proto_rawDescGZIP(), []int{39}
 }
 
 type RaftMember struct {
@@ -2448,7 +2503,7 @@ type RaftMember struct {
 
 func (x *RaftMember) Reset() {
 	*x = RaftMember{}
-	mi := &file_internal_proto_msgTypes[39]
+	mi := &file_internal_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2460,7 +2515,7 @@ func (x *RaftMember) String() string {
 func (*RaftMember) ProtoMessage() {}
 
 func (x *RaftMember) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[39]
+	mi := &file_internal_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2473,7 +2528,7 @@ func (x *RaftMember) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RaftMember.ProtoReflect.Descriptor instead.
 func (*RaftMember) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{39}
+	return file_internal_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *RaftMember) GetNodeId() uint32 {
@@ -2510,7 +2565,7 @@ type GetRaftMembershipResponse struct {
 
 func (x *GetRaftMembershipResponse) Reset() {
 	*x = GetRaftMembershipResponse{}
-	mi := &file_internal_proto_msgTypes[40]
+	mi := &file_internal_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2522,7 +2577,7 @@ func (x *GetRaftMembershipResponse) String() string {
 func (*GetRaftMembershipResponse) ProtoMessage() {}
 
 func (x *GetRaftMembershipResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[40]
+	mi := &file_internal_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2535,7 +2590,7 @@ func (x *GetRaftMembershipResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetRaftMembershipResponse.ProtoReflect.Descriptor instead.
 func (*GetRaftMembershipResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{40}
+	return file_internal_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *GetRaftMembershipResponse) GetMembers() []*RaftMember {
@@ -2563,7 +2618,7 @@ type TransferLeadershipRequest struct {
 
 func (x *TransferLeadershipRequest) Reset() {
 	*x = TransferLeadershipRequest{}
-	mi := &file_internal_proto_msgTypes[41]
+	mi := &file_internal_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2575,7 +2630,7 @@ func (x *TransferLeadershipRequest) String() string {
 func (*TransferLeadershipRequest) ProtoMessage() {}
 
 func (x *TransferLeadershipRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[41]
+	mi := &file_internal_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2588,7 +2643,7 @@ func (x *TransferLeadershipRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TransferLeadershipRequest.ProtoReflect.Descriptor instead.
 func (*TransferLeadershipRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{41}
+	return file_internal_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *TransferLeadershipRequest) GetTargetNodeId() uint32 {
@@ -2613,7 +2668,7 @@ type TransferLeadershipResponse struct {
 
 func (x *TransferLeadershipResponse) Reset() {
 	*x = TransferLeadershipResponse{}
-	mi := &file_internal_proto_msgTypes[42]
+	mi := &file_internal_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2625,7 +2680,7 @@ func (x *TransferLeadershipResponse) String() string {
 func (*TransferLeadershipResponse) ProtoMessage() {}
 
 func (x *TransferLeadershipResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[42]
+	mi := &file_internal_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2638,7 +2693,7 @@ func (x *TransferLeadershipResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TransferLeadershipResponse.ProtoReflect.Descriptor instead.
 func (*TransferLeadershipResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{42}
+	return file_internal_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *TransferLeadershipResponse) GetSuccess() bool {
@@ -2680,7 +2735,7 @@ type PausePrimaryRequest struct {
 
 func (x *PausePrimaryRequest) Reset() {
 	*x = PausePrimaryRequest{}
-	mi := &file_internal_proto_msgTypes[43]
+	mi := &file_internal_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2692,7 +2747,7 @@ func (x *PausePrimaryRequest) String() string {
 func (*PausePrimaryRequest) ProtoMessage() {}
 
 func (x *PausePrimaryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[43]
+	mi := &file_internal_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2705,7 +2760,7 @@ func (x *PausePrimaryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PausePrimaryRequest.ProtoReflect.Descriptor instead.
 func (*PausePrimaryRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{43}
+	return file_internal_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *PausePrimaryRequest) GetShardId() uint32 {
@@ -2739,7 +2794,7 @@ type PausePrimaryResponse struct {
 
 func (x *PausePrimaryResponse) Reset() {
 	*x = PausePrimaryResponse{}
-	mi := &file_internal_proto_msgTypes[44]
+	mi := &file_internal_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2751,7 +2806,7 @@ func (x *PausePrimaryResponse) String() string {
 func (*PausePrimaryResponse) ProtoMessage() {}
 
 func (x *PausePrimaryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[44]
+	mi := &file_internal_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2764,7 +2819,7 @@ func (x *PausePrimaryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PausePrimaryResponse.ProtoReflect.Descriptor instead.
 func (*PausePrimaryResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{44}
+	return file_internal_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *PausePrimaryResponse) GetSuccess() bool {
@@ -2796,7 +2851,7 @@ type PreparePromoteRequest struct {
 
 func (x *PreparePromoteRequest) Reset() {
 	*x = PreparePromoteRequest{}
-	mi := &file_internal_proto_msgTypes[45]
+	mi := &file_internal_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2808,7 +2863,7 @@ func (x *PreparePromoteRequest) String() string {
 func (*PreparePromoteRequest) ProtoMessage() {}
 
 func (x *PreparePromoteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[45]
+	mi := &file_internal_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2821,7 +2876,7 @@ func (x *PreparePromoteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PreparePromoteRequest.ProtoReflect.Descriptor instead.
 func (*PreparePromoteRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{45}
+	return file_internal_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *PreparePromoteRequest) GetShardId() uint32 {
@@ -2848,7 +2903,7 @@ type PreparePromoteResponse struct {
 
 func (x *PreparePromoteResponse) Reset() {
 	*x = PreparePromoteResponse{}
-	mi := &file_internal_proto_msgTypes[46]
+	mi := &file_internal_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2860,7 +2915,7 @@ func (x *PreparePromoteResponse) String() string {
 func (*PreparePromoteResponse) ProtoMessage() {}
 
 func (x *PreparePromoteResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[46]
+	mi := &file_internal_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2873,7 +2928,7 @@ func (x *PreparePromoteResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PreparePromoteResponse.ProtoReflect.Descriptor instead.
 func (*PreparePromoteResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{46}
+	return file_internal_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *PreparePromoteResponse) GetSuccess() bool {
@@ -2906,7 +2961,7 @@ type BackupShardRequest struct {
 
 func (x *BackupShardRequest) Reset() {
 	*x = BackupShardRequest{}
-	mi := &file_internal_proto_msgTypes[47]
+	mi := &file_internal_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2918,7 +2973,7 @@ func (x *BackupShardRequest) String() string {
 func (*BackupShardRequest) ProtoMessage() {}
 
 func (x *BackupShardRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[47]
+	mi := &file_internal_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2931,7 +2986,7 @@ func (x *BackupShardRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupShardRequest.ProtoReflect.Descriptor instead.
 func (*BackupShardRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{47}
+	return file_internal_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *BackupShardRequest) GetBackupId() string {
@@ -2987,7 +3042,7 @@ type ShardBackupSegmentEntry struct {
 
 func (x *ShardBackupSegmentEntry) Reset() {
 	*x = ShardBackupSegmentEntry{}
-	mi := &file_internal_proto_msgTypes[48]
+	mi := &file_internal_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2999,7 +3054,7 @@ func (x *ShardBackupSegmentEntry) String() string {
 func (*ShardBackupSegmentEntry) ProtoMessage() {}
 
 func (x *ShardBackupSegmentEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[48]
+	mi := &file_internal_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3012,7 +3067,7 @@ func (x *ShardBackupSegmentEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShardBackupSegmentEntry.ProtoReflect.Descriptor instead.
 func (*ShardBackupSegmentEntry) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{48}
+	return file_internal_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *ShardBackupSegmentEntry) GetSegmentId() uint64 {
@@ -3065,7 +3120,7 @@ type BackupShardResponse struct {
 
 func (x *BackupShardResponse) Reset() {
 	*x = BackupShardResponse{}
-	mi := &file_internal_proto_msgTypes[49]
+	mi := &file_internal_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3077,7 +3132,7 @@ func (x *BackupShardResponse) String() string {
 func (*BackupShardResponse) ProtoMessage() {}
 
 func (x *BackupShardResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[49]
+	mi := &file_internal_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3090,7 +3145,7 @@ func (x *BackupShardResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupShardResponse.ProtoReflect.Descriptor instead.
 func (*BackupShardResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{49}
+	return file_internal_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *BackupShardResponse) GetSuccess() bool {
@@ -3143,7 +3198,7 @@ type RestoreShardRequest struct {
 
 func (x *RestoreShardRequest) Reset() {
 	*x = RestoreShardRequest{}
-	mi := &file_internal_proto_msgTypes[50]
+	mi := &file_internal_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3155,7 +3210,7 @@ func (x *RestoreShardRequest) String() string {
 func (*RestoreShardRequest) ProtoMessage() {}
 
 func (x *RestoreShardRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[50]
+	mi := &file_internal_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3168,7 +3223,7 @@ func (x *RestoreShardRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestoreShardRequest.ProtoReflect.Descriptor instead.
 func (*RestoreShardRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{50}
+	return file_internal_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *RestoreShardRequest) GetBackupId() string {
@@ -3210,7 +3265,7 @@ type RestoreShardResponse struct {
 
 func (x *RestoreShardResponse) Reset() {
 	*x = RestoreShardResponse{}
-	mi := &file_internal_proto_msgTypes[51]
+	mi := &file_internal_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3222,7 +3277,7 @@ func (x *RestoreShardResponse) String() string {
 func (*RestoreShardResponse) ProtoMessage() {}
 
 func (x *RestoreShardResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[51]
+	mi := &file_internal_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3235,7 +3290,7 @@ func (x *RestoreShardResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestoreShardResponse.ProtoReflect.Descriptor instead.
 func (*RestoreShardResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{51}
+	return file_internal_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *RestoreShardResponse) GetSuccess() bool {
@@ -3282,7 +3337,7 @@ type FreezeWritesRequest struct {
 
 func (x *FreezeWritesRequest) Reset() {
 	*x = FreezeWritesRequest{}
-	mi := &file_internal_proto_msgTypes[52]
+	mi := &file_internal_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3294,7 +3349,7 @@ func (x *FreezeWritesRequest) String() string {
 func (*FreezeWritesRequest) ProtoMessage() {}
 
 func (x *FreezeWritesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[52]
+	mi := &file_internal_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3307,7 +3362,7 @@ func (x *FreezeWritesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FreezeWritesRequest.ProtoReflect.Descriptor instead.
 func (*FreezeWritesRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{52}
+	return file_internal_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *FreezeWritesRequest) GetShardId() uint32 {
@@ -3341,7 +3396,7 @@ type FreezeWritesResponse struct {
 
 func (x *FreezeWritesResponse) Reset() {
 	*x = FreezeWritesResponse{}
-	mi := &file_internal_proto_msgTypes[53]
+	mi := &file_internal_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3353,7 +3408,7 @@ func (x *FreezeWritesResponse) String() string {
 func (*FreezeWritesResponse) ProtoMessage() {}
 
 func (x *FreezeWritesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[53]
+	mi := &file_internal_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3366,7 +3421,7 @@ func (x *FreezeWritesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FreezeWritesResponse.ProtoReflect.Descriptor instead.
 func (*FreezeWritesResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{53}
+	return file_internal_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *FreezeWritesResponse) GetSuccess() bool {
@@ -3393,7 +3448,7 @@ type UnfreezeWritesRequest struct {
 
 func (x *UnfreezeWritesRequest) Reset() {
 	*x = UnfreezeWritesRequest{}
-	mi := &file_internal_proto_msgTypes[54]
+	mi := &file_internal_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3405,7 +3460,7 @@ func (x *UnfreezeWritesRequest) String() string {
 func (*UnfreezeWritesRequest) ProtoMessage() {}
 
 func (x *UnfreezeWritesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[54]
+	mi := &file_internal_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3418,7 +3473,7 @@ func (x *UnfreezeWritesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnfreezeWritesRequest.ProtoReflect.Descriptor instead.
 func (*UnfreezeWritesRequest) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{54}
+	return file_internal_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *UnfreezeWritesRequest) GetShardId() uint32 {
@@ -3445,7 +3500,7 @@ type UnfreezeWritesResponse struct {
 
 func (x *UnfreezeWritesResponse) Reset() {
 	*x = UnfreezeWritesResponse{}
-	mi := &file_internal_proto_msgTypes[55]
+	mi := &file_internal_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3457,7 +3512,7 @@ func (x *UnfreezeWritesResponse) String() string {
 func (*UnfreezeWritesResponse) ProtoMessage() {}
 
 func (x *UnfreezeWritesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_proto_msgTypes[55]
+	mi := &file_internal_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3470,7 +3525,7 @@ func (x *UnfreezeWritesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UnfreezeWritesResponse.ProtoReflect.Descriptor instead.
 func (*UnfreezeWritesResponse) Descriptor() ([]byte, []int) {
-	return file_internal_proto_rawDescGZIP(), []int{55}
+	return file_internal_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *UnfreezeWritesResponse) GetSuccess() bool {
@@ -3491,7 +3546,12 @@ var File_internal_proto protoreflect.FileDescriptor
 
 const file_internal_proto_rawDesc = "" +
 	"\n" +
-	"\x0einternal.proto\x12\x13gvdb.proto.internal\x1a\x0evectordb.proto\"\xba\x03\n" +
+	"\x0einternal.proto\x12\x13gvdb.proto.internal\x1a\x0evectordb.proto\"\xa9\x01\n" +
+	"\fVectorCounts\x12X\n" +
+	"\rby_collection\x18\x01 \x03(\v23.gvdb.proto.internal.VectorCounts.ByCollectionEntryR\fbyCollection\x1a?\n" +
+	"\x11ByCollectionEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\rR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\x82\x04\n" +
 	"\bNodeInfo\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\rR\x06nodeId\x12:\n" +
 	"\tnode_type\x18\x02 \x01(\x0e2\x1d.gvdb.proto.internal.NodeTypeR\bnodeType\x12!\n" +
@@ -3500,7 +3560,8 @@ const file_internal_proto_rawDesc = "" +
 	"\x11memory_used_bytes\x18\x06 \x01(\x04R\x0fmemoryUsedBytes\x12,\n" +
 	"\x12memory_total_bytes\x18\a \x01(\x04R\x10memoryTotalBytes\x12&\n" +
 	"\x0fdisk_used_bytes\x18\b \x01(\x04R\rdiskUsedBytes\x12(\n" +
-	"\x10disk_total_bytes\x18\t \x01(\x04R\x0ediskTotalBytesJ\x04\b\x04\x10\x05J\x04\b\n" +
+	"\x10disk_total_bytes\x18\t \x01(\x04R\x0ediskTotalBytes\x12F\n" +
+	"\rvector_counts\x18\r \x01(\v2!.gvdb.proto.internal.VectorCountsR\fvectorCountsJ\x04\b\x04\x10\x05J\x04\b\n" +
 	"\x10\vJ\x04\b\v\x10\fJ\x04\b\f\x10\rR\fraft_addressR\x0etotal_requestsR\x0eavg_latency_msR\verror_count\"o\n" +
 	"\x0fShardAssignment\x12\x19\n" +
 	"\bshard_id\x18\x01 \x01(\rR\ashardId\x12\x19\n" +
@@ -3779,139 +3840,143 @@ func file_internal_proto_rawDescGZIP() []byte {
 }
 
 var file_internal_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_internal_proto_msgTypes = make([]protoimpl.MessageInfo, 56)
+var file_internal_proto_msgTypes = make([]protoimpl.MessageInfo, 58)
 var file_internal_proto_goTypes = []any{
 	(NodeType)(0),                         // 0: gvdb.proto.internal.NodeType
 	(NodeStatus)(0),                       // 1: gvdb.proto.internal.NodeStatus
-	(*NodeInfo)(nil),                      // 2: gvdb.proto.internal.NodeInfo
-	(*ShardAssignment)(nil),               // 3: gvdb.proto.internal.ShardAssignment
-	(*GetShardAssignmentsRequest)(nil),    // 4: gvdb.proto.internal.GetShardAssignmentsRequest
-	(*GetShardAssignmentsResponse)(nil),   // 5: gvdb.proto.internal.GetShardAssignmentsResponse
-	(*RebalanceShardsRequest)(nil),        // 6: gvdb.proto.internal.RebalanceShardsRequest
-	(*RebalanceShardsResponse)(nil),       // 7: gvdb.proto.internal.RebalanceShardsResponse
-	(*SegmentInfo)(nil),                   // 8: gvdb.proto.internal.SegmentInfo
-	(*ReplicateSegmentRequest)(nil),       // 9: gvdb.proto.internal.ReplicateSegmentRequest
-	(*ReplicateSegmentResponse)(nil),      // 10: gvdb.proto.internal.ReplicateSegmentResponse
-	(*GetSegmentRequest)(nil),             // 11: gvdb.proto.internal.GetSegmentRequest
-	(*GetSegmentResponse)(nil),            // 12: gvdb.proto.internal.GetSegmentResponse
-	(*ListSegmentsRequest)(nil),           // 13: gvdb.proto.internal.ListSegmentsRequest
-	(*ListSegmentsResponse)(nil),          // 14: gvdb.proto.internal.ListSegmentsResponse
-	(*DeleteSegmentRequest)(nil),          // 15: gvdb.proto.internal.DeleteSegmentRequest
-	(*DeleteSegmentResponse)(nil),         // 16: gvdb.proto.internal.DeleteSegmentResponse
-	(*CreateSegmentRequest)(nil),          // 17: gvdb.proto.internal.CreateSegmentRequest
-	(*CreateSegmentResponse)(nil),         // 18: gvdb.proto.internal.CreateSegmentResponse
-	(*CollectionMetadata)(nil),            // 19: gvdb.proto.internal.CollectionMetadata
-	(*GetCollectionMetadataRequest)(nil),  // 20: gvdb.proto.internal.GetCollectionMetadataRequest
-	(*GetCollectionMetadataResponse)(nil), // 21: gvdb.proto.internal.GetCollectionMetadataResponse
-	(*RouteQueryRequest)(nil),             // 22: gvdb.proto.internal.RouteQueryRequest
-	(*RouteQueryNodeOption)(nil),          // 23: gvdb.proto.internal.RouteQueryNodeOption
-	(*RouteQueryShardOptions)(nil),        // 24: gvdb.proto.internal.RouteQueryShardOptions
-	(*RouteQueryResponse)(nil),            // 25: gvdb.proto.internal.RouteQueryResponse
-	(*ExecuteShardQueryRequest)(nil),      // 26: gvdb.proto.internal.ExecuteShardQueryRequest
-	(*SearchResult)(nil),                  // 27: gvdb.proto.internal.SearchResult
-	(*ExecuteShardQueryResponse)(nil),     // 28: gvdb.proto.internal.ExecuteShardQueryResponse
-	(*HeartbeatRequest)(nil),              // 29: gvdb.proto.internal.HeartbeatRequest
-	(*ShardPrimaryAssignment)(nil),        // 30: gvdb.proto.internal.ShardPrimaryAssignment
-	(*HeartbeatResponse)(nil),             // 31: gvdb.proto.internal.HeartbeatResponse
-	(*GetClusterHealthRequest)(nil),       // 32: gvdb.proto.internal.GetClusterHealthRequest
-	(*GetClusterHealthResponse)(nil),      // 33: gvdb.proto.internal.GetClusterHealthResponse
-	(*GetLeaderInfoRequest)(nil),          // 34: gvdb.proto.internal.GetLeaderInfoRequest
-	(*GetLeaderInfoResponse)(nil),         // 35: gvdb.proto.internal.GetLeaderInfoResponse
-	(*JoinClusterRequest)(nil),            // 36: gvdb.proto.internal.JoinClusterRequest
-	(*JoinClusterResponse)(nil),           // 37: gvdb.proto.internal.JoinClusterResponse
-	(*RemovePeerRequest)(nil),             // 38: gvdb.proto.internal.RemovePeerRequest
-	(*RemovePeerResponse)(nil),            // 39: gvdb.proto.internal.RemovePeerResponse
-	(*GetRaftMembershipRequest)(nil),      // 40: gvdb.proto.internal.GetRaftMembershipRequest
-	(*RaftMember)(nil),                    // 41: gvdb.proto.internal.RaftMember
-	(*GetRaftMembershipResponse)(nil),     // 42: gvdb.proto.internal.GetRaftMembershipResponse
-	(*TransferLeadershipRequest)(nil),     // 43: gvdb.proto.internal.TransferLeadershipRequest
-	(*TransferLeadershipResponse)(nil),    // 44: gvdb.proto.internal.TransferLeadershipResponse
-	(*PausePrimaryRequest)(nil),           // 45: gvdb.proto.internal.PausePrimaryRequest
-	(*PausePrimaryResponse)(nil),          // 46: gvdb.proto.internal.PausePrimaryResponse
-	(*PreparePromoteRequest)(nil),         // 47: gvdb.proto.internal.PreparePromoteRequest
-	(*PreparePromoteResponse)(nil),        // 48: gvdb.proto.internal.PreparePromoteResponse
-	(*BackupShardRequest)(nil),            // 49: gvdb.proto.internal.BackupShardRequest
-	(*ShardBackupSegmentEntry)(nil),       // 50: gvdb.proto.internal.ShardBackupSegmentEntry
-	(*BackupShardResponse)(nil),           // 51: gvdb.proto.internal.BackupShardResponse
-	(*RestoreShardRequest)(nil),           // 52: gvdb.proto.internal.RestoreShardRequest
-	(*RestoreShardResponse)(nil),          // 53: gvdb.proto.internal.RestoreShardResponse
-	(*FreezeWritesRequest)(nil),           // 54: gvdb.proto.internal.FreezeWritesRequest
-	(*FreezeWritesResponse)(nil),          // 55: gvdb.proto.internal.FreezeWritesResponse
-	(*UnfreezeWritesRequest)(nil),         // 56: gvdb.proto.internal.UnfreezeWritesRequest
-	(*UnfreezeWritesResponse)(nil),        // 57: gvdb.proto.internal.UnfreezeWritesResponse
-	(*Metadata)(nil),                      // 58: gvdb.proto.Metadata
-	(*BackupTarget)(nil),                  // 59: gvdb.proto.BackupTarget
+	(*VectorCounts)(nil),                  // 2: gvdb.proto.internal.VectorCounts
+	(*NodeInfo)(nil),                      // 3: gvdb.proto.internal.NodeInfo
+	(*ShardAssignment)(nil),               // 4: gvdb.proto.internal.ShardAssignment
+	(*GetShardAssignmentsRequest)(nil),    // 5: gvdb.proto.internal.GetShardAssignmentsRequest
+	(*GetShardAssignmentsResponse)(nil),   // 6: gvdb.proto.internal.GetShardAssignmentsResponse
+	(*RebalanceShardsRequest)(nil),        // 7: gvdb.proto.internal.RebalanceShardsRequest
+	(*RebalanceShardsResponse)(nil),       // 8: gvdb.proto.internal.RebalanceShardsResponse
+	(*SegmentInfo)(nil),                   // 9: gvdb.proto.internal.SegmentInfo
+	(*ReplicateSegmentRequest)(nil),       // 10: gvdb.proto.internal.ReplicateSegmentRequest
+	(*ReplicateSegmentResponse)(nil),      // 11: gvdb.proto.internal.ReplicateSegmentResponse
+	(*GetSegmentRequest)(nil),             // 12: gvdb.proto.internal.GetSegmentRequest
+	(*GetSegmentResponse)(nil),            // 13: gvdb.proto.internal.GetSegmentResponse
+	(*ListSegmentsRequest)(nil),           // 14: gvdb.proto.internal.ListSegmentsRequest
+	(*ListSegmentsResponse)(nil),          // 15: gvdb.proto.internal.ListSegmentsResponse
+	(*DeleteSegmentRequest)(nil),          // 16: gvdb.proto.internal.DeleteSegmentRequest
+	(*DeleteSegmentResponse)(nil),         // 17: gvdb.proto.internal.DeleteSegmentResponse
+	(*CreateSegmentRequest)(nil),          // 18: gvdb.proto.internal.CreateSegmentRequest
+	(*CreateSegmentResponse)(nil),         // 19: gvdb.proto.internal.CreateSegmentResponse
+	(*CollectionMetadata)(nil),            // 20: gvdb.proto.internal.CollectionMetadata
+	(*GetCollectionMetadataRequest)(nil),  // 21: gvdb.proto.internal.GetCollectionMetadataRequest
+	(*GetCollectionMetadataResponse)(nil), // 22: gvdb.proto.internal.GetCollectionMetadataResponse
+	(*RouteQueryRequest)(nil),             // 23: gvdb.proto.internal.RouteQueryRequest
+	(*RouteQueryNodeOption)(nil),          // 24: gvdb.proto.internal.RouteQueryNodeOption
+	(*RouteQueryShardOptions)(nil),        // 25: gvdb.proto.internal.RouteQueryShardOptions
+	(*RouteQueryResponse)(nil),            // 26: gvdb.proto.internal.RouteQueryResponse
+	(*ExecuteShardQueryRequest)(nil),      // 27: gvdb.proto.internal.ExecuteShardQueryRequest
+	(*SearchResult)(nil),                  // 28: gvdb.proto.internal.SearchResult
+	(*ExecuteShardQueryResponse)(nil),     // 29: gvdb.proto.internal.ExecuteShardQueryResponse
+	(*HeartbeatRequest)(nil),              // 30: gvdb.proto.internal.HeartbeatRequest
+	(*ShardPrimaryAssignment)(nil),        // 31: gvdb.proto.internal.ShardPrimaryAssignment
+	(*HeartbeatResponse)(nil),             // 32: gvdb.proto.internal.HeartbeatResponse
+	(*GetClusterHealthRequest)(nil),       // 33: gvdb.proto.internal.GetClusterHealthRequest
+	(*GetClusterHealthResponse)(nil),      // 34: gvdb.proto.internal.GetClusterHealthResponse
+	(*GetLeaderInfoRequest)(nil),          // 35: gvdb.proto.internal.GetLeaderInfoRequest
+	(*GetLeaderInfoResponse)(nil),         // 36: gvdb.proto.internal.GetLeaderInfoResponse
+	(*JoinClusterRequest)(nil),            // 37: gvdb.proto.internal.JoinClusterRequest
+	(*JoinClusterResponse)(nil),           // 38: gvdb.proto.internal.JoinClusterResponse
+	(*RemovePeerRequest)(nil),             // 39: gvdb.proto.internal.RemovePeerRequest
+	(*RemovePeerResponse)(nil),            // 40: gvdb.proto.internal.RemovePeerResponse
+	(*GetRaftMembershipRequest)(nil),      // 41: gvdb.proto.internal.GetRaftMembershipRequest
+	(*RaftMember)(nil),                    // 42: gvdb.proto.internal.RaftMember
+	(*GetRaftMembershipResponse)(nil),     // 43: gvdb.proto.internal.GetRaftMembershipResponse
+	(*TransferLeadershipRequest)(nil),     // 44: gvdb.proto.internal.TransferLeadershipRequest
+	(*TransferLeadershipResponse)(nil),    // 45: gvdb.proto.internal.TransferLeadershipResponse
+	(*PausePrimaryRequest)(nil),           // 46: gvdb.proto.internal.PausePrimaryRequest
+	(*PausePrimaryResponse)(nil),          // 47: gvdb.proto.internal.PausePrimaryResponse
+	(*PreparePromoteRequest)(nil),         // 48: gvdb.proto.internal.PreparePromoteRequest
+	(*PreparePromoteResponse)(nil),        // 49: gvdb.proto.internal.PreparePromoteResponse
+	(*BackupShardRequest)(nil),            // 50: gvdb.proto.internal.BackupShardRequest
+	(*ShardBackupSegmentEntry)(nil),       // 51: gvdb.proto.internal.ShardBackupSegmentEntry
+	(*BackupShardResponse)(nil),           // 52: gvdb.proto.internal.BackupShardResponse
+	(*RestoreShardRequest)(nil),           // 53: gvdb.proto.internal.RestoreShardRequest
+	(*RestoreShardResponse)(nil),          // 54: gvdb.proto.internal.RestoreShardResponse
+	(*FreezeWritesRequest)(nil),           // 55: gvdb.proto.internal.FreezeWritesRequest
+	(*FreezeWritesResponse)(nil),          // 56: gvdb.proto.internal.FreezeWritesResponse
+	(*UnfreezeWritesRequest)(nil),         // 57: gvdb.proto.internal.UnfreezeWritesRequest
+	(*UnfreezeWritesResponse)(nil),        // 58: gvdb.proto.internal.UnfreezeWritesResponse
+	nil,                                   // 59: gvdb.proto.internal.VectorCounts.ByCollectionEntry
+	(*Metadata)(nil),                      // 60: gvdb.proto.Metadata
+	(*BackupTarget)(nil),                  // 61: gvdb.proto.BackupTarget
 }
 var file_internal_proto_depIdxs = []int32{
-	0,  // 0: gvdb.proto.internal.NodeInfo.node_type:type_name -> gvdb.proto.internal.NodeType
-	1,  // 1: gvdb.proto.internal.NodeInfo.status:type_name -> gvdb.proto.internal.NodeStatus
-	3,  // 2: gvdb.proto.internal.GetShardAssignmentsResponse.assignments:type_name -> gvdb.proto.internal.ShardAssignment
-	8,  // 3: gvdb.proto.internal.ReplicateSegmentRequest.segment_info:type_name -> gvdb.proto.internal.SegmentInfo
-	8,  // 4: gvdb.proto.internal.GetSegmentResponse.segment_info:type_name -> gvdb.proto.internal.SegmentInfo
-	8,  // 5: gvdb.proto.internal.ListSegmentsResponse.segments:type_name -> gvdb.proto.internal.SegmentInfo
-	19, // 6: gvdb.proto.internal.GetCollectionMetadataResponse.metadata:type_name -> gvdb.proto.internal.CollectionMetadata
-	23, // 7: gvdb.proto.internal.RouteQueryShardOptions.options:type_name -> gvdb.proto.internal.RouteQueryNodeOption
-	24, // 8: gvdb.proto.internal.RouteQueryResponse.per_shard_options:type_name -> gvdb.proto.internal.RouteQueryShardOptions
-	58, // 9: gvdb.proto.internal.SearchResult.metadata:type_name -> gvdb.proto.Metadata
-	27, // 10: gvdb.proto.internal.ExecuteShardQueryResponse.results:type_name -> gvdb.proto.internal.SearchResult
-	2,  // 11: gvdb.proto.internal.HeartbeatRequest.node_info:type_name -> gvdb.proto.internal.NodeInfo
-	30, // 12: gvdb.proto.internal.HeartbeatResponse.shard_primaries:type_name -> gvdb.proto.internal.ShardPrimaryAssignment
-	2,  // 13: gvdb.proto.internal.GetClusterHealthResponse.nodes:type_name -> gvdb.proto.internal.NodeInfo
-	41, // 14: gvdb.proto.internal.GetRaftMembershipResponse.members:type_name -> gvdb.proto.internal.RaftMember
-	59, // 15: gvdb.proto.internal.BackupShardRequest.target:type_name -> gvdb.proto.BackupTarget
-	50, // 16: gvdb.proto.internal.BackupShardResponse.segments:type_name -> gvdb.proto.internal.ShardBackupSegmentEntry
-	59, // 17: gvdb.proto.internal.RestoreShardRequest.source:type_name -> gvdb.proto.BackupTarget
-	4,  // 18: gvdb.proto.internal.InternalService.GetShardAssignments:input_type -> gvdb.proto.internal.GetShardAssignmentsRequest
-	6,  // 19: gvdb.proto.internal.InternalService.RebalanceShards:input_type -> gvdb.proto.internal.RebalanceShardsRequest
-	9,  // 20: gvdb.proto.internal.InternalService.ReplicateSegment:input_type -> gvdb.proto.internal.ReplicateSegmentRequest
-	11, // 21: gvdb.proto.internal.InternalService.GetSegment:input_type -> gvdb.proto.internal.GetSegmentRequest
-	13, // 22: gvdb.proto.internal.InternalService.ListSegments:input_type -> gvdb.proto.internal.ListSegmentsRequest
-	15, // 23: gvdb.proto.internal.InternalService.DeleteSegment:input_type -> gvdb.proto.internal.DeleteSegmentRequest
-	17, // 24: gvdb.proto.internal.InternalService.CreateSegment:input_type -> gvdb.proto.internal.CreateSegmentRequest
-	20, // 25: gvdb.proto.internal.InternalService.GetCollectionMetadata:input_type -> gvdb.proto.internal.GetCollectionMetadataRequest
-	22, // 26: gvdb.proto.internal.InternalService.RouteQuery:input_type -> gvdb.proto.internal.RouteQueryRequest
-	26, // 27: gvdb.proto.internal.InternalService.ExecuteShardQuery:input_type -> gvdb.proto.internal.ExecuteShardQueryRequest
-	29, // 28: gvdb.proto.internal.InternalService.Heartbeat:input_type -> gvdb.proto.internal.HeartbeatRequest
-	32, // 29: gvdb.proto.internal.InternalService.GetClusterHealth:input_type -> gvdb.proto.internal.GetClusterHealthRequest
-	34, // 30: gvdb.proto.internal.InternalService.GetLeaderInfo:input_type -> gvdb.proto.internal.GetLeaderInfoRequest
-	36, // 31: gvdb.proto.internal.InternalService.JoinCluster:input_type -> gvdb.proto.internal.JoinClusterRequest
-	38, // 32: gvdb.proto.internal.InternalService.RemovePeer:input_type -> gvdb.proto.internal.RemovePeerRequest
-	40, // 33: gvdb.proto.internal.InternalService.GetRaftMembership:input_type -> gvdb.proto.internal.GetRaftMembershipRequest
-	43, // 34: gvdb.proto.internal.InternalService.TransferLeadership:input_type -> gvdb.proto.internal.TransferLeadershipRequest
-	45, // 35: gvdb.proto.internal.InternalService.PausePrimary:input_type -> gvdb.proto.internal.PausePrimaryRequest
-	47, // 36: gvdb.proto.internal.InternalService.PreparePromote:input_type -> gvdb.proto.internal.PreparePromoteRequest
-	49, // 37: gvdb.proto.internal.InternalService.BackupShard:input_type -> gvdb.proto.internal.BackupShardRequest
-	52, // 38: gvdb.proto.internal.InternalService.RestoreShard:input_type -> gvdb.proto.internal.RestoreShardRequest
-	54, // 39: gvdb.proto.internal.InternalService.FreezeWrites:input_type -> gvdb.proto.internal.FreezeWritesRequest
-	56, // 40: gvdb.proto.internal.InternalService.UnfreezeWrites:input_type -> gvdb.proto.internal.UnfreezeWritesRequest
-	5,  // 41: gvdb.proto.internal.InternalService.GetShardAssignments:output_type -> gvdb.proto.internal.GetShardAssignmentsResponse
-	7,  // 42: gvdb.proto.internal.InternalService.RebalanceShards:output_type -> gvdb.proto.internal.RebalanceShardsResponse
-	10, // 43: gvdb.proto.internal.InternalService.ReplicateSegment:output_type -> gvdb.proto.internal.ReplicateSegmentResponse
-	12, // 44: gvdb.proto.internal.InternalService.GetSegment:output_type -> gvdb.proto.internal.GetSegmentResponse
-	14, // 45: gvdb.proto.internal.InternalService.ListSegments:output_type -> gvdb.proto.internal.ListSegmentsResponse
-	16, // 46: gvdb.proto.internal.InternalService.DeleteSegment:output_type -> gvdb.proto.internal.DeleteSegmentResponse
-	18, // 47: gvdb.proto.internal.InternalService.CreateSegment:output_type -> gvdb.proto.internal.CreateSegmentResponse
-	21, // 48: gvdb.proto.internal.InternalService.GetCollectionMetadata:output_type -> gvdb.proto.internal.GetCollectionMetadataResponse
-	25, // 49: gvdb.proto.internal.InternalService.RouteQuery:output_type -> gvdb.proto.internal.RouteQueryResponse
-	28, // 50: gvdb.proto.internal.InternalService.ExecuteShardQuery:output_type -> gvdb.proto.internal.ExecuteShardQueryResponse
-	31, // 51: gvdb.proto.internal.InternalService.Heartbeat:output_type -> gvdb.proto.internal.HeartbeatResponse
-	33, // 52: gvdb.proto.internal.InternalService.GetClusterHealth:output_type -> gvdb.proto.internal.GetClusterHealthResponse
-	35, // 53: gvdb.proto.internal.InternalService.GetLeaderInfo:output_type -> gvdb.proto.internal.GetLeaderInfoResponse
-	37, // 54: gvdb.proto.internal.InternalService.JoinCluster:output_type -> gvdb.proto.internal.JoinClusterResponse
-	39, // 55: gvdb.proto.internal.InternalService.RemovePeer:output_type -> gvdb.proto.internal.RemovePeerResponse
-	42, // 56: gvdb.proto.internal.InternalService.GetRaftMembership:output_type -> gvdb.proto.internal.GetRaftMembershipResponse
-	44, // 57: gvdb.proto.internal.InternalService.TransferLeadership:output_type -> gvdb.proto.internal.TransferLeadershipResponse
-	46, // 58: gvdb.proto.internal.InternalService.PausePrimary:output_type -> gvdb.proto.internal.PausePrimaryResponse
-	48, // 59: gvdb.proto.internal.InternalService.PreparePromote:output_type -> gvdb.proto.internal.PreparePromoteResponse
-	51, // 60: gvdb.proto.internal.InternalService.BackupShard:output_type -> gvdb.proto.internal.BackupShardResponse
-	53, // 61: gvdb.proto.internal.InternalService.RestoreShard:output_type -> gvdb.proto.internal.RestoreShardResponse
-	55, // 62: gvdb.proto.internal.InternalService.FreezeWrites:output_type -> gvdb.proto.internal.FreezeWritesResponse
-	57, // 63: gvdb.proto.internal.InternalService.UnfreezeWrites:output_type -> gvdb.proto.internal.UnfreezeWritesResponse
-	41, // [41:64] is the sub-list for method output_type
-	18, // [18:41] is the sub-list for method input_type
-	18, // [18:18] is the sub-list for extension type_name
-	18, // [18:18] is the sub-list for extension extendee
-	0,  // [0:18] is the sub-list for field type_name
+	59, // 0: gvdb.proto.internal.VectorCounts.by_collection:type_name -> gvdb.proto.internal.VectorCounts.ByCollectionEntry
+	0,  // 1: gvdb.proto.internal.NodeInfo.node_type:type_name -> gvdb.proto.internal.NodeType
+	1,  // 2: gvdb.proto.internal.NodeInfo.status:type_name -> gvdb.proto.internal.NodeStatus
+	2,  // 3: gvdb.proto.internal.NodeInfo.vector_counts:type_name -> gvdb.proto.internal.VectorCounts
+	4,  // 4: gvdb.proto.internal.GetShardAssignmentsResponse.assignments:type_name -> gvdb.proto.internal.ShardAssignment
+	9,  // 5: gvdb.proto.internal.ReplicateSegmentRequest.segment_info:type_name -> gvdb.proto.internal.SegmentInfo
+	9,  // 6: gvdb.proto.internal.GetSegmentResponse.segment_info:type_name -> gvdb.proto.internal.SegmentInfo
+	9,  // 7: gvdb.proto.internal.ListSegmentsResponse.segments:type_name -> gvdb.proto.internal.SegmentInfo
+	20, // 8: gvdb.proto.internal.GetCollectionMetadataResponse.metadata:type_name -> gvdb.proto.internal.CollectionMetadata
+	24, // 9: gvdb.proto.internal.RouteQueryShardOptions.options:type_name -> gvdb.proto.internal.RouteQueryNodeOption
+	25, // 10: gvdb.proto.internal.RouteQueryResponse.per_shard_options:type_name -> gvdb.proto.internal.RouteQueryShardOptions
+	60, // 11: gvdb.proto.internal.SearchResult.metadata:type_name -> gvdb.proto.Metadata
+	28, // 12: gvdb.proto.internal.ExecuteShardQueryResponse.results:type_name -> gvdb.proto.internal.SearchResult
+	3,  // 13: gvdb.proto.internal.HeartbeatRequest.node_info:type_name -> gvdb.proto.internal.NodeInfo
+	31, // 14: gvdb.proto.internal.HeartbeatResponse.shard_primaries:type_name -> gvdb.proto.internal.ShardPrimaryAssignment
+	3,  // 15: gvdb.proto.internal.GetClusterHealthResponse.nodes:type_name -> gvdb.proto.internal.NodeInfo
+	42, // 16: gvdb.proto.internal.GetRaftMembershipResponse.members:type_name -> gvdb.proto.internal.RaftMember
+	61, // 17: gvdb.proto.internal.BackupShardRequest.target:type_name -> gvdb.proto.BackupTarget
+	51, // 18: gvdb.proto.internal.BackupShardResponse.segments:type_name -> gvdb.proto.internal.ShardBackupSegmentEntry
+	61, // 19: gvdb.proto.internal.RestoreShardRequest.source:type_name -> gvdb.proto.BackupTarget
+	5,  // 20: gvdb.proto.internal.InternalService.GetShardAssignments:input_type -> gvdb.proto.internal.GetShardAssignmentsRequest
+	7,  // 21: gvdb.proto.internal.InternalService.RebalanceShards:input_type -> gvdb.proto.internal.RebalanceShardsRequest
+	10, // 22: gvdb.proto.internal.InternalService.ReplicateSegment:input_type -> gvdb.proto.internal.ReplicateSegmentRequest
+	12, // 23: gvdb.proto.internal.InternalService.GetSegment:input_type -> gvdb.proto.internal.GetSegmentRequest
+	14, // 24: gvdb.proto.internal.InternalService.ListSegments:input_type -> gvdb.proto.internal.ListSegmentsRequest
+	16, // 25: gvdb.proto.internal.InternalService.DeleteSegment:input_type -> gvdb.proto.internal.DeleteSegmentRequest
+	18, // 26: gvdb.proto.internal.InternalService.CreateSegment:input_type -> gvdb.proto.internal.CreateSegmentRequest
+	21, // 27: gvdb.proto.internal.InternalService.GetCollectionMetadata:input_type -> gvdb.proto.internal.GetCollectionMetadataRequest
+	23, // 28: gvdb.proto.internal.InternalService.RouteQuery:input_type -> gvdb.proto.internal.RouteQueryRequest
+	27, // 29: gvdb.proto.internal.InternalService.ExecuteShardQuery:input_type -> gvdb.proto.internal.ExecuteShardQueryRequest
+	30, // 30: gvdb.proto.internal.InternalService.Heartbeat:input_type -> gvdb.proto.internal.HeartbeatRequest
+	33, // 31: gvdb.proto.internal.InternalService.GetClusterHealth:input_type -> gvdb.proto.internal.GetClusterHealthRequest
+	35, // 32: gvdb.proto.internal.InternalService.GetLeaderInfo:input_type -> gvdb.proto.internal.GetLeaderInfoRequest
+	37, // 33: gvdb.proto.internal.InternalService.JoinCluster:input_type -> gvdb.proto.internal.JoinClusterRequest
+	39, // 34: gvdb.proto.internal.InternalService.RemovePeer:input_type -> gvdb.proto.internal.RemovePeerRequest
+	41, // 35: gvdb.proto.internal.InternalService.GetRaftMembership:input_type -> gvdb.proto.internal.GetRaftMembershipRequest
+	44, // 36: gvdb.proto.internal.InternalService.TransferLeadership:input_type -> gvdb.proto.internal.TransferLeadershipRequest
+	46, // 37: gvdb.proto.internal.InternalService.PausePrimary:input_type -> gvdb.proto.internal.PausePrimaryRequest
+	48, // 38: gvdb.proto.internal.InternalService.PreparePromote:input_type -> gvdb.proto.internal.PreparePromoteRequest
+	50, // 39: gvdb.proto.internal.InternalService.BackupShard:input_type -> gvdb.proto.internal.BackupShardRequest
+	53, // 40: gvdb.proto.internal.InternalService.RestoreShard:input_type -> gvdb.proto.internal.RestoreShardRequest
+	55, // 41: gvdb.proto.internal.InternalService.FreezeWrites:input_type -> gvdb.proto.internal.FreezeWritesRequest
+	57, // 42: gvdb.proto.internal.InternalService.UnfreezeWrites:input_type -> gvdb.proto.internal.UnfreezeWritesRequest
+	6,  // 43: gvdb.proto.internal.InternalService.GetShardAssignments:output_type -> gvdb.proto.internal.GetShardAssignmentsResponse
+	8,  // 44: gvdb.proto.internal.InternalService.RebalanceShards:output_type -> gvdb.proto.internal.RebalanceShardsResponse
+	11, // 45: gvdb.proto.internal.InternalService.ReplicateSegment:output_type -> gvdb.proto.internal.ReplicateSegmentResponse
+	13, // 46: gvdb.proto.internal.InternalService.GetSegment:output_type -> gvdb.proto.internal.GetSegmentResponse
+	15, // 47: gvdb.proto.internal.InternalService.ListSegments:output_type -> gvdb.proto.internal.ListSegmentsResponse
+	17, // 48: gvdb.proto.internal.InternalService.DeleteSegment:output_type -> gvdb.proto.internal.DeleteSegmentResponse
+	19, // 49: gvdb.proto.internal.InternalService.CreateSegment:output_type -> gvdb.proto.internal.CreateSegmentResponse
+	22, // 50: gvdb.proto.internal.InternalService.GetCollectionMetadata:output_type -> gvdb.proto.internal.GetCollectionMetadataResponse
+	26, // 51: gvdb.proto.internal.InternalService.RouteQuery:output_type -> gvdb.proto.internal.RouteQueryResponse
+	29, // 52: gvdb.proto.internal.InternalService.ExecuteShardQuery:output_type -> gvdb.proto.internal.ExecuteShardQueryResponse
+	32, // 53: gvdb.proto.internal.InternalService.Heartbeat:output_type -> gvdb.proto.internal.HeartbeatResponse
+	34, // 54: gvdb.proto.internal.InternalService.GetClusterHealth:output_type -> gvdb.proto.internal.GetClusterHealthResponse
+	36, // 55: gvdb.proto.internal.InternalService.GetLeaderInfo:output_type -> gvdb.proto.internal.GetLeaderInfoResponse
+	38, // 56: gvdb.proto.internal.InternalService.JoinCluster:output_type -> gvdb.proto.internal.JoinClusterResponse
+	40, // 57: gvdb.proto.internal.InternalService.RemovePeer:output_type -> gvdb.proto.internal.RemovePeerResponse
+	43, // 58: gvdb.proto.internal.InternalService.GetRaftMembership:output_type -> gvdb.proto.internal.GetRaftMembershipResponse
+	45, // 59: gvdb.proto.internal.InternalService.TransferLeadership:output_type -> gvdb.proto.internal.TransferLeadershipResponse
+	47, // 60: gvdb.proto.internal.InternalService.PausePrimary:output_type -> gvdb.proto.internal.PausePrimaryResponse
+	49, // 61: gvdb.proto.internal.InternalService.PreparePromote:output_type -> gvdb.proto.internal.PreparePromoteResponse
+	52, // 62: gvdb.proto.internal.InternalService.BackupShard:output_type -> gvdb.proto.internal.BackupShardResponse
+	54, // 63: gvdb.proto.internal.InternalService.RestoreShard:output_type -> gvdb.proto.internal.RestoreShardResponse
+	56, // 64: gvdb.proto.internal.InternalService.FreezeWrites:output_type -> gvdb.proto.internal.FreezeWritesResponse
+	58, // 65: gvdb.proto.internal.InternalService.UnfreezeWrites:output_type -> gvdb.proto.internal.UnfreezeWritesResponse
+	43, // [43:66] is the sub-list for method output_type
+	20, // [20:43] is the sub-list for method input_type
+	20, // [20:20] is the sub-list for extension type_name
+	20, // [20:20] is the sub-list for extension extendee
+	0,  // [0:20] is the sub-list for field type_name
 }
 
 func init() { file_internal_proto_init() }
@@ -3920,7 +3985,7 @@ func file_internal_proto_init() {
 		return
 	}
 	file_vectordb_proto_init()
-	file_internal_proto_msgTypes[18].OneofWrappers = []any{
+	file_internal_proto_msgTypes[19].OneofWrappers = []any{
 		(*GetCollectionMetadataRequest_CollectionId)(nil),
 		(*GetCollectionMetadataRequest_CollectionName)(nil),
 	}
@@ -3930,7 +3995,7 @@ func file_internal_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_proto_rawDesc), len(file_internal_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   56,
+			NumMessages:   58,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <mutex>
 #include <ranges>
+#include <unordered_map>
 #include "absl/strings/str_cat.h"
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/coordinator/internal_client.h"
@@ -248,8 +249,20 @@ absl::StatusOr<meta::CollectionMetadata> Coordinator::GetCollectionMetadata(
 }
 
 std::vector<meta::CollectionMetadata> Coordinator::ListCollections() const {
+  std::unordered_map<uint32_t, uint64_t> vectors;
+  for (const auto& node : node_registry_->GetHealthyNodes()) {
+    for (const auto& [collection_id, count] : node.info.vector_counts().by_collection()) {
+      vectors[collection_id] += count;
+    }
+  }
+
   std::shared_lock lock(collection_mutex_);
-  return collections_ | std::views::values | std::ranges::to<std::vector>();
+  auto result = collections_ | std::views::values | std::ranges::to<std::vector>();
+  for (auto& collection : result) {
+    const auto it = vectors.find(core::ToUInt32(collection.collection_id));
+    if (it != vectors.end()) collection.total_vectors = it->second;
+  }
+  return result;
 }
 
 absl::Status Coordinator::AssignShardsToCollection(core::CollectionId collection_id,

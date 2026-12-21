@@ -24,6 +24,7 @@ gvdb_add_library(cluster
     datanode/heartbeat_sender.cpp
     datanode/primary_term_tracker.cpp
     datanode/shard_write_gate.cpp
+    datanode/vector_counts.cpp
     shard_manager.cpp
     query_node.cpp
   PUBLIC_DEPS

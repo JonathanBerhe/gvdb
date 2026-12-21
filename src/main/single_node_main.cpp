@@ -6,16 +6,21 @@
 
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_cat.h"
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/coordinator/node_registry.h"
 #include "cluster/datanode/shard_write_gate.h"
 #include "cluster/shard_manager.h"
+#include "common/collection_gauges.h"
 #include "common/logger.h"
+#include "common/metrics.h"
 #include "compute/query_cache.h"
 #include "compute/query_executor.h"
 #include "config/config.h"
@@ -100,13 +105,27 @@ absl::Status Run(const Args& args) {
   // the same way.
   cluster::ShardWriteGate shard_write_gate;
 
+  auto resolver = service::MakeLocalResolver(segment_store, data_dir);
+  auto& collections = *resolver;
   auto vectordb_service = std::make_unique<service::VectorDBService>(
-      segment_store, query_executor, service::MakeLocalResolver(segment_store, data_dir),
+      segment_store, query_executor, std::move(resolver),
       service::VectorDBServiceOptions{.rbac_store = rbac_store,
                                       .bulk_importer = server::MakeBulkImporter(storage, data_dir),
                                       .backup_manager = backup.backup,
                                       .restore_manager = backup.restore,
                                       .shard_write_gate = &shard_write_gate});
+
+  // The source reads the resolver of the service, so the cleanup removes it
+  // before the service ends.
+  auto& gauges = common::MetricsRegistry::Instance().Collections();
+  gauges.SetSource([&collections] {
+    std::vector<common::CollectionGauges::Collection> result;
+    for (const auto& info : collections.ListCollections()) {
+      result.push_back({.name = info.collection_name, .vectors = info.vector_count});
+    }
+    return std::optional(std::move(result));
+  });
+  const absl::Cleanup remove_source = [&gauges] { gauges.SetSource(nullptr); };
 
   const std::string address = absl::StrCat("0.0.0.0:", config.server.grpc_port);
   ASSIGN_OR_RETURN(auto grpc_server,

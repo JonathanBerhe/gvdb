@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <iosfwd>
 #include <memory>
 #include <shared_mutex>
@@ -201,7 +202,9 @@ class Segment {
   [[nodiscard]] core::Dimension GetDimension() const { return dimension_; }
   [[nodiscard]] core::MetricType GetMetric() const { return metric_; }
   [[nodiscard]] core::IndexType GetIndexType() const { return index_type_; }
-  [[nodiscard]] size_t GetVectorCount() const;
+  // Does not take the lock of the segment, because Seal holds it for the
+  // whole index build and a heartbeat must not wait for that.
+  [[nodiscard]] size_t GetVectorCount() const { return vector_count_.load(); }
   [[nodiscard]] size_t GetMemoryUsage() const;
 
   // Check if segment can accept more vectors
@@ -251,6 +254,8 @@ class Segment {
   // Vector storage (for GROWING state)
   std::vector<core::Vector> vectors_;
   std::vector<core::VectorId> vector_ids_;
+  // The size of vectors_. Every change of vectors_ updates it.
+  std::atomic<size_t> vector_count_{0};
   size_t memory_usage_{0};
   size_t max_segment_size_;
 

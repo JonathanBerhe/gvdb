@@ -371,6 +371,25 @@ TEST_CASE_FIXTURE(NodeRegistryTest, "UpdateNodeTransitionsToDraining") {
   CHECK(node.IsDraining());
 }
 
+// The drain heartbeat has no vector counts, so the last ones stay. An empty
+// message is a real count: the node has no vectors any more.
+TEST_CASE_FIXTURE(NodeRegistryTest, "UpdateNode keeps the vector counts of the last heartbeat") {
+  auto info = MakeNodeInfo(1, proto::internal::NODE_TYPE_DATA_NODE);
+  (*info.mutable_vector_counts()->mutable_by_collection())[7] = 100;
+  registry_.UpdateNode(info);
+
+  RegisteredNode node;
+  registry_.UpdateNode(MakeDrainingNodeInfo(1, proto::internal::NODE_TYPE_DATA_NODE));
+  REQUIRE(registry_.GetNode(1, &node));
+  REQUIRE(node.info.vector_counts().by_collection().contains(7));
+  CHECK_EQ(node.info.vector_counts().by_collection().at(7), 100);
+
+  info.mutable_vector_counts()->clear_by_collection();
+  registry_.UpdateNode(info);
+  REQUIRE(registry_.GetNode(1, &node));
+  CHECK(node.info.vector_counts().by_collection().empty());
+}
+
 // 17. IsRoutable requires both healthy heartbeat AND non-draining status.
 TEST_CASE_FIXTURE(NodeRegistryTest, "IsRoutableRequiresHealthyAndNotDraining") {
   registry_.UpdateNode(MakeNodeInfo(1, proto::internal::NODE_TYPE_DATA_NODE));

@@ -413,6 +413,18 @@ std::vector<core::SegmentId> SegmentManager::GetCollectionSegments(
   return it->second;
 }
 
+std::vector<ISegmentStore::SegmentVectorCount> SegmentManager::CountVectors() const {
+  std::shared_lock lock(mutex_);
+  std::vector<SegmentVectorCount> counts;
+  counts.reserve(segments_.size());
+  for (const auto& [id, segment] : segments_) {
+    counts.push_back({.segment_id = id,
+                      .collection_id = segment->GetCollectionId(),
+                      .vectors = segment->GetVectorCount()});
+  }
+  return counts;
+}
+
 size_t SegmentManager::GetSegmentCount() const {
   std::shared_lock lock(mutex_);
   return segments_.size();

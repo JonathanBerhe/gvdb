@@ -61,6 +61,7 @@ absl::Status Segment::AddVectors(const std::vector<core::Vector>& vectors,
   // Add vectors
   vectors_.insert(vectors_.end(), vectors.begin(), vectors.end());
   vector_ids_.insert(vector_ids_.end(), ids.begin(), ids.end());
+  vector_count_ = vectors_.size();
   memory_usage_ += additional_size;
 
   // Apply TTL expiry entries atomically with the insert
@@ -210,6 +211,7 @@ absl::StatusOr<Segment::DeleteVectorsResult> Segment::DeleteVectorsUnlocked(
 
     result.deleted_count++;
   }
+  vector_count_ = vectors_.size();
 
   return result;
 }
@@ -308,6 +310,7 @@ absl::Status Segment::AddVectorsWithMetadata(
   // Add vectors and metadata
   vectors_.insert(vectors_.end(), vectors.begin(), vectors.end());
   vector_ids_.insert(vector_ids_.end(), ids.begin(), ids.end());
+  vector_count_ = vectors_.size();
 
   for (size_t i = 0; i < ids.size(); ++i) {
     uint64_t id_uint = core::ToUInt64(ids[i]);
@@ -430,6 +433,7 @@ absl::StatusOr<Segment::UpsertResult> Segment::UpsertVectors(
     // Insert new vector
     vectors_.push_back(vectors[i]);
     vector_ids_.push_back(ids[i]);
+    vector_count_ = vectors_.size();
     memory_usage_ += vectors[i].byte_size();
 
     if (!metadata.empty()) {
@@ -528,15 +532,6 @@ void Segment::SetSegmentIdForRestore(core::SegmentId segment_id) {
 core::SegmentState Segment::GetState() const {
   std::shared_lock lock(mutex_);
   return state_;
-}
-
-size_t Segment::GetVectorCount() const {
-  std::shared_lock lock(mutex_);
-
-  if (index_) {
-    return index_->GetVectorCount();
-  }
-  return vectors_.size();
 }
 
 size_t Segment::GetMemoryUsage() const {

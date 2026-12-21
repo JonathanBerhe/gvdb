@@ -2,6 +2,7 @@
 # file helpers.
 gvdb_add_library(common
   SOURCES
+    collection_gauges.cpp
     logger.cpp
     metrics.cpp
     thread_pool.cpp

@@ -8,10 +8,12 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "common/collection_gauges.h"
 #include "common/file_util.h"
 #include "common/logger.h"
 #include "common/thread_pool.h"
@@ -305,6 +307,37 @@ TEST_CASE("UtilsIntegrationTest - ThreadPoolWithTimerAndLogger") {
 
   Logger::Instance().Flush();
   Logger::Shutdown();
+}
+
+TEST_CASE("CollectionGauges reads its source at each scrape") {
+  CollectionGauges gauges;
+  CHECK(gauges.Collect().empty());
+
+  std::optional<std::vector<CollectionGauges::Collection>> collections;
+  gauges.SetSource([&] { return collections; });
+  CHECK(gauges.Collect().empty());  // no valid counts, so no metric
+
+  collections = {{.name = "docs", .vectors = 7}, {.name = "images", .vectors = 0}};
+  auto families = gauges.Collect();
+  REQUIRE_EQ(families.size(), 2);
+  CHECK_EQ(families[0].name, "gvdb_collection_count");
+  REQUIRE_EQ(families[0].metric.size(), 1);
+  CHECK_EQ(families[0].metric[0].gauge.value, 2);
+  CHECK_EQ(families[1].name, "gvdb_vector_count");
+  REQUIRE_EQ(families[1].metric.size(), 2);
+  REQUIRE_EQ(families[1].metric[0].label.size(), 1);
+  CHECK_EQ(families[1].metric[0].label[0].name, "collection");
+  CHECK_EQ(families[1].metric[0].label[0].value, "docs");
+  CHECK_EQ(families[1].metric[0].gauge.value, 7);
+
+  // A dropped collection leaves the next scrape.
+  collections->pop_back();
+  families = gauges.Collect();
+  CHECK_EQ(families[0].metric[0].gauge.value, 1);
+  CHECK_EQ(families[1].metric.size(), 1);
+
+  gauges.SetSource(nullptr);
+  CHECK(gauges.Collect().empty());
 }
 
 TEST_CASE("ReadFileToString returns the whole file, and NotFound for a missing file") {

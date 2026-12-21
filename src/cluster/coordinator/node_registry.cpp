@@ -57,6 +57,10 @@ void NodeRegistry::UpdateNode(const proto::internal::NodeInfo& node_info) {
       stored.set_disk_used_bytes(node_info.disk_used_bytes());
     }
 
+    if (node_info.has_vector_counts()) {
+      *stored.mutable_vector_counts() = node_info.vector_counts();
+    }
+
     it->second.last_heartbeat = now;
     it->second.total_heartbeats++;
     // A heartbeat ends a failure, so a later failure counts from 1 again.

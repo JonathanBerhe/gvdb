@@ -280,6 +280,7 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::DeserializeFromBytes(
 
   // Set vectors directly (bypass state checks for deserialization)
   segment->vectors_ = std::move(vectors);
+  segment->vector_count_ = segment->vectors_.size();
   segment->vector_ids_ = std::move(ids);
   segment->memory_usage_ = vector_count * dim * sizeof(float);
 

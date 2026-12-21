@@ -86,6 +86,8 @@ class TieredSegmentManager : public ISegmentStore {
   [[nodiscard]] std::vector<core::SegmentId> GetCollectionSegments(
       core::CollectionId collection_id) const override;
 
+  [[nodiscard]] std::vector<SegmentVectorCount> CountVectors() const override;
+
   [[nodiscard]] size_t GetSegmentCount() const override;
 
   [[nodiscard]] size_t GetMaxSegmentSize() const override { return local_->GetMaxSegmentSize(); }
