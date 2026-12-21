@@ -206,15 +206,13 @@ let hits = client
 
 ## Server-side bulk import
 
+The server reads a float32 NumPy file (`.npy`), and row `r` gets the id `r + 1`:
+
 ```rust
-use gvdb::{BulkImportFormat, BulkImportOptions, PollOptions};
+use gvdb::PollOptions;
 
 let import_id = client
-    .bulk_import(
-        "my_collection",
-        "s3://my-bucket/embeddings.parquet",
-        BulkImportOptions::default().format(BulkImportFormat::Parquet),
-    )
+    .bulk_import("my_collection", "s3://my-bucket/embeddings.npy")
     .await?;
 
 let status = client.wait_for_import(&import_id, PollOptions::default()).await?;
