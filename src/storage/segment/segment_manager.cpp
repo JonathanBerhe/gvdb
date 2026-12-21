@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "absl/strings/str_cat.h"
+#include "common/file_util.h"
 #include "common/logger.h"
 #include "core/config.h"
 #include "core/status.h"
@@ -70,13 +71,76 @@ absl::Status ReadIndexFile(const std::string& path, const Segment& segment,
 }  // namespace
 
 SegmentManager::SegmentManager(std::string base_path, core::IIndexFactory* index_factory,
-                               size_t max_segment_size)
+                               size_t max_segment_size, GrowingSegments growing)
     : base_path_(std::move(base_path)),
       index_factory_(index_factory),
       next_segment_id_(FirstSegmentIdOfThisRun()),
-      max_segment_size_(max_segment_size) {
+      max_segment_size_(max_segment_size),
+      growing_(growing) {
   // Create base directory if it doesn't exist
   std::filesystem::create_directories(base_path_);
+  if (growing_ == GrowingSegments::kKeep) {
+    log_sync_thread_ = std::thread([this] { RunLogSyncLoop(); });
+  }
+}
+
+SegmentManager::~SegmentManager() {
+  if (!log_sync_thread_.joinable()) return;
+  {
+    std::scoped_lock lock(log_sync_mutex_);
+    stop_log_sync_ = true;
+  }
+  log_sync_wakeup_.notify_all();
+  log_sync_thread_.join();
+  SyncLogs();
+}
+
+// ========== Logs of growing segments ==========
+
+absl::Status SegmentManager::StartLog(Segment& segment) {
+  if (growing_ == GrowingSegments::kForget || segment.GetState() != core::SegmentState::GROWING) {
+    return absl::OkStatus();
+  }
+  const std::string segment_path = GetSegmentPath(segment.GetId());
+  std::error_code ec;
+  std::filesystem::create_directories(segment_path, ec);
+  // A load takes flushed files before a log. If the folder has the files of
+  // an older segment that did not load, they must not win.
+  if (!ec) std::filesystem::remove(segment_path + "/metadata.txt", ec);
+  if (ec) {
+    return absl::InternalError(
+        absl::StrCat("Cannot prepare the folder ", segment_path, ": ", ec.message()));
+  }
+  RETURN_IF_ERROR(common::SyncDirectory(base_path_));
+  RETURN_IF_ERROR(segment.StartLog(segment_path + "/wal.log"));
+  return segment.GetLog()->Sync();
+}
+
+void SegmentManager::SyncLogs() {
+  // A sync can take long, so it runs without the lock.
+  std::vector<std::shared_ptr<SegmentLog>> logs;
+  {
+    std::shared_lock lock(mutex_);
+    logs.reserve(segments_.size());
+    for (const auto& [id, segment] : segments_) {
+      if (auto log = segment->GetLog()) logs.push_back(std::move(log));
+    }
+  }
+  for (const auto& log : logs) {
+    if (auto status = log->Sync(); !status.ok()) {
+      common::Logger::Instance().Error("A power loss can lose the last changes of a segment: {}",
+                                       status.message());
+    }
+  }
+}
+
+void SegmentManager::RunLogSyncLoop() {
+  std::unique_lock lock(log_sync_mutex_);
+  while (!log_sync_wakeup_.wait_for(lock, kLogSyncInterval, [this] { return stop_log_sync_; })) {
+    lock.unlock();
+    SyncLogs();
+    lock.lock();
+  }
 }
 
 // ========== Segment Lifecycle ==========
@@ -92,6 +156,7 @@ absl::StatusOr<core::SegmentId> SegmentManager::CreateSegment(core::CollectionId
   // Create segment
   auto segment =
       std::make_unique<Segment>(segment_id, collection_id, dimension, metric, max_segment_size_);
+  RETURN_IF_ERROR(StartLog(*segment));
 
   // Store segment
   segments_[segment_id] = std::move(segment);
@@ -118,6 +183,7 @@ absl::Status SegmentManager::CreateSegmentWithId(core::SegmentId segment_id,
   auto segment =
       std::make_unique<Segment>(segment_id, collection_id, dimension, metric, max_segment_size_);
   segment->index_type_ = index_type;
+  RETURN_IF_ERROR(StartLog(*segment));
   ReserveSegmentIdLocked(segment_id);
 
   // Store segment
@@ -188,8 +254,11 @@ absl::Status SegmentManager::FlushSegment(core::SegmentId id) {
 
   std::string segment_path = GetSegmentPath(id);
   std::filesystem::create_directories(segment_path);
+  RETURN_IF_ERROR(common::SyncDirectory(base_path_));
 
-  return it->second->Flush(base_path_);
+  RETURN_IF_ERROR(it->second->Flush(base_path_));
+  it->second->DeleteLog();
+  return absl::OkStatus();
 }
 
 absl::Status SegmentManager::DropSegment(core::SegmentId id, bool delete_files) {
@@ -203,6 +272,9 @@ absl::Status SegmentManager::DropSegment(core::SegmentId id, bool delete_files) 
   // Get collection ID for cleanup
   auto collection_id = it->second->GetCollectionId();
 
+  // A segment that is gone must not come back at the next start.
+  it->second->DeleteLog();
+
   // Remove from segments map
   segments_.erase(it);
 
@@ -210,14 +282,16 @@ absl::Status SegmentManager::DropSegment(core::SegmentId id, bool delete_files) 
   auto& coll_segments = collection_segments_[collection_id];
   coll_segments.erase(std::ranges::remove(coll_segments, id).begin(), coll_segments.end());
 
-  // Delete files if requested
+  const std::string segment_path = GetSegmentPath(id);
+  std::error_code ec;
   if (delete_files) {
-    std::string segment_path = GetSegmentPath(id);
-    std::error_code ec;
     std::filesystem::remove_all(segment_path, ec);
     if (ec) {
       return absl::InternalError(absl::StrCat("Failed to delete segment files: ", ec.message()));
     }
+  } else {
+    // Deletes only an empty folder, the one of a segment that had a log only.
+    std::filesystem::remove(segment_path, ec);
   }
 
   return absl::OkStatus();
@@ -270,16 +344,21 @@ void SegmentManager::RebuildIndexIfMissing(Segment* segment) {
 }
 
 absl::Status SegmentManager::LoadSegment(core::SegmentId id) {
-  // Load segment from disk
-  auto segment_result = Segment::Load(base_path_, id);
-  if (!segment_result.ok()) {
-    return segment_result.status();
+  // The folder of a segment has the flushed files or the log. It has both
+  // when the process stopped after a flush and before the delete of the log.
+  // The flushed files are complete then.
+  const std::string log_path = GetSegmentPath(id) + "/wal.log";
+  const bool flushed = std::filesystem::exists(GetSegmentPath(id) + "/metadata.txt");
+  std::unique_ptr<Segment> segment;
+  if (!flushed && growing_ == GrowingSegments::kKeep && std::filesystem::exists(log_path)) {
+    ASSIGN_OR_RETURN(segment, Segment::LoadFromLog(base_path_, id, max_segment_size_));
+  } else {
+    ASSIGN_OR_RETURN(segment, Segment::Load(base_path_, id));
+    LoadSavedIndex(*segment);
+    RebuildIndexIfMissing(segment.get());
+    std::error_code ec;
+    std::filesystem::remove(log_path, ec);
   }
-
-  auto segment = std::move(segment_result.value());
-
-  LoadSavedIndex(*segment);
-  RebuildIndexIfMissing(segment.get());
 
   std::unique_lock lock(mutex_);
 
@@ -362,6 +441,7 @@ absl::Status SegmentManager::AddReplicatedSegment(std::unique_ptr<Segment> segme
   if (segments_.contains(id)) {
     return absl::AlreadyExistsError(absl::StrCat("Segment already exists: ", core::ToUInt32(id)));
   }
+  RETURN_IF_ERROR(StartLog(*segment));
   ReserveSegmentIdLocked(id);
 
   // Store segment
@@ -558,6 +638,11 @@ Segment* SegmentManager::GetWritableSegment(core::CollectionId collection_id,
   auto new_id = AllocateSegmentId();
   auto new_seg = std::make_unique<Segment>(new_id, collection_id, dim, metric, max_segment_size_);
   new_seg->index_type_ = idx_type;
+  if (auto status = StartLog(*new_seg); !status.ok()) {
+    common::Logger::Instance().Error("Cannot make a new segment for collection {}: {}",
+                                     core::ToUInt32(collection_id), status.message());
+    return nullptr;
+  }
   auto* ptr = new_seg.get();
   segments_[new_id] = std::move(new_seg);
   seg_ids_refreshed.push_back(new_id);

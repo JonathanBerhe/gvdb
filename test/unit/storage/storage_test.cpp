@@ -56,6 +56,17 @@ std::vector<core::VectorId> Search(storage::SegmentManager& store, const core::V
   return ids;
 }
 
+// Gives a stored vector an expiry time. Only a write can do that, so it puts
+// the vector in the segment again.
+void SetExpiry(storage::Segment& segment, core::VectorId id, int64_t expiry) {
+  auto stored = segment.GetVectors({id}, true);
+  REQUIRE_EQ(stored.found_ids.size(), 1);
+  REQUIRE(segment
+              .UpsertVectors(stored.found_vectors, {id}, stored.found_metadata, {},
+                             {{core::ToUInt64(id), expiry}})
+              .ok());
+}
+
 // Test fixture for storage tests
 class StorageTest {
  public:
@@ -407,7 +418,7 @@ TEST_CASE_FIXTURE(StorageTest, "SealedSearchFindsTheFarMatchesOfASelectiveFilter
   }
   REQUIRE(segment.AddVectorsWithMetadata(vectors, ids, metadata).ok());
   const int64_t past = storage::Segment::NowEpochSeconds() - 3600;
-  for (int i = 0; i < 20; ++i) segment.SetExpiry(ids[i], past);
+  for (int i = 0; i < 20; ++i) SetExpiry(segment, ids[i], past);
 
   core::IndexConfig config;
   config.index_type = core::IndexType::FLAT;
@@ -2285,12 +2296,12 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentTTL_BasicExpiry") {
   REQUIRE(segment.AddVectors(vecs, ids).ok());
 
   // Expiry in the future: vector 1 should be found
-  segment.SetExpiry(ids[0], FutureExpiry());
+  SetExpiry(segment, ids[0], FutureExpiry());
   auto result = segment.GetVectors({ids[0]}, false);
   CHECK_EQ(result.found_ids.size(), 1);
 
   // Expiry moved into the past: vector 1 should be expired (not found)
-  segment.SetExpiry(ids[0], PastExpiry());
+  SetExpiry(segment, ids[0], PastExpiry());
   auto result2 = segment.GetVectors({ids[0]}, false);
   CHECK_EQ(result2.found_ids.size(), 0);
   CHECK_EQ(result2.not_found_ids.size(), 1);
@@ -2309,9 +2320,9 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentTTL_BruteForceSearch") {
   REQUIRE(segment.AddVectors(vecs, ids).ok());
 
   // Expiry in the future for the first 3 vectors
-  segment.SetExpiry(ids[0], FutureExpiry());
-  segment.SetExpiry(ids[1], FutureExpiry());
-  segment.SetExpiry(ids[2], FutureExpiry());
+  SetExpiry(segment, ids[0], FutureExpiry());
+  SetExpiry(segment, ids[1], FutureExpiry());
+  SetExpiry(segment, ids[2], FutureExpiry());
 
   // Before expiry: search should return up to 5 results
   auto query = CreateTestVector();
@@ -2320,9 +2331,9 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentTTL_BruteForceSearch") {
   CHECK_EQ(r1->entries.size(), 5);
 
   // Expiry moved into the past for the same 3 vectors
-  segment.SetExpiry(ids[0], PastExpiry());
-  segment.SetExpiry(ids[1], PastExpiry());
-  segment.SetExpiry(ids[2], PastExpiry());
+  SetExpiry(segment, ids[0], PastExpiry());
+  SetExpiry(segment, ids[1], PastExpiry());
+  SetExpiry(segment, ids[2], PastExpiry());
 
   // Now: search should return only 2 (non-expired)
   auto r2 = segment.Search(query, 10);
@@ -2340,8 +2351,8 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentTTL_RangeSearch") {
   }
   REQUIRE(segment.AddVectors(vectors, ids).ok());
   // Vector 1 is the nearest to the query, and it expired.
-  segment.SetExpiry(ids[0], PastExpiry());
-  segment.SetExpiry(ids[1], FutureExpiry());
+  SetExpiry(segment, ids[0], PastExpiry());
+  SetExpiry(segment, ids[1], FutureExpiry());
 
   SUBCASE("growing segment") {}
   SUBCASE("sealed segment") {
@@ -2379,8 +2390,8 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentTTL_SweepExpired") {
   CHECK_EQ(segment.GetVectorCount(), 5);
 
   // Expiry in the past for the first 2 vectors
-  segment.SetExpiry(ids[0], PastExpiry());
-  segment.SetExpiry(ids[1], PastExpiry());
+  SetExpiry(segment, ids[0], PastExpiry());
+  SetExpiry(segment, ids[1], PastExpiry());
 
   size_t swept = segment.SweepExpired();
   CHECK_EQ(swept, 2);
@@ -2395,7 +2406,7 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentTTL_SerializationRoundTrip") {
   auto ids = CreateTestVectorIds(3);
   REQUIRE(segment.AddVectors(vecs, ids).ok());
 
-  segment.SetExpiry(ids[0], FutureExpiry());
+  SetExpiry(segment, ids[0], FutureExpiry());
 
   // Serialize and deserialize
   auto bytes = segment.SerializeToBytes();
@@ -2417,7 +2428,7 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentTTL_SerializationExpiredFiltered") {
   REQUIRE(segment.AddVectors(vecs, ids).ok());
 
   // Set TTL that has already expired
-  segment.SetExpiry(ids[0], PastExpiry());
+  SetExpiry(segment, ids[0], PastExpiry());
 
   // Serialize and deserialize
   auto bytes = segment.SerializeToBytes();
@@ -2471,7 +2482,7 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentTTL_DeleteCleansExpiry") {
   auto ids = CreateTestVectorIds(2);
   REQUIRE(segment.AddVectors(vecs, ids).ok());
 
-  segment.SetExpiry(ids[0], FutureExpiry());
+  SetExpiry(segment, ids[0], FutureExpiry());
 
   // Delete vector 0
   auto del = segment.DeleteVectors({ids[0]});
