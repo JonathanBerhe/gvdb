@@ -246,6 +246,8 @@ jobs:
 
       # The Linux job runs clang-tidy on every file that it compiles. This
       # step runs it on the files with code that only a Metal build compiles.
+      # Apple's compiler finds the macOS SDK on its own, but clang-tidy of
+      # Homebrew needs its path.
       - name: Run clang-tidy on the Metal code
         if: steps.filter.outputs.cpp == 'true'
         run: |
@@ -254,7 +256,7 @@ jobs:
           bin="$(brew --prefix "llvm@$v")/bin"
           files=$(grep -rlE 'GVDB_HAS_METAL|index/metal/' src test --include='*.cpp' --include='*.mm' | paste -sd '|' -)
           make tidy PRESET=metal TIDY_FILES="($files)" \
-            RUN_CLANG_TIDY="$bin/run-clang-tidy -clang-tidy-binary $bin/clang-tidy"
+            RUN_CLANG_TIDY="$bin/run-clang-tidy -clang-tidy-binary $bin/clang-tidy -extra-arg=-isysroot$(xcrun --show-sdk-path)"
 
       - name: Skip notice
         if: steps.filter.outputs.cpp == 'false'
