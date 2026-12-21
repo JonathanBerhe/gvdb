@@ -28,6 +28,15 @@ constexpr auto kMaxRetryDelay = std::chrono::minutes(5);
 // than Warn so operators notice segments that are not reaching the cold tier.
 constexpr uint32_t kUploadErrorThreshold = 5;
 
+// True when the entry describes this segment. An uploaded segment is sealed,
+// so its vectors do not change after the upload.
+bool DescribesSegment(const ManifestEntry& entry, const Segment& segment) {
+  return entry.collection_id == core::ToUInt32(segment.GetCollectionId()) &&
+         static_cast<core::Dimension>(entry.dimension) == segment.GetDimension() &&
+         static_cast<core::MetricType>(entry.metric) == segment.GetMetric() &&
+         entry.vector_count == segment.GetVectorCount();
+}
+
 }  // namespace
 
 // ============================================================================
@@ -206,8 +215,8 @@ void TieredSegmentManager::RetryLoop() {
 void TieredSegmentManager::RedriveUnuploadedSegments() {
   // Segments recovered from local disk report SEALED once their index is
   // rebuilt on load (or FLUSHED if the rebuild was skipped); either way their
-  // flush files exist on disk. Any such segment that is not present in the
-  // remote manifest never reached the cold tier (the process died or the
+  // flush files exist on disk. Any such segment that the remote manifest does
+  // not describe never reached the cold tier (the process died or the
   // object store was unreachable during the original upload), so re-enqueue
   // it to restore durability. Only called from LoadAllSegments, where every
   // in-memory segment came from disk; a SEALED-but-never-flushed segment
@@ -307,9 +316,12 @@ absl::Status TieredSegmentManager::DiscoverSegmentsFromS3() {
     if (entries.ok()) {
       std::unique_lock lock(remote_mutex_);
       for (const auto& e : *entries) {
-        // Skip if already loaded locally
-        if (local_->GetSegment(static_cast<core::SegmentId>(e.segment_id)) != nullptr) {
-          continue;
+        const auto segment_id = static_cast<core::SegmentId>(e.segment_id);
+        if (const auto* segment = local_->GetSegment(segment_id)) {
+          // A segment that differs from its entry needs a new upload, so it
+          // does not count as remote.
+          if (!DescribesSegment(e, *segment)) continue;
+          if (cache_) (void)cache_->RegisterSegment(segment_id, e.size_bytes);
         }
         remote_segments_[e.segment_id] =
             RemoteSegmentInfo{static_cast<core::CollectionId>(e.collection_id),
