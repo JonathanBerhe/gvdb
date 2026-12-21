@@ -100,10 +100,15 @@ class SegmentManager : public ISegmentStore {
   [[nodiscard]] const std::string& GetBasePath() const { return base_path_; }
 
  private:
+  // Gives `segment` the index that Segment::Flush saved on local disk. Does
+  // nothing when there is no file, or when the file cannot be read or does
+  // not fit the vectors of the segment. Then RebuildIndexIfMissing builds it.
+  void LoadSavedIndex(Segment& segment);
+
   // Rebuild the in-memory index of a sealed/flushed segment that carries
-  // vectors but no live index (disk loads and restore/replication imports).
-  // Failures are logged, not fatal: the segment stays visible, just not
-  // index-searchable.
+  // vectors but no live index (a disk load without a usable index file and
+  // restore/replication imports). Failures are logged, not fatal: the segment
+  // stays visible, just not index-searchable.
   void RebuildIndexIfMissing(Segment* segment);
 
   // Storage path
