@@ -307,6 +307,8 @@ absl::Status TieredSegmentManager::DiscoverSegmentsFromS3() {
     if (entries.ok()) {
       std::unique_lock lock(remote_mutex_);
       for (const auto& e : *entries) {
+        // A new segment with this id would replace the uploaded one.
+        local_->ReserveSegmentId(static_cast<core::SegmentId>(e.segment_id));
         // Skip if already loaded locally
         if (local_->GetSegment(static_cast<core::SegmentId>(e.segment_id)) != nullptr) {
           continue;
