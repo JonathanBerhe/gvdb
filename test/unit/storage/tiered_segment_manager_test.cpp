@@ -159,6 +159,32 @@ class CountingObjectStore : public InMemoryObjectStore {
   std::shared_ptr<std::atomic<int>> file_uploads_;
 };
 
+// Object store that can refuse the reads and the writes of the manifest. The
+// other objects are not affected.
+class ManifestOutageObjectStore : public InMemoryObjectStore {
+ public:
+  void RefuseReads(bool refuse) { refuse_reads_.store(refuse); }
+  void RefuseNextWrite() { refuse_next_write_.store(true); }
+
+  absl::StatusOr<std::string> GetObject(const std::string& key) override {
+    if (key == kManifestKey && refuse_reads_.load()) {
+      return absl::UnavailableError("injected manifest read failure");
+    }
+    return InMemoryObjectStore::GetObject(key);
+  }
+
+  absl::Status PutObject(const std::string& key, const std::string& data) override {
+    if (key == kManifestKey && refuse_next_write_.exchange(false)) {
+      return absl::UnavailableError("injected manifest write failure");
+    }
+    return InMemoryObjectStore::PutObject(key, data);
+  }
+
+ private:
+  std::atomic<bool> refuse_reads_{false};
+  std::atomic<bool> refuse_next_write_{false};
+};
+
 struct TieredTest {
   // Holds the local and the cache folder, and removes both at the end.
   test::ScopedTempDir temp_dir_{"gvdb_tiered_test"};
@@ -290,6 +316,43 @@ TEST_CASE_FIXTURE(TieredTest, "ManifestDiscovery") {
   auto entries = WaitForManifestEntries(*store1, 1);
   REQUIRE_EQ(entries.size(), 1);
   CHECK_EQ(entries[0].vector_count, 50);
+}
+
+TEST_CASE_FIXTURE(TieredTest,
+                  "An upload keeps the entries of a manifest that startup did not read") {
+  ManifestEntry uploaded;
+  uploaded.segment_id = 7;
+  uploaded.collection_id = 9;
+  uploaded.dimension = dimension_;
+  uploaded.vector_count = 50;
+  auto [tiered, store] = MakeTieredOver(std::make_unique<ManifestOutageObjectStore>(),
+                                        /*upload_threads=*/1, std::chrono::milliseconds(10));
+  REQUIRE(store->PutObject(kManifestKey, SegmentManifest::Serialize({uploaded})).ok());
+
+  // The object store does not answer at startup, nor for the first upload.
+  store->RefuseReads(true);
+  REQUIRE(tiered->LoadAllSegments().ok());
+  const auto flushed = FlushOneSegment(*tiered, 20);
+  REQUIRE(test::WaitFor([&, &tiered = tiered] { return !tiered->GetFailedUploads().empty(); }));
+
+  store->RefuseReads(false);
+  const auto entries = WaitForManifestEntries(*store, 2);
+  REQUIRE_EQ(entries.size(), 2);
+  CHECK_EQ(entries[0].segment_id, 7);
+  CHECK_EQ(entries[1].segment_id, core::ToUInt32(flushed));
+  // The late read also finds the segment that is only in the object store.
+  CHECK_EQ(tiered->GetCollectionSegments(core::MakeCollectionId(9)).size(), 1);
+}
+
+TEST_CASE_FIXTURE(TieredTest, "An upload whose manifest entry is not written runs again") {
+  auto [tiered, store] = MakeTieredOver(std::make_unique<ManifestOutageObjectStore>(),
+                                        /*upload_threads=*/1, std::chrono::milliseconds(10));
+  store->RefuseNextWrite();
+  const auto flushed = FlushOneSegment(*tiered, 20);
+
+  const auto entries = WaitForManifestEntries(*store, 1);
+  REQUIRE_EQ(entries.size(), 1);
+  CHECK_EQ(entries[0].segment_id, core::ToUInt32(flushed));
 }
 
 TEST_CASE_FIXTURE(TieredTest, "DropUploadedSegmentRemovesRemoteCopy") {

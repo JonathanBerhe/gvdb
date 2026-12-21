@@ -2,6 +2,7 @@
 # CTest runs each test case as its own test.
 gvdb_add_test(server_tests DISCOVER
   SOURCES
+    server_builders_test.cpp
     server_flags_test.cpp
     server_signal_test.cpp
     server_tls_test.cpp

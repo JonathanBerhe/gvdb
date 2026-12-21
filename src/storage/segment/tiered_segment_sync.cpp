@@ -96,10 +96,9 @@ absl::Status TieredSegmentManager::UploadSegmentToS3(core::SegmentId id) {
   // Approximate size
   entry.size_bytes = seg->GetVectorCount() * seg->GetDimension() * sizeof(float);
 
-  auto manifest_status = UpdateManifest(entry);
-  if (!manifest_status.ok()) {
-    (void)manifest_status;
-  }
+  // A restart finds an uploaded segment only through the manifest. So an
+  // upload without its entry is a failed upload, and the retry repeats it.
+  RETURN_IF_ERROR(UpdateManifest(entry));
 
   // Register in cache
   if (cache_) {
@@ -306,63 +305,61 @@ absl::Status TieredSegmentManager::DownloadSegmentFromS3(core::SegmentId id) con
   return absl::OkStatus();
 }
 
-absl::Status TieredSegmentManager::DiscoverSegmentsFromS3() {
-  auto manifest_key = absl::StrCat(prefix_, "/manifest.json");
+absl::Status TieredSegmentManager::LoadManifest() {
+  std::scoped_lock lock(manifest_mutex_);
+  return LoadManifestLocked();
+}
 
-  // Try reading manifest
-  auto manifest_result = object_store_->GetObject(manifest_key);
-  if (manifest_result.ok()) {
-    auto entries = SegmentManifest::Deserialize(*manifest_result);
-    if (entries.ok()) {
-      std::unique_lock lock(remote_mutex_);
-      for (const auto& e : *entries) {
-        const auto segment_id = static_cast<core::SegmentId>(e.segment_id);
-        if (const auto* segment = local_->GetSegment(segment_id)) {
-          // A segment that differs from its entry needs a new upload, so it
-          // does not count as remote.
-          if (!DescribesSegment(e, *segment)) continue;
-          if (cache_) (void)cache_->RegisterSegment(segment_id, e.size_bytes);
-        }
-        remote_segments_[e.segment_id] =
-            RemoteSegmentInfo{static_cast<core::CollectionId>(e.collection_id),
-                              static_cast<core::Dimension>(e.dimension),
-                              static_cast<core::MetricType>(e.metric),
-                              static_cast<core::IndexType>(e.index_type),
-                              e.vector_count,
-                              e.size_bytes};
-      }
+absl::Status TieredSegmentManager::LoadManifestLocked() {
+  if (manifest_loaded_) return absl::OkStatus();
 
-      std::scoped_lock mlock(manifest_mutex_);
-      manifest_json_ = *manifest_result;
-
-      // Manifest loaded successfully
-      return absl::OkStatus();
-    }
+  auto manifest = object_store_->GetObject(ManifestKey());
+  // The first upload of a new store makes the manifest.
+  if (absl::IsNotFound(manifest.status())) {
+    manifest_loaded_ = true;
+    return absl::OkStatus();
   }
+  if (!manifest.ok()) return manifest.status();
+  ASSIGN_OR_RETURN(const auto entries, SegmentManifest::Deserialize(*manifest));
 
-  // Fallback: list objects (slower but works if manifest is missing/corrupt)
-  // Manifest not found or corrupt: fall back to ListObjects
-  auto list_result = object_store_->ListObjects(absl::StrCat(prefix_, "/collections/"));
-  if (!list_result.ok()) return list_result.status();
-
-  // Parse segment IDs from keys like: prefix/collections/1/segments/5/metadata.txt
-  // For now, just log that we'd need to download metadata.txt for each
-  // This is a degraded path: the manifest is the primary discovery mechanism
-  (void)list_result;
+  std::unique_lock lock(remote_mutex_);
+  for (const auto& e : entries) {
+    const auto segment_id = static_cast<core::SegmentId>(e.segment_id);
+    if (const auto* segment = local_->GetSegment(segment_id)) {
+      // A segment that differs from its entry needs a new upload, so it
+      // does not count as remote.
+      if (!DescribesSegment(e, *segment)) continue;
+      if (cache_) (void)cache_->RegisterSegment(segment_id, e.size_bytes);
+    }
+    remote_segments_[e.segment_id] =
+        RemoteSegmentInfo{static_cast<core::CollectionId>(e.collection_id),
+                          static_cast<core::Dimension>(e.dimension),
+                          static_cast<core::MetricType>(e.metric),
+                          static_cast<core::IndexType>(e.index_type),
+                          e.vector_count,
+                          e.size_bytes};
+  }
+  manifest_json_ = std::move(*manifest);
+  manifest_loaded_ = true;
   return absl::OkStatus();
 }
 
 absl::Status TieredSegmentManager::UpdateManifest(const ManifestEntry& entry, bool remove) {
   std::scoped_lock lock(manifest_mutex_);
+  // A manifest that starts empty here would replace the stored one and drop
+  // its entries.
+  RETURN_IF_ERROR(LoadManifestLocked());
 
   if (remove) {
     manifest_json_ = SegmentManifest::RemoveEntry(manifest_json_, entry.segment_id);
   } else {
     manifest_json_ = SegmentManifest::AddEntry(manifest_json_, entry);
   }
+  return object_store_->PutObject(ManifestKey(), manifest_json_);
+}
 
-  auto manifest_key = absl::StrCat(prefix_, "/manifest.json");
-  return object_store_->PutObject(manifest_key, manifest_json_);
+std::string TieredSegmentManager::ManifestKey() const {
+  return absl::StrCat(prefix_, "/manifest.json");
 }
 
 absl::Status TieredSegmentManager::EnsureSegmentLoaded(core::SegmentId id) const {

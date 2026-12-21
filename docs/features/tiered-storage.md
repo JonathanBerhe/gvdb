@@ -41,6 +41,7 @@ graph LR
 - **Sealed** segments upload asynchronously after local flush.
 - **Reads** hit local disk first; on miss, the segment downloads to the cache.
 - A **manifest** in the bucket lists every segment for fast startup discovery (no `ListObjects` scan). A restart uploads only the local segments that the manifest does not list.
+- In a cluster, each data node writes below its own folder, `<prefix>/node-<node id>/`, so all data nodes can share one bucket and one prefix. A data node that gets a new disk finds its segments again when it keeps its node ID.
 
 ## Enable at build time
 

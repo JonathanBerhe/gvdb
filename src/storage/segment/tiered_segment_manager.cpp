@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 #include "absl/container/flat_hash_set.h"
+#include "common/logger.h"
 #include "core/status.h"
 
 namespace gvdb::storage {
@@ -231,11 +232,13 @@ absl::Status TieredSegmentManager::LoadAllSegments() {
   // 1. Load local segments
   RETURN_IF_ERROR(local_->LoadAllSegments());
 
-  // 2. Discover remote segments from S3 manifest
-  auto s3_status = DiscoverSegmentsFromS3();
-  if (!s3_status.ok()) {
-    (void)s3_status;
-    // Non-fatal, local segments still work
+  // 2. Discover remote segments from the manifest. The local segments work
+  //    without it, and the next upload reads it again.
+  if (auto status = LoadManifest(); !status.ok()) {
+    common::Logger::Instance().Warn(
+        "Cannot read the segment manifest '{}': {}. The segments that are only in object storage "
+        "are missing until the next upload reads it.",
+        ManifestKey(), status.message());
   }
 
   // 3. Re-drive segments that are FLUSHED locally but missing from the remote
