@@ -58,8 +58,7 @@ bool IsTransientReplicaError(grpc::StatusCode code) {
 
 ReplicaFallbackResult CallWithReplicaFallback(
     const google::protobuf::RepeatedPtrField<proto::internal::RouteQueryNodeOption>& options,
-    std::chrono::milliseconds total_attempt_budget, const std::string& operation_label,
-    ReplicaCallFn call_fn) {
+    std::chrono::milliseconds budget, const std::string& operation_label, ReplicaCallFn call_fn) {
   ReplicaFallbackResult result;
 
   if (options.empty()) {
@@ -71,14 +70,7 @@ ReplicaFallbackResult CallWithReplicaFallback(
     return result;
   }
 
-  std::chrono::milliseconds per_attempt = total_attempt_budget / options.size();
-  if (per_attempt < kReplicaFallbackMinPerAttempt) {
-    per_attempt = kReplicaFallbackMinPerAttempt;
-  }
-  if (per_attempt > kReplicaFallbackMaxPerAttempt) {
-    per_attempt = kReplicaFallbackMaxPerAttempt;
-  }
-
+  const auto end = std::chrono::steady_clock::now() + budget;
   grpc::Status last_status = grpc::Status(grpc::StatusCode::UNAVAILABLE, "no attempts made");
 
   auto& metrics = common::MetricsRegistry::Instance();
@@ -86,8 +78,15 @@ ReplicaFallbackResult CallWithReplicaFallback(
   for (int i = 0; i < options.size(); ++i) {
     const auto& opt = options[i];
 
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+        end - std::chrono::steady_clock::now());
+    const int candidates = options.size() - i;
+    const auto limit =
+        candidates == 1 ? left : std::min(left / candidates, kReplicaFallbackMaxPerAttempt);
+
     grpc::ClientContext context;
-    context.set_deadline(std::chrono::system_clock::now() + per_attempt);
+    context.set_deadline(std::chrono::system_clock::now() +
+                         std::max(limit, kReplicaFallbackMinPerAttempt));
 
     common::Logger::Instance().Debug(
         "replica_fallback[{}]: attempt {}/{} target=node_{} addr={} primary={}", operation_label,
@@ -178,9 +177,8 @@ grpc::Status QueryReadRoutes(proto::internal::InternalService::Stub* internal_cl
 }
 
 grpc::Status ReadFromShard(const proto::internal::RouteQueryResponse& routes, uint32_t shard,
-                           const std::string& operation_label,
-                           std::chrono::milliseconds total_attempt_budget, DialFn dial_fn,
-                           StubCallFn call_fn) {
+                           const std::string& operation_label, std::chrono::milliseconds budget,
+                           DialFn dial_fn, StubCallFn call_fn) {
   auto call = [&](grpc::ClientContext* context, const std::string& address) -> grpc::Status {
     proto::VectorDBService::Stub* stub = dial_fn(address);
     if (!stub) {
@@ -191,7 +189,7 @@ grpc::Status ReadFromShard(const proto::internal::RouteQueryResponse& routes, ui
     return call_fn(context, stub);
   };
   return CallWithReplicaFallback(routes.per_shard_options(static_cast<int>(shard)).options(),
-                                 total_attempt_budget, operation_label, call)
+                                 budget, operation_label, call)
       .final_status;
 }
 

@@ -29,6 +29,9 @@ namespace gvdb::service {
 
 namespace {
 
+// The time that a search has for each shard, with every try on its data nodes.
+constexpr std::chrono::milliseconds kSearchBudget{10'000};
+
 // One call to a data node of a shard, with a response for each try.
 template <typename Response>
 using ShardCall = absl::FunctionRef<grpc::Status(
@@ -55,7 +58,7 @@ grpc::Status AskEveryShard(const std::vector<ShardTarget>& targets, const rpc::I
       out->set_is_primary(option.is_primary);
     }
     return rpc::CallWithReplicaFallback(
-               options, std::chrono::milliseconds(10000), operation_label,
+               options, kSearchBudget, operation_label,
                [&](grpc::ClientContext* context, const std::string& address) {
                  response->Clear();
                  return call(tls.MakeChannel(address), context, target, response);

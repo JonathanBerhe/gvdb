@@ -19,14 +19,12 @@
 
 namespace gvdb::rpc {
 
-// Per-attempt deadline lower bound. A tight overall deadline divided by
-// many candidates can produce sub-millisecond budgets; clamp so every
-// attempt has enough headroom for a real round-trip on a healthy node.
+// Each try gets at least this time, so that a healthy node can answer when
+// many candidates share a small budget.
 inline constexpr std::chrono::milliseconds kReplicaFallbackMinPerAttempt{20};
 
-// Per-attempt deadline upper bound. A generous overall deadline divided
-// by few candidates can produce many-second budgets; cap so a single
-// dead node can't stall failover by more than a couple of seconds.
+// A try gets at most this time while another candidate waits, so that a node
+// that does not answer cannot hold up the next one for long.
 inline constexpr std::chrono::milliseconds kReplicaFallbackMaxPerAttempt{2000};
 
 // Outcome of a CallWithReplicaFallback invocation. final_status is OK iff
@@ -62,15 +60,9 @@ using StubCallFn = absl::FunctionRef<grpc::Status(grpc::ClientContext* context,
 // against each option in order. Returns on the first OK status, on the
 // first non-transient error, or after exhausting every option.
 //
-// `total_attempt_budget` is the input the helper divides by the number
-// of candidates to derive a per-attempt deadline (then clamped to
-// [kReplicaFallbackMinPerAttempt, kReplicaFallbackMaxPerAttempt]). It is
-// NOT a wall-clock total: a budget of 5s with 5 candidates yields five
-// 1-second attempts (=5s wall), but a budget of 5s with 2 candidates
-// yields two 2-second attempts (=4s wall), and 30s with 5 candidates
-// yields five 2-second attempts (=10s wall, capped). Budgets exist to
-// shape per-attempt deadlines, not to enforce a fixed wall-clock cap;
-// callers that need a wall-clock cap should bound their own deadline.
+// `budget` is the time for all tries together. The candidates that are left
+// share the time that is left, with the limits above. The last candidate gets
+// all of it: no other node can answer, so a slow answer is better than none.
 //
 // Observability: every call observes gvdb_read_attempts; the first
 // successful fallback (i > 0) bumps gvdb_read_replica_fallback_total with
@@ -81,8 +73,7 @@ using StubCallFn = absl::FunctionRef<grpc::Status(grpc::ClientContext* context,
 // identifies the read path (e.g. "get", "hybrid_search").
 ReplicaFallbackResult CallWithReplicaFallback(
     const google::protobuf::RepeatedPtrField<proto::internal::RouteQueryNodeOption>& options,
-    std::chrono::milliseconds total_attempt_budget, const std::string& operation_label,
-    ReplicaCallFn call_fn);
+    std::chrono::milliseconds budget, const std::string& operation_label, ReplicaCallFn call_fn);
 
 // The deadline of a RouteQuery RPC. RouteQuery is a metadata lookup in the
 // memory of the coordinator. The limit makes a request fail fast when the
@@ -102,9 +93,8 @@ grpc::Status QueryReadRoutes(proto::internal::InternalService::Stub* internal_cl
 // (rpc/collection_id_header.h) and the shard index
 // (rpc/shard_index_header.h), so the data node reads only that shard.
 grpc::Status ReadFromShard(const proto::internal::RouteQueryResponse& routes, uint32_t shard,
-                           const std::string& operation_label,
-                           std::chrono::milliseconds total_attempt_budget, DialFn dial_fn,
-                           StubCallFn call_fn);
+                           const std::string& operation_label, std::chrono::milliseconds budget,
+                           DialFn dial_fn, StubCallFn call_fn);
 
 // Cap on RouteQuery re-issuances during a single write call. A primary
 // swap that lands during our first attempt costs one re-route; a second

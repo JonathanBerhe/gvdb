@@ -98,13 +98,13 @@ using StubMethod = grpc::Status (proto::VectorDBService::Stub::*)(grpc::ClientCo
 // vectors of a shard would look complete.
 template <typename Request, typename Response>
 grpc::Status ReadParts(const proto::internal::RouteQueryResponse& routes,
-                       const std::string& operation_label, std::chrono::milliseconds attempt_budget,
+                       const std::string& operation_label, std::chrono::milliseconds budget,
                        rpc::DialFn dial_fn, StubMethod<Request, Response> method,
                        ShardParts<Request, Response>* parts) {
   InParallel(parts->size(), [&](size_t index) {
     auto& part = (*parts)[index];
     part.status =
-        rpc::ReadFromShard(routes, part.shard, operation_label, attempt_budget, dial_fn,
+        rpc::ReadFromShard(routes, part.shard, operation_label, budget, dial_fn,
                            [&](grpc::ClientContext* context, proto::VectorDBService::Stub* stub) {
                              part.response.Clear();
                              return (stub->*method)(context, part.request(), &part.response);
