@@ -29,7 +29,7 @@ bool ShardWriteGate::MaybeExpire(uint16_t key, std::chrono::steady_clock::time_p
 bool ShardWriteGate::Freeze(core::ShardId shard_id, const std::string& token, int64_t lease_ms) {
   if (token.empty()) return false;
   const auto key = core::ToUInt16(shard_id);
-  const auto now = std::chrono::steady_clock::now();
+  const auto now = clock_();
   const auto deadline = now + std::chrono::milliseconds(ClampLease(lease_ms));
 
   std::scoped_lock lk(mu_);
@@ -62,7 +62,7 @@ bool ShardWriteGate::Unfreeze(core::ShardId shard_id, const std::string& token) 
 
 bool ShardWriteGate::IsFrozen(core::ShardId shard_id) const {
   const auto key = core::ToUInt16(shard_id);
-  const auto now = std::chrono::steady_clock::now();
+  const auto now = clock_();
   std::scoped_lock lk(mu_);
   MaybeExpire(key, now);
   return frozen_.contains(key);

@@ -158,12 +158,6 @@ type DataNodeSpec struct {
 	// +optional
 	Replicas int32 `json:"replicas,omitempty"`
 
-	// memoryLimitGb is the in-process memory ceiling for segment caches (GiB).
-	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:default:=4
-	// +optional
-	MemoryLimitGb int32 `json:"memoryLimitGb,omitempty"`
-
 	// terminationGracePeriodSeconds is the drain window for DRAINING heartbeat
 	// + shard migration before the pod is SIGKILLed.
 	// +kubebuilder:default:=60
@@ -184,12 +178,6 @@ type QueryNodeSpec struct {
 	// +kubebuilder:default:=1
 	// +optional
 	Replicas int32 `json:"replicas,omitempty"`
-
-	// memoryLimitGb is the in-process memory ceiling for the query cache (GiB).
-	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:default:=4
-	// +optional
-	MemoryLimitGb int32 `json:"memoryLimitGb,omitempty"`
 
 	// terminationGracePeriodSeconds controls shutdown timing.
 	// +kubebuilder:default:=30
