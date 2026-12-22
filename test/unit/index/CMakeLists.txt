@@ -21,5 +21,6 @@ if(GVDB_WITH_METAL)
     DEPS gvdb::index gvdb::core gvdb::metal_cpp faiss
     # Loads the kernel source from <build>/kernels.
     WORKING_DIRECTORY ${PROJECT_BINARY_DIR}
+    CUSTOM_MAIN SKIP_RETURN_CODE 77
     TIMEOUT 120 LABELS unit gpu metal)
 endif()

@@ -65,16 +65,18 @@ absl::Status Coordinator::Shutdown() {
   // and doesn't std::terminate the process.
   // Tests construct a Coordinator and call DetectNewDataNodes directly
   // without Start(); the worker thread is still live.
+  std::unique_ptr<std::thread> worker;
   {
     std::scoped_lock lock(rebalance_worker_mutex_);
-    if (rebalance_worker_ && rebalance_worker_->joinable()) {
-      if (was_running) {
-        common::Logger::Instance().Info(
-            "Coordinator shutdown: waiting for auto-rebalance worker to finish");
-      }
-      rebalance_worker_->join();
+    worker = std::move(rebalance_worker_);
+  }
+  // Without the mutex, because the worker locks it to record its result.
+  if (worker && worker->joinable()) {
+    if (was_running) {
+      common::Logger::Instance().Info(
+          "Coordinator shutdown: waiting for auto-rebalance worker to finish");
     }
-    rebalance_worker_.reset();
+    worker->join();
   }
 
   return absl::OkStatus();
