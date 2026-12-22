@@ -374,6 +374,7 @@ class CachedSearchTest {
         executor_.Search(collection_, core::Vector(std::vector<float>{0.0f, 0.0f}), k, filter);
     REQUIRE(found.ok());
     std::vector<uint64_t> ids;
+    ids.reserve(found->entries.size());
     for (const auto& entry : found->entries) ids.push_back(core::ToUInt64(entry.id));
     return ids;
   }
