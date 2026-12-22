@@ -6,6 +6,8 @@
 
 #include "cluster/coordinator/coordinator.h"
 
+#include <cstdint>
+#include <set>
 #include <utility>
 
 #include "absl/strings/str_cat.h"
@@ -359,9 +361,6 @@ grpc::Status InternalService::GetClusterHealth(
       }
 
       // Set cluster status
-      response->set_total_shards(0);  // TODO: Get from ShardManager
-      response->set_healthy_shards(0);
-
       if (stats.failed_nodes == 0) {
         response->set_cluster_status("healthy");
       } else if (stats.healthy_nodes > stats.failed_nodes) {
@@ -375,6 +374,12 @@ grpc::Status InternalService::GetClusterHealth(
     }
 
     if (coordinator_) {
+      const auto shards = coordinator_->GetShardHealth();
+      response->set_total_shards(shards.total);
+      response->set_healthy_shards(shards.healthy);
+      for (const auto node : shards.draining_nodes) {
+        response->add_draining_node_ids(core::ToUInt32(node));
+      }
       response->set_last_rebalance_unix_ms(coordinator_->LastRebalanceUnixMs());
     }
 
@@ -384,6 +389,16 @@ grpc::Status InternalService::GetClusterHealth(
     common::Logger::Instance().Error("GetClusterHealth failed: {}", e.what());
     return grpc::Status(grpc::StatusCode::INTERNAL, e.what());
   }
+}
+
+grpc::Status InternalService::SetDrainingNodes(
+    grpc::ServerContext* /*context*/, const proto::internal::SetDrainingNodesRequest* request,
+    proto::internal::SetDrainingNodesResponse* /*response*/) {
+  if (!coordinator_) return NotACoordinator();
+  RETURN_IF_ERROR(CheckLeader());
+  std::set<core::NodeId> nodes;
+  for (const uint32_t id : request->node_ids()) nodes.insert(core::MakeNodeId(id));
+  return rpc::ToGrpcStatus(coordinator_->SetDrainingNodes(std::move(nodes)));
 }
 
 grpc::Status InternalService::GetLeaderInfo(

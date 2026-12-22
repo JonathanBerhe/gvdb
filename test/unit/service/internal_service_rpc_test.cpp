@@ -1188,6 +1188,46 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "GetClusterHealth_Degraded") {
   CHECK_EQ(response.cluster_status(), "degraded");
 }
 
+TEST_CASE_FIXTURE(InternalServiceRpcTest, "GetClusterHealth_CountsTheShards") {
+  for (const uint32_t id : {1U, 2U}) {
+    proto::internal::NodeInfo info;
+    info.set_node_id(id);
+    info.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+    info.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
+    node_registry_->UpdateNode(info);
+  }
+  REQUIRE(coordinator_
+              ->CreateCollection("docs", 4, core::MetricType::L2, core::IndexType::FLAT,
+                                 /*replication_factor=*/1, /*num_shards=*/4)
+              .ok());
+  const auto health = [&] {
+    grpc::ServerContext ctx;
+    const proto::internal::GetClusterHealthRequest request;
+    proto::internal::GetClusterHealthResponse response;
+    REQUIRE(service_->GetClusterHealth(&ctx, &request, &response).ok());
+    return response;
+  };
+  CHECK_EQ(health().total_shards(), 4);
+  CHECK_EQ(health().healthy_shards(), 4);
+  CHECK_EQ(health().draining_node_ids_size(), 0);
+
+  grpc::ServerContext ctx;
+  proto::internal::SetDrainingNodesRequest request;
+  request.add_node_ids(1);
+  request.add_node_ids(1);
+  proto::internal::SetDrainingNodesResponse response;
+  REQUIRE(service_->SetDrainingNodes(&ctx, &request, &response).ok());
+  const auto draining = health();
+  CHECK_EQ(draining.total_shards(), 4);
+  CHECK_EQ(draining.healthy_shards(), 2);
+  REQUIRE_EQ(draining.draining_node_ids_size(), 1);
+  CHECK_EQ(draining.draining_node_ids(0), 1);
+  // The node itself is ready.
+  for (const auto& node : draining.nodes()) {
+    CHECK_EQ(node.status(), proto::internal::NodeStatus::NODE_STATUS_READY);
+  }
+}
+
 TEST_CASE_FIXTURE(InternalServiceRpcTest, "GetClusterHealth_NoRegistry") {
   // A node that is not a coordinator has no node registry.
   auto service_no_registry = std::make_unique<InternalService>(
@@ -1242,6 +1282,11 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "Only the leader answers from the regi
       const proto::internal::GetClusterHealthRequest request;
       proto::internal::GetClusterHealthResponse response;
       CHECK_EQ(service_->GetClusterHealth(&ctx, &request, &response).error_code(), expected);
+    }
+    {
+      const proto::internal::SetDrainingNodesRequest request;
+      proto::internal::SetDrainingNodesResponse response;
+      CHECK_EQ(service_->SetDrainingNodes(&ctx, &request, &response).error_code(), expected);
     }
     {
       // Every coordinator learns about the node.

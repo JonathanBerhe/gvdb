@@ -6,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -136,6 +137,33 @@ TEST_CASE_FIXTURE(SharedRegistryTest, "A new leader knows the new address of a d
   CHECK_EQ(second_.nodes->AddressOf(7), "localhost:50099");
 }
 
+TEST_CASE_FIXTURE(SharedRegistryTest, "A new leader knows the nodes that drain") {
+  const std::set<core::NodeId> nodes = {core::MakeNodeId(7), core::MakeNodeId(9)};
+  CHECK_EQ(first_.coordinator->SetDrainingNodes(nodes).code(), absl::StatusCode::kUnavailable);
+  group_.Elect(first_.document);
+  REQUIRE(first_.coordinator->CheckLeader().ok());
+  REQUIRE(first_.coordinator->SetDrainingNodes(nodes).ok());
+  // The same set needs no change of the registry.
+  group_.SetNextWrite(NextWrite::kRefused);
+  CHECK(first_.coordinator->SetDrainingNodes(nodes).ok());
+  CHECK_EQ(first_.coordinator->SetDrainingNodes({}).code(), absl::StatusCode::kUnavailable);
+  CHECK_EQ(first_.nodes->DrainRequests(), nodes);
+
+  group_.Elect(second_.document);
+  REQUIRE(second_.coordinator->CheckLeader().ok());
+  second_.nodes->UpdateNode(test::DataNodeInfo(7, "localhost:50051"));
+  CHECK_FALSE(second_.nodes->IsNodeRoutable(7));
+  REQUIRE(second_.coordinator->SetDrainingNodes({core::MakeNodeId(9)}).ok());
+  CHECK(second_.nodes->IsNodeRoutable(7));
+
+  // The first coordinator forgets what it had.
+  group_.Elect(first_.document);
+  REQUIRE(first_.coordinator->CheckLeader().ok());
+  CHECK(first_.nodes->IsNodeRoutable(7));
+  CHECK_EQ(first_.coordinator->GetShardHealth().draining_nodes,
+           std::set<core::NodeId>{core::MakeNodeId(9)});
+}
+
 TEST_CASE_FIXTURE(SharedRegistryTest, "A change without an answer follows the group") {
   group_.Elect(first_.document);
   REQUIRE(Create(first_, "docs").ok());
@@ -186,6 +214,7 @@ TEST_CASE("A registry stays the same in its document") {
   CHECK_EQ(*term, 2);
   registry.node_addresses = {{core::MakeNodeId(101), "data-1:50060"},
                              {core::MakeNodeId(102), "[::1]:50060"}};
+  registry.draining_nodes = {core::MakeNodeId(102), core::MakeNodeId(103)};
 
   const std::string document = ToJson(registry);
   auto parsed = ParseRegistry(document, registry.shards);
@@ -195,6 +224,7 @@ TEST_CASE("A registry stays the same in its document") {
   CHECK_EQ(parsed->collections.at(metadata.collection_id).collection_name,
            metadata.collection_name);
   CHECK_EQ(parsed->node_addresses, registry.node_addresses);
+  CHECK_EQ(parsed->draining_nodes, registry.draining_nodes);
 
   // The swap at the reserved term did not end, so the primary gets another one.
   parsed->shards.EndUnfinishedSwaps();

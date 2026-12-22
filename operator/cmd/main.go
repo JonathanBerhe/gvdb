@@ -201,7 +201,6 @@ func main() {
 		DefaultImageTag: operatorVersion,
 		StatsPool:       pool,
 		APIReader:       mgr.GetAPIReader(),
-		Recorder:        mgr.GetEventRecorderFor("gvdbcluster-controller"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "GVDBCluster")
 		os.Exit(1)

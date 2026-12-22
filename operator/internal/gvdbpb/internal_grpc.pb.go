@@ -34,6 +34,7 @@ const (
 	InternalService_ExecuteHybridShardQuery_FullMethodName = "/gvdb.proto.internal.InternalService/ExecuteHybridShardQuery"
 	InternalService_Heartbeat_FullMethodName               = "/gvdb.proto.internal.InternalService/Heartbeat"
 	InternalService_GetClusterHealth_FullMethodName        = "/gvdb.proto.internal.InternalService/GetClusterHealth"
+	InternalService_SetDrainingNodes_FullMethodName        = "/gvdb.proto.internal.InternalService/SetDrainingNodes"
 	InternalService_GetLeaderInfo_FullMethodName           = "/gvdb.proto.internal.InternalService/GetLeaderInfo"
 	InternalService_JoinCluster_FullMethodName             = "/gvdb.proto.internal.InternalService/JoinCluster"
 	InternalService_RemovePeer_FullMethodName              = "/gvdb.proto.internal.InternalService/RemovePeer"
@@ -70,6 +71,8 @@ type InternalServiceClient interface {
 	// Health monitoring (All Nodes → Coordinator)
 	Heartbeat(ctx context.Context, in *HeartbeatRequest, opts ...grpc.CallOption) (*HeartbeatResponse, error)
 	GetClusterHealth(ctx context.Context, in *GetClusterHealthRequest, opts ...grpc.CallOption) (*GetClusterHealthResponse, error)
+	// Drain before a data node stops (Operator → Coordinator)
+	SetDrainingNodes(ctx context.Context, in *SetDrainingNodesRequest, opts ...grpc.CallOption) (*SetDrainingNodesResponse, error)
 	// Leader info (Operator → Coordinator; roadmap 0b.6.D)
 	GetLeaderInfo(ctx context.Context, in *GetLeaderInfoRequest, opts ...grpc.CallOption) (*GetLeaderInfoResponse, error)
 	// Raft membership changes (Coordinator → Coordinator; roadmap 1.7b)
@@ -235,6 +238,16 @@ func (c *internalServiceClient) GetClusterHealth(ctx context.Context, in *GetClu
 	return out, nil
 }
 
+func (c *internalServiceClient) SetDrainingNodes(ctx context.Context, in *SetDrainingNodesRequest, opts ...grpc.CallOption) (*SetDrainingNodesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetDrainingNodesResponse)
+	err := c.cc.Invoke(ctx, InternalService_SetDrainingNodes_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *internalServiceClient) GetLeaderInfo(ctx context.Context, in *GetLeaderInfoRequest, opts ...grpc.CallOption) (*GetLeaderInfoResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetLeaderInfoResponse)
@@ -368,6 +381,8 @@ type InternalServiceServer interface {
 	// Health monitoring (All Nodes → Coordinator)
 	Heartbeat(context.Context, *HeartbeatRequest) (*HeartbeatResponse, error)
 	GetClusterHealth(context.Context, *GetClusterHealthRequest) (*GetClusterHealthResponse, error)
+	// Drain before a data node stops (Operator → Coordinator)
+	SetDrainingNodes(context.Context, *SetDrainingNodesRequest) (*SetDrainingNodesResponse, error)
 	// Leader info (Operator → Coordinator; roadmap 0b.6.D)
 	GetLeaderInfo(context.Context, *GetLeaderInfoRequest) (*GetLeaderInfoResponse, error)
 	// Raft membership changes (Coordinator → Coordinator; roadmap 1.7b)
@@ -436,6 +451,9 @@ func (UnimplementedInternalServiceServer) Heartbeat(context.Context, *HeartbeatR
 }
 func (UnimplementedInternalServiceServer) GetClusterHealth(context.Context, *GetClusterHealthRequest) (*GetClusterHealthResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetClusterHealth not implemented")
+}
+func (UnimplementedInternalServiceServer) SetDrainingNodes(context.Context, *SetDrainingNodesRequest) (*SetDrainingNodesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetDrainingNodes not implemented")
 }
 func (UnimplementedInternalServiceServer) GetLeaderInfo(context.Context, *GetLeaderInfoRequest) (*GetLeaderInfoResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetLeaderInfo not implemented")
@@ -689,6 +707,24 @@ func _InternalService_GetClusterHealth_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _InternalService_SetDrainingNodes_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetDrainingNodesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(InternalServiceServer).SetDrainingNodes(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: InternalService_SetDrainingNodes_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(InternalServiceServer).SetDrainingNodes(ctx, req.(*SetDrainingNodesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _InternalService_GetLeaderInfo_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(GetLeaderInfoRequest)
 	if err := dec(in); err != nil {
@@ -933,6 +969,10 @@ var InternalService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetClusterHealth",
 			Handler:    _InternalService_GetClusterHealth_Handler,
+		},
+		{
+			MethodName: "SetDrainingNodes",
+			Handler:    _InternalService_SetDrainingNodes_Handler,
 		},
 		{
 			MethodName: "GetLeaderInfo",

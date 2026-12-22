@@ -322,7 +322,11 @@ message GetClusterHealthRequest {}
 
 message GetClusterHealthResponse {
   repeated NodeInfo nodes = 1;
-  uint32 total_shards = 2;
+  uint32 total_shards = 2;  // the shards that a collection uses
+
+  // The shards with their primary and all their replicas on data nodes that are
+  // available and do not drain. When this is total_shards, no shard needs a
+  // node that drains, so such a node can stop.
   uint32 healthy_shards = 3;
   string cluster_status = 5;  // "healthy", "degraded", "critical"
 
@@ -330,9 +334,22 @@ message GetClusterHealthResponse {
   // 0 when no shard moved since the start of this coordinator.
   int64 last_rebalance_unix_ms = 6;
 
+  // The nodes of the last SetDrainingNodes. The shard counts take them into
+  // account. The status in `nodes` is what each node says about itself.
+  repeated uint32 draining_node_ids = 7;
+
   reserved 4;
   reserved "degraded_shards";
 }
+
+// Replaces the set of the data nodes that must give their shards to other data
+// nodes, for example before somebody removes them. They get no new shards while
+// they are in the set, also after a restart. An empty set ends every drain.
+message SetDrainingNodesRequest {
+  repeated uint32 node_ids = 1;
+}
+
+message SetDrainingNodesResponse {}
 
 // ============================================================================
 // Leader info (All Nodes → Coordinator; operator → Coordinator)
@@ -642,6 +659,9 @@ service InternalService {
   // Health monitoring (All Nodes → Coordinator)
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
   rpc GetClusterHealth(GetClusterHealthRequest) returns (GetClusterHealthResponse);
+
+  // Drain before a data node stops (Operator → Coordinator)
+  rpc SetDrainingNodes(SetDrainingNodesRequest) returns (SetDrainingNodesResponse);
 
   // Leader info (Operator → Coordinator; roadmap 0b.6.D)
   rpc GetLeaderInfo(GetLeaderInfoRequest) returns (GetLeaderInfoResponse);

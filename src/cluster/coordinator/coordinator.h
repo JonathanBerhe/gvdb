@@ -138,6 +138,23 @@ class Coordinator {
   // error when shards stay without a primary.
   void HandleFailedNode(core::NodeId failed_node_id, bool report = true);
 
+  // Replaces the set of the data nodes that must give their shards to other
+  // nodes. Such a node drains like a node that stops, but it goes on until it
+  // is not in the set any more. The set is a part of the registry.
+  absl::Status SetDrainingNodes(std::set<core::NodeId> nodes);
+
+  // The shards of all collections and the last SetDrainingNodes, both from the
+  // same version of the registry.
+  struct ShardHealth {
+    uint32_t total = 0;
+    // The shards that need no node that is down or drains. Their primary and
+    // their replicas are on other data nodes, as many as the replication factor
+    // asks for and the number of these nodes allows.
+    uint32_t healthy = 0;
+    std::set<core::NodeId> draining_nodes{};
+  };
+  ShardHealth GetShardHealth() const;
+
   // Takes a node that drains out of the shard map where another node has the
   // data already: it promotes a replica for each primary of the node, and it
   // drops the node as a replica. The health check loop calls it until the node
