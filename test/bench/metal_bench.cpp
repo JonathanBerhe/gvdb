@@ -74,7 +74,7 @@ double BenchSearch(core::IVectorIndex* idx, const core::Vector& query, int k, in
     times.push_back(ms);
   }
 
-  std::sort(times.begin(), times.end());
+  std::ranges::sort(times);
   return times[runs / 2];  // median
 }
 

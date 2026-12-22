@@ -367,12 +367,11 @@ enum BackupState {
 }
 
 message BackupCollectionRequest {
+  reserved 3;
+  reserved "incremental_from";
+
   string collection_name = 1;
   BackupTarget target = 2;
-  // Optional: parent backup_id for an incremental backup. The current
-  // implementation always takes a full backup and ignores this field;
-  // the seam is preserved for a later incremental implementation.
-  string incremental_from = 3;
   // Optional: client-supplied backup_id for idempotency. Empty = server
   // allocates one of the form "bk-<RFC3339>-<rand>".
   string backup_id = 4;
