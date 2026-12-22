@@ -79,28 +79,6 @@ spec:
                 description: Collection is the name of the collection to back up.
                 minLength: 1
                 type: string
-              incrementalFromRef:
-                description: |-
-                  IncrementalFromRef optionally names a parent GVDBBackup. v1alpha1
-                  accepts the field but the C++ runtime currently always performs a
-                  full backup; the seam is preserved for a later incremental
-                  implementation.
-                properties:
-                  name:
-                    description: Name is the metadata.name of the referenced object.
-                    minLength: 1
-                    type: string
-                required:
-                - name
-                type: object
-              retentionDays:
-                default: 0
-                description: |-
-                  RetentionDays caps how long the produced backup artifacts are kept
-                  by the operator's reaper. v1alpha1 records the field but reaping
-                  lands in a follow-up; 0 means "retain indefinitely".
-                format: int32
-                type: integer
               target:
                 description: |-
                   Target picks the backup destination. Exactly one of s3 / local
