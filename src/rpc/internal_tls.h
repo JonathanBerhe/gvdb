@@ -68,7 +68,8 @@ class InternalTls {
   // Server credentials that require a client certificate signed by the CA.
   [[nodiscard]] std::shared_ptr<grpc::ServerCredentials> ServerCredentials() const;
 
-  // The channel to another GVDB process at `target`.
+  // The channel to another GVDB process at `target`. It accepts replies of up
+  // to kMaxMessageBytes.
   [[nodiscard]] std::shared_ptr<grpc::Channel> MakeChannel(const std::string& target) const;
 
   // Like MakeChannel(target), with channel arguments, for example the DNS

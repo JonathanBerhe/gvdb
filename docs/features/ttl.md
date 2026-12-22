@@ -41,8 +41,8 @@ A background thread in each `gvdb-single-node` and `gvdb-data-node` process scan
 
 ## Guarantees
 
-- **Atomic insert + TTL**: expiry is part of the same WAL entry as the vector.
-- **Serialization-safe**: expired vectors survive flush/reload and are filtered consistently.
+- **Atomic insert + TTL**: the expiry time is in the same record of the [write-ahead log](persistence.md#write-ahead-log) as the vector.
+- **Restart-safe**: expiry times survive a flush and a restart.
 - **No double-delete**: the sweep is idempotent.
 
 ## See also

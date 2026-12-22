@@ -297,7 +297,10 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
       if (!segment) {
         segment = segment_store_->GetSegment(segment_ids[i]);
       }
-      if (!segment) break;
+      if (!segment) {
+        common::MetricsRegistry::Instance().RecordInsert(request.collection_name(), false, 0);
+        return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "No writable segment available");
+      }
 
       auto write_range = [&](storage::Segment* seg) {
         if (batch.has_sparse) {

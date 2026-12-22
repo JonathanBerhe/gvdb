@@ -10,13 +10,14 @@
 
 #include "index/metal/metal_compute.h"
 
+#include <array>
+#include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <mutex>
 #include <sstream>
 
-namespace gvdb {
-namespace index {
-namespace metal {
+namespace gvdb::index::metal {
 
 namespace {
 
@@ -31,7 +32,8 @@ std::string ReadShaderSource(const std::string& path) {
 }
 
 // Kernel names we need from distance.metal
-const std::vector<std::string> kKernelNames = {"l2_distance", "inner_product", "cosine_distance"};
+constexpr std::array<const char*, 3> kKernelNames = {"l2_distance", "inner_product",
+                                                     "cosine_distance"};
 
 }  // namespace
 
@@ -116,8 +118,8 @@ bool MetalCompute::CompileKernels() {
   auto* library = device_->newLibrary(src, nullptr, &error);
   if (!library || error) return false;
 
-  for (const auto& name : kKernelNames) {
-    auto* fn_name = NS::String::string(name.c_str(), NS::UTF8StringEncoding);
+  for (const char* name : kKernelNames) {
+    auto* fn_name = NS::String::string(name, NS::UTF8StringEncoding);
     auto* fn = library->newFunction(fn_name);
     if (!fn) {
       library->release();
@@ -138,7 +140,7 @@ bool MetalCompute::CompileKernels() {
   return true;
 }
 
-void MetalCompute::ComputeDistances(const std::string& kernel_name, const float* queries, size_t nq,
+void MetalCompute::ComputeDistances(std::string_view kernel_name, const float* queries, size_t nq,
                                     MTL::Buffer* vec_buf, size_t nb, size_t dim, float* distances) {
   if (!initialized_) return;
 
@@ -154,8 +156,8 @@ void MetalCompute::ComputeDistances(const std::string& kernel_name, const float*
         device_->newBuffer(queries, nq * dim * sizeof(float), MTL::ResourceStorageModeShared);
     auto* d_buf = device_->newBuffer(nq * nb * sizeof(float), MTL::ResourceStorageModeShared);
 
-    uint32_t dim32 = static_cast<uint32_t>(dim);
-    uint32_t nb32 = static_cast<uint32_t>(nb);
+    auto dim32 = static_cast<uint32_t>(dim);
+    auto nb32 = static_cast<uint32_t>(nb);
 
     auto* cmd = queue_->commandBuffer();
     auto* enc = cmd->computeCommandEncoder();
@@ -183,8 +185,6 @@ void MetalCompute::ComputeDistances(const std::string& kernel_name, const float*
   }
 }
 
-}  // namespace metal
-}  // namespace index
-}  // namespace gvdb
+}  // namespace gvdb::index::metal
 
 #endif  // GVDB_HAS_METAL
