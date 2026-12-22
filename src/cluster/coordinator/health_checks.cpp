@@ -22,6 +22,10 @@ namespace {
 // step instead of a whole interval.
 constexpr std::chrono::milliseconds kSleepStep{100};
 
+// A shard can stay without a primary for a long time. The log says so when the
+// node fails, and then about once a minute.
+constexpr uint32_t kPassesPerReport = 12;
+
 }  // namespace
 
 void Coordinator::StartHealthCheckLoop() {
@@ -416,7 +420,10 @@ void Coordinator::HandleFailedNode(core::NodeId failed_node_id) {
           core::ToUInt16(shard.shard_id), status.message());
     }
   }
-  if (shards_without_primary > 0) {
+  RegisteredNode node;
+  const bool report = node_registry_->GetNode(core::ToUInt32(failed_node_id), &node) &&
+                      node.missed_heartbeats % kPassesPerReport == 1;
+  if (shards_without_primary > 0 && report) {
     common::Logger::Instance().Error(
         "Node {} failed, and no healthy node has a replica for {} of its shards. They take no "
         "writes",
