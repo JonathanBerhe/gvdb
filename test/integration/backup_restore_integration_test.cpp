@@ -210,7 +210,6 @@ class BackupRestoreIntegrationTest {
     proto_node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
     proto_node.set_grpc_address(dn_address_);
     node_registry_->UpdateNode(proto_node);
-    REQUIRE(shard_manager_->RegisterNode(core::MakeNodeId(100)).ok());
 
     // --- Proxy in front of both ---
     proxy_service_ = std::make_unique<service::ProxyService>(

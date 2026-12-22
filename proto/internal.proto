@@ -84,15 +84,6 @@ message GetShardAssignmentsResponse {
   repeated ShardAssignment assignments = 1;
 }
 
-message RebalanceShardsRequest {
-  uint32 collection_id = 1;  // 0 means all collections
-}
-
-message RebalanceShardsResponse {
-  uint32 shards_moved = 1;
-  string message = 2;
-}
-
 // ============================================================================
 // Segment Replication
 // ============================================================================
@@ -330,9 +321,8 @@ message GetClusterHealthResponse {
   uint32 healthy_shards = 3;
   string cluster_status = 5;  // "healthy", "degraded", "critical"
 
-  // Unix-ms timestamp of the most recently completed auto-rebalance. Zero
-  // when no rebalance has happened on this coordinator's watch (roadmap
-  // 0b.6.E). Sourced from Coordinator::GetLastAutoRebalance().
+  // When the last rebalance that moved a shard ended, in Unix milliseconds.
+  // 0 when no shard moved since the start of this coordinator.
   int64 last_rebalance_unix_ms = 6;
 
   reserved 4;
@@ -625,7 +615,6 @@ message UnfreezeWritesResponse {
 service InternalService {
   // Shard management (Coordinator → Data/Query Nodes)
   rpc GetShardAssignments(GetShardAssignmentsRequest) returns (GetShardAssignmentsResponse);
-  rpc RebalanceShards(RebalanceShardsRequest) returns (RebalanceShardsResponse);
 
   // Segment replication (Coordinator → Data Nodes). The coordinator reads the
   // parts of a segment from one data node and writes them to another one.

@@ -81,10 +81,6 @@ class InternalService final : public proto::internal::InternalService::Service {
                                    const proto::internal::GetShardAssignmentsRequest* request,
                                    proto::internal::GetShardAssignmentsResponse* response) override;
 
-  grpc::Status RebalanceShards(grpc::ServerContext* context,
-                               const proto::internal::RebalanceShardsRequest* request,
-                               proto::internal::RebalanceShardsResponse* response) override;
-
   // =========================================================================
   // Segment Replication (Coordinator → Data Nodes)
   // =========================================================================

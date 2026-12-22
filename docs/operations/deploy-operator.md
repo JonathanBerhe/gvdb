@@ -165,8 +165,8 @@ kubectl patch gvdbcluster production -n gvdb --type=merge \
   -p '{"spec":{"dataNode":{"replicas":5}}}'
 ```
 
-- **Scale up**: existing rebalancer migrates shards onto new pods once they join the registry.
-- **Scale down**: operator holds `spec.replicas` at the current value and drains shard assignments off the target ordinals **before** the StatefulSet shrinks, so no shard is left without a replica.
+- **Scale up**: the coordinator moves shards to the new data nodes, a few per minute, until the nodes are balanced. See [Rebalance](../getting-started/distributed-cluster.md#rebalance).
+- **Scale down**: the operator removes one data node at a time, and only when each shard of that node has a ready replica on another node. A shard without replicas blocks the scale-down, and the cluster gets an `RF1ShardPinnedToScaleVictim` event with the shard.
 
 ### Scale coordinators
 

@@ -101,30 +101,15 @@ MetricsRegistry::MetricsRegistry()
            .Help("Tiered-storage uploads that failed and are awaiting retry")
            .Register(*registry_);
 
-  // Auto-rebalance counters. No labels: there is a single
-  // coordinator process and a single rebalance subsystem.
-  auto_rebalance_triggered_ = &prometheus::BuildCounter()
-                                   .Name("gvdb_auto_rebalance_triggered_total")
-                                   .Help(
-                                       "Total ExecuteRebalancePlan workers "
-                                       "spawned by DetectNewDataNodes")
-                                   .Register(*registry_);
-  auto_rebalance_debounced_ = &prometheus::BuildCounter()
-                                   .Name("gvdb_auto_rebalance_debounced_total")
-                                   .Help(
-                                       "Auto-rebalance attempts suppressed "
-                                       "by debounce window or overlap guard")
-                                   .Register(*registry_);
-  auto_rebalance_moves_completed_ = &prometheus::BuildCounter()
-                                         .Name("gvdb_auto_rebalance_moves_completed_total")
-                                         .Help("Shard moves completed by auto-rebalance workers")
-                                         .Register(*registry_);
-  auto_rebalance_failures_ = &prometheus::BuildCounter()
-                                  .Name("gvdb_auto_rebalance_failures_total")
-                                  .Help(
-                                      "Auto-rebalance workers that returned "
-                                      "a non-OK status")
-                                  .Register(*registry_);
+  // Rebalance counters. No labels: only the leading coordinator rebalances.
+  rebalance_moves_ = &prometheus::BuildCounter()
+                          .Name("gvdb_rebalance_moves_total")
+                          .Help("Shards that a rebalance moved to another data node")
+                          .Register(*registry_);
+  rebalance_failures_ = &prometheus::BuildCounter()
+                             .Name("gvdb_rebalance_failures_total")
+                             .Help("Rebalances that ended with an error")
+                             .Register(*registry_);
 
   // Read replica-fallback observability. Counters labelled by the logical
   // operation ("get", "hybrid_search", "search", "range_search") so each
@@ -294,22 +279,14 @@ void MetricsRegistry::SetPendingFailedUploads(uint64_t count) {
 }
 
 // ============================================================================
-// Auto-Rebalance Metrics
+// Rebalance Metrics
 // ============================================================================
 
-void MetricsRegistry::IncAutoRebalanceTriggered() {
-  auto_rebalance_triggered_->Add({}).Increment();
+void MetricsRegistry::AddRebalanceMoves(uint64_t moves) {
+  rebalance_moves_->Add({}).Increment(static_cast<double>(moves));
 }
 
-void MetricsRegistry::IncAutoRebalanceDebounced() {
-  auto_rebalance_debounced_->Add({}).Increment();
-}
-
-void MetricsRegistry::AddAutoRebalanceMovesCompleted(uint64_t moves) {
-  auto_rebalance_moves_completed_->Add({}).Increment(static_cast<double>(moves));
-}
-
-void MetricsRegistry::IncAutoRebalanceFailures() { auto_rebalance_failures_->Add({}).Increment(); }
+void MetricsRegistry::IncRebalanceFailures() { rebalance_failures_->Add({}).Increment(); }
 
 // ============================================================================
 // Read Replica Fallback Metrics

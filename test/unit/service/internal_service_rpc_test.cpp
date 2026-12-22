@@ -142,7 +142,6 @@ class InternalServiceRpcTest {
 // ============================================================================
 
 TEST_CASE_FIXTURE(InternalServiceRpcTest, "GetShardAssignments_WithData") {
-  (void)shard_manager_->RegisterNode(core::MakeNodeId(1));
   (void)shard_manager_->SetPrimaryNode(core::MakeShardId(1), core::MakeNodeId(1));
   (void)shard_manager_->SetPrimaryNode(core::MakeShardId(2), core::MakeNodeId(1));
 
@@ -168,18 +167,6 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "GetShardAssignments_WithData") {
     }
   }
   CHECK(found_shard_1);
-}
-
-TEST_CASE_FIXTURE(InternalServiceRpcTest, "RebalanceShards_NoDistributedMode") {
-  grpc::ServerContext ctx;
-  proto::internal::RebalanceShardsRequest request;
-  request.set_collection_id(1);
-  proto::internal::RebalanceShardsResponse response;
-
-  // Coordinator has no client_factory, so rebalance returns OK with 0 moves
-  auto status = service_->RebalanceShards(&ctx, &request, &response);
-  CHECK(status.ok());
-  CHECK_EQ(response.shards_moved(), 0);
 }
 
 // ============================================================================
@@ -535,9 +522,6 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "RouteQuery_PrefersReplicaWhenPrimaryD
   replica_info.set_grpc_address("localhost:50052");
   node_registry_->UpdateNode(replica_info);
 
-  (void)shard_manager_->RegisterNode(core::MakeNodeId(1));
-  (void)shard_manager_->RegisterNode(core::MakeNodeId(2));
-
   auto coll = coordinator_->CreateCollection("drain_route_test", 8, core::MetricType::L2,
                                              core::IndexType::FLAT, 1);
   REQUIRE(coll.ok());
@@ -596,8 +580,6 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "RouteQuery_PrefersReplicaWhenPrimaryD
 // have stale routing than broken routing, the caller will see a connection
 // error on the now-dead node and can retry.
 TEST_CASE_FIXTURE(InternalServiceRpcTest, "RouteQuery_FallsBackToPrimaryWhenNoReplicaRoutable") {
-  (void)shard_manager_->RegisterNode(core::MakeNodeId(1));
-
   auto coll = coordinator_->CreateCollection("drain_solo", 8, core::MetricType::L2,
                                              core::IndexType::FLAT, 1);
   REQUIRE(coll.ok());
@@ -642,7 +624,6 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest,
     info.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
     info.set_grpc_address("localhost:5005" + std::to_string(id));
     node_registry_->UpdateNode(info);
-    (void)shard_manager_->RegisterNode(core::MakeNodeId(id));
   }
 
   auto coll = coordinator_->CreateCollection("options_test", 8, core::MetricType::L2,
@@ -714,7 +695,6 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "RouteQuery_OptionsListPlacesDrainingP
     info.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
     info.set_grpc_address("localhost:6006" + std::to_string(id));
     node_registry_->UpdateNode(info);
-    (void)shard_manager_->RegisterNode(core::MakeNodeId(id));
   }
 
   auto coll = coordinator_->CreateCollection("drain_options_test", 8, core::MetricType::L2,
@@ -781,9 +761,6 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest,
   replica.set_grpc_address("localhost:80082");
   node_registry_->UpdateNode(replica);
 
-  (void)shard_manager_->RegisterNode(core::MakeNodeId(1));
-  (void)shard_manager_->RegisterNode(core::MakeNodeId(2));
-
   auto coll = coordinator_->CreateCollection("all_replicas_down_test", 8, core::MetricType::L2,
                                              core::IndexType::FLAT, 1);
   REQUIRE(coll.ok());
@@ -831,7 +808,6 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "RouteQuery_OptionsListWritesPrimaryOn
     info.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
     info.set_grpc_address("localhost:7007" + std::to_string(id));
     node_registry_->UpdateNode(info);
-    (void)shard_manager_->RegisterNode(core::MakeNodeId(id));
   }
 
   auto coll = coordinator_->CreateCollection("write_options_test", 8, core::MetricType::L2,
@@ -1114,8 +1090,7 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "Heartbeat_UpdatesRegistry") {
 }
 
 TEST_CASE_FIXTURE(InternalServiceRpcTest, "Heartbeat_ReturnsAssignedShards") {
-  // Register node and assign shards
-  (void)shard_manager_->RegisterNode(core::MakeNodeId(30));
+  // Assign shards
   (void)shard_manager_->SetPrimaryNode(core::MakeShardId(1), core::MakeNodeId(30));
   (void)shard_manager_->SetPrimaryNode(core::MakeShardId(3), core::MakeNodeId(30));
 
@@ -1331,7 +1306,6 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "CreateSegment_InvalidIndexType") {
 
 TEST_CASE_FIXTURE(InternalServiceRpcTest, "RouteQuery_WithShardAssignment") {
   // Full end-to-end route query: create collection, assign shards, route
-  (void)shard_manager_->RegisterNode(core::MakeNodeId(1));
   auto coll_result = coordinator_->CreateCollection("full_route_test", 64, core::MetricType::COSINE,
                                                     core::IndexType::HNSW, 1);
   REQUIRE(coll_result.ok());

@@ -101,7 +101,7 @@ func TestDataNodeScale_UnsafeShrinkSingleRiskyShard(t *testing.T) {
 	// Scale 5 → 3. Victim ordinal 4 (node 105). Shard 1's only members
 	// are {primary=105, replica=[106]} and node 106 isn't in the cluster
 	// (no ordinal 5 healthy). Removing ordinal 4 would leave the shard
-	// with zero Ready replicas — block, ask for rebalance. We intentionally
+	// with zero Ready replicas, so it blocks. We intentionally
 	// only check the IMMEDIATE victim (ordinal 4) at this step; ordinal 3
 	// becomes the next step's concern.
 	step := desiredDataNodeScaleStep(
@@ -115,9 +115,6 @@ func TestDataNodeScale_UnsafeShrinkSingleRiskyShard(t *testing.T) {
 	}
 	if step.EffectiveReplicas != 5 {
 		t.Fatalf("expected hold at 5, got %d", step.EffectiveReplicas)
-	}
-	if !step.ShouldTriggerRebalance {
-		t.Fatalf("expected ShouldTriggerRebalance=true")
 	}
 	if len(step.UnsafeShards) != 1 || step.UnsafeShards[0] != 1 {
 		t.Fatalf("expected UnsafeShards=[1], got %v", step.UnsafeShards)
@@ -261,25 +258,21 @@ func TestDataNodeScale_WalkThrough5to3SafeStart(t *testing.T) {
 	}
 }
 
-func TestDataNodeScale_WalkThroughWithRebalance(t *testing.T) {
+func TestDataNodeScale_WalkThroughWithNewReplica(t *testing.T) {
 	// Start: 5 pods, 3→target, but shard 1 is pinned to ordinal 4 (unsafe).
-	// The reconciler triggers rebalance; after the coordinator moves the
-	// shard to ordinal 0 (simulated), the next call becomes Safe.
+	// After the coordinator gives the shard a Ready replica (simulated), the
+	// next call becomes Safe.
 
-	// Round 1: shard on (primary=105 victim, replica=[106 NotReady]) → Unsafe,
-	// trigger rebalance. Ordinal 3 is healthy but the shard doesn't live
-	// there yet.
+	// Round 1: shard on (primary=105 victim, replica=[106 NotReady]) → Unsafe.
+	// Ordinal 3 is healthy but the shard doesn't live there yet.
 	before := []gvdbclient.ShardAssignment{shardPrimaryReplicas(1, 4, 5)}
 	round1 := desiredDataNodeScaleStep(
 		3, 5, 5, before, healthyCluster(1, 0, 1, 2, 3, 4), true)
 	if round1.Action != DataNodeScaleUnsafeShrink {
 		t.Fatalf("round1 expected UnsafeShrink, got %+v", round1)
 	}
-	if !round1.ShouldTriggerRebalance {
-		t.Fatalf("round1 expected ShouldTriggerRebalance=true")
-	}
 
-	// Round 2 (after rebalance completed): shard now on ordinal 0 → Safe.
+	// Round 2 (after the repair): shard now on ordinals 0 and 1 → Safe.
 	after := []gvdbclient.ShardAssignment{shardPrimaryReplicas(1, 0, 1)}
 	round2 := desiredDataNodeScaleStep(
 		3, 5, 5, after, healthyCluster(1, 0, 1, 2, 3, 4), true)

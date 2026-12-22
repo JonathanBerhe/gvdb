@@ -43,10 +43,8 @@ const (
 
 	// DataNodeScaleUnsafeShrink: converged, but removing the victim
 	// ordinal would leave at least one shard without a Ready replica.
-	// Hold spec.replicas and (throttled) fire RebalanceShards so the
-	// coordinator plans replicas onto surviving ordinals. Transient:
-	// resolves when rebalance completes and the next reconcile sees
-	// the shard set shifted.
+	// Hold spec.replicas. Transient: the coordinator replaces a replica
+	// that is not available, and a later reconcile sees the new one.
 	DataNodeScaleUnsafeShrink DataNodeScaleAction = "UnsafeShrink"
 
 	// DataNodeScaleRF1Blocked: the victim ordinal holds a shard whose
@@ -126,13 +124,6 @@ type DataNodeScaleStep struct {
 	// Non-empty only on RF1Blocked.
 	RF1Shards []uint32
 
-	// ShouldTriggerRebalance signals the reconciler to fire a
-	// RebalanceShards RPC this pass — subject to the reconciler's own
-	// external throttle (quiescence window against
-	// ClusterHealth.LastRebalanceUnixMs + the persisted trigger
-	// annotation). Set only on UnsafeShrink.
-	ShouldTriggerRebalance bool
-
 	// Reason is the machine-readable code for the condition.
 	Reason string
 
@@ -178,7 +169,7 @@ type DataNodeScaleStep struct {
 //     heartbeat view → WaitingForHealth.
 //     c. Classify victim = current-1 via shardsOrphanedBy:
 //     - RF1Blocked       → RF1Blocked (permanent)
-//     - Orphaned non-empty → UnsafeShrink (transient; trigger rebalance)
+//     - Orphaned non-empty → UnsafeShrink (transient)
 //     - Safe              → Shrinking by 1
 //
 // The invariant "shrink only one ordinal per reconcile" keeps every step
@@ -297,17 +288,15 @@ func desiredDataNodeScaleStep(
 	}
 
 	if !risk.Safe() {
-		// Transient block: ask the coordinator to re-plan. The
-		// reconciler applies a quiescence throttle so we don't
-		// hammer rebalance every 2-5s.
+		// Transient block: the coordinator replaces the replicas that
+		// are not available.
 		return DataNodeScaleStep{
-			Action:                 DataNodeScaleUnsafeShrink,
-			EffectiveReplicas:      currentSpecReplicas,
-			VictimOrdinal:          victim,
-			UnsafeShards:           risk.Orphaned,
-			ShouldTriggerRebalance: true,
-			Reason:                 ReasonUnsafeShardDistribution,
-			Message:                formatUnsafeScaleMessage(victimNodeID, risk.Orphaned),
+			Action:            DataNodeScaleUnsafeShrink,
+			EffectiveReplicas: currentSpecReplicas,
+			VictimOrdinal:     victim,
+			UnsafeShards:      risk.Orphaned,
+			Reason:            ReasonUnsafeShardDistribution,
+			Message:           formatUnsafeScaleMessage(victimNodeID, risk.Orphaned),
 		}
 	}
 

@@ -21,6 +21,7 @@
 #include "absl/status/statusor.h"
 #include "cluster/coordinator/internal_client.h"
 #include "cluster/coordinator/node_registry.h"
+#include "cluster/rebalance_plan.h"
 #include "cluster/shard_manager.h"
 #include "core/types.h"
 #include "meta/collection_metadata.h"
@@ -29,14 +30,6 @@
 #include "storage/backup/restore_manager.h"
 
 namespace gvdb::cluster {
-
-// Auto-rebalance configuration. `debounce` caps how often a
-// new-node event can trigger ExecuteRebalancePlan: a rolling restart of N
-// pods within the window only fires one rebalance. Tests pass a very small
-// value to drive the debounce path deterministically.
-struct AutoRebalanceConfig {
-  std::chrono::seconds debounce{60};
-};
 
 // The optional collaborators and settings of a Coordinator. They are
 // defined outside the class, so that the constructor can use `= {}` as the
@@ -48,7 +41,6 @@ struct CoordinatorOptions {
   // Dials the data nodes. Null turns off distributed mode: the coordinator
   // then keeps only the registry and makes no RPC to a data node.
   std::shared_ptr<IInternalServiceClientFactory> client_factory = nullptr;
-  AutoRebalanceConfig auto_rebalance{};
   // Run the multi-shard backup and restore. Null makes
   // StartBackupDistributed and StartRestoreDistributed return
   // UNIMPLEMENTED.
@@ -72,6 +64,9 @@ struct CoordinatorOptions {
   // How long a data node keeps a segment after the shard map gave its shard to
   // other nodes. A search that got its route before still reads the segment.
   std::chrono::milliseconds leftover_time{60000};
+  // The time between two looks at the balance of the data nodes. It also limits
+  // how much the moves load the cluster.
+  std::chrono::milliseconds rebalance_interval{60000};
 };
 
 // Coordinator manages cluster metadata and operations
@@ -86,8 +81,6 @@ class Coordinator {
   absl::Status Start(const std::string& bind_address);
   absl::Status Shutdown();
 
-  // Node registration and health
-  absl::Status RegisterNode(const meta::NodeInfo& node_info);
   std::vector<meta::NodeInfo> GetHealthyNodes(meta::NodeType type) const;
 
   // Collection management
@@ -113,7 +106,7 @@ class Coordinator {
   void StartHealthCheckLoop();
   void StopHealthCheckLoop();
 
-  // One pass of the checks: drain, failure, new nodes, replication and, every
+  // One pass of the checks: drain, failure, replication and, every
   // kRepairIntervalCycles passes, consistency and leftover segments. The health
   // check loop calls it.
   void RunHealthCheckCycle();
@@ -138,64 +131,28 @@ class Coordinator {
   // error when shards stay without a primary.
   void HandleFailedNode(core::NodeId failed_node_id, bool report = true);
 
-  // Fires a debounced ExecuteRebalancePlan whenever a new healthy data
-  // node appears in the registry that the coordinator hasn't seen before.
-  // Runs the plan in a detached thread so it does not block the
-  // health-check loop (rebalance is bounded at kMaxMovesPerCycle, but each
-  // ReplicateSegmentData call can take seconds). Called from the
-  // health-check loop; public so tests can drive it directly.
-  void DetectNewDataNodes();
-
-  // Public for testing: snapshot the set of data-node IDs the coordinator
-  // currently considers "known" for auto-rebalance bookkeeping.
-  // Tests use this to assert that new nodes are tracked and that pruning
-  // on unregister works.
-  std::set<core::NodeId> KnownDataNodesForTesting() const;
-
-  // Observable state for the most recent auto-rebalance attempt.
-  // Returns std::nullopt if no auto-rebalance has run yet. The returned
-  // pair is (status, steady-clock timestamp of completion). Exposed for
-  // dashboards, post-incident forensics, and tests that need to assert
-  // a rebalance actually fired without racing on the detached worker.
-  struct LastAutoRebalance {
-    absl::Status status;
-    // Monotonic timestamp: stable across small wall-clock jumps but reset
-    // per-process. Use `completed_unix_ms` for anything that needs a wall
-    // time or needs to survive (not really; still process-local) an
-    // exporter restart.
-    std::chrono::steady_clock::time_point completed_at;
-    // Wall-clock Unix-ms captured at rebalance completion. Stable against
-    // NTP adjustments AFTER the fact but of course reflects whatever time
-    // the coordinator believed it was at capture. Zero when unset.
-    // Exposed to operators via InternalService.GetClusterHealth so they
-    // don't have to reconstruct wall time from steady_clock at read.
-    int64_t completed_unix_ms = 0;
-    uint32_t moves = 0;
-  };
-  std::optional<LastAutoRebalance> GetLastAutoRebalance() const;
-
-  // Block until the most recent auto-rebalance worker finishes (or the
-  // timeout elapses). Returns true if the worker joined within the
-  // deadline. Tests use this to deterministically sequence against the
-  // detached rebalance thread.
-  bool WaitForAutoRebalanceIdleForTesting(std::chrono::milliseconds timeout);
-
   // Migrate shards off a node that has signalled NODE_STATUS_DRAINING.
   // Unlike HandleFailedNode, the draining node is still
   // alive and serving reads: we can safely promote replicas and remove
   // the draining node from the shard assignment map before its gRPC server
   // is shut down. Called from the health-check loop; safe to invoke
   // repeatedly (self-limiting: once shards are migrated, GetShardsForNode
-  // returns empty and the node is unregistered).
+  // returns empty).
   void HandleDrainingNode(core::NodeId draining_node_id);
 
-  // Dynamic shard rebalancing
-  // Returns the number of shards successfully moved. collection_id(0) = all.
-  absl::StatusOr<uint32_t> ExecuteRebalancePlan(
-      core::CollectionId collection_id = core::CollectionId(0));
+  // Looks at the size of each shard and moves a few shards from the data nodes
+  // with more data to the ones with less. When the nodes are balanced, or while
+  // a data node with shards is not available, no shard moves. The rebalance
+  // loop calls it.
+  struct RebalanceResult {
+    absl::Status status{};  // the first error
+    uint32_t moves = 0;     // the shards that moved
+  };
+  RebalanceResult RebalanceShards();
 
-  // Reset shards stuck in MIGRATING state (called on startup / after crash)
-  void RecoverMigratingShards();
+  // When the last rebalance that moved a shard ended, in Unix milliseconds.
+  // 0 before the first one.
+  int64_t LastRebalanceUnixMs() const { return last_rebalance_unix_ms_; }
 
   // =========================================================================
   // Backup / Restore orchestration
@@ -274,11 +231,11 @@ class Coordinator {
   std::chrono::milliseconds repair_time_;
   std::atomic<bool> running_{false};
   std::unique_ptr<std::thread> health_check_thread_;
+  // The loops sleep in steps of this length, so Shutdown() waits at most one
+  // step instead of a whole interval.
+  static constexpr std::chrono::milliseconds kSleepStep{100};
   void HealthCheckLoop();
   [[nodiscard]] bool IsLeader() const { return !is_leader_ || is_leader_(); }
-  // Marks every healthy data node that is not draining as known, so that
-  // DetectNewDataNodes counts only nodes that join later.
-  void SeedKnownDataNodes();
   void DetectFailedNodes();
   void DetectDrainingNodes();
   void CheckReplication();
@@ -330,9 +287,19 @@ class Coordinator {
   // was over. The next pass of the health check goes on there.
   std::optional<std::pair<core::CollectionId, uint32_t>> next_repair_;
 
-  // Rebalancing internals
-  absl::Status ExecuteSingleMove(const ShardManager::RebalanceMove& move,
-                                 core::CollectionId collection_id, uint32_t shard_index);
+  // Rebalance
+  std::chrono::milliseconds rebalance_interval_;
+  std::unique_ptr<std::thread> rebalance_thread_;
+  // Shutdown() does not wait for the rest of a plan.
+  std::atomic<bool> stopping_{false};
+  std::atomic<int64_t> last_rebalance_unix_ms_{0};
+  void RebalanceLoop();
+  // The bytes of the vectors of each shard, for all its collections. The
+  // primary of the shard knows them. Fails when a primary does not answer.
+  absl::StatusOr<std::map<core::ShardId, uint64_t>> ShardSizes(
+      const std::vector<ShardInfo>& shards);
+  absl::Status MoveShard(const RebalanceMove& move);
+  absl::Status MoveReplica(core::ShardId shard_id, core::NodeId source, core::NodeId target);
 
   // Makes `new_node` the primary of the shard at the next term.
   //
@@ -381,39 +348,6 @@ class Coordinator {
     return copy_mutexes_[core::ToUInt16(shard_id) % copy_mutexes_.size()];
   }
   std::array<std::mutex, 64> copy_mutexes_;
-
-  static constexpr size_t kMaxMovesPerCycle = 4;
-  mutable std::mutex migration_mutex_;
-  std::set<core::ShardId> shards_migrating_;
-
-  // Auto-rebalance bookkeeping.
-  //
-  // Lock order (to prevent nested-lock deadlock): NodeRegistry's internal
-  // mutex is acquired INSIDE GetHealthyNodesByType()/GetDrainingNodes() and
-  // released before we take `known_nodes_mutex_`. NEVER hold
-  // `known_nodes_mutex_` while calling back into NodeRegistry.
-  //
-  // `known_data_nodes_` tracks IDs we've already noticed so DetectNewDataNodes
-  // only fires on genuine scale-up events. `last_auto_rebalance_at_` is the
-  // debounce timestamp: guarded by `known_nodes_mutex_` so external callers
-  // (tests) don't race with the health-check thread. `auto_rebalance_config_`
-  // is immutable after construction.
-  AutoRebalanceConfig auto_rebalance_config_;
-  mutable std::mutex known_nodes_mutex_;
-  std::set<core::NodeId> known_data_nodes_;                         // guarded by known_nodes_mutex_
-  std::chrono::steady_clock::time_point last_auto_rebalance_at_{};  // guarded by known_nodes_mutex_
-
-  // Serializes access to the detached rebalance worker. Only one rebalance
-  // is permitted in flight at a time; see `rebalance_in_flight_`. On
-  // shutdown, Shutdown() joins this thread to prevent the worker from
-  // touching a destroyed coordinator.
-  mutable std::mutex rebalance_worker_mutex_;
-  std::unique_ptr<std::thread> rebalance_worker_;
-  std::atomic<bool> rebalance_in_flight_{false};
-
-  // Last observable auto-rebalance result. Guarded by `rebalance_worker_mutex_`
-  // because it is set by the worker thread and read by observers.
-  std::optional<LastAutoRebalance> last_auto_rebalance_;
 
   // Helper methods
   core::CollectionId AllocateCollectionId();

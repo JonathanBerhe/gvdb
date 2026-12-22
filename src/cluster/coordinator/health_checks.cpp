@@ -1,8 +1,8 @@
 // Copyright 2026 jonathanberhe
 // Licensed under the Apache License, Version 2.0
 //
-// The health check loop: draining, new and failed data nodes, and the
-// replication check.
+// The health check loop: draining and failed data nodes, and the replication
+// check.
 
 #include <algorithm>
 #include <chrono>
@@ -17,10 +17,6 @@
 namespace gvdb::cluster {
 
 namespace {
-
-// The loop sleeps in steps of this length, so Shutdown() waits at most one
-// step instead of a whole interval.
-constexpr std::chrono::milliseconds kSleepStep{100};
 
 // A shard can stay without a primary for a long time. The log says so when the
 // node fails, and then about once a minute.
@@ -41,27 +37,9 @@ void Coordinator::StopHealthCheckLoop() {
 }
 
 void Coordinator::HealthCheckLoop() {
-  bool recovered = false;
-  bool was_leader = true;  // Start() seeded the known data nodes.
-
   while (running_.load(std::memory_order_acquire)) {
     // Only the Raft leader acts. A follower waits for the next interval.
-    if (!IsLeader()) {
-      was_leader = false;
-    } else {
-      if (!was_leader) {
-        // Nodes that joined while this coordinator followed are not new to
-        // the cluster, so they must not start a rebalance.
-        SeedKnownDataNodes();
-        was_leader = true;
-      }
-      if (!recovered) {
-        // Recover any shards left in MIGRATING state from a prior crash.
-        RecoverMigratingShards();
-        recovered = true;
-      }
-      RunHealthCheckCycle();
-    }
+    if (IsLeader()) RunHealthCheckCycle();
 
     for (auto slept = std::chrono::milliseconds{0};
          slept < health_check_interval_ && running_.load(std::memory_order_acquire);
@@ -73,15 +51,11 @@ void Coordinator::HealthCheckLoop() {
 
 void Coordinator::RunHealthCheckCycle() {
   // Check draining nodes BEFORE failure detection: a cleanly draining node
-  // that finishes migration will be unregistered here; if we ran failure
+  // that finishes migration has no shards any more; if we ran failure
   // detection first, a draining node whose heartbeat had just timed out
   // would be handled as a failure instead (less graceful).
   DetectDrainingNodes();
   DetectFailedNodes();
-  // Fire auto-rebalance if any new data node has joined since last cycle.
-  // Ordered after drain/failure so we don't rebalance
-  // onto nodes that are actively leaving.
-  DetectNewDataNodes();
   CheckReplication();
 
   const bool repair = ++health_check_cycle_count_ % kRepairIntervalCycles == 0;
@@ -101,154 +75,9 @@ void Coordinator::DetectDrainingNodes() {
   }
 }
 
-std::set<core::NodeId> Coordinator::KnownDataNodesForTesting() const {
-  std::scoped_lock lock(known_nodes_mutex_);
-  return known_data_nodes_;
-}
-
-std::optional<Coordinator::LastAutoRebalance> Coordinator::GetLastAutoRebalance() const {
-  std::scoped_lock lock(rebalance_worker_mutex_);
-  return last_auto_rebalance_;
-}
-
-bool Coordinator::WaitForAutoRebalanceIdleForTesting(std::chrono::milliseconds timeout) {
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (!rebalance_in_flight_.load(std::memory_order_acquire)) return true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  return !rebalance_in_flight_.load(std::memory_order_acquire);
-}
-
-void Coordinator::DetectNewDataNodes() {
-  // Lock ordering: NodeRegistry's own shared_mutex is acquired inside this
-  // call and released before we take known_nodes_mutex_ below. Never hold
-  // known_nodes_mutex_ while calling back into NodeRegistry.
-  auto data_nodes =
-      node_registry_->GetHealthyNodesByType(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
-
-  std::vector<core::NodeId> newly_seen;
-  bool within_debounce = false;
-  {
-    std::scoped_lock lock(known_nodes_mutex_);
-    for (const auto& n : data_nodes) {
-      if (n.IsDraining()) continue;  // don't count departing nodes
-      auto id = core::MakeNodeId(n.info.node_id());
-      auto [it, inserted] = known_data_nodes_.insert(id);
-      if (inserted) newly_seen.push_back(id);
-    }
-
-    if (newly_seen.empty()) return;
-
-    // In single-node / in-process test mode there is no coordinator client
-    // to actually execute the rebalance. Tracking is done above so the
-    // baseline is correct if a client_factory_ is later wired in.
-    if (!client_factory_) return;
-
-    // Debounce: in a rolling restart scenario, several pods come up in
-    // quick succession. Only fire the rebalance once per debounce window
-    // regardless of how many nodes newly joined. The timestamp is read and
-    // written under the same mutex as known_data_nodes_.
-    const auto now = std::chrono::steady_clock::now();
-    if (last_auto_rebalance_at_ != std::chrono::steady_clock::time_point{} &&
-        now - last_auto_rebalance_at_ < auto_rebalance_config_.debounce) {
-      within_debounce = true;
-    } else {
-      last_auto_rebalance_at_ = now;
-    }
-  }
-
-  std::string ids_str;
-  for (size_t i = 0; i < newly_seen.size(); ++i) {
-    if (i > 0) ids_str += ",";
-    ids_str += std::to_string(core::ToUInt32(newly_seen[i]));
-  }
-
-  if (within_debounce) {
-    common::Logger::Instance().Info(
-        "Auto-rebalance: new data node(s) [{}] seen; skipping rebalance "
-        "(within debounce window)",
-        ids_str);
-    common::MetricsRegistry::Instance().IncAutoRebalanceDebounced();
-    return;
-  }
-
-  // Overlap guard: one rebalance thread at a time. If a worker is still
-  // running from a previous trigger, drop this one rather than spawn a
-  // concurrent rebalance that would double-count moves and log noise.
-  bool expected = false;
-  if (!rebalance_in_flight_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-    common::Logger::Instance().Info(
-        "Auto-rebalance: previous worker still in flight; skipping "
-        "trigger for new node(s) [{}]",
-        ids_str);
-    common::MetricsRegistry::Instance().IncAutoRebalanceDebounced();
-    return;
-  }
-
-  common::Logger::Instance().Info(
-      "Auto-rebalance: new data node(s) [{}] joined; scheduling "
-      "ExecuteRebalancePlan",
-      ids_str);
-  common::MetricsRegistry::Instance().IncAutoRebalanceTriggered();
-
-  // Join any previous finished worker so we don't leak the thread handle.
-  // Then start a new one.
-  {
-    std::scoped_lock lock(rebalance_worker_mutex_);
-    if (rebalance_worker_ && rebalance_worker_->joinable()) {
-      rebalance_worker_->join();
-    }
-    rebalance_worker_ = std::make_unique<std::thread>([this]() {
-      auto result = ExecuteRebalancePlan(core::CollectionId(0));
-      LastAutoRebalance snapshot;
-      snapshot.completed_at = std::chrono::steady_clock::now();
-      // Capture wall time at completion so downstream readers (the
-      // operator's GVDBCluster.status.lastRebalance) don't have to
-      // reconstruct it from a monotonic clock: a conversion that breaks
-      // under NTP steps and silently drops data across process restarts.
-      snapshot.completed_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                       std::chrono::system_clock::now().time_since_epoch())
-                                       .count();
-      if (result.ok()) {
-        snapshot.status = absl::OkStatus();
-        snapshot.moves = *result;
-        if (*result == 0) {
-          common::Logger::Instance().Debug(
-              "Auto-rebalance completed: 0 shards moved (already balanced)");
-        } else {
-          common::Logger::Instance().Info("Auto-rebalance completed: {} shards moved", *result);
-          common::MetricsRegistry::Instance().AddAutoRebalanceMovesCompleted(*result);
-        }
-      } else {
-        snapshot.status = result.status();
-        common::Logger::Instance().Warn("Auto-rebalance failed: {}", result.status().message());
-        common::MetricsRegistry::Instance().IncAutoRebalanceFailures();
-      }
-      {
-        std::scoped_lock inner(rebalance_worker_mutex_);
-        last_auto_rebalance_ = snapshot;
-      }
-      rebalance_in_flight_.store(false, std::memory_order_release);
-    });
-  }
-}
-
 void Coordinator::HandleDrainingNode(core::NodeId draining_node_id) {
   auto shards = shard_manager_->GetShardsForNode(draining_node_id);
-  if (shards.empty()) {
-    // No shards left on this node: either already drained or the node
-    // never held any. Unregister once from ShardManager (idempotent, we
-    // tolerate the NotFound on subsequent cycles).
-    (void)shard_manager_->UnregisterNode(draining_node_id, /*graceful=*/true);
-    {
-      // Same pruning as the post-migration path: let a future rejoin
-      // be detected as a scale-up event.
-      std::scoped_lock lock(known_nodes_mutex_);
-      known_data_nodes_.erase(draining_node_id);
-    }
-    return;
-  }
+  if (shards.empty()) return;
 
   for (const auto& shard_info : shards) {
     auto primary_result = shard_manager_->GetPrimaryNode(shard_info.shard_id);
@@ -311,17 +140,8 @@ void Coordinator::HandleDrainingNode(core::NodeId draining_node_id) {
     }
   }
 
-  // If all shards migrated, finalize by unregistering.
-  auto remaining = shard_manager_->GetShardsForNode(draining_node_id);
-  if (remaining.empty()) {
-    (void)shard_manager_->UnregisterNode(draining_node_id, /*graceful=*/true);
-    {
-      // Forget this node so a future rejoin (same id) is treated as a
-      // genuine scale-up event and auto-rebalance fires again.
-      std::scoped_lock lock(known_nodes_mutex_);
-      known_data_nodes_.erase(draining_node_id);
-    }
-    common::Logger::Instance().Info("Drain: node {} fully drained, unregistered from shard manager",
+  if (shard_manager_->GetShardsForNode(draining_node_id).empty()) {
+    common::Logger::Instance().Info("Drain: node {} has no shards any more",
                                     core::ToUInt32(draining_node_id));
   }
 }
@@ -426,21 +246,6 @@ void Coordinator::HandleFailedNode(core::NodeId failed_node_id, bool report) {
         core::ToUInt32(failed_node_id), shards_without_primary);
   }
 
-  // Remove failed node from shard manager. NOT_FOUND means that the shard
-  // manager did not know the node, so there is nothing to remove.
-  if (auto status = shard_manager_->UnregisterNode(failed_node_id, false); status.ok()) {
-    common::Logger::Instance().Info("Removed failed node {} from shard manager",
-                                    core::ToUInt32(failed_node_id));
-  } else if (!absl::IsNotFound(status)) {
-    common::Logger::Instance().Warn("Could not remove failed node {} from the shard manager: {}",
-                                    core::ToUInt32(failed_node_id), status.message());
-  }
-  {
-    // Same pruning as the drain path: allow a future rejoin to be detected
-    // as a scale-up event.
-    std::scoped_lock lock(known_nodes_mutex_);
-    known_data_nodes_.erase(failed_node_id);
-  }
   // TransferPrimary saves its own changes.
   if (replicas_changed) PersistRegistry();
 }

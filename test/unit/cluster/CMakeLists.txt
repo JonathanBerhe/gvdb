@@ -7,6 +7,7 @@ gvdb_add_test(cluster_tests DISCOVER
     internal_client_test.cpp
     data_node_test.cpp
     node_registry_test.cpp
+    rebalance_plan_test.cpp
     shard_write_gate_test.cpp
     coordinator_backup_test.cpp
     vector_counts_test.cpp
