@@ -9,6 +9,7 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "core/filter.h"
@@ -75,6 +76,10 @@ class Segment {
   [[nodiscard]] GetVectorsResult GetVectors(const std::vector<core::VectorId>& ids,
                                             bool include_metadata) const;
 
+  // The ids of `ids` that this segment holds, in any state. An expired vector
+  // does not count. It reads the segment once for any number of ids.
+  [[nodiscard]] std::vector<core::VectorId> HeldIds(const std::unordered_set<uint64_t>& ids) const;
+
   // Delete vectors by ID (only valid for GROWING state)
   struct DeleteVectorsResult {
     uint64_t deleted_count;
@@ -109,7 +114,9 @@ class Segment {
       const core::SparseVector* sparse_query = nullptr, float sparse_weight = 0.0f,
       const core::FilterNode* filter = nullptr) const;
 
-  // Upsert: insert or replace vector (only valid for GROWING state)
+  // Upsert: insert or replace vector (only valid for GROWING state). A
+  // replaced vector loses its old metadata, sparse vector and expiry time, and
+  // takes the ones of the call.
   struct UpsertResult {
     uint64_t inserted_count;
     uint64_t updated_count;
@@ -117,6 +124,7 @@ class Segment {
   [[nodiscard]] absl::StatusOr<UpsertResult> UpsertVectors(
       const std::vector<core::Vector>& vectors, const std::vector<core::VectorId>& ids,
       const std::vector<core::Metadata>& metadata,
+      const std::unordered_map<uint64_t, core::SparseVector>& sparse = {},
       const std::unordered_map<uint64_t, int64_t>& expiry_entries = {});
 
   // Range search: find all vectors within distance radius
@@ -129,7 +137,7 @@ class Segment {
       const core::Vector& query, float radius, const core::FilterNode& filter,
       int max_results = 1000) const;
 
-  // Get metadata for a vector
+  // Get metadata for a vector. NotFound for an expired vector.
   [[nodiscard]] absl::StatusOr<core::Metadata> GetMetadata(core::VectorId id) const;
 
   // ========== State Management ==========
@@ -292,6 +300,11 @@ class Segment {
   // Delete vectors without acquiring the lock. Caller must hold unique_lock.
   [[nodiscard]] absl::StatusOr<DeleteVectorsResult> DeleteVectorsUnlocked(
       const std::vector<core::VectorId>& ids);
+
+  // Store or remove the sparse vector of an id, and keep memory_usage_ in
+  // step. Caller must hold unique_lock.
+  void SetSparseUnlocked(uint64_t id, core::SparseVector sparse);
+  void EraseSparseUnlocked(uint64_t id);
 
   // InvalidArgument when `query` has another dimension than the segment. A
   // search checks it first: an index reads as many values as its dimension.

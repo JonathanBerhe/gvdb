@@ -51,6 +51,8 @@ A collection name has 1 to 255 characters: ASCII letters, digits, `_` and `-`. T
 
 On a cluster, `vector_count` comes from the heartbeats of the data nodes, so it can be 10 seconds old.
 
+In a cluster, a create or a drop fails when a data node does not answer. A failed create leaves no collection. After a failed drop, the collection stays in the list without a part of its vectors, and you can drop it again.
+
 ## Writes
 
 ### Insert
@@ -79,10 +81,14 @@ result = client.upsert(
     "my_collection",
     ids=[1, 2],
     vectors=[[0.1]*768, [0.2]*768],
-    metadata=[{"cat": "a"}, {"cat": "b"}],
+    metadata=[{"cat": "a"}, {"cat": "b"}],     # optional
+    sparse_vectors=[{42: 0.8}, {137: 0.3}],    # optional, dict[int, float]
+    ttl_seconds=[3600, 0],                     # optional; 0 = no expiration
 )
 # result == {"upserted_count": 2, "inserted_count": 1, "updated_count": 1}
 ```
+
+`upsert` replaces an existing id in the segment that holds it, and adds a new id. The new record replaces the whole old one. An existing vector loses its old metadata, sparse vector and TTL when the call does not give new ones. When an id comes twice in one call, the last entry wins. When a sealed segment holds one of the ids, the call fails with `FAILED_PRECONDITION` and writes nothing. See [Segment lifecycle](../features/persistence.md#segment-lifecycle).
 
 ### Stream insert
 
@@ -95,6 +101,8 @@ total = client.stream_insert(
     vectors=big_vector_list,
     batch_size=10_000,
     metadata=None,
+    sparse_vectors=None,   # optional, dict[int, float] per vector
+    ttl_seconds=None,      # optional, one value per vector
 )
 ```
 
@@ -131,6 +139,17 @@ rows = client.get("my_collection", ids=[1, 2, 3], return_metadata=True)
 ```
 
 The method returns a list of dicts with `id`, `vector`, and `metadata`. The `metadata` key is present only if `return_metadata=True` and the vector has metadata.
+
+### List vectors
+
+```python
+page = client.list_vectors("my_collection", limit=20, offset=0, include_metadata=True)
+# page.vectors == [{"id": 1, "vector": [...], "metadata": {...}}, ...]
+# page.total_count == number of vectors in the collection
+# page.has_more is True when more vectors follow the page
+```
+
+The method returns one page of the vectors of the collection as a `ListVectorsResult`. To read every vector, add the length of each page to `offset` until `has_more` is `False`.
 
 ### Search
 

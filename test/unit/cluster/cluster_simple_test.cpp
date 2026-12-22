@@ -3,6 +3,7 @@
 
 #include <doctest/doctest.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -918,14 +919,27 @@ class MockClient : public IInternalServiceClient {
   std::shared_ptr<std::atomic<int>> delete_segment_calls = std::make_shared<std::atomic<int>>(0);
   std::shared_ptr<std::function<void()>> on_replicate = std::make_shared<std::function<void()>>();
 
-  grpc::Status CreateSegment(grpc::ClientContext*, const proto::internal::CreateSegmentRequest&,
+  // The segments of the node by id, with their collection. ListSegments
+  // reports them when `list_stored` is set. A create or a delete fails with
+  // the status in the shared `create_status` and `delete_status`.
+  bool list_stored = false;
+  std::shared_ptr<std::map<uint64_t, uint32_t>> stored =
+      std::make_shared<std::map<uint64_t, uint32_t>>();
+  std::shared_ptr<grpc::Status> create_status = std::make_shared<grpc::Status>();
+  std::shared_ptr<grpc::Status> delete_status = std::make_shared<grpc::Status>();
+
+  grpc::Status CreateSegment(grpc::ClientContext*, const proto::internal::CreateSegmentRequest& req,
                              proto::internal::CreateSegmentResponse* resp) override {
+    if (!create_status->ok()) return *create_status;
+    (*stored)[req.segment_id()] = req.collection_id();
     resp->set_success(true);
     return grpc::Status::OK;
   }
-  grpc::Status DeleteSegment(grpc::ClientContext*, const proto::internal::DeleteSegmentRequest&,
+  grpc::Status DeleteSegment(grpc::ClientContext*, const proto::internal::DeleteSegmentRequest& req,
                              proto::internal::DeleteSegmentResponse* resp) override {
     ++*delete_segment_calls;
+    if (!delete_status->ok()) return *delete_status;
+    stored->erase(req.segment_id());
     resp->set_success(true);
     return grpc::Status::OK;
   }
@@ -947,6 +961,15 @@ class MockClient : public IInternalServiceClient {
                             proto::internal::ListSegmentsResponse* resp) override {
     if (list_fails) {
       return grpc::Status(grpc::StatusCode::UNAVAILABLE, "down");
+    }
+    if (list_stored) {
+      for (const auto& [segment_id, collection_id] : *stored) {
+        if (collection_id != req.collection_id()) continue;
+        auto* info = resp->add_segments();
+        info->set_segment_id(segment_id);
+        info->set_collection_id(collection_id);
+      }
+      return grpc::Status::OK;
     }
     if (!segment_missing) {
       auto* info = resp->add_segments();
@@ -1100,6 +1123,149 @@ TEST_CASE_FIXTURE(ReadRepairTest, "ReadRepair_HandlesListSegmentsFailure") {
 
   coordinator_->RunConsistencyCheck();
   CHECK_EQ(coordinator_->GetRepairQueueSize(), 0);
+}
+
+// ============================================================================
+// Create and drop on the data nodes
+// ============================================================================
+
+// Two data nodes that keep the segments that the coordinator creates.
+class CollectionSegmentsTest {
+ public:
+  CollectionSegmentsTest() {
+    shard_manager_ = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
+    node_registry_ = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
+    factory_ = std::make_shared<MockClientFactory>();
+    coordinator_ = std::make_unique<Coordinator>(shard_manager_, node_registry_,
+                                                 CoordinatorOptions{.client_factory = factory_});
+    for (uint32_t id = 1; id <= 2; ++id) {
+      meta::NodeInfo info;
+      info.node_id = core::MakeNodeId(id);
+      info.type = meta::NodeType::DATA_NODE;
+      info.status = meta::NodeStatus::HEALTHY;
+      info.address = "node" + std::to_string(id) + ":50051";
+      nodes_[id - 1].list_stored = true;
+      factory_->client_map[info.address] = &nodes_[id - 1];
+      REQUIRE(coordinator_->RegisterNode(info).ok());
+    }
+  }
+
+  absl::Status Create(const std::string& name, size_t replication_factor = 1,
+                      size_t num_shards = 1) {
+    return coordinator_
+        ->CreateCollection(name, 4, core::MetricType::L2, core::IndexType::FLAT, replication_factor,
+                           num_shards)
+        .status();
+  }
+
+  // The segment ids on both nodes together.
+  size_t StoredSegments() const { return nodes_[0].stored->size() + nodes_[1].stored->size(); }
+
+  // The invalid node id when the shard has no primary.
+  core::NodeId PrimaryOf(uint16_t shard) const {
+    return shard_manager_->GetPrimaryNode(core::MakeShardId(shard)).value_or(core::kInvalidNodeId);
+  }
+
+  const grpc::Status down_{grpc::StatusCode::UNAVAILABLE, "node down"};
+  std::shared_ptr<ShardManager> shard_manager_;
+  std::shared_ptr<NodeRegistry> node_registry_;
+  std::shared_ptr<MockClientFactory> factory_;
+  std::array<MockClient, 2> nodes_;
+  std::unique_ptr<Coordinator> coordinator_;
+};
+
+TEST_CASE_FIXTURE(CollectionSegmentsTest,
+                  "A create fails when a data node cannot create a segment") {
+  *nodes_[1].create_status = down_;
+  auto status = Create("half", 1, 2);
+  CHECK_EQ(status.code(), absl::StatusCode::kUnavailable);
+
+  // Nothing of the collection stays, so a second try can succeed.
+  CHECK_FALSE(coordinator_->GetCollectionMetadata("half").ok());
+  CHECK_EQ(StoredSegments(), 0);
+  *nodes_[1].create_status = grpc::Status::OK;
+  status = Create("half", 1, 2);
+  INFO(status.message());
+  CHECK(status.ok());
+  CHECK_EQ(StoredSegments(), 2);
+}
+
+TEST_CASE_FIXTURE(CollectionSegmentsTest, "A drop fails when a data node cannot delete a segment") {
+  REQUIRE(Create("stuck", 1, 2).ok());
+  REQUIRE_EQ(StoredSegments(), 2);
+
+  *nodes_[1].delete_status = down_;
+  CHECK_EQ(coordinator_->DropCollection("stuck").code(), absl::StatusCode::kUnavailable);
+  CHECK(coordinator_->GetCollectionMetadata("stuck").ok());
+
+  // The next drop deletes what is left.
+  *nodes_[1].delete_status = grpc::Status::OK;
+  auto status = coordinator_->DropCollection("stuck");
+  INFO(status.message());
+  CHECK(status.ok());
+  CHECK_FALSE(coordinator_->GetCollectionMetadata("stuck").ok());
+  CHECK_EQ(StoredSegments(), 0);
+}
+
+TEST_CASE_FIXTURE(CollectionSegmentsTest, "A drop deletes rotated segments and replicas") {
+  REQUIRE(Create("other").ok());
+  REQUIRE(Create("dropped", 2).ok());
+  auto metadata = coordinator_->GetCollectionMetadata("dropped");
+  REQUIRE(metadata.ok());
+  const uint32_t id = core::ToUInt32(metadata->collection_id);
+  // A rotated segment on the primary, and a copy of it on the replica.
+  (*nodes_[0].stored)[900] = id;
+  (*nodes_[1].stored)[900] = id;
+
+  auto status = coordinator_->DropCollection("dropped");
+  INFO(status.message());
+  CHECK(status.ok());
+  CHECK_EQ(StoredSegments(), 1);  // the segment of the other collection
+}
+
+TEST_CASE_FIXTURE(CollectionSegmentsTest, "Two collections can have replicas") {
+  REQUIRE(Create("first", 2).ok());
+  auto status = Create("second", 2);
+  INFO(status.message());
+  CHECK(status.ok());
+}
+
+TEST_CASE_FIXTURE(CollectionSegmentsTest, "Collections share the shards of the cluster") {
+  // Shard 0 of each collection is shard 0 of the cluster.
+  REQUIRE(Create("first", 2).ok());
+  // A failover swaps the primary and the replica of shard 0.
+  const auto shard = core::MakeShardId(0);
+  const auto old_primary = PrimaryOf(0);
+  const auto primary =
+      old_primary == core::MakeNodeId(1) ? core::MakeNodeId(2) : core::MakeNodeId(1);
+  REQUIRE(shard_manager_->RemoveReplica(shard, primary).ok());
+  REQUIRE(shard_manager_->SetPrimaryNode(shard, primary).ok());
+  REQUIRE(shard_manager_->AddReplica(shard, old_primary).ok());
+
+  SUBCASE("a second collection keeps the primary and the replicas") {
+    auto status = Create("second", 2);
+    INFO(status.message());
+    REQUIRE(status.ok());
+    CHECK_EQ(PrimaryOf(0), primary);
+    CHECK_EQ(shard_manager_->GetReplicaNodes(shard)->size(), 1);
+    // The segment of the second collection is on the primary.
+    CHECK_EQ(nodes_[core::ToUInt32(primary) - 1].stored->size(), 1);
+  }
+  SUBCASE("a drop keeps the primary for the other collection") {
+    REQUIRE(Create("second").ok());
+    REQUIRE(coordinator_->DropCollection("second").ok());
+    CHECK_EQ(PrimaryOf(0), primary);
+    CHECK_EQ(shard_manager_->GetReplicaNodes(shard)->size(), 1);
+    // The drop of the last collection of the shard frees it.
+    REQUIRE(coordinator_->DropCollection("first").ok());
+    CHECK_EQ(PrimaryOf(0), core::kInvalidNodeId);
+    CHECK_EQ(shard_manager_->GetReplicaNodes(shard)->size(), 0);
+  }
+  SUBCASE("a failed create keeps the primary for the other collection") {
+    for (auto& node : nodes_) *node.create_status = down_;
+    CHECK_FALSE(Create("second").ok());
+    CHECK_EQ(PrimaryOf(0), primary);
+  }
 }
 
 // ============================================================================
