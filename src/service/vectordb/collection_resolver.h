@@ -95,9 +95,6 @@ class ICollectionResolver {
   // Coordinator: returns error (data ops not supported)
   virtual absl::StatusOr<std::vector<core::SegmentId>> GetSegmentIds(const std::string& name) = 0;
 
-  // Get gRPC stub for segment replication (only CachedCoordinatorResolver has one)
-  virtual proto::internal::InternalService::Stub* GetCoordinatorStub() { return nullptr; }
-
   // Get shard targets for distributed search (calls RouteQuery on coordinator)
   // Returns empty if not a distributed resolver
   virtual absl::StatusOr<std::vector<ShardTarget>> GetShardTargets(

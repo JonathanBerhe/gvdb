@@ -9,9 +9,15 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <filesystem>
+#include <memory>
+#include <ranges>
+#include <string>
 #include <vector>
 
+#include "core/config.h"
 #include "core/types.h"
 #include "core/vector.h"
 #include "index/index_factory.h"
@@ -21,6 +27,7 @@
 #include "storage/objstore/object_store.h"
 #include "storage/segment/segment_manager.h"
 #include "support/temp_dir.h"
+#include "support/vectors.h"
 #include "support/wait.h"
 
 namespace {
@@ -76,6 +83,33 @@ struct BackupFixture {
     factory = std::make_unique<index::IndexFactory>();
     store = std::make_shared<SegmentManager>(flushed_root, factory.get());
     object_store = std::make_unique<InMemoryObjectStore>();
+  }
+
+  // Adds the vectors with the ids `first` to `first + n - 1` to a segment.
+  void WriteIds(core::SegmentId segment, uint64_t first, size_t n) {
+    REQUIRE(store
+                ->WriteVectors(segment, gvdb::test::RandomVectors(n, dimension, first),
+                               gvdb::test::SequentialIds(n, first))
+                .ok());
+  }
+
+  // Backs up every shard of a collection whose shards are all on `store`.
+  void BackUpShards(BackupManager& manager, uint32_t num_shards, const std::string& backup_id) {
+    std::vector<core::ShardId> shards;
+    shards.reserve(num_shards);
+    for (uint32_t i = 0; i < num_shards; ++i) {
+      shards.push_back(core::MakeShardId(static_cast<uint16_t>(i)));
+    }
+    auto id = manager.StartBackupDistributed(
+        "c", collection_id, dimension, metric, index_type, 1, shards,
+        std::vector<uint64_t>(num_shards, 1), MakeS3Target("p"),
+        [&](const std::string& backup, core::ShardId shard, uint64_t term,
+            const BackupTarget& target) {
+          return manager.RunShardBackup(backup, collection_id, shard, term, target, store);
+        },
+        backup_id);
+    REQUIRE(id.ok());
+    REQUIRE_EQ(WaitForBackup(manager, *id), BackupState::COMPLETED);
   }
 
   // Seed a growing segment with `n` deterministic vectors.
@@ -277,8 +311,8 @@ TEST_SUITE("RestoreManager") {
 
     // 3. Restore.
     RestoreManager rmgr(MakeRestoreOptions());
-    auto rid = rmgr.StartRestoreSingleShard(MakeS3Target("p"), "bk-rt", collection_id, "restored",
-                                            core::MakeShardId(0), restore_store);
+    auto rid = rmgr.StartRestoreLocal(MakeS3Target("p"), "bk-rt", collection_id, "restored",
+                                      {core::MakeShardId(0)}, restore_store);
     REQUIRE(rid.ok());
     REQUIRE_EQ(WaitForRestore(rmgr, *rid), BackupState::COMPLETED);
 
@@ -289,6 +323,87 @@ TEST_SUITE("RestoreManager") {
     REQUIRE(restored != nullptr);
     CHECK_EQ(restored->GetVectorCount(), 5u);
     CHECK_EQ(restored->GetDimension(), dimension);
+  }
+
+  TEST_CASE_FIXTURE(BackupFixture, "A restore of two shards gives each vector back once") {
+    // One node holds both shards. Each segment has vectors of both, because a
+    // node writes to any segment of the collection that has room.
+    const auto shard0 = core::ShardSegmentId(collection_id, 0);
+    const auto shard1 = core::ShardSegmentId(collection_id, 1);
+    for (const auto id : {shard0, shard1}) {
+      REQUIRE(store->CreateSegmentWithId(id, collection_id, dimension, metric, index_type).ok());
+    }
+    const auto rotated = store->CreateSegment(collection_id, dimension, metric);
+    REQUIRE(rotated.ok());
+    WriteIds(shard0, 1, 10);
+    WriteIds(shard1, 11, 10);
+    WriteIds(*rotated, 21, 10);
+    core::IndexConfig flat;
+    flat.index_type = index_type;
+    flat.dimension = dimension;
+    REQUIRE(store->SealSegment(shard0, flat).ok());
+    REQUIRE(store->FlushSegment(shard0).ok());
+
+    BackupManager backups(MakeBackupOptions());
+    BackUpShards(backups, 2, "bk-two");
+
+    // The target is another collection on one node, with an empty segment for
+    // each shard.
+    const auto target = core::MakeCollectionId(5);
+    auto factory2 = std::make_unique<index::IndexFactory>();
+    auto restored = std::make_shared<SegmentManager>(test_dir + "/restored", factory2.get());
+    for (uint16_t i = 0; i < 2; ++i) {
+      REQUIRE(restored
+                  ->CreateSegmentWithId(core::ShardSegmentId(target, i), target, dimension, metric,
+                                        index_type)
+                  .ok());
+    }
+    RestoreManager restores(MakeRestoreOptions());
+    auto id = restores.StartRestoreLocal(MakeS3Target("p"), "bk-two", target, "restored",
+                                         {core::MakeShardId(0), core::MakeShardId(1)}, restored);
+    REQUIRE(id.ok());
+    REQUIRE_EQ(WaitForRestore(restores, *id), BackupState::COMPLETED);
+
+    std::vector<uint64_t> ids;
+    for (const auto segment : restored->GetCollectionSegments(target)) {
+      for (const auto vector_id : restored->GetSegment(segment)->GetAllVectorIds()) {
+        ids.push_back(core::ToUInt64(vector_id));
+      }
+    }
+    std::ranges::sort(ids);
+    CHECK_EQ(ids, std::views::iota(uint64_t{1}, uint64_t{31}) | std::ranges::to<std::vector>());
+
+    // The index of the sealed segment has only the vectors that it kept.
+    const auto found = restored->SearchCollection(
+        target, gvdb::test::RandomVectors(10, dimension, 1).front(), /*k=*/30);
+    REQUIRE(found.ok());
+    CHECK_EQ(found->entries.size(), 30);
+    CHECK_EQ(core::ToUInt64(found->entries.front().id), 1);
+  }
+
+  TEST_CASE_FIXTURE(BackupFixture, "A shard without vectors restores to an empty segment") {
+    const auto shard0 = core::ShardSegmentId(collection_id, 0);
+    REQUIRE(store->CreateSegmentWithId(shard0, collection_id, dimension, metric, index_type).ok());
+    REQUIRE(store
+                ->WriteVectors(shard0, gvdb::test::RandomVectors(1, dimension, 1),
+                               {core::MakeVectorId(2)})
+                .ok());
+    BackupManager backups(MakeBackupOptions());
+    BackUpShards(backups, 2, "bk-empty");
+
+    const auto target = core::MakeCollectionId(5);
+    const auto target_shard1 = core::ShardSegmentId(target, 1);
+    auto factory2 = std::make_unique<index::IndexFactory>();
+    auto restored = std::make_shared<SegmentManager>(test_dir + "/restored", factory2.get());
+    REQUIRE(
+        restored->CreateSegmentWithId(target_shard1, target, dimension, metric, index_type).ok());
+    RestoreManager restores(MakeRestoreOptions());
+    REQUIRE(
+        restores
+            .RunShardRestore(MakeS3Target("p"), "bk-empty", target, core::MakeShardId(1), restored)
+            .ok());
+    REQUIRE_EQ(restored->GetCollectionSegments(target).size(), 1);
+    CHECK_EQ(restored->GetSegment(target_shard1)->GetVectorCount(), 0);
   }
 
   TEST_CASE_FIXTURE(BackupFixture, "ReadManifest returns the parsed top manifest") {

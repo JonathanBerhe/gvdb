@@ -67,6 +67,8 @@ class TieredSegmentManager : public ISegmentStore {
 
   [[nodiscard]] absl::Status AddReplicatedSegment(std::unique_ptr<Segment> segment) override;
 
+  [[nodiscard]] core::SegmentId NewSegmentId() override;
+
   [[nodiscard]] absl::Status WriteVectors(core::SegmentId segment_id,
                                           const std::vector<core::Vector>& vectors,
                                           const std::vector<core::VectorId>& ids) override;
@@ -154,9 +156,11 @@ class TieredSegmentManager : public ISegmentStore {
   mutable std::shared_mutex remote_mutex_;
   std::unordered_map<uint32_t, RemoteSegmentInfo> remote_segments_;
 
-  // Manifest JSON (cached in memory)
+  // The manifest in the object store lists the uploaded segments. Only this
+  // store writes it, so the copy here is current once it is loaded.
   mutable std::mutex manifest_mutex_;
   std::string manifest_json_;
+  bool manifest_loaded_ = false;
 
   // ── Internal methods ──
 
@@ -188,12 +192,16 @@ class TieredSegmentManager : public ISegmentStore {
   // Download a segment's files from object storage to local cache
   absl::Status DownloadSegmentFromS3(core::SegmentId id) const;
 
-  // Track the segments of the manifest as remote, also those that are on
-  // local disk (or fallback to ListObjects)
-  absl::Status DiscoverSegmentsFromS3();
+  // Reads the manifest and tracks its segments as remote, also those that are
+  // on local disk. Does nothing after the first success. LoadManifestLocked
+  // needs manifest_mutex_ and takes remote_mutex_.
+  absl::Status LoadManifest();
+  absl::Status LoadManifestLocked();
 
   // Update manifest in object storage after upload/delete
   absl::Status UpdateManifest(const ManifestEntry& entry, bool remove = false);
+
+  [[nodiscard]] std::string ManifestKey() const;
 
   // Ensure a remote segment is loaded locally (lazy load)
   absl::Status EnsureSegmentLoaded(core::SegmentId id) const;

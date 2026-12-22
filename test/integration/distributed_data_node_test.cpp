@@ -6,6 +6,7 @@
 #include <doctest/doctest.h>
 #include <grpcpp/grpcpp.h>
 
+#include <algorithm>
 #include <chrono>
 #include <initializer_list>
 #include <memory>
@@ -26,6 +27,7 @@
 #include "storage/segment/segment_manager.h"
 #include "support/cluster_tls.h"
 #include "support/temp_dir.h"
+#include "support/vectors.h"
 #include "vectordb.grpc.pb.h"
 
 namespace gvdb::test {
@@ -552,6 +554,39 @@ TEST_CASE_FIXTURE(DistributedDataNodeTest, "ReplicateSegmentBetweenNodes") {
   INFO("Replicated segment not found on node 2");
   REQUIRE_NE(replicated_segment, nullptr);
   CHECK_EQ(replicated_segment->GetVectorCount(), 3);
+}
+
+TEST_CASE_FIXTURE(DistributedDataNodeTest, "A segment of several megabytes moves between nodes") {
+  // 6 MB of vectors. The gRPC default allows 4 MB in one message.
+  constexpr core::Dimension kDimension = 1024;
+  constexpr size_t kVectors = 1500;
+  const auto segment_id = core::MakeSegmentId(70000);
+  const auto vectors = RandomVectors(kVectors, kDimension, 3);
+  REQUIRE(dn_segment_store_
+              ->CreateSegmentWithId(segment_id, core::MakeCollectionId(1), kDimension,
+                                    core::MetricType::L2, core::IndexType::FLAT)
+              .ok());
+  REQUIRE(dn_segment_store_->WriteVectors(segment_id, vectors, SequentialIds(kVectors)).ok());
+
+  proto::internal::NodeInfo node;
+  node.set_node_id(200);
+  node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+  node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
+  node.set_grpc_address(StartSecondDataNode());
+  node_registry_->UpdateNode(node);
+
+  auto status =
+      coordinator_->ReplicateSegmentData(segment_id, core::MakeNodeId(100), core::MakeNodeId(200));
+  INFO(status.message());
+  REQUIRE(status.ok());
+  const auto* copy = dn2_segment_store_->GetSegment(segment_id);
+  REQUIRE_NE(copy, nullptr);
+  CHECK_EQ(copy->GetVectorCount(), kVectors);
+  auto copied = copy->ReadVectors(SequentialIds(kVectors));
+  REQUIRE(copied.ok());
+  CHECK(std::ranges::equal(*copied, vectors, [](const core::Vector& a, const core::Vector& b) {
+    return std::equal(a.data(), a.data() + kDimension, b.data());
+  }));
 }
 
 // Test: Coordinator handles failed node by promoting replica

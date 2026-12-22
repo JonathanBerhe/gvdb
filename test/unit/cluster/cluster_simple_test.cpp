@@ -17,6 +17,7 @@
 #include "cluster/shard_manager.h"
 #include "core/types.h"
 #include "internal.grpc.pb.h"
+#include "support/fake_streams.h"
 #include "support/temp_dir.h"
 #include "support/wait.h"
 
@@ -910,12 +911,23 @@ class MockClient : public IInternalServiceClient {
   uint64_t vector_count = 100;
   bool list_fails = false;
   bool segment_missing = false;
-  int get_segment_calls = 0;
-  int replicate_segment_calls = 0;
+  // GetSegment sends this many of its three parts, then the status.
+  size_t sent_parts = 3;
+  grpc::Status get_status;
+  // ReplicateSegment accepts this many parts and answers with the status.
+  size_t accepted_parts = 3;
+  grpc::Status replicate_status;
+  // What a call of ReplicateSegment got: the bytes, and whether the sender
+  // ended the stream after its last part.
+  struct Copy {
+    std::string data;
+    bool complete = false;
+  };
   // The factory hands out copies of a mock, and the coordinator keeps the
-  // copy that it got first. The counter and the hook are shared, so they
-  // reach the test through every copy. The hook runs inside
-  // ReplicateSegment, as a change that happens during a shard move.
+  // copy that it got first. The members below are shared, so they reach the
+  // test through every copy. The hook runs inside ReplicateSegment, as a
+  // change that happens during a shard move.
+  std::shared_ptr<std::vector<Copy>> copies = std::make_shared<std::vector<Copy>>();
   std::shared_ptr<std::atomic<int>> delete_segment_calls = std::make_shared<std::atomic<int>>(0);
   std::shared_ptr<std::function<void()>> on_replicate = std::make_shared<std::function<void()>>();
 
@@ -943,19 +955,28 @@ class MockClient : public IInternalServiceClient {
     resp->set_success(true);
     return grpc::Status::OK;
   }
-  grpc::Status ReplicateSegment(grpc::ClientContext*,
-                                const proto::internal::ReplicateSegmentRequest&,
-                                proto::internal::ReplicateSegmentResponse* resp) override {
-    replicate_segment_calls++;
-    if (*on_replicate) (*on_replicate)();
-    resp->set_success(true);
-    return grpc::Status::OK;
+  std::unique_ptr<grpc::ClientWriterInterface<proto::internal::SegmentPart>> ReplicateSegment(
+      grpc::ClientContext*, proto::internal::ReplicateSegmentResponse* resp) override {
+    return std::make_unique<test::FakeClientWriter<proto::internal::SegmentPart>>(
+        [this, resp](const std::vector<proto::internal::SegmentPart>& parts, bool complete) {
+          std::string data;
+          for (const auto& part : parts) data += part.data();
+          copies->push_back({.data = data, .complete = complete});
+          if (*on_replicate) (*on_replicate)();
+          resp->set_success(true);
+          return replicate_status;
+        },
+        accepted_parts);
   }
-  grpc::Status GetSegment(grpc::ClientContext*, const proto::internal::GetSegmentRequest&,
-                          proto::internal::GetSegmentResponse* resp) override {
-    get_segment_calls++;
-    resp->set_segment_data("fake_data");
-    return grpc::Status::OK;
+  std::unique_ptr<grpc::ClientReaderInterface<proto::internal::SegmentPart>> GetSegment(
+      grpc::ClientContext*, const proto::internal::GetSegmentRequest&) override {
+    std::vector<proto::internal::SegmentPart> parts;
+    for (const auto* data : {"one ", "two ", "three"}) {
+      if (parts.size() == sent_parts) break;
+      parts.emplace_back().set_data(data);
+    }
+    return std::make_unique<test::FakeClientReader<proto::internal::SegmentPart>>(std::move(parts),
+                                                                                  get_status);
   }
   grpc::Status ListSegments(grpc::ClientContext*, const proto::internal::ListSegmentsRequest& req,
                             proto::internal::ListSegmentsResponse* resp) override {
@@ -1123,6 +1144,45 @@ TEST_CASE_FIXTURE(ReadRepairTest, "ReadRepair_HandlesListSegmentsFailure") {
 
   coordinator_->RunConsistencyCheck();
   CHECK_EQ(coordinator_->GetRepairQueueSize(), 0);
+}
+
+// A copy of a segment goes from node 1 to node 2 through the coordinator.
+TEST_CASE_FIXTURE(ReadRepairTest, "The coordinator passes on every part of a segment") {
+  const auto status = coordinator_->ReplicateSegmentData(core::MakeSegmentId(5),
+                                                         core::MakeNodeId(1), core::MakeNodeId(2));
+  INFO(status.message());
+  CHECK(status.ok());
+  REQUIRE_EQ(replica_mock_.copies->size(), 1);
+  CHECK_EQ(replica_mock_.copies->front().data, "one two three");
+  CHECK(replica_mock_.copies->front().complete);
+}
+
+TEST_CASE_FIXTURE(ReadRepairTest, "A copy of a segment reports the node that failed") {
+  std::string expected;
+  size_t calls_to_target = 1;
+  SUBCASE("The source has no such segment") {
+    primary_mock_.sent_parts = 0;
+    primary_mock_.get_status = {grpc::StatusCode::NOT_FOUND, "Segment 5 not found"};
+    expected = "GetSegment from node 1 failed: Segment 5 not found";
+    calls_to_target = 0;
+  }
+  SUBCASE("The source fails between two parts") {
+    primary_mock_.sent_parts = 1;
+    primary_mock_.get_status = {grpc::StatusCode::UNAVAILABLE, "Connection reset"};
+    expected = "GetSegment from node 1 failed: Connection reset";
+  }
+  SUBCASE("The target ends the call between two parts") {
+    replica_mock_.accepted_parts = 1;
+    replica_mock_.replicate_status = {grpc::StatusCode::INTERNAL, "No memory"};
+    expected = "ReplicateSegment to node 2 failed: No memory";
+  }
+
+  const auto status = coordinator_->ReplicateSegmentData(core::MakeSegmentId(5),
+                                                         core::MakeNodeId(1), core::MakeNodeId(2));
+  CHECK_EQ(status.message(), expected);
+  REQUIRE_EQ(replica_mock_.copies->size(), calls_to_target);
+  // The target must not take the first part for the whole segment.
+  if (calls_to_target > 0) CHECK_FALSE(replica_mock_.copies->front().complete);
 }
 
 // ============================================================================
