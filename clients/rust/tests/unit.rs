@@ -493,7 +493,8 @@ async fn every_rpc_sends_bearer_auth_and_maps_fields() -> TestResult {
             CreateCollectionOptions::default()
                 .metric(Metric::Cosine)
                 .index_type(IndexType::IvfTurboQuant)
-                .num_shards(3),
+                .num_shards(3)
+                .replication_factor(2),
         )
         .await?;
     assert_eq!(cid, 7);
@@ -511,6 +512,7 @@ async fn every_rpc_sends_bearer_auth_and_maps_fields() -> TestResult {
             pb::create_collection_request::IndexType::IvfTurboquant as i32
         );
         assert_eq!(req.num_shards, 3);
+        assert_eq!(req.replication_factor, 2);
     }
 
     let colls = client.list_collections().await?;

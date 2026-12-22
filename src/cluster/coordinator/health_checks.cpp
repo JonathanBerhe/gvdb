@@ -8,9 +8,12 @@
 #include <chrono>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 #include "cluster/coordinator/coordinator.h"
+#include "cluster/coordinator/registry.h"
 #include "common/logger.h"
 #include "common/metrics.h"
 #include "core/status.h"
@@ -68,49 +71,60 @@ void Coordinator::RunHealthCheckCycle() {
 
 void Coordinator::CheckReplication() {
   if (!client_factory_) return;
-
-  for (const auto& shard : ReplicatedShards()) {
-    auto primary_result = shard_manager_->GetPrimaryNode(shard.shard_id);
-    if (!primary_result.ok() || *primary_result == core::kInvalidNodeId) continue;
-    const core::NodeId primary = *primary_result;
-    // Without its primary, the shard has no source for a copy.
-    if (!node_registry_->IsNodeHealthy(core::ToUInt32(primary))) continue;
-    const auto replicas =
-        shard_manager_->GetReplicaNodes(shard.shard_id).value_or(std::vector<core::NodeId>{});
-    // The primary counts too.
-    if (replicas.size() + 1 >= shard.replication_factor) continue;
-
-    // Under-replicated: find a healthy node that does not have the shard.
-    const auto nodes = GetHealthyNodes(meta::NodeType::DATA_NODE);
-    const auto node = std::ranges::find_if(nodes, [&](const meta::NodeInfo& info) {
-      return info.node_id != primary && !std::ranges::contains(replicas, info.node_id);
-    });
-    if (node == nodes.end()) continue;
-    // The shard moves to another node. The next check looks at it again.
-    const std::unique_lock copy_lock(CopyMutex(shard.shard_id), std::try_to_lock);
-    if (!copy_lock) continue;
-
-    // One new replica for each shard in one check.
-    const auto copied = CopyShard(shard.collection_id, shard.shard_index, primary, node->node_id);
-    if (!copied.ok()) {
-      common::Logger::Instance().Error("Cannot copy shard {} of collection {} to node {}: {}",
-                                       shard.shard_index, core::ToUInt32(shard.collection_id),
-                                       core::ToUInt32(node->node_id), copied.status().message());
-      continue;
-    }
-    const auto added = ChangeShards([&](ShardManager& shard_map) {
-      return shard_map.AddReplica(shard.shard_id, node->node_id);
-    });
-    if (!added.ok()) {
-      common::Logger::Instance().Error("Node {} is no replica of shard {}: {}",
-                                       core::ToUInt32(node->node_id),
-                                       core::ToUInt16(shard.shard_id), added.message());
-      continue;
-    }
-    common::Logger::Instance().Info("Auto-replicated shard {} of collection {} to node {}",
-                                    shard.shard_index, core::ToUInt32(shard.collection_id),
-                                    core::ToUInt32(node->node_id));
+  std::vector<std::pair<core::ShardId, size_t>> shards;
+  {
+    const std::shared_lock lock(collection_mutex_);
+    shards.assign_range(CopiesOfShards(collections_));
   }
+  if (last_replicated_) {
+    const auto next = std::ranges::upper_bound(shards, *last_replicated_, {},
+                                               &std::pair<core::ShardId, size_t>::first);
+    std::ranges::rotate(shards, next);
+  }
+
+  // The copies must not keep the other checks waiting. The next pass goes on.
+  const auto end = std::chrono::steady_clock::now() + repair_time_;
+  for (const auto& [shard_id, copies] : shards) {
+    if (!AddMissingReplica(shard_id, copies)) continue;
+    last_replicated_ = shard_id;
+    if (std::chrono::steady_clock::now() >= end) return;
+  }
+}
+
+bool Coordinator::AddMissingReplica(core::ShardId shard_id, size_t copies) {
+  const auto primary = shard_manager_->GetPrimaryNode(shard_id);
+  if (!primary.ok() || *primary == core::kInvalidNodeId) return false;
+  // Without its primary, the shard has no source for a copy.
+  if (!node_registry_->IsNodeHealthy(core::ToUInt32(*primary))) return false;
+  const auto replicas =
+      shard_manager_->GetReplicaNodes(shard_id).value_or(std::vector<core::NodeId>{});
+  // The primary counts too.
+  if (replicas.size() + 1 >= copies) return false;
+
+  // The node with the fewest shards. The rebalance also looks at their size.
+  auto nodes = RoutableDataNodes();
+  std::erase_if(nodes, [&](core::NodeId node) {
+    return node == *primary || std::ranges::contains(replicas, node);
+  });
+  if (nodes.empty()) return false;
+  const core::NodeId node = std::ranges::min(nodes, {}, [&](core::NodeId id) {
+    return std::pair(shard_manager_->GetShardsForNode(id).size(), id);
+  });
+  // The shard moves to another node. The next check looks at it again.
+  const std::unique_lock copy_lock(CopyMutex(shard_id), std::try_to_lock);
+  if (!copy_lock) return false;
+
+  const auto status =
+      CopyThenChange(shard_id, *primary, node, std::nullopt,
+                     [&](ShardManager& shard_map) { return shard_map.AddReplica(shard_id, node); });
+  if (status.ok()) {
+    common::Logger::Instance().Info("Node {} is a new replica of shard {}", core::ToUInt32(node),
+                                    core::ToUInt16(shard_id));
+  } else {
+    common::Logger::Instance().Error("Node {} is no replica of shard {}: {}", core::ToUInt32(node),
+                                     core::ToUInt16(shard_id), status.message());
+  }
+  return true;
 }
 
 void Coordinator::DetectFailedNodes() {

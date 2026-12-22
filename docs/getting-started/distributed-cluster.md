@@ -99,10 +99,19 @@ Every 60 seconds, the coordinator compares the data nodes and moves shards from 
 
 ## Replication and fault tolerance
 
-- Data nodes replicate segments for durability; replica count is configurable per collection.
+A collection has one copy of each shard by default. To survive the loss of a data node, set `replication_factor` when you create the collection. The value counts all copies: with `2`, each shard has a primary data node and one replica.
+
+```python
+client.create_collection("docs", dimension=768, num_shards=6, replication_factor=2)
+```
+
+- The value can be at most the number of data nodes that are ready. A higher value fails with `FAILED_PRECONDITION`. You cannot change it later.
+- The collections of a cluster share its shards. A replica has all collections of its shard, so the highest `replication_factor` of these collections counts for the shard.
+- The coordinator makes the replicas after the create, one per shard at each health check (every 5 seconds). A data node becomes a replica when it has the whole shard. Until then, the shard has no replica.
+- A write goes to the primary data node only, and the replicas get it within about 30 seconds. If the primary fails before that, the last writes are lost. A read from a replica can miss them too.
 - If a data node sends no heartbeat for 30 seconds, the coordinator gives each of its primary shards to a healthy replica. If that fails, or if no replica is healthy, the coordinator tries again at each health check (every 5 seconds). The shard takes no writes until then.
 - After a restart, the coordinator waits 5 minutes for the first heartbeat of each data node that has shards, because the data nodes can restart at the same time. Then it replaces the nodes that did not come back.
-- If a shard has fewer replicas than its collection asks for, the coordinator copies the shard to another healthy data node.
+- If a shard has too few replicas, the coordinator copies it to another healthy data node.
 - When a data node comes back and other nodes have its shards now, the coordinator deletes the old segments on that node. See [Leftover segments](../features/persistence.md#leftover-segments).
 
 ### Stop a data node

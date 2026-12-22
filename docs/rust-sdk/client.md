@@ -43,7 +43,8 @@ let id = client
         CreateCollectionOptions::default()
             .metric(Metric::L2)
             .index_type(IndexType::Hnsw)
-            .num_shards(0),
+            .num_shards(0)
+            .replication_factor(0),
     )
     .await?;
 
@@ -52,6 +53,8 @@ client.drop_collection("my_collection").await?;
 ```
 
 A collection name has 1 to 255 characters: ASCII letters, digits, `_` and `-`. The server refuses another name with `INVALID_ARGUMENT`.
+
+`replication_factor` sets the copies of each shard, and `0` takes the server default of 1. The value can be at most the number of data nodes. A single node takes only 1. See [Replication and fault tolerance](../getting-started/distributed-cluster.md#replication-and-fault-tolerance).
 
 In a cluster, a create or a drop fails when a data node does not answer. A failed create leaves no collection. After a failed drop, the collection stays in the list without a part of its vectors, and you can drop it again.
 

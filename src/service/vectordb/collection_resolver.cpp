@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <utility>
 #include "absl/strings/numbers.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "cluster/coordinator/coordinator.h"
 #include "common/file_util.h"
@@ -69,11 +70,14 @@ class LocalCollectionResolver : public ICollectionResolver {
     return VectorSpace{static_cast<core::Dimension>(it->second.dimension), it->second.metric};
   }
 
-  absl::StatusOr<core::CollectionId> CreateCollection(const std::string& name,
-                                                      core::Dimension dimension,
-                                                      core::MetricType metric_type,
-                                                      core::IndexType index_type,
-                                                      size_t num_shards = 1) override {
+  absl::StatusOr<core::CollectionId> CreateCollection(
+      const std::string& name, core::Dimension dimension, core::MetricType metric_type,
+      core::IndexType index_type, size_t num_shards = 1, size_t replication_factor = 1) override {
+    if (replication_factor > 1) {
+      return absl::FailedPreconditionError(
+          absl::StrCat("Not enough data nodes for replication factor ", replication_factor,
+                       " (a single node has one copy of the data)"));
+    }
     RETURN_IF_ERROR(core::CheckCollectionName(name));
     std::unique_lock lock(mutex_);
     if (entries_.contains(name)) {
@@ -280,12 +284,11 @@ class CoordinatorCollectionResolver : public ICollectionResolver {
     return VectorSpace{result->dimension, result->metric_type};
   }
 
-  absl::StatusOr<core::CollectionId> CreateCollection(const std::string& name,
-                                                      core::Dimension dimension,
-                                                      core::MetricType metric_type,
-                                                      core::IndexType index_type,
-                                                      size_t num_shards = 1) override {
-    return coordinator_->CreateCollection(name, dimension, metric_type, index_type, 1, num_shards);
+  absl::StatusOr<core::CollectionId> CreateCollection(
+      const std::string& name, core::Dimension dimension, core::MetricType metric_type,
+      core::IndexType index_type, size_t num_shards = 1, size_t replication_factor = 1) override {
+    return coordinator_->CreateCollection(name, dimension, metric_type, index_type,
+                                          replication_factor, num_shards);
   }
 
   absl::Status DropCollection(const std::string& name) override {
@@ -351,7 +354,7 @@ class CachedCoordinatorResolver : public ICollectionResolver {
   }
 
   absl::StatusOr<core::CollectionId> CreateCollection(const std::string&, core::Dimension,
-                                                      core::MetricType, core::IndexType,
+                                                      core::MetricType, core::IndexType, size_t,
                                                       size_t) override {
     return absl::UnimplementedError(
         "CreateCollection not supported on distributed data/query nodes. "

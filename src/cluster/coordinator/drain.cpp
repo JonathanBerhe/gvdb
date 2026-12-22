@@ -42,13 +42,7 @@ absl::Status Coordinator::SetDrainingNodes(std::set<core::NodeId> nodes) {
 Coordinator::ShardHealth Coordinator::GetShardHealth() const {
   const std::shared_lock lock(collection_mutex_);
   const auto nodes = RoutableDataNodes();
-  std::map<core::ShardId, size_t> copies;  // how many each shard must have
-  for (const auto& [id, metadata] : collections_) {
-    for (const auto shard_id : metadata.shard_ids) {
-      copies[shard_id] =
-          std::max(copies[shard_id], std::min(metadata.replication_factor, nodes.size()));
-    }
-  }
+  const auto copies = CopiesOfShards(collections_);
 
   ShardHealth health{.total = static_cast<uint32_t>(copies.size()),
                      .draining_nodes = node_registry_->DrainRequests()};
@@ -57,7 +51,8 @@ Coordinator::ShardHealth Coordinator::GetShardHealth() const {
     const auto wanted = copies.find(shard.shard_id);
     if (wanted == copies.end() || !stays(shard.primary_node)) continue;
     const auto replicas = std::ranges::count_if(shard.replica_nodes, stays);
-    if (static_cast<size_t>(replicas) + 1 >= wanted->second) ++health.healthy;
+    if (static_cast<size_t>(replicas) + 1 >= std::min(wanted->second, nodes.size()))
+      ++health.healthy;
   }
   return health;
 }

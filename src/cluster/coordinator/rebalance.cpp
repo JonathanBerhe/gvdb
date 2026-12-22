@@ -158,18 +158,14 @@ absl::Status Coordinator::MoveReplica(core::ShardId shard_id, core::NodeId sourc
                                       core::NodeId target) {
   const std::scoped_lock copy_lock(CopyMutex(shard_id));
   ASSIGN_OR_RETURN(const auto primary, shard_manager_->GetPrimaryNode(shard_id));
-  std::map<core::CollectionId, uint32_t> collections;
-  for (const auto& shard : ReplicatedShards()) {
-    if (shard.shard_id == shard_id) collections[shard.collection_id] = shard.shard_index;
-  }
-  RETURN_IF_ERROR(CopyShards(collections, primary, target, std::nullopt));
   absl::Status removed;
-  RETURN_IF_ERROR(ChangeShards([&](ShardManager& shards) {
-    RETURN_IF_ERROR(shards.AddReplica(shard_id, target));
-    // The new replica is good also when the source is no replica any more.
-    removed = shards.RemoveReplica(shard_id, source);
-    return absl::OkStatus();
-  }));
+  RETURN_IF_ERROR(
+      CopyThenChange(shard_id, primary, target, std::nullopt, [&](ShardManager& shards) {
+        RETURN_IF_ERROR(shards.AddReplica(shard_id, target));
+        // The new replica is good also when the source is no replica any more.
+        removed = shards.RemoveReplica(shard_id, source);
+        return absl::OkStatus();
+      }));
   return removed;
 }
 

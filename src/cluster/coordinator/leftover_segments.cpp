@@ -12,6 +12,7 @@
 #include <shared_mutex>
 #include <utility>
 #include "cluster/coordinator/coordinator.h"
+#include "cluster/coordinator/registry.h"
 #include "common/logger.h"
 
 namespace gvdb::cluster {
@@ -34,7 +35,7 @@ Coordinator::SegmentCheck Coordinator::CheckSegment(
   if (!primary.ok() || !replicas.ok()) return result;
   if (*primary == node_id || std::ranges::contains(*replicas, node_id)) return result;
   // The next replica can be this node, and then it needs no copy.
-  if (replicas->size() + 1 < metadata.replication_factor) return result;
+  if (replicas->size() + 1 < CopiesOfShards(collections_).at(shard_id)) return result;
 
   const auto of_primary = nodes.find(*primary);
   if (of_primary == nodes.end()) return result;

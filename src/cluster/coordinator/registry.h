@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -29,6 +30,12 @@ struct Registry {
   // The nodes of Coordinator::SetDrainingNodes.
   std::set<core::NodeId> draining_nodes{};
 };
+
+// How many data nodes must have each shard that a collection uses. The
+// collections of a shard are on the same nodes, so the highest replication
+// factor of them counts.
+std::map<core::ShardId, size_t> CopiesOfShards(
+    const std::map<core::CollectionId, meta::CollectionMetadata>& collections);
 
 std::string ToJson(const Registry& registry);
 

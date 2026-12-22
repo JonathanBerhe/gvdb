@@ -201,12 +201,7 @@ class BackupRestoreIntegrationTest {
 
     // Register the data node with the coordinator so the orchestration
     // can dial it for BackupShard / RestoreShard.
-    proto::internal::NodeInfo proto_node;
-    proto_node.set_node_id(100);
-    proto_node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
-    proto_node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
-    proto_node.set_grpc_address(dn_address_);
-    node_registry_->UpdateNode(proto_node);
+    SendHeartbeat(100, proto::internal::NodeStatus::NODE_STATUS_READY);
 
     // --- Proxy in front of both ---
     proxy_service_ = std::make_unique<service::ProxyService>(coord_address_, dn_address_,
@@ -263,9 +258,20 @@ class BackupRestoreIntegrationTest {
   // Helpers
   // ===========================================================================
 
-  void CreateCollection(const std::string& name, uint32_t dim) {
+  // Every node ID has the address of the only data node.
+  void SendHeartbeat(uint32_t node_id, proto::internal::NodeStatus status) {
+    proto::internal::NodeInfo node;
+    node.set_node_id(node_id);
+    node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+    node.set_status(status);
+    node.set_grpc_address(dn_address_);
+    node_registry_->UpdateNode(node);
+  }
+
+  void CreateCollection(const std::string& name, uint32_t dim, uint32_t replication_factor = 1) {
     proto::CreateCollectionRequest req;
     req.set_collection_name(name);
+    req.set_replication_factor(replication_factor);
     req.set_dimension(dim);
     req.set_metric(proto::CreateCollectionRequest::L2);
     req.set_index_type(proto::CreateCollectionRequest::FLAT);
@@ -523,6 +529,49 @@ TEST_CASE_FIXTURE(BackupRestoreIntegrationTest,
       CHECK_GT(seg->GetVectorCount(), 0);
     }
   }
+}
+
+TEST_CASE_FIXTURE(BackupRestoreIntegrationTest,
+                  "A restore that has too few data nodes keeps the old collection") {
+  constexpr uint32_t kDim = 4;
+  SendHeartbeat(101, proto::internal::NodeStatus::NODE_STATUS_READY);
+  CreateCollection("docs", kDim, /*replication_factor=*/2);
+  proto::BackupCollectionRequest backup;
+  backup.set_collection_name("docs");
+  backup.mutable_target()->mutable_s3()->set_bucket("test-bucket");
+  proto::BackupCollectionResponse backup_response;
+  {
+    grpc::ClientContext context;
+    REQUIRE(client_->BackupCollection(&context, backup, &backup_response).ok());
+  }
+  REQUIRE_EQ(WaitForBackup(client_.get(), backup_response.backup_id()), proto::BACKUP_COMPLETED);
+
+  const auto old_id = coordinator_->GetCollectionMetadata("docs")->collection_id;
+  proto::RestoreCollectionRequest restore;
+  *restore.mutable_source() = backup.target();
+  restore.set_backup_id(backup_response.backup_id());
+  restore.set_target_collection_name("docs");
+  restore.set_overwrite(true);
+  proto::RestoreCollectionResponse response;
+  const auto start_restore = [&] {
+    grpc::ClientContext context;
+    return client_->RestoreCollection(&context, restore, &response);
+  };
+  SendHeartbeat(101, proto::internal::NodeStatus::NODE_STATUS_DRAINING);
+  const auto refused = start_restore();
+  CHECK_EQ(refused.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+  CHECK_EQ(refused.error_message(),
+           "Not enough data nodes for replication factor 2 (have 1 nodes)");
+  const auto kept = coordinator_->GetCollectionMetadata("docs");
+  REQUIRE(kept.ok());
+  CHECK_EQ(kept->collection_id, old_id);
+
+  SendHeartbeat(101, proto::internal::NodeStatus::NODE_STATUS_READY);
+  const auto restored = start_restore();
+  INFO(restored.error_message());
+  REQUIRE(restored.ok());
+  CHECK_EQ(WaitForRestore(client_.get(), response.restore_id()), proto::BACKUP_COMPLETED);
+  CHECK_EQ(coordinator_->GetCollectionMetadata("docs")->replication_factor, 2);
 }
 
 }  // namespace gvdb::test

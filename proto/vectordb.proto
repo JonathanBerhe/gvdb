@@ -80,6 +80,10 @@ message CreateCollectionRequest {
   IndexType index_type = 4;
 
   uint32 num_shards = 5;  // Number of shards (0 = default 1, at most 1000)
+
+  // How many data nodes have a copy of each shard, with the primary (0 =
+  // default 1, at most the number of data nodes). A single node takes only 1.
+  uint32 replication_factor = 6;
 }
 
 message CreateCollectionResponse {

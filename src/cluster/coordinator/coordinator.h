@@ -92,9 +92,10 @@ class Coordinator {
   // not the leader. DeadlineExceeded means that the other coordinators did not
   // confirm the change in time. It can still take effect.
 
-  // Creates one segment for each shard on its primary data node. When a node
-  // does not create its segment, the call fails and removes the collection
-  // again.
+  // Creates one segment for each shard on its primary data node, and on the
+  // replicas that the shard already has. When a node does not create its
+  // segment, the call fails and removes the collection again. The health check
+  // adds the replicas that the shard misses.
   absl::StatusOr<core::CollectionId> CreateCollection(
       const std::string& name, core::Dimension dimension, core::MetricType metric_type,
       core::IndexType index_type, size_t replication_factor, size_t num_shards = 1);
@@ -265,15 +266,19 @@ class Coordinator {
   std::optional<core::NodeId> RoutableReplica(const ShardInfo& shard) const;
   // The shards whose primary drains and that have no routable replica.
   std::set<core::ShardId> ShardsThatNeedANode() const;
+  // Gives a replica to the shards that miss one, at most one to each shard.
   void CheckReplication();
+  // Returns whether it tried to make a replica. `copies` is how many nodes must
+  // have the shard.
+  bool AddMissingReplica(core::ShardId shard_id, size_t copies);
   void CheckConsistency();
 
-  // A shard of a collection that has replicas.
+  // A shard of a collection. A data node other than the primary must have it
+  // too.
   struct ReplicatedShard {
     core::CollectionId collection_id{};
     uint32_t shard_index = 0;
     core::ShardId shard_id{};
-    size_t replication_factor = 0;
   };
   // In the order of the collection ID and the shard index.
   std::vector<ReplicatedShard> ReplicatedShards() const;
@@ -316,6 +321,10 @@ class Coordinator {
   // was over. The next pass of the health check goes on there.
   std::optional<std::pair<core::CollectionId, uint32_t>> next_repair_;
 
+  // The last shard that CheckReplication gave a replica. The next pass goes on
+  // after it, so that a shard with a problem does not stop the others.
+  std::optional<core::ShardId> last_replicated_;
+
   // Rebalance
   std::chrono::milliseconds rebalance_interval_;
   std::unique_ptr<std::thread> rebalance_thread_;
@@ -357,6 +366,13 @@ class Coordinator {
   // The steps 4 and 5.
   absl::Status CopyAndPromote(core::ShardId shard_id, core::NodeId old_node, core::NodeId new_node,
                               uint64_t new_term);
+  // Copies the shard with all its collections from `source` to `target`, and
+  // then commits `change` of the shard map. The target also has the
+  // collections that a client creates during the copy. No copy goes on after
+  // `end`. The caller holds the CopyMutex of the shard.
+  absl::Status CopyThenChange(core::ShardId shard_id, core::NodeId source, core::NodeId target,
+                              std::optional<std::chrono::system_clock::time_point> end,
+                              absl::FunctionRef<absl::Status(ShardManager&)> change);
   // Ends a swap that failed after the pause.
   void ResumePrimary(core::ShardId shard_id, core::NodeId old_node, core::NodeId new_node,
                      uint64_t new_term);
@@ -397,18 +413,25 @@ class Coordinator {
   // Get or create client for a data node
   IInternalServiceClient* GetOrCreateDataNodeClient(core::NodeId node_id);
 
+  // The data nodes that can take shards. An error when there are fewer than
+  // the copies of a shard.
+  absl::StatusOr<std::vector<meta::NodeInfo>> DataNodesFor(size_t replication_factor) const;
+
   // Parts of CreateCollection and DropCollection. The caller holds
   // collection_mutex_. Collections share the shards of the cluster, so
-  // AssignShards keeps the primary of a shard that another collection uses,
-  // and ReleaseShards does not touch such a shard. Both change `shards`, a copy
-  // of the shard map.
+  // AssignShards keeps the primary of a shard that a collection uses. It gives
+  // a shard no replica, because a replica must have the data of the shard.
+  // ReleaseShards takes from the shards of `metadata` the nodes that the
+  // collections of `registry` do not need. Both change the shard map of
+  // `registry`.
   absl::StatusOr<std::vector<core::ShardId>> AssignShards(size_t num_shards,
                                                           size_t replication_factor,
-                                                          ShardManager& shards) const;
-  void ReleaseShards(const meta::CollectionMetadata& metadata, ShardManager& shards) const;
-  // Whether a collection other than `except` uses the shard.
-  bool IsShardInUse(core::ShardId shard_id, core::CollectionId except) const;
-  absl::Status CreateShardSegment(const meta::CollectionMetadata& metadata, uint32_t shard_index);
+                                                          Registry& registry) const;
+  static void ReleaseShards(const meta::CollectionMetadata& metadata, Registry& registry);
+  // On the primary and the replicas of the shard.
+  absl::Status CreateShardSegments(const meta::CollectionMetadata& metadata, uint32_t shard_index);
+  absl::Status CreateSegmentOnNode(const meta::CollectionMetadata& metadata, uint32_t shard_index,
+                                   core::NodeId node_id);
   absl::Status DeleteCollectionSegments(const meta::CollectionMetadata& metadata);
   // Without `shard_index`, every shard of the collection. Collection 0 stands
   // for all collections.

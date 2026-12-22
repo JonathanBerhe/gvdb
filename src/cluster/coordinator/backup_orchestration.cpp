@@ -142,6 +142,8 @@ absl::StatusOr<std::string> Coordinator::StartRestoreDistributed(
             absl::StrCat("Target collection '", target_collection_name,
                          "' already exists; pass overwrite=true to drop and recreate"));
       }
+      // The create below fails without them, and then the old data is gone.
+      RETURN_IF_ERROR(DataNodesFor(m.collection.replication_factor).status());
       RETURN_IF_ERROR(DropCollection(target_collection_name));
     }
   }

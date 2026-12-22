@@ -15,6 +15,7 @@
 #include "absl/strings/str_cat.h"
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/coordinator/internal_client.h"
+#include "cluster/coordinator/registry.h"
 #include "common/logger.h"
 #include "core/status.h"
 
@@ -36,14 +37,13 @@ void Coordinator::RunConsistencyCheck() { CheckConsistency(); }
 
 std::vector<Coordinator::ReplicatedShard> Coordinator::ReplicatedShards() const {
   std::shared_lock lock(collection_mutex_);
+  const auto copies = CopiesOfShards(collections_);
   std::vector<ReplicatedShard> shards;
   for (const auto& [collection_id, metadata] : collections_) {
-    if (metadata.replication_factor <= 1) continue;
     for (uint32_t i = 0; i < metadata.shard_ids.size(); ++i) {
-      shards.push_back({.collection_id = collection_id,
-                        .shard_index = i,
-                        .shard_id = metadata.shard_ids[i],
-                        .replication_factor = metadata.replication_factor});
+      if (copies.at(metadata.shard_ids[i]) <= 1) continue;
+      shards.push_back(
+          {.collection_id = collection_id, .shard_index = i, .shard_id = metadata.shard_ids[i]});
     }
   }
   return shards;

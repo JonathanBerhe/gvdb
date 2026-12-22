@@ -188,8 +188,13 @@ class GVDBClient:
         metric: str = "l2",
         index_type: str = "hnsw",
         num_shards: int = 0,
+        replication_factor: int = 0,
     ) -> int:
-        """Create a collection. Returns collection ID."""
+        """Create a collection. Returns collection ID.
+
+        ``replication_factor`` is how many data nodes have a copy of each
+        shard. 0 uses the server default, 1. Only a cluster can have more.
+        """
         metric_map = {
             "l2": pb.CreateCollectionRequest.L2,
             "ip": pb.CreateCollectionRequest.INNER_PRODUCT,
@@ -212,6 +217,7 @@ class GVDBClient:
                 metric=metric_map[metric.lower()],
                 index_type=index_map[index_type.lower()],
                 num_shards=num_shards,
+                replication_factor=replication_factor,
             ),
             timeout=self._timeout,
             metadata=self._metadata,
