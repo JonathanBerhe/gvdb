@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <numbers>
 #include <set>
@@ -14,12 +15,16 @@
 #include <thread>
 #include <unordered_map>
 
+#include "absl/strings/str_cat.h"
 #include "core/filter.h"
+#include "core/interfaces.h"
+#include "core/type_names.h"
 #include "core/types.h"
 #include "core/vector.h"
 #include "index/bm25_index.h"
 #include "index/index_factory.h"
 #include "index/sparse_index.h"
+#include "index/turboquant/turboquant_index.h"
 #include "storage/segment/batch_splitter.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_manager.h"
@@ -36,6 +41,30 @@ std::unique_ptr<core::FilterNode> Filter(const std::string& expression) {
   auto parsed = core::FilterParser::parse(expression);
   REQUIRE(parsed.ok());
   return std::move(*parsed);
+}
+
+// The ids of the ten nearest vectors in segment 1 of `store`.
+std::vector<core::VectorId> Search(storage::SegmentManager& store, const core::Vector& query) {
+  auto* segment = store.GetSegment(core::MakeSegmentId(1));
+  REQUIRE_NE(segment, nullptr);
+  auto result = segment->Search(query, 10);
+  INFO(result.status().message());
+  REQUIRE(result.ok());
+  std::vector<core::VectorId> ids;
+  ids.reserve(result->entries.size());
+  for (const auto& entry : result->entries) ids.push_back(entry.id);
+  return ids;
+}
+
+// Gives a stored vector an expiry time. Only a write can do that, so it puts
+// the vector in the segment again.
+void SetExpiry(storage::Segment& segment, core::VectorId id, int64_t expiry) {
+  auto stored = segment.GetVectors({id}, true);
+  REQUIRE_EQ(stored.found_ids.size(), 1);
+  REQUIRE(segment
+              .UpsertVectors(stored.found_vectors, {id}, stored.found_metadata, {},
+                             {{core::ToUInt64(id), expiry}})
+              .ok());
 }
 
 // Test fixture for storage tests
@@ -389,7 +418,7 @@ TEST_CASE_FIXTURE(StorageTest, "SealedSearchFindsTheFarMatchesOfASelectiveFilter
   }
   REQUIRE(segment.AddVectorsWithMetadata(vectors, ids, metadata).ok());
   const int64_t past = storage::Segment::NowEpochSeconds() - 3600;
-  for (int i = 0; i < 20; ++i) segment.SetExpiry(ids[i], past);
+  for (int i = 0; i < 20; ++i) SetExpiry(segment, ids[i], past);
 
   core::IndexConfig config;
   config.index_type = core::IndexType::FLAT;
@@ -1319,6 +1348,120 @@ TEST_CASE_FIXTURE(StorageTest, "FlushAndLoadSegmentWithVectors") {
   CHECK_EQ(result.not_found_ids.size(), 0);
 }
 
+// Counts how often a store builds an index from the vectors.
+class BuildCountingFactory : public core::IIndexFactory {
+ public:
+  absl::StatusOr<std::unique_ptr<core::IVectorIndex>> CreateIndex(
+      const core::IndexConfig& config) override {
+    return std::make_unique<Index>(config.dimension, config.metric_type, builds);
+  }
+
+  int builds = 0;
+
+ private:
+  class Index : public index::turboquant::TurboQuantIndex {
+   public:
+    Index(core::Dimension dimension, core::MetricType metric, int& builds)
+        : TurboQuantIndex(dimension, metric), builds_(builds) {}
+
+    absl::Status Build(const std::vector<core::Vector>& vectors,
+                       const std::vector<core::VectorId>& ids) override {
+      ++builds_;
+      return TurboQuantIndex::Build(vectors, ids);
+    }
+
+   private:
+    int& builds_;
+  };
+};
+
+TEST_CASE_FIXTURE(StorageTest, "A load reads the saved index and builds only a missing one") {
+  BuildCountingFactory factory;
+  core::IndexConfig config;
+  config.index_type = core::IndexType::TURBOQUANT;
+  config.dimension = dimension_;
+  config.metric_type = metric_;
+  core::SegmentId id{};
+  {
+    storage::SegmentManager store(test_dir_, &factory);
+    id = *store.CreateSegment(collection_id_, dimension_, metric_);
+    REQUIRE(store.WriteVectors(id, CreateTestVectors(20), test::SequentialIds(20)).ok());
+    REQUIRE(store.SealSegment(id, config).ok());
+    REQUIRE(store.FlushSegment(id).ok());
+  }
+  REQUIRE_EQ(factory.builds, 1);
+
+  for (const bool file_exists : {true, false}) {
+    CAPTURE(file_exists);
+    factory.builds = 0;
+    if (!file_exists) {
+      REQUIRE(std::filesystem::remove(std::filesystem::path(test_dir_) /
+                                      absl::StrCat("segment_", core::ToUInt32(id)) /
+                                      "index.faiss"));
+    }
+    storage::SegmentManager store(test_dir_, &factory);
+    REQUIRE(store.LoadAllSegments().ok());
+    CHECK_EQ(factory.builds, file_exists ? 0 : 1);
+    auto* segment = store.GetSegment(id);
+    REQUIRE_NE(segment, nullptr);
+    CHECK(segment->HasIndex());
+    CHECK(segment->GetState() == core::SegmentState::SEALED);
+  }
+}
+
+// The index of each type gives the same results after a load. A damaged file,
+// or the file of another segment, never makes a segment fail or lose vectors.
+TEST_CASE_FIXTURE(StorageTest, "A load gives the same results with a good and a bad index file") {
+  // IVF_PQ needs 256 vectors to train.
+  constexpr size_t kVectors = 300;
+  constexpr core::Dimension kDimension = 16;
+  const auto vectors = test::RandomVectors(kVectors, kDimension, 7);
+  const auto write_segment = [&](const std::string& dir, core::IndexType type, size_t count) {
+    storage::SegmentManager store(dir, index_factory_.get());
+    const auto id = core::MakeSegmentId(1);
+    REQUIRE(store.CreateSegmentWithId(id, collection_id_, kDimension, metric_, type).ok());
+    REQUIRE(store
+                .WriteVectors(id, {vectors.begin(), vectors.begin() + count},
+                              test::SequentialIds(count))
+                .ok());
+    core::IndexConfig config;
+    config.index_type = type;
+    config.dimension = kDimension;
+    config.metric_type = metric_;
+    REQUIRE(store.SealSegment(id, config).ok());
+    REQUIRE(store.FlushSegment(id).ok());
+    return Search(store, vectors[3]);
+  };
+
+  for (const auto type : {core::IndexType::FLAT, core::IndexType::HNSW, core::IndexType::IVF_FLAT,
+                          core::IndexType::IVF_PQ, core::IndexType::IVF_SQ,
+                          core::IndexType::TURBOQUANT, core::IndexType::IVF_TURBOQUANT}) {
+    CAPTURE(core::ToString(type));
+    const auto root = std::filesystem::path(test_dir_) / core::ToString(type);
+    const auto expected = write_segment((root / "good").string(), type, kVectors);
+    write_segment((root / "other").string(), type, kVectors - 1);
+    const auto file = root / "good" / "segment_1" / "index.faiss";
+    const auto size = std::filesystem::file_size(file);
+
+    const auto load_and_search = [&](const core::Vector& query) {
+      storage::SegmentManager store((root / "good").string(), index_factory_.get());
+      REQUIRE(store.LoadAllSegments().ok());
+      return Search(store, query);
+    };
+    CHECK_EQ(load_and_search(vectors[3]), expected);
+
+    for (const auto cut : {size - 1, size / 2, uintmax_t{30}, uintmax_t{0}}) {
+      CAPTURE(cut);
+      std::filesystem::resize_file(file, cut);
+      CHECK(std::ranges::contains(load_and_search(vectors[3]), core::MakeVectorId(4)));
+    }
+    // The other index does not have the last vector.
+    std::filesystem::copy_file(root / "other" / "segment_1" / "index.faiss", file,
+                               std::filesystem::copy_options::overwrite_existing);
+    CHECK(std::ranges::contains(load_and_search(vectors.back()), core::MakeVectorId(kVectors)));
+  }
+}
+
 // A flush and a load keep the sparse vectors and the TTL expiry times. Before
 // the fix, Load returned the segment without them: an expired vector came
 // back, and a sparse search found nothing.
@@ -1476,6 +1619,34 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentUpsertMixed") {
   CHECK_EQ(result->inserted_count, 2);
   CHECK_EQ(result->updated_count, 2);
   CHECK_EQ(segment.GetVectorCount(), 5);  // 1 + (2,3 replaced) + 4,5
+}
+
+TEST_CASE_FIXTURE(StorageTest, "A segment counts the bytes of its sparse vectors") {
+  storage::Segment segment(core::MakeSegmentId(1), collection_id_, 4, core::MetricType::L2);
+  const std::vector<core::Vector> vectors = {core::Vector(std::vector<float>{1, 0, 0, 0}),
+                                             core::Vector(std::vector<float>{0, 1, 0, 0})};
+  const auto ids = CreateTestVectorIds(2);
+  const std::unordered_map<uint64_t, core::SparseVector> sparse = {
+      {core::ToUInt64(ids[0]), core::SparseVector({{5, 1.0F}, {9, 1.0F}})}};
+  const size_t dense_bytes = vectors[0].byte_size() + vectors[1].byte_size();
+  const size_t sparse_bytes = sparse.begin()->second.byte_size();
+  REQUIRE_GT(sparse_bytes, 0);
+
+  // A second upsert of the same vectors takes no more memory.
+  for (int i = 0; i < 2; ++i) {
+    REQUIRE(segment.UpsertVectors(vectors, ids, {}, sparse).ok());
+    CHECK_EQ(segment.GetMemoryUsage(), dense_bytes + sparse_bytes);
+  }
+
+  // A loaded segment counts the same bytes, and a delete gives them back.
+  auto bytes = segment.SerializeToBytes();
+  REQUIRE(bytes.ok());
+  auto loaded = storage::Segment::DeserializeFromBytes(*bytes);
+  INFO(loaded.status().message());
+  REQUIRE(loaded.ok());
+  CHECK_EQ((*loaded)->GetMemoryUsage(), dense_bytes + sparse_bytes);
+  REQUIRE((*loaded)->DeleteVectors(ids).ok());
+  CHECK_EQ((*loaded)->GetMemoryUsage(), 0);
 }
 
 // ============================================================================
@@ -1988,6 +2159,58 @@ TEST_CASE_FIXTURE(RotationTest, "RotationPreservesCollectionMapping") {
   CHECK_EQ(s2->GetId(), *seg2);
 }
 
+TEST_CASE_FIXTURE(RotationTest, "A rotated segment never takes the id of a shard") {
+  // Two shards of collection 2, of which this node holds the first one.
+  const auto other = core::MakeCollectionId(2);
+  const auto first_shard = core::ShardSegmentId(other, 0);
+  const auto second_shard = core::ShardSegmentId(other, 1);
+  const auto full = core::ShardSegmentId(collection_id_, 0);
+  const auto create = [&](core::SegmentId id, core::CollectionId collection) {
+    return manager_->CreateSegmentWithId(id, collection, dimension_, metric_,
+                                         core::IndexType::FLAT);
+  };
+  core::IndexConfig flat;
+  flat.index_type = core::IndexType::FLAT;
+  flat.dimension = dimension_;
+  flat.metric_type = metric_;
+  REQUIRE(create(full, collection_id_).ok());
+  REQUIRE(create(first_shard, other).ok());
+  for (const auto id : {full, first_shard}) {
+    REQUIRE(manager_->WriteVectors(id, MakeVectors(4), MakeIds(4)).ok());
+    REQUIRE(manager_->SealSegment(id, flat).ok());
+    REQUIRE(manager_->FlushSegment(id).ok());
+  }
+
+  // After a restart both segments are sealed, so a write to collection 1
+  // makes a new segment.
+  manager_ =
+      std::make_unique<storage::SegmentManager>(test_dir_, index_factory_.get(), kTinyMaxSize);
+  REQUIRE(manager_->LoadAllSegments().ok());
+  auto* rotated = manager_->GetWritableSegment(collection_id_);
+  REQUIRE(rotated != nullptr);
+  CHECK_GE(core::ToUInt32(rotated->GetId()), core::kFirstStoreSegmentId);
+
+  // The second shard of collection 2 moves to this node.
+  CHECK(create(second_shard, other).ok());
+}
+
+TEST_CASE_FIXTURE(RotationTest, "A new segment gets an id above every reserved id") {
+  const auto first = manager_->CreateSegment(collection_id_, dimension_, metric_);
+  REQUIRE(first.ok());
+  const auto reserved = core::MakeSegmentId(core::ToUInt32(*first) + 100);
+
+  manager_->ReserveSegmentId(reserved);
+  const auto second = manager_->CreateSegment(collection_id_, dimension_, metric_);
+  REQUIRE(second.ok());
+  CHECK_GT(core::ToUInt32(*second), core::ToUInt32(reserved));
+
+  // The id of a shard changes nothing.
+  manager_->ReserveSegmentId(core::ShardSegmentId(collection_id_, 0));
+  const auto third = manager_->CreateSegment(collection_id_, dimension_, metric_);
+  REQUIRE(third.ok());
+  CHECK_EQ(core::ToUInt32(*third), core::ToUInt32(*second) + 1);
+}
+
 TEST_CASE_FIXTURE(RotationTest, "SetSealCallback_ThreadSafe") {
   auto seg_result = manager_->CreateSegment(collection_id_, dimension_, metric_);
   REQUIRE(seg_result.ok());
@@ -2073,12 +2296,12 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentTTL_BasicExpiry") {
   REQUIRE(segment.AddVectors(vecs, ids).ok());
 
   // Expiry in the future: vector 1 should be found
-  segment.SetExpiry(ids[0], FutureExpiry());
+  SetExpiry(segment, ids[0], FutureExpiry());
   auto result = segment.GetVectors({ids[0]}, false);
   CHECK_EQ(result.found_ids.size(), 1);
 
   // Expiry moved into the past: vector 1 should be expired (not found)
-  segment.SetExpiry(ids[0], PastExpiry());
+  SetExpiry(segment, ids[0], PastExpiry());
   auto result2 = segment.GetVectors({ids[0]}, false);
   CHECK_EQ(result2.found_ids.size(), 0);
   CHECK_EQ(result2.not_found_ids.size(), 1);
@@ -2097,9 +2320,9 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentTTL_BruteForceSearch") {
   REQUIRE(segment.AddVectors(vecs, ids).ok());
 
   // Expiry in the future for the first 3 vectors
-  segment.SetExpiry(ids[0], FutureExpiry());
-  segment.SetExpiry(ids[1], FutureExpiry());
-  segment.SetExpiry(ids[2], FutureExpiry());
+  SetExpiry(segment, ids[0], FutureExpiry());
+  SetExpiry(segment, ids[1], FutureExpiry());
+  SetExpiry(segment, ids[2], FutureExpiry());
 
   // Before expiry: search should return up to 5 results
   auto query = CreateTestVector();
@@ -2108,9 +2331,9 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentTTL_BruteForceSearch") {
   CHECK_EQ(r1->entries.size(), 5);
 
   // Expiry moved into the past for the same 3 vectors
-  segment.SetExpiry(ids[0], PastExpiry());
-  segment.SetExpiry(ids[1], PastExpiry());
-  segment.SetExpiry(ids[2], PastExpiry());
+  SetExpiry(segment, ids[0], PastExpiry());
+  SetExpiry(segment, ids[1], PastExpiry());
+  SetExpiry(segment, ids[2], PastExpiry());
 
   // Now: search should return only 2 (non-expired)
   auto r2 = segment.Search(query, 10);
@@ -2128,8 +2351,8 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentTTL_RangeSearch") {
   }
   REQUIRE(segment.AddVectors(vectors, ids).ok());
   // Vector 1 is the nearest to the query, and it expired.
-  segment.SetExpiry(ids[0], PastExpiry());
-  segment.SetExpiry(ids[1], FutureExpiry());
+  SetExpiry(segment, ids[0], PastExpiry());
+  SetExpiry(segment, ids[1], FutureExpiry());
 
   SUBCASE("growing segment") {}
   SUBCASE("sealed segment") {
@@ -2167,8 +2390,8 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentTTL_SweepExpired") {
   CHECK_EQ(segment.GetVectorCount(), 5);
 
   // Expiry in the past for the first 2 vectors
-  segment.SetExpiry(ids[0], PastExpiry());
-  segment.SetExpiry(ids[1], PastExpiry());
+  SetExpiry(segment, ids[0], PastExpiry());
+  SetExpiry(segment, ids[1], PastExpiry());
 
   size_t swept = segment.SweepExpired();
   CHECK_EQ(swept, 2);
@@ -2183,7 +2406,7 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentTTL_SerializationRoundTrip") {
   auto ids = CreateTestVectorIds(3);
   REQUIRE(segment.AddVectors(vecs, ids).ok());
 
-  segment.SetExpiry(ids[0], FutureExpiry());
+  SetExpiry(segment, ids[0], FutureExpiry());
 
   // Serialize and deserialize
   auto bytes = segment.SerializeToBytes();
@@ -2205,7 +2428,7 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentTTL_SerializationExpiredFiltered") {
   REQUIRE(segment.AddVectors(vecs, ids).ok());
 
   // Set TTL that has already expired
-  segment.SetExpiry(ids[0], PastExpiry());
+  SetExpiry(segment, ids[0], PastExpiry());
 
   // Serialize and deserialize
   auto bytes = segment.SerializeToBytes();
@@ -2259,7 +2482,7 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentTTL_DeleteCleansExpiry") {
   auto ids = CreateTestVectorIds(2);
   REQUIRE(segment.AddVectors(vecs, ids).ok());
 
-  segment.SetExpiry(ids[0], FutureExpiry());
+  SetExpiry(segment, ids[0], FutureExpiry());
 
   // Delete vector 0
   auto del = segment.DeleteVectors({ids[0]});

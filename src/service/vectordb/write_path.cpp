@@ -3,7 +3,9 @@
 
 #include "service/vectordb/write_path.h"
 
+#include <functional>
 #include <ranges>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -20,6 +22,27 @@
 #include "storage/segment/batch_splitter.h"
 
 namespace gvdb::service {
+
+namespace {
+
+// INVALID_ARGUMENT when a vector does not have the dimension of the segment,
+// or when the metric of the segment does not accept it.
+absl::Status CheckVectors(const storage::Segment& segment,
+                          const std::vector<core::Vector>& vectors) {
+  for (const auto& vec : vectors) {
+    if (vec.dimension() != segment.GetDimension()) {
+      return absl::InvalidArgumentError(
+          absl::StrFormat("Vector dimension mismatch: expected %d, got %d", segment.GetDimension(),
+                          vec.dimension()));
+    }
+    if (auto status = core::CheckVectorForMetric(segment.GetMetric(), vec); !status.ok()) {
+      return status;
+    }
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
 
 WritePath::WritePath(std::shared_ptr<storage::ISegmentStore> segment_store,
                      std::shared_ptr<compute::QueryExecutor> query_executor,
@@ -147,13 +170,11 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
   const auto& segment_ids = *segment_ids_result;
   size_t num_shards = segment_ids.size();
 
-  // Get dimension from first segment
+  // The first segment gives the dimension and the metric of the collection.
   auto* first_segment = segment_store_->GetSegment(segment_ids[0]);
   if (!first_segment) {
     return rpc::ToGrpcStatus(absl::NotFoundError("Segment not found"));
   }
-  uint32_t dimension = first_segment->GetDimension();
-  const core::MetricType metric = first_segment->GetMetric();
 
   // Convert proto vectors and group by shard
   struct ShardBatch {
@@ -203,16 +224,9 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
     }
   }
 
-  // Validate dimension
   for (const auto& batch : shard_batches) {
-    for (const auto& vec : batch.vectors) {
-      if (static_cast<uint32_t>(vec.dimension()) != dimension) {
-        return rpc::ToGrpcStatus(absl::InvalidArgumentError(absl::StrFormat(
-            "Vector dimension mismatch: expected %d, got %d", dimension, vec.dimension())));
-      }
-      if (auto status = core::CheckVectorForMetric(metric, vec); !status.ok()) {
-        return rpc::ToGrpcStatus(status);
-      }
+    if (auto status = CheckVectors(*first_segment, batch.vectors); !status.ok()) {
+      return rpc::ToGrpcStatus(status);
     }
   }
 
@@ -283,7 +297,10 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
       if (!segment) {
         segment = segment_store_->GetSegment(segment_ids[i]);
       }
-      if (!segment) break;
+      if (!segment) {
+        common::MetricsRegistry::Instance().RecordInsert(request.collection_name(), false, 0);
+        return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "No writable segment available");
+      }
 
       auto write_range = [&](storage::Segment* seg) {
         if (batch.has_sparse) {
@@ -323,33 +340,16 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
 
 grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
                                storage::Segment::UpsertResult* result) {
-  auto segment_ids_result = resolver_.GetSegmentIds(request.collection_name());
-  if (!segment_ids_result.ok()) {
-    return rpc::ToGrpcStatus(segment_ids_result.status());
-  }
-  const auto& segment_ids = *segment_ids_result;
-
-  // Find a GROWING segment
-  storage::Segment* growing_segment = nullptr;
-  for (auto seg_id : segment_ids) {
-    auto* seg = segment_store_->GetSegment(seg_id);
-    if (seg && seg->CanAcceptWrites()) {
-      growing_segment = seg;
-      break;
-    }
-  }
-  if (!growing_segment) {
-    return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "No writable segment available");
-  }
-
   // Convert proto vectors
+  const auto count = static_cast<size_t>(request.vectors_size());
   std::vector<core::Vector> vectors;
   std::vector<core::VectorId> ids;
   std::vector<core::Metadata> metadata;
-  std::unordered_map<uint64_t, int64_t> expiry_entries;
-  vectors.reserve(request.vectors_size());
-  ids.reserve(request.vectors_size());
-  metadata.reserve(request.vectors_size());
+  std::vector<core::SparseVector> sparse;
+  vectors.reserve(count);
+  ids.reserve(count);
+  metadata.reserve(count);
+  sparse.reserve(count);
 
   for (const auto& proto_vec : request.vectors()) {
     auto vec_result = rpc::FromProto(proto_vec);
@@ -369,20 +369,138 @@ grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
       metadata.emplace_back();
     }
 
-    if (proto_vec.ttl_seconds() > 0) {
-      expiry_entries[core::ToUInt64(vec_result->first)] =
-          storage::Segment::NowEpochSeconds() + static_cast<int64_t>(proto_vec.ttl_seconds());
+    if (proto_vec.has_sparse_vector()) {
+      auto sparse_result = rpc::FromProto(proto_vec.sparse_vector());
+      if (!sparse_result.ok()) {
+        return rpc::ToGrpcStatus(sparse_result.status());
+      }
+      sparse.push_back(std::move(*sparse_result));
+    } else {
+      sparse.emplace_back();
     }
   }
 
-  // UpsertVectors checks the whole request before it writes, so a failed
-  // upsert changes nothing.
-  auto upsert_result = growing_segment->UpsertVectors(vectors, ids, metadata, expiry_entries);
-  if (!upsert_result.ok()) {
-    return rpc::ToGrpcStatus(upsert_result.status());
+  const std::scoped_lock lock(upsert_mutexes_[std::hash<std::string>{}(request.collection_name()) %
+                                              upsert_mutexes_.size()]);
+
+  auto segments_result = locator_.CollectionSegments(request.collection_name());
+  if (!segments_result.ok()) {
+    return rpc::ToGrpcStatus(segments_result.status());
   }
-  InvalidateCache(growing_segment->GetCollectionId());
-  *result = *upsert_result;
+  const auto& segments = *segments_result;
+  if (auto status = CheckVectors(*segments.front(), vectors); !status.ok()) {
+    return rpc::ToGrpcStatus(status);
+  }
+
+  // The position of the last entry of each id, and the position of the segment
+  // that holds it.
+  std::unordered_map<uint64_t, size_t> last_entry;
+  std::unordered_set<uint64_t> missing;
+  for (size_t i = 0; i < count; ++i) {
+    last_entry[core::ToUInt64(ids[i])] = i;
+    missing.insert(core::ToUInt64(ids[i]));
+  }
+  std::unordered_map<uint64_t, size_t> owners;
+  for (size_t s = 0; s < segments.size() && !missing.empty(); ++s) {
+    const auto* segment = segments[s];
+    const auto held = segment->HeldIds(missing);
+    if (held.empty()) continue;
+    if (segment->GetState() != core::SegmentState::GROWING) {
+      return rpc::ToGrpcStatus(absl::FailedPreconditionError(
+          absl::StrCat("Cannot upsert vector ", core::ToUInt64(held.front()), ": segment ",
+                       core::ToUInt32(segment->GetId()), " holds it, and that segment is sealed")));
+    }
+    for (const auto& id : held) {
+      owners[core::ToUInt64(id)] = s;
+      missing.erase(core::ToUInt64(id));
+    }
+  }
+
+  // The entries that go to one segment.
+  struct Batch {
+    std::vector<core::Vector> vectors;
+    std::vector<core::VectorId> ids;
+    std::vector<core::Metadata> metadata;
+    std::unordered_map<uint64_t, core::SparseVector> sparse;
+    std::unordered_map<uint64_t, int64_t> expiry_entries;
+  };
+  std::vector<Batch> updates(segments.size());
+  std::vector<size_t> new_entries;
+  storage::Segment::UpsertResult written{0, 0};
+
+  auto add_entry = [&](size_t i, Batch& batch) {
+    if (const uint32_t ttl = request.vectors(static_cast<int>(i)).ttl_seconds(); ttl > 0) {
+      batch.expiry_entries[core::ToUInt64(ids[i])] =
+          storage::Segment::NowEpochSeconds() + static_cast<int64_t>(ttl);
+    }
+    if (!sparse[i].empty()) {
+      batch.sparse.emplace(core::ToUInt64(ids[i]), std::move(sparse[i]));
+    }
+    batch.ids.push_back(ids[i]);
+    batch.vectors.push_back(std::move(vectors[i]));
+    batch.metadata.push_back(std::move(metadata[i]));
+  };
+  for (size_t i = 0; i < count; ++i) {
+    const uint64_t id = core::ToUInt64(ids[i]);
+    if (last_entry[id] != i) {
+      // A later entry replaces this one.
+      ++written.updated_count;
+    } else if (auto owner = owners.find(id); owner != owners.end()) {
+      add_entry(i, updates[owner->second]);
+    } else {
+      new_entries.push_back(i);
+    }
+  }
+
+  // UpsertVectors counts the bytes of the vector and of the sparse vector
+  // against the size cap of the segment, but not the metadata.
+  const auto new_costs = new_entries | std::views::transform([&](size_t i) {
+                           return vectors[i].byte_size() + sparse[i].byte_size();
+                         }) |
+                         std::ranges::to<std::vector>();
+  auto ranges = storage::SplitBatchBySize(new_costs, segment_store_->GetMaxSegmentSize());
+  if (!ranges.ok()) {
+    return rpc::ToGrpcStatus(ranges.status());
+  }
+
+  // A batch can fail after other batches were written, so every return from
+  // here on clears the cache.
+  const core::CollectionId collection_id = segments.front()->GetCollectionId();
+  absl::Cleanup clear_cache = [this, collection_id] { InvalidateCache(collection_id); };
+
+  auto write_batch = [&](storage::Segment& segment, const Batch& batch) {
+    auto upserted = segment.UpsertVectors(batch.vectors, batch.ids, batch.metadata, batch.sparse,
+                                          batch.expiry_entries);
+    if (upserted.ok()) {
+      written.inserted_count += upserted->inserted_count;
+      written.updated_count += upserted->updated_count;
+    }
+    return upserted.status();
+  };
+
+  for (size_t s = 0; s < segments.size(); ++s) {
+    if (updates[s].ids.empty()) continue;
+    if (auto status = write_batch(*segments[s], updates[s]); !status.ok()) {
+      return rpc::ToGrpcStatus(status);
+    }
+  }
+  for (const auto& [begin, end] : *ranges) {
+    Batch batch;
+    size_t bytes = 0;
+    for (size_t j = begin; j < end; ++j) {
+      bytes += new_costs[j];
+      add_entry(new_entries[j], batch);
+    }
+    auto* segment = segment_store_->GetWritableSegment(collection_id, bytes);
+    if (!segment) {
+      return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "No writable segment available");
+    }
+    if (auto status = write_batch(*segment, batch); !status.ok()) {
+      return rpc::ToGrpcStatus(status);
+    }
+  }
+
+  *result = written;
   return grpc::Status::OK;
 }
 

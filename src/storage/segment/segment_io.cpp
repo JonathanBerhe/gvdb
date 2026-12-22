@@ -1,13 +1,16 @@
 // Copyright 2026 jonathanberhe
 // Licensed under the Apache License, Version 2.0
 //
-// Segment flush to disk, load from disk, and the byte format for
-// replication.
+// Segment flush to disk, load from disk, the log of a growing segment, and
+// the byte format for replication.
 
+#include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <system_error>
 #include <utility>
 #include "absl/strings/str_cat.h"
+#include "common/file_util.h"
 #include "common/logger.h"
 #include "core/status.h"
 #include "storage/segment/segment.h"
@@ -31,40 +34,132 @@ absl::Status Segment::Flush(const std::string& base_path) {
   // Segment directory (must be created by SegmentManager before calling Flush)
   std::string segment_path = absl::StrCat(base_path, "/segment_", core::ToUInt32(id_));
 
-  // Serialize index to disk
-  std::string index_path = absl::StrCat(segment_path, "/index.faiss");
-  RETURN_IF_ERROR(index_->Serialize(index_path));
-
-  // Write metadata
-  std::string metadata_path = absl::StrCat(segment_path, "/metadata.txt");
-  std::ofstream metadata_file(metadata_path);
-  if (!metadata_file.is_open()) {
-    return absl::InternalError(absl::StrCat("Failed to open metadata file: ", metadata_path));
-  }
-
-  metadata_file << "segment_id=" << core::ToUInt32(id_) << "\n";
-  metadata_file << "collection_id=" << core::ToUInt32(collection_id_) << "\n";
-  metadata_file << "dimension=" << dimension_ << "\n";
-  metadata_file << "metric=" << std::to_underlying(metric_) << "\n";
-  metadata_file << "vector_count=" << index_->GetVectorCount() << "\n";
-  metadata_file << "index_type=" << std::to_underlying(index_->GetIndexType()) << "\n";
-
-  metadata_file.close();
+  // The flushed segment is valid when metadata.txt is there, so that file
+  // comes last.
+  RETURN_IF_ERROR(common::ReplaceFile(
+      absl::StrCat(segment_path, "/index.faiss"),
+      [&](const std::string& tmp_path) { return index_->Serialize(tmp_path); }));
 
   // Persist vectors, ids, metadata, sparse vectors and expiry times to
   // vectors.bin, in the byte format of SerializeToBytes.
-  std::string vectors_path = absl::StrCat(segment_path, "/vectors.bin");
-  std::ofstream vectors_file(vectors_path, std::ios::binary);
-  if (!vectors_file.is_open()) {
-    return absl::InternalError(absl::StrCat("Failed to open vectors file: ", vectors_path));
-  }
-  WriteBytes(vectors_file);
-  vectors_file.close();
-  if (!vectors_file) {
-    return absl::InternalError(absl::StrCat("Failed to write vectors file: ", vectors_path));
-  }
+  RETURN_IF_ERROR(common::ReplaceFile(
+      absl::StrCat(segment_path, "/vectors.bin"), [&](const std::string& tmp_path) -> absl::Status {
+        std::ofstream vectors_file(tmp_path, std::ios::binary | std::ios::trunc);
+        WriteBytes(vectors_file);
+        vectors_file.close();
+        if (!vectors_file) {
+          return absl::InternalError(absl::StrCat("Failed to write vectors file: ", tmp_path));
+        }
+        return absl::OkStatus();
+      }));
+  RETURN_IF_ERROR(common::SyncDirectory(segment_path));
 
+  return common::WriteFileAtomically(
+      absl::StrCat(segment_path, "/metadata.txt"),
+      absl::StrCat("segment_id=", core::ToUInt32(id_), "\n",                //
+                   "collection_id=", core::ToUInt32(collection_id_), "\n",  //
+                   "dimension=", dimension_, "\n",                          //
+                   "metric=", std::to_underlying(metric_), "\n",            //
+                   "vector_count=", index_->GetVectorCount(), "\n",         //
+                   "index_type=", std::to_underlying(index_->GetIndexType()), "\n"));
+}
+
+// ========== Log of a growing segment ==========
+
+absl::Status Segment::StartLog(const std::string& path) {
+  std::unique_lock lock(mutex_);
+  ASSIGN_OR_RETURN(auto log, WriteLogUnlocked(path));
+  log_ = std::move(log);
   return absl::OkStatus();
+}
+
+absl::StatusOr<std::shared_ptr<SegmentLog>> Segment::WriteLogUnlocked(
+    const std::string& path) const {
+  // The vectors of one record, copied so that they follow each other.
+  struct Batch {
+    std::vector<core::VectorId> ids;
+    std::vector<core::Vector> vectors;
+    std::vector<core::Metadata> metadata;
+    SparseVectorMap sparse;
+    ExpiryMap expiry;
+  };
+  constexpr size_t kBatchSize = 1024;
+
+  const SegmentLogHeader header{.segment_id = id_,
+                                .collection_id = collection_id_,
+                                .dimension = dimension_,
+                                .metric = metric_,
+                                .index_type = index_type_};
+  return SegmentLog::Create(path, header, [&](SegmentLog& log) -> absl::Status {
+    const auto append = [&](Batch& batch) -> absl::Status {
+      if (batch.ids.empty()) return absl::OkStatus();
+      RETURN_IF_ERROR(log.Append({.kind = SegmentChangeKind::kAdd,
+                                  .ids = batch.ids,
+                                  .vectors = batch.vectors,
+                                  .metadata = batch.metadata,
+                                  .sparse = &batch.sparse,
+                                  .expiry = &batch.expiry}));
+      batch = {};
+      return absl::OkStatus();
+    };
+
+    // A record has metadata for all of its vectors or for none.
+    Batch with_metadata;
+    Batch without_metadata;
+    for (size_t i = 0; i < vector_ids_.size(); ++i) {
+      const uint64_t id = core::ToUInt64(vector_ids_[i]);
+      const auto metadata = metadata_map_.find(id);
+      Batch& batch = metadata != metadata_map_.end() ? with_metadata : without_metadata;
+      batch.ids.push_back(vector_ids_[i]);
+      batch.vectors.push_back(vectors_[i]);
+      if (metadata != metadata_map_.end()) batch.metadata.push_back(metadata->second);
+      if (auto it = sparse_vectors_.find(id); it != sparse_vectors_.end()) batch.sparse.insert(*it);
+      if (auto it = expiry_map_.find(id); it != expiry_map_.end()) batch.expiry.insert(*it);
+      if (batch.ids.size() == kBatchSize) RETURN_IF_ERROR(append(batch));
+    }
+    RETURN_IF_ERROR(append(with_metadata));
+    return append(without_metadata);
+  });
+}
+
+absl::StatusOr<std::unique_ptr<Segment>> Segment::LoadFromLog(const std::string& base_path,
+                                                              core::SegmentId id,
+                                                              size_t max_segment_size) {
+  const std::string path = absl::StrCat(base_path, "/segment_", core::ToUInt32(id), "/wal.log");
+  std::unique_ptr<Segment> segment;
+  ASSIGN_OR_RETURN(auto log,
+                   SegmentLog::Open(
+                       path,
+                       [&](const SegmentLogHeader& header) -> absl::Status {
+                         if (header.segment_id != id) {
+                           return absl::DataLossError(absl::StrCat(
+                               path, " is the log of segment ", core::ToUInt32(header.segment_id)));
+                         }
+                         segment =
+                             std::make_unique<Segment>(id, header.collection_id, header.dimension,
+                                                       header.metric, max_segment_size);
+                         segment->index_type_ = header.index_type;
+                         return absl::OkStatus();
+                       },
+                       [&](const SegmentChange& change) { segment->ApplyUnlocked(change); }));
+  segment->log_ = std::move(log);
+  return segment;
+}
+
+std::shared_ptr<SegmentLog> Segment::GetLog() const {
+  std::shared_lock lock(mutex_);
+  return log_;
+}
+
+void Segment::DeleteLog() {
+  std::unique_lock lock(mutex_);
+  if (log_ == nullptr) return;
+  std::error_code ec;
+  std::filesystem::remove(log_->path(), ec);
+  if (ec) {
+    common::Logger::Instance().Warn("Cannot delete {}: {}", log_->path(), ec.message());
+  }
+  log_ = nullptr;
 }
 
 absl::StatusOr<std::unique_ptr<Segment>> Segment::Load(const std::string& base_path,
@@ -279,6 +374,8 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::DeserializeFromBytes(
   }
 
   // Set vectors directly (bypass state checks for deserialization)
+  segment->positions_.reserve(ids.size());
+  for (size_t i = 0; i < ids.size(); ++i) segment->positions_[ids[i]].push_back(i);
   segment->vectors_ = std::move(vectors);
   segment->vector_ids_ = std::move(ids);
   segment->memory_usage_ = vector_count * dim * sizeof(float);
@@ -350,7 +447,7 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::DeserializeFromBytes(
           ss.read(reinterpret_cast<char*>(&val), sizeof(val));
           entries.emplace_back(idx, val);
         }
-        segment->sparse_vectors_[vid_raw] = core::SparseVector(std::move(entries));
+        segment->SetSparseUnlocked(vid_raw, core::SparseVector(std::move(entries)));
       }
     }
   }

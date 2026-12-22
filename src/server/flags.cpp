@@ -4,6 +4,7 @@
 #include "server/flags.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <iostream>
 #include <print>
@@ -58,22 +59,6 @@ void FlagSet::AddInt(std::string name, std::string value_name, std::string help,
     return true;
   };
   flag.expected = "an integer";
-  flags_.push_back(std::move(flag));
-}
-
-void FlagSet::AddSize(std::string name, std::string value_name, std::string help,
-                      std::size_t* target) {
-  Flag flag;
-  flag.name = std::move(name);
-  flag.value_name = std::move(value_name);
-  flag.help = std::move(help);
-  flag.parse = [target](const std::string& value) {
-    std::size_t parsed = 0;
-    if (!absl::SimpleAtoi(value, &parsed)) return false;
-    *target = parsed;
-    return true;
-  };
-  flag.expected = "a non-negative integer";
   flags_.push_back(std::move(flag));
 }
 

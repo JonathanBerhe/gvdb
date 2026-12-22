@@ -4,9 +4,14 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
+#include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -26,9 +31,25 @@ namespace gvdb::storage {
 // Thread-safety: All operations are thread-safe using shared_mutex
 class SegmentManager : public ISegmentStore {
  public:
+  // What a restart does to the growing segments.
+  enum class GrowingSegments {
+    // Each growing segment has a log on disk, and LoadAllSegments makes the
+    // segment again from it.
+    kKeep,
+    // They are in memory only. For a store of copies, which gets them again
+    // from another node.
+    kForget,
+  };
+
+  // The longest time between a change of a growing segment and its sync to
+  // the disk. A power loss can lose the changes of this time. The end of the
+  // process loses nothing.
+  static constexpr std::chrono::seconds kLogSyncInterval{1};
+
   // Constructor
   explicit SegmentManager(std::string base_path, core::IIndexFactory* index_factory,
-                          size_t max_segment_size = Segment::kMaxSegmentSize);
+                          size_t max_segment_size = Segment::kMaxSegmentSize,
+                          GrowingSegments growing = GrowingSegments::kKeep);
 
   // Disable copy and move (contains mutex and unique_ptr)
   SegmentManager(const SegmentManager&) = delete;
@@ -36,7 +57,7 @@ class SegmentManager : public ISegmentStore {
   SegmentManager(SegmentManager&&) = delete;
   SegmentManager& operator=(SegmentManager&&) = delete;
 
-  ~SegmentManager() override = default;
+  ~SegmentManager() override;
 
   // ========== Segment Lifecycle ==========
 
@@ -81,6 +102,10 @@ class SegmentManager : public ISegmentStore {
 
   [[nodiscard]] std::vector<core::SegmentId> GetAllSegmentIds() const;
 
+  // Never gives `id` to a new segment. A store with a second tier calls this
+  // for the segments that exist only there.
+  void ReserveSegmentId(core::SegmentId id);
+
   void RunTTLSweepLoop(const std::atomic<bool>& shutdown) override;
 
   // ========== Management ==========
@@ -100,11 +125,25 @@ class SegmentManager : public ISegmentStore {
   [[nodiscard]] const std::string& GetBasePath() const { return base_path_; }
 
  private:
+  // Gives `segment` the index that Segment::Flush saved on local disk. Does
+  // nothing when there is no file, or when the file cannot be read or does
+  // not fit the vectors of the segment. Then RebuildIndexIfMissing builds it.
+  void LoadSavedIndex(Segment& segment);
+
   // Rebuild the in-memory index of a sealed/flushed segment that carries
-  // vectors but no live index (disk loads and restore/replication imports).
-  // Failures are logged, not fatal: the segment stays visible, just not
-  // index-searchable.
+  // vectors but no live index (a disk load without a usable index file and
+  // restore/replication imports). Failures are logged, not fatal: the segment
+  // stays visible, just not index-searchable.
   void RebuildIndexIfMissing(Segment* segment);
+
+  // Gives a growing segment its log, before the segment takes its first
+  // change in this store. Does nothing for a segment in another state, or
+  // when the store forgets growing segments.
+  [[nodiscard]] absl::Status StartLog(Segment& segment);
+
+  // Puts the changes of all growing segments on the disk.
+  void SyncLogs();
+  void RunLogSyncLoop();
 
   // Storage path
   std::string base_path_;
@@ -121,8 +160,8 @@ class SegmentManager : public ISegmentStore {
   // Thread safety
   mutable std::shared_mutex mutex_;
 
-  // Segment ID counter
-  uint32_t next_segment_id_{1};
+  // The id of the next segment that this store makes itself.
+  uint32_t next_segment_id_;
 
   // Maximum segment size (passed to new segments)
   size_t max_segment_size_;
@@ -130,8 +169,17 @@ class SegmentManager : public ISegmentStore {
   // Seal callback (invoked on rotation)
   SealCallback seal_callback_;
 
+  // The thread that calls SyncLogs. It runs only when the store keeps logs.
+  GrowingSegments growing_;
+  std::mutex log_sync_mutex_;
+  std::condition_variable log_sync_wakeup_;
+  bool stop_log_sync_ = false;
+  std::thread log_sync_thread_;
+
   // Helper methods
+  // Both need the exclusive lock.
   [[nodiscard]] core::SegmentId AllocateSegmentId();
+  void ReserveSegmentIdLocked(core::SegmentId id);
   [[nodiscard]] std::string GetSegmentPath(core::SegmentId id) const;
 };
 
