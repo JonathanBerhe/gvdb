@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <mutex>
 #include <ranges>
@@ -18,11 +19,29 @@
 
 namespace gvdb::storage {
 
+namespace {
+
+// The first id that a store gives to its own segments in this run. A store
+// cannot always read the ids that it gave before: the disk can be new, or the
+// object store can be down. So the first id comes from the clock, and it is
+// higher than the ids of the runs before. The limit keeps one billion ids
+// free when the clock is wrong.
+uint32_t FirstSegmentIdOfThisRun() {
+  using std::chrono::seconds;
+  using std::chrono::system_clock;
+  constexpr auto kStart = std::chrono::sys_days{std::chrono::January / 1 / 2026};
+  const int64_t age = std::chrono::duration_cast<seconds>(system_clock::now() - kStart).count();
+  return core::kFirstStoreSegmentId +
+         static_cast<uint32_t>(std::clamp<int64_t>(age, 0, 1'000'000'000));
+}
+
+}  // namespace
+
 SegmentManager::SegmentManager(std::string base_path, core::IIndexFactory* index_factory,
                                size_t max_segment_size)
     : base_path_(std::move(base_path)),
       index_factory_(index_factory),
-
+      next_segment_id_(FirstSegmentIdOfThisRun()),
       max_segment_size_(max_segment_size) {
   // Create base directory if it doesn't exist
   std::filesystem::create_directories(base_path_);
@@ -67,6 +86,7 @@ absl::Status SegmentManager::CreateSegmentWithId(core::SegmentId segment_id,
   auto segment =
       std::make_unique<Segment>(segment_id, collection_id, dimension, metric, max_segment_size_);
   segment->index_type_ = index_type;
+  ReserveSegmentIdLocked(segment_id);
 
   // Store segment
   segments_[segment_id] = std::move(segment);
@@ -225,11 +245,7 @@ absl::Status SegmentManager::LoadSegment(core::SegmentId id) {
 
   auto collection_id = segment->GetCollectionId();
 
-  // Update next_segment_id to avoid ID collisions
-  uint32_t seg_id_raw = core::ToUInt32(id);
-  if (seg_id_raw >= next_segment_id_) {
-    next_segment_id_ = seg_id_raw + 1;
-  }
+  ReserveSegmentIdLocked(id);
 
   // Store segment
   segments_[id] = std::move(segment);
@@ -301,6 +317,7 @@ absl::Status SegmentManager::AddReplicatedSegment(std::unique_ptr<Segment> segme
   if (segments_.contains(id)) {
     return absl::AlreadyExistsError(absl::StrCat("Segment already exists: ", core::ToUInt32(id)));
   }
+  ReserveSegmentIdLocked(id);
 
   // Store segment
   segments_[id] = std::move(segment);
@@ -406,7 +423,7 @@ void SegmentManager::Clear() {
   std::unique_lock lock(mutex_);
   segments_.clear();
   collection_segments_.clear();
-  next_segment_id_ = 1;
+  next_segment_id_ = FirstSegmentIdOfThisRun();
 }
 
 // ========== Private Methods ==========
@@ -535,8 +552,16 @@ void SegmentManager::RunTTLSweepLoop(const std::atomic<bool>& shutdown) {
 }
 
 core::SegmentId SegmentManager::AllocateSegmentId() {
-  // Must be called with lock held
   return core::MakeSegmentId(next_segment_id_++);
+}
+
+void SegmentManager::ReserveSegmentId(core::SegmentId id) {
+  std::unique_lock lock(mutex_);
+  ReserveSegmentIdLocked(id);
+}
+
+void SegmentManager::ReserveSegmentIdLocked(core::SegmentId id) {
+  next_segment_id_ = std::max(next_segment_id_, core::ToUInt32(id) + 1);
 }
 
 std::string SegmentManager::GetSegmentPath(core::SegmentId id) const {
