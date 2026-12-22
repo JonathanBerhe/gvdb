@@ -70,8 +70,8 @@ class SegmentManager : public ISegmentStore {
                                                  core::Dimension dimension, core::MetricType metric,
                                                  core::IndexType index_type) override;
 
-  [[nodiscard]] Segment* GetSegment(core::SegmentId id) override;
-  [[nodiscard]] const Segment* GetSegment(core::SegmentId id) const override;
+  [[nodiscard]] std::shared_ptr<Segment> GetSegment(core::SegmentId id) override;
+  [[nodiscard]] std::shared_ptr<const Segment> GetSegment(core::SegmentId id) const override;
 
   [[nodiscard]] absl::Status SealSegment(core::SegmentId id,
                                          const core::IndexConfig& index_config) override;
@@ -99,8 +99,9 @@ class SegmentManager : public ISegmentStore {
 
   void SetSealCallback(SealCallback callback) override;
 
-  [[nodiscard]] Segment* GetWritableSegment(core::CollectionId collection_id, uint32_t shard_index,
-                                            size_t required_bytes) override;
+  [[nodiscard]] std::shared_ptr<Segment> GetWritableSegment(core::CollectionId collection_id,
+                                                            uint32_t shard_index,
+                                                            size_t required_bytes) override;
 
   [[nodiscard]] std::vector<core::SegmentId> GetAllSegmentIds() const;
 
@@ -159,7 +160,7 @@ class SegmentManager : public ISegmentStore {
   core::IIndexFactory* index_factory_;
 
   // Segment storage (keyed by SegmentId)
-  std::unordered_map<core::SegmentId, std::unique_ptr<Segment>> segments_;
+  std::unordered_map<core::SegmentId, std::shared_ptr<Segment>> segments_;
 
   // Collection to segments mapping (for efficient collection queries)
   std::unordered_map<core::CollectionId, std::vector<core::SegmentId>> collection_segments_;

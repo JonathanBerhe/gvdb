@@ -376,7 +376,7 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "A segment travels in parts") {
     REQUIRE(SendSegment(parts, &response).ok());
     INFO(response.message());
     CHECK(response.success());
-    const auto* segment = segment_store_->GetSegment(segment_id);
+    const auto segment = segment_store_->GetSegment(segment_id);
     REQUIRE_NE(segment, nullptr);
     CHECK_EQ(segment->GetVectorCount(), kVectors);
   }
@@ -790,7 +790,7 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "ExecuteShardQuery searches every segm
       vectors.emplace_back(std::vector<float>{static_cast<float>(id), 0.0F});
       vector_ids.push_back(core::MakeVectorId(id));
     }
-    auto* segment = segment_store_->GetWritableSegment(collection, shard, 0);
+    auto segment = segment_store_->GetWritableSegment(collection, shard, 0);
     REQUIRE(segment != nullptr);
     REQUIRE(segment->AddVectors(vectors, vector_ids).ok());
   };

@@ -176,7 +176,7 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
 
   // Any segment gives the dimension and the metric of the collection. A data
   // node has only the segments of its own shards.
-  const storage::Segment* first_segment = nullptr;
+  std::shared_ptr<const storage::Segment> first_segment;
   for (const auto& id : segment_ids) {
     first_segment = segment_store_->GetSegment(id);
     if (first_segment != nullptr) break;
@@ -303,31 +303,30 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
 
       // Get a writable segment that can fit this range
       const auto shard_index = static_cast<uint32_t>(i);
-      auto* segment = segment_store_->GetWritableSegment(collection_id, shard_index, range_bytes);
+      auto segment = segment_store_->GetWritableSegment(collection_id, shard_index, range_bytes);
       if (!segment) {
         common::MetricsRegistry::Instance().RecordInsert(request.collection_name(), false, 0);
         return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "No writable segment available");
       }
 
-      auto write_range = [&](storage::Segment* seg) {
+      auto write_range = [&](storage::Segment& seg) {
         if (batch.has_sparse) {
-          return seg->AddVectorsWithSparse(range_vectors, range_ids, range_metadata, range_sparse,
-                                           range_expiry);
+          return seg.AddVectorsWithSparse(range_vectors, range_ids, range_metadata, range_sparse,
+                                          range_expiry);
         }
         if (batch.has_metadata) {
-          return seg->AddVectorsWithMetadata(range_vectors, range_ids, range_metadata,
-                                             range_expiry);
+          return seg.AddVectorsWithMetadata(range_vectors, range_ids, range_metadata, range_expiry);
         }
-        return seg->AddVectors(range_vectors, range_ids, range_expiry);
+        return seg.AddVectors(range_vectors, range_ids, range_expiry);
       };
 
-      absl::Status status = write_range(segment);
+      absl::Status status = write_range(*segment);
 
       // Safety net: if segment is full despite hint, rotate and retry once
       if (absl::IsResourceExhausted(status)) {
         segment = segment_store_->GetWritableSegment(collection_id, shard_index, range_bytes);
         if (segment) {
-          status = write_range(segment);
+          status = write_range(*segment);
         }
       }
 
@@ -413,7 +412,7 @@ grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
   }
   std::unordered_map<uint64_t, size_t> owners;
   for (size_t s = 0; s < segments.size() && !missing.empty(); ++s) {
-    const auto* segment = segments[s];
+    const auto& segment = segments[s];
     const auto held = segment->HeldIds(missing);
     if (held.empty()) continue;
     if (segment->GetState() != core::SegmentState::GROWING) {
@@ -515,7 +514,7 @@ grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
   for (const auto& new_batch : new_batches) {
     Batch batch;
     for (const size_t i : new_batch.entries) add_entry(i, batch);
-    auto* segment =
+    auto segment =
         segment_store_->GetWritableSegment(collection_id, new_batch.shard_index, new_batch.bytes);
     if (!segment) {
       return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "No writable segment available");
@@ -548,7 +547,7 @@ grpc::Status WritePath::Delete(const proto::DeleteRequest& request, DeleteOutcom
   };
 
   uint64_t deleted_count = 0;
-  for (auto* segment : segments) {
+  for (const auto& segment : segments) {
     if (remaining.empty()) break;
 
     // Only touch this segment for the ids it holds. Locating first keeps the
@@ -604,8 +603,8 @@ grpc::Status WritePath::UpdateMetadata(const proto::UpdateMetadataRequest& reque
   // keeps a sealed segment's own FailedPrecondition error attached to the
   // segment that owns the id, and avoids a sealed segment that lacks the id
   // masking a later growing segment that has it.
-  storage::Segment* owner = nullptr;
-  for (auto* segment : segments) {
+  std::shared_ptr<storage::Segment> owner;
+  for (const auto& segment : segments) {
     auto present = segment->GetVectors({vector_id}, /*include_metadata=*/false);
     if (!present.found_ids.empty()) {
       owner = segment;

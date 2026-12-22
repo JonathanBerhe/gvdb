@@ -49,7 +49,7 @@ absl::StatusOr<core::SearchResult> QueryExecutor::Search(core::CollectionId coll
   // Validate dimension against collection
   auto seg_ids = segment_store_->GetCollectionSegments(collection_id);
   if (!seg_ids.empty()) {
-    auto* first_seg = segment_store_->GetSegment(seg_ids[0]);
+    auto first_seg = segment_store_->GetSegment(seg_ids[0]);
     if (first_seg && query.dimension() != first_seg->GetDimension()) {
       return absl::InvalidArgumentError(
           absl::StrFormat("Query vector dimension mismatch: expected %d, got %d",
@@ -79,7 +79,7 @@ absl::StatusOr<core::SearchResult> QueryExecutor::Search(core::CollectionId coll
     auto seg_ids = segment_store_->GetCollectionSegments(collection_id);
     std::vector<core::SearchResult> partial_results;
     for (const auto& seg_id : seg_ids) {
-      auto* segment = segment_store_->GetSegment(seg_id);
+      auto segment = segment_store_->GetSegment(seg_id);
       if (!segment) continue;
       auto seg_result = segment->SearchWithFilter(query, top_k, *parsed_filter);
       if (seg_result.ok()) {

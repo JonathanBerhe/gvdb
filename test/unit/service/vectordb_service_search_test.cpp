@@ -818,7 +818,7 @@ TEST_CASE_FIXTURE(HybridSearchTest, "HybridSearchReturnsTheErrorOfASegment") {
   flat.metric_type = core::MetricType::L2;
   auto inner = index_factory_->CreateIndex(flat);
   REQUIRE(inner.ok());
-  auto* segment = segment_store_->GetSegment(segment_ids[0]);
+  auto segment = segment_store_->GetSegment(segment_ids[0]);
   REQUIRE(segment != nullptr);
   REQUIRE(segment->Seal(new FailingSearchIndex(std::move(*inner))).ok());
 
@@ -1635,7 +1635,7 @@ TEST_CASE_FIXTURE(SearchServiceTest, "EveryIndexTypeAndMetricCreatesInsertsAndSe
         segment_store_->GetCollectionSegments(core::MakeCollectionId(collection_id));
     REQUIRE_FALSE(segment_ids.empty());
     for (auto segment_id : segment_ids) {
-      const auto* segment = segment_store_->GetSegment(segment_id);
+      const auto segment = segment_store_->GetSegment(segment_id);
       REQUIRE(segment != nullptr);
       CHECK_EQ(segment->GetIndexType(), c.stored_index_type);
     }

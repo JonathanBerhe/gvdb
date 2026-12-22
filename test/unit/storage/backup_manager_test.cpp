@@ -294,7 +294,7 @@ TEST_SUITE("RestoreManager") {
     // 4. The restored store should now have a segment with our 5 vectors.
     auto segs = restore_store->GetCollectionSegments(collection_id);
     REQUIRE_EQ(segs.size(), 1u);
-    auto* restored = restore_store->GetSegment(segs[0]);
+    auto restored = restore_store->GetSegment(segs[0]);
     REQUIRE(restored != nullptr);
     CHECK_EQ(restored->GetVectorCount(), 5u);
     CHECK_EQ(restored->GetDimension(), dimension);
@@ -315,7 +315,7 @@ TEST_SUITE("RestoreManager") {
     flat.dimension = dimension;
     REQUIRE(store->SealSegment(shard0, flat).ok());
     REQUIRE(store->FlushSegment(shard0).ok());
-    const auto* second = store->GetWritableSegment(collection_id, 0, 0);
+    const auto second = store->GetWritableSegment(collection_id, 0, 0);
     REQUIRE(second != nullptr);
     WriteIds(second->GetId(), 21, 10);
 

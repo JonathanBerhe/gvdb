@@ -307,7 +307,7 @@ TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "ReadRepairFixesDivergentReplica") 
   core::SegmentId seg_id = core::ShardSegmentId(coll_id, 0);
 
   // Primary already has the segment from CreateCollection. Verify.
-  auto* primary_seg = primary_sm->GetSegment(seg_id);
+  auto primary_seg = primary_sm->GetSegment(seg_id);
   REQUIRE_NE(primary_seg, nullptr);
 
   // Replica does NOT have the segment, simulates a node that crashed before
@@ -334,7 +334,7 @@ TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "ReadRepairFixesDivergentReplica") 
   auto replica_segments = replica_sm->GetCollectionSegments(coll_id);
   uint64_t replica_total = 0;
   for (auto& sid : replica_segments) {
-    auto* seg = replica_sm->GetSegment(sid);
+    auto seg = replica_sm->GetSegment(sid);
     if (seg) replica_total += seg->GetVectorCount();
   }
 

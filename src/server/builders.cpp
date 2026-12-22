@@ -73,7 +73,7 @@ absl::StatusOr<SegmentStoreParts> BuildSegmentStore(const config::StorageConfig&
 
 void SealFullSegmentsInline(const std::shared_ptr<storage::ISegmentStore>& segment_store) {
   segment_store->SetSealCallback([segment_store](core::SegmentId sid, core::IndexType idx_type) {
-    auto* seg = segment_store->GetSegment(sid);
+    auto seg = segment_store->GetSegment(sid);
     if (!seg) return;
     auto config = core::ResolveAutoIndexConfig(idx_type, seg->GetVectorCount(), seg->GetDimension(),
                                                seg->GetMetric());

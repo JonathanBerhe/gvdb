@@ -55,7 +55,7 @@ TEST_CASE("CountPrimaryVectors leaves out the replicas of other nodes") {
   flat.dimension = kDimension;
   for (const auto& [shard, count] : {std::pair{0U, 5UL}, std::pair{1U, 160UL}}) {
     REQUIRE(store.SealSegment(core::ShardSegmentId(docs, shard), flat).ok());
-    const auto* second = store.GetWritableSegment(docs, shard, 0);
+    const auto second = store.GetWritableSegment(docs, shard, 0);
     REQUIRE(second != nullptr);
     write(second->GetId(), count);
   }

@@ -124,7 +124,7 @@ absl::StatusOr<ShardBackupResult> BackupManager::RunShardBackup(
   });
 
   for (auto seg_id : segment_ids) {
-    Segment* seg = segment_store->GetSegment(seg_id);
+    const auto seg = segment_store->GetSegment(seg_id);
     if (seg == nullptr) continue;
 
     auto export_or = SegmentExporter::Export(*seg, opts_.flushed_segments_root, opts_.tmp_dir);

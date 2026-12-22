@@ -203,37 +203,37 @@ absl::Status SegmentManager::CreateSegmentWithId(core::SegmentId segment_id,
   return absl::OkStatus();
 }
 
-Segment* SegmentManager::GetSegment(core::SegmentId id) {
+std::shared_ptr<Segment> SegmentManager::GetSegment(core::SegmentId id) {
   std::shared_lock lock(mutex_);
 
   auto it = segments_.find(id);
   if (it == segments_.end()) {
     return nullptr;
   }
-  return it->second.get();
+  return it->second;
 }
 
-const Segment* SegmentManager::GetSegment(core::SegmentId id) const {
+std::shared_ptr<const Segment> SegmentManager::GetSegment(core::SegmentId id) const {
   std::shared_lock lock(mutex_);
 
   auto it = segments_.find(id);
   if (it == segments_.end()) {
     return nullptr;
   }
-  return it->second.get();
+  return it->second;
 }
 
 absl::Status SegmentManager::SealSegment(core::SegmentId id,
                                          const core::IndexConfig& index_config) {
-  // Get segment (read lock first)
-  Segment* segment = nullptr;
+  // The build runs without the lock.
+  std::shared_ptr<Segment> segment;
   {
     std::shared_lock lock(mutex_);
     auto it = segments_.find(id);
     if (it == segments_.end()) {
       return absl::NotFoundError(absl::StrCat("Segment not found: ", core::ToUInt32(id)));
     }
-    segment = it->second.get();
+    segment = it->second;
   }
 
   // Create index
@@ -593,22 +593,23 @@ void SegmentManager::SetSealCallback(SealCallback callback) {
   seal_callback_ = std::move(callback);
 }
 
-Segment* SegmentManager::GetWritableSegment(core::CollectionId collection_id, uint32_t shard_index,
-                                            size_t required_bytes) {
+std::shared_ptr<Segment> SegmentManager::GetWritableSegment(core::CollectionId collection_id,
+                                                            uint32_t shard_index,
+                                                            size_t required_bytes) {
   std::unique_lock lock(mutex_);
 
   const auto accepts_batch = [required_bytes](const Segment& segment) {
     return segment.CanAcceptWrites() && (required_bytes == 0 || segment.CanFit(required_bytes));
   };
   // The newest segment of the shard that has room for the batch, or null.
-  const auto find_writable = [&]() -> Segment* {
+  const auto find_writable = [&]() -> std::shared_ptr<Segment> {
     for (const auto id : std::views::reverse(ShardSegmentsLocked(collection_id, shard_index))) {
-      auto* segment = segments_.at(id).get();
+      const auto& segment = segments_.at(id);
       if (accepts_batch(*segment)) return segment;
     }
     return nullptr;
   };
-  if (auto* segment = find_writable()) return segment;
+  if (auto segment = find_writable()) return segment;
 
   // No writable segment: need to rotate. Any segment of the collection has
   // the configuration for the new one.
@@ -647,11 +648,11 @@ Segment* SegmentManager::GetWritableSegment(core::CollectionId collection_id, ui
   // the callback runs.
   auto coll_it = collection_segments_.find(collection_id);
   if (coll_it == collection_segments_.end() || coll_it->second.empty()) return nullptr;
-  if (auto* segment = find_writable()) return segment;
+  if (auto segment = find_writable()) return segment;
 
   // Create new GROWING segment
   auto new_id = AllocateSegmentId();
-  auto new_seg = std::make_unique<Segment>(new_id, collection_id, dim, metric, max_segment_size_);
+  auto new_seg = std::make_shared<Segment>(new_id, collection_id, dim, metric, max_segment_size_);
   new_seg->shard_index_ = shard_index;
   new_seg->index_type_ = idx_type;
   if (auto status = StartLog(*new_seg); !status.ok()) {
@@ -659,8 +660,7 @@ Segment* SegmentManager::GetWritableSegment(core::CollectionId collection_id, ui
                                      core::ToUInt32(collection_id), status.message());
     return nullptr;
   }
-  auto* ptr = new_seg.get();
-  segments_[new_id] = std::move(new_seg);
+  segments_[new_id] = new_seg;
   coll_it->second.push_back(new_id);
 
   common::Logger::Instance().Info(
@@ -668,7 +668,7 @@ Segment* SegmentManager::GetWritableSegment(core::CollectionId collection_id, ui
       core::ToUInt32(new_id), core::ToUInt32(collection_id), shard_index, dim,
       static_cast<int>(metric));
 
-  return ptr;
+  return new_seg;
 }
 
 std::vector<core::SegmentId> SegmentManager::GetAllSegmentIds() const {
@@ -686,7 +686,7 @@ void SegmentManager::RunTTLSweepLoop(const std::atomic<bool>& shutdown) {
 
     auto all_seg_ids = GetAllSegmentIds();
     for (auto seg_id : all_seg_ids) {
-      auto* seg = GetSegment(seg_id);
+      auto seg = GetSegment(seg_id);
       if (!seg || seg->GetState() != core::SegmentState::GROWING) continue;
       size_t swept = seg->SweepExpired();
       if (swept > 0) {

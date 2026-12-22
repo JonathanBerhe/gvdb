@@ -269,7 +269,7 @@ class ServiceWriteTest {
   }
 
   // The segment of the collection that holds the vector.
-  storage::Segment* SegmentOf(const std::string& name, uint64_t id) {
+  std::shared_ptr<storage::Segment> SegmentOf(const std::string& name, uint64_t id) {
     grpc::ServerContext ctx;
     proto::ListCollectionsRequest req;
     proto::ListCollectionsResponse resp;
@@ -278,7 +278,7 @@ class ServiceWriteTest {
       if (c.collection_name() != name) continue;
       for (const auto& segment_id :
            segment_store_->GetCollectionSegments(core::MakeCollectionId(c.collection_id()))) {
-        auto* segment = segment_store_->GetSegment(segment_id);
+        auto segment = segment_store_->GetSegment(segment_id);
         REQUIRE(segment != nullptr);
         if (!segment->HeldIds({id}).empty()) return segment;
       }

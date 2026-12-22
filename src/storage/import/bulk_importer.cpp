@@ -315,7 +315,7 @@ absl::Status BulkImporter::WriteShard(const std::shared_ptr<ImportJob>& job,
     const auto& range_ids = single_range ? ids : sliced_ids;
 
     // Get writable segment (auto-rotates when full)
-    auto* segment = segment_store_->GetWritableSegment(collection_id, shard_index, range_bytes);
+    auto segment = segment_store_->GetWritableSegment(collection_id, shard_index, range_bytes);
     if (!segment) {
       return absl::InternalError("Failed to get writable segment for collection");
     }
