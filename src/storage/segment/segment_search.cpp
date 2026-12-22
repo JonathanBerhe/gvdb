@@ -326,109 +326,49 @@ absl::StatusOr<core::SearchResult> Segment::SearchWithFilter(const core::Vector&
   return result;
 }
 
-absl::StatusOr<core::SearchResult> Segment::SearchHybrid(
-    const core::Vector& query_vector, const std::string& text_query, int k, float vector_weight,
-    float text_weight, const std::string& /*text_field*/, const core::SparseVector* sparse_query,
-    float sparse_weight, const core::FilterNode* filter) const {
-  RETURN_IF_ERROR(CheckQueryDimension(query_vector));
+absl::StatusOr<core::HybridCandidates> Segment::SearchHybrid(const core::Vector* dense_query,
+                                                             const std::string& text_query,
+                                                             const core::SparseVector* sparse_query,
+                                                             size_t count,
+                                                             const core::FilterNode* filter) const {
+  if (dense_query != nullptr) RETURN_IF_ERROR(CheckQueryDimension(*dense_query));
   std::shared_lock lock(mutex_);
 
-  if (vectors_.empty() && !index_) {
-    return core::SearchResult{};
-  }
-
-  // Each signal collects up to 3 x k live candidates that pass the filter.
-  // Dropping the others before the fusion makes the ranks count only live,
-  // matching candidates. When the filter passes few of the first candidates,
-  // the signal searches further, so a selective filter still gets 3 x k.
+  // A query searches further when the filter passes few of its first
+  // candidates, so a selective filter still gets `count` of them.
   const int64_t now = NowEpochSeconds();
-  auto keep = [&](uint64_t id) {
+  const auto keep = [&](uint64_t id) {
     if (IsExpired(id, now)) return false;
     if (!filter) return true;
     auto it = metadata_map_.find(id);
     return it != metadata_map_.end() && filter->Evaluate(it->second);
   };
-  const int total =
-      index_ ? static_cast<int>(index_->GetVectorCount()) : static_cast<int>(vectors_.size());
-  const int candidates = k * 3;
+  const size_t total = index_ ? index_->GetVectorCount() : vectors_.size();
+  const int k = static_cast<int>(std::min(count, total));
+  const auto search = [&](absl::FunctionRef<absl::StatusOr<core::SearchResult>(int)> query) {
+    return SearchKeeping(k, k, static_cast<int>(total), query, keep);
+  };
 
-  // 1. Dense vector search (index if sealed, brute-force if growing)
-  auto vector_result = SearchKeeping(
-      candidates, candidates, total,
-      [&](int fetch) {
-        return index_ ? index_->Search(query_vector, fetch)
-                      : BruteForceSearchUnlocked(query_vector, fetch);
-      },
-      keep);
-  if (!vector_result.ok()) {
-    return vector_result.status();
+  core::HybridCandidates candidates;
+  if (dense_query != nullptr) {
+    // The index of a sealed segment, or brute force in a growing one.
+    ASSIGN_OR_RETURN(auto found, search([&](int fetch) {
+                       return index_ ? index_->Search(*dense_query, fetch)
+                                     : BruteForceSearchUnlocked(*dense_query, fetch);
+                     }));
+    candidates.dense = std::move(found.entries);
   }
-
-  // 2. BM25 text search (if text index exists and text query is non-empty)
-  core::SearchResult text_result;
   if (text_index_ && !text_query.empty()) {
-    auto bm25_result = SearchKeeping(
-        candidates, candidates, total,
-        [&](int fetch) { return text_index_->Search(text_query, fetch); }, keep);
-    if (bm25_result.ok()) {
-      text_result = std::move(*bm25_result);
-    }
+    ASSIGN_OR_RETURN(auto found,
+                     search([&](int fetch) { return text_index_->Search(text_query, fetch); }));
+    candidates.text = std::move(found.entries);
   }
-
-  // 2b. Sparse search (if sparse index exists and sparse query provided)
-  core::SearchResult sparse_result;
-  if (sparse_index_ && sparse_query && !sparse_query->empty()) {
-    auto sparse_search = SearchKeeping(
-        candidates, candidates, total,
-        [&](int fetch) { return sparse_index_->Search(*sparse_query, fetch); }, keep);
-    if (sparse_search.ok()) {
-      sparse_result = std::move(*sparse_search);
-    }
+  if (sparse_index_ && sparse_query != nullptr) {
+    ASSIGN_OR_RETURN(
+        auto found, search([&](int fetch) { return sparse_index_->Search(*sparse_query, fetch); }));
+    candidates.sparse = std::move(found.entries);
   }
-
-  // 3. Reciprocal Rank Fusion (RRF)
-  constexpr float kRrf = 60.0f;
-
-  // Build rank maps
-  std::unordered_map<uint64_t, int> vector_ranks;
-  for (int i = 0; i < static_cast<int>(vector_result->entries.size()); ++i) {
-    vector_ranks[core::ToUInt64(vector_result->entries[i].id)] = i + 1;
-  }
-
-  std::unordered_map<uint64_t, int> text_ranks;
-  for (int i = 0; i < static_cast<int>(text_result.entries.size()); ++i) {
-    text_ranks[core::ToUInt64(text_result.entries[i].id)] = i + 1;
-  }
-
-  std::unordered_map<uint64_t, int> sparse_ranks;
-  for (int i = 0; i < static_cast<int>(sparse_result.entries.size()); ++i) {
-    sparse_ranks[core::ToUInt64(sparse_result.entries[i].id)] = i + 1;
-  }
-
-  // Collect all candidate IDs
-  std::unordered_map<uint64_t, float> fused_scores;
-  for (const auto& [id_val, rank] : vector_ranks) {
-    fused_scores[id_val] += vector_weight / (kRrf + rank);
-  }
-  for (const auto& [id_val, rank] : text_ranks) {
-    fused_scores[id_val] += text_weight / (kRrf + rank);
-  }
-  for (const auto& [id_val, rank] : sparse_ranks) {
-    fused_scores[id_val] += sparse_weight / (kRrf + rank);
-  }
-
-  // 4. Sort by fused score and take top-k
-  std::vector<std::pair<uint64_t, float>> scored_ids(fused_scores.begin(), fused_scores.end());
-  std::ranges::sort(scored_ids, [](const auto& a, const auto& b) { return a.second > b.second; });
-
-  core::SearchResult result;
-  int count = std::min(k, static_cast<int>(scored_ids.size()));
-  for (int i = 0; i < count; ++i) {
-    // Use RRF score as the "distance" (higher = better)
-    result.entries.emplace_back(core::MakeVectorId(scored_ids[i].first), scored_ids[i].second);
-  }
-
-  return result;
+  return candidates;
 }
 
 absl::Status Segment::BuildTextIndex(std::unique_ptr<index::ITextIndex> text_index,

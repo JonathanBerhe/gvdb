@@ -22,9 +22,8 @@
 #include "core/filter.h"
 #include "core/status.h"
 #include "core/type_names.h"
-#include "index/bm25_index.h"
-#include "index/sparse_index.h"
 #include "rpc/proto_conversions.h"
+#include "service/vectordb/hybrid_search.h"
 #include "service/vectordb/request_checks.h"
 
 namespace gvdb::service {
@@ -329,134 +328,42 @@ grpc::Status ReadPath::RangeSearch(const proto::RangeSearchRequest& request,
 }
 
 grpc::Status ReadPath::HybridSearch(const proto::HybridSearchRequest& request,
-                                    proto::HybridSearchResponse* response,
-                                    std::optional<uint32_t> shard_index) {
+                                    proto::HybridSearchResponse* response) {
   common::Timer search_timer;
+  const auto targets = RouteFanOut(request.collection_name());
 
-  bool has_vector = request.has_query_vector() && request.query_vector().dimension() > 0;
-  bool has_text = !request.text_query().empty();
-  bool has_sparse = request.has_sparse_query() && request.sparse_query().indices_size() > 0;
-
-  // A bad filter is an INVALID_ARGUMENT error. A valid one limits the
-  // candidates of every segment.
-  auto filter = ParseRequestFilter(request.filter());
-  if (!filter.ok()) {
-    return rpc::ToGrpcStatus(filter.status());
-  }
-
-  // Resolve collection
-  auto collection_id_result = resolver_.GetCollectionId(request.collection_name());
-  if (!collection_id_result.ok()) {
-    return rpc::ToGrpcStatus(collection_id_result.status());
-  }
-
-  // Convert query vector (optional, may be text-only)
-  std::optional<core::Vector> query_vector;
-  if (has_vector) {
-    auto qr = rpc::FromProto(request.query_vector());
-    if (!qr.ok()) return rpc::ToGrpcStatus(qr.status());
-    if (auto space = CheckQueryVector(request.collection_name(), *qr); !space.ok()) {
+  const auto query = ParseHybridQuery(request);
+  if (!query.ok()) return rpc::ToGrpcStatus(query.status());
+  if (query->dense) {
+    if (auto space = CheckQueryVector(request.collection_name(), *query->dense); !space.ok()) {
       return rpc::ToGrpcStatus(space.status());
     }
-    query_vector = std::move(*qr);
   }
 
-  // Convert sparse query (optional)
-  std::optional<core::SparseVector> sparse_query;
-  if (has_sparse) {
-    auto sq = rpc::FromProto(request.sparse_query());
-    if (!sq.ok()) return rpc::ToGrpcStatus(sq.status());
-    sparse_query = std::move(*sq);
+  const auto segment_ids = resolver_.GetSegmentIds(request.collection_name());
+  if (const auto* shard_targets = FansOut(segment_ids, targets)) {
+    return HybridSearchDistributed(request, *query, *shard_targets, response);
   }
+  if (!segment_ids.ok()) return rpc::ToGrpcStatus(segment_ids.status());
 
   // Every segment of the collection, with the ones that replaced a full
   // shard segment.
-  auto segments = locator_.CollectionSegments(request.collection_name(), shard_index);
-  if (!segments.ok()) {
-    return rpc::ToGrpcStatus(segments.status());
-  }
+  const auto segments = locator_.CollectionSegments(request.collection_name());
+  if (!segments.ok()) return rpc::ToGrpcStatus(segments.status());
 
-  // A query that the request has gets its weight, or 0.5 when the request
-  // sets none. A missing query gets 0.
-  constexpr float kDefaultWeight = 0.5f;
-  auto weight_of = [](bool has_query, bool has_weight, float weight) {
-    if (!has_query) return 0.0f;
-    return has_weight ? weight : kDefaultWeight;
-  };
-  const float vw = weight_of(has_vector, request.has_vector_weight(), request.vector_weight());
-  const float tw = weight_of(has_text, request.has_text_weight(), request.text_weight());
-  const float sw = weight_of(has_sparse, request.has_sparse_weight(), request.sparse_weight());
-  for (const float weight : {vw, tw, sw}) {
-    if (!std::isfinite(weight) || weight < 0.0f) {
-      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
-                          "Each hybrid search weight must be a finite number of 0 or more");
-    }
-  }
-  if (vw == 0.0f && tw == 0.0f && sw == 0.0f) {
-    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
-                        "At least one query of a hybrid search needs a weight above 0");
-  }
-  std::string text_field = request.text_field().empty() ? "text" : request.text_field();
-
-  // Build text index on-the-fly for segments that don't have one. A search
-  // without the index would miss the matches of the segment, so a failed
-  // build fails the request.
-  for (const auto& segment : *segments) {
-    // Build text index from metadata if not already built
-    auto bm25 = std::make_unique<index::BM25Index>();
-    if (auto status = segment->BuildTextIndex(std::move(bm25), text_field); !status.ok()) {
-      return rpc::ToGrpcStatus(status);
-    }
-
-    // Build sparse index from stored sparse vectors if query needs it
-    if (has_sparse) {
-      auto sparse_idx = std::make_unique<index::SparseIndex>();
-      if (auto status = segment->BuildSparseIndex(std::move(sparse_idx)); !status.ok()) {
-        return rpc::ToGrpcStatus(status);
-      }
-    }
-  }
-
-  // Search each segment
-  std::vector<core::SearchResultEntry> all_entries;
-  for (const auto& segment : *segments) {
-    const core::SparseVector* sq_ptr = sparse_query ? &*sparse_query : nullptr;
-
-    // Any combination of vector, text and sparse, with RRF fusion. The
-    // handler makes sure that the request has at least one of them.
-    core::Vector qv = has_vector ? *query_vector : core::ZeroVector(segment->GetDimension());
-
-    auto result = segment->SearchHybrid(qv, request.text_query(), request.top_k(), vw, tw,
-                                        text_field, sq_ptr, sw, filter->get());
-
-    // A segment that fails would drop its matches from the result, so its
-    // error fails the request.
-    if (!result.ok()) {
-      return rpc::ToGrpcStatus(result.status());
-    }
-    for (auto& entry : result->entries) {
-      all_entries.push_back(entry);
-    }
-  }
-
-  // Sort by RRF score (higher = better) and take top_k
-  std::ranges::sort(all_entries,
-                    [](const auto& a, const auto& b) { return a.distance > b.distance; });
-
-  int top_k = std::min(static_cast<int>(all_entries.size()), static_cast<int>(request.top_k()));
-
-  for (int i = 0; i < top_k; ++i) {
-    auto* proto_entry = response->add_results();
-    rpc::ToProto(all_entries[i], proto_entry);
-
+  auto candidates = CollectHybridCandidates(*segments, *query);
+  if (!candidates.ok()) return rpc::ToGrpcStatus(candidates.status());
+  for (const auto& entry : core::FuseRanks(std::move(*candidates), query->weights, query->top_k)) {
+    auto* result = response->add_results();
+    rpc::ToProto(entry, result);
     if (request.return_metadata()) {
-      if (auto meta = SegmentLocator::FindMetadata(all_entries[i].id, *segments)) {
-        rpc::ToProto(*meta, proto_entry->mutable_metadata());
+      if (auto metadata = SegmentLocator::FindMetadata(entry.id, *segments)) {
+        rpc::ToProto(*metadata, result->mutable_metadata());
       }
     }
   }
 
-  response->set_query_time_ms(search_timer.ElapsedMillis());
+  response->set_query_time_ms(static_cast<float>(search_timer.ElapsedMillis()));
   return grpc::Status::OK;
 }
 

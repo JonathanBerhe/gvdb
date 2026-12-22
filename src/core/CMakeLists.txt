@@ -6,6 +6,7 @@ gvdb_add_library(core
     vector.cpp
     metadata.cpp
     filter.cpp
+    rank_fusion.cpp
     sparse_vector.cpp
     type_names.cpp
   PUBLIC_DEPS

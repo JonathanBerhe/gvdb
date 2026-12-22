@@ -1,6 +1,6 @@
 # Hybrid search
 
-Combine **dense vector similarity**, **sparse learned retrieval**, and **BM25 full-text** in a single query. Results are fused with **weighted combination** — each modality contributes a score scaled by its weight, and the sums rank the final top-k.
+Combine **dense vector similarity**, **sparse learned retrieval**, and **BM25 full-text** in a single query. Weighted reciprocal rank fusion (RRF) merges the results: a document at rank `r` of a query gets `weight / (60 + r)`, and the sum over the queries ranks the final top-k.
 
 This typically outperforms any single modality, especially for RAG.
 
@@ -50,7 +50,7 @@ results = client.hybrid_search(
 
 ## Weight tuning
 
-Weights are linear scalars, not RRF `k`. A weight that you do not set is `0.5` for each query in the request:
+A weight scales the part of its query in the sum. The constant 60 of the RRF formula is fixed. A weight that you do not set is `0.5` for each query in the request:
 
 | Parameter | Default | Meaning |
 |-----------|---------|---------|
@@ -81,13 +81,21 @@ results = client.hybrid_search(
 )
 ```
 
-Each search signal (dense, BM25 text, sparse) collects up to 3 × `top_k` candidates per segment that match the filter and have not expired. If few of the first candidates match, the signal searches further into the segment. The fusion then ranks the candidates. A search returns fewer than `top_k` results only when fewer documents match.
+Each query (dense, BM25 text, sparse) collects its best 3 × `top_k` documents that match the filter and have not expired. If few of the first documents match, the query searches further.
 
 See [metadata filtering](metadata-filtering.md).
 
+## Which documents a search returns
+
+The ranks count over the whole collection. In a cluster, the query node asks one data node of each shard for its best documents, merges the lists of each query, and then does the fusion. If no data node of a shard answers, the search fails, because a result without that shard is not complete.
+
+A document is a result only if at least one query with a weight above `0` finds it. A text query finds the documents that have at least one of its words. A sparse query finds the documents that share an index with it. Thus a search without a dense query can return fewer than `top_k` results.
+
+The BM25 score of a document uses the word statistics of its segment, not of the whole collection.
+
 ## Return shape
 
-Each `SearchResult` carries `id`, `distance` (the blended score), and optional `metadata`. There is no separate `score` field — use `distance` for both pure vector and hybrid results.
+Each `SearchResult` carries `id`, `distance` (the RRF sum, a higher value is a better match), and optional `metadata`. There is no separate `score` field — use `distance` for both pure vector and hybrid results.
 
 ## See also
 

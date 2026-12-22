@@ -19,6 +19,7 @@
 #include "core/filter.h"
 #include "core/interfaces.h"
 #include "core/metadata.h"
+#include "core/rank_fusion.h"
 #include "core/sparse_vector.h"
 #include "core/status.h"
 #include "core/types.h"
@@ -105,14 +106,14 @@ class Segment {
   [[nodiscard]] absl::StatusOr<core::SearchResult> SearchWithFilter(
       const core::Vector& query, int k, const core::FilterNode& filter) const;
 
-  // Hybrid search combining vector similarity and BM25 text relevance
-  // Uses Reciprocal Rank Fusion to combine ranked results. Expired vectors
-  // are never candidates. A non-null `filter` drops the candidates whose
-  // metadata does not match it, before the ranks are fused.
-  [[nodiscard]] absl::StatusOr<core::SearchResult> SearchHybrid(
-      const core::Vector& query_vector, const std::string& text_query, int k,
-      float vector_weight = 0.5f, float text_weight = 0.5f, const std::string& text_field = "text",
-      const core::SparseVector* sparse_query = nullptr, float sparse_weight = 0.0f,
+  // The candidates of this segment for each query of a hybrid search, at most
+  // `count` per query and the best first (core/rank_fusion.h). A null vector
+  // or an empty text gives none. The text query needs BuildTextIndex before,
+  // and the sparse query needs BuildSparseIndex. An expired vector is never a
+  // candidate, and with a `filter`, only a vector that matches it is one.
+  [[nodiscard]] absl::StatusOr<core::HybridCandidates> SearchHybrid(
+      const core::Vector* dense_query, const std::string& text_query,
+      const core::SparseVector* sparse_query, size_t count,
       const core::FilterNode* filter = nullptr) const;
 
   // Upsert: insert or replace vector (only valid for GROWING state). A

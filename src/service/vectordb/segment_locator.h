@@ -41,6 +41,12 @@ class SegmentLocator {
   [[nodiscard]] std::vector<std::shared_ptr<storage::Segment>> LocalCollectionSegments(
       core::CollectionId collection_id) const;
 
+  // The segments of one shard that `segment_store` holds. A shard has more than
+  // one segment after its first one was full.
+  [[nodiscard]] static std::vector<std::shared_ptr<storage::Segment>> LocalShardSegments(
+      storage::ISegmentStore& segment_store, core::CollectionId collection_id,
+      uint32_t shard_index);
+
   // The metadata of `id` from the first segment in `segments` that has it,
   // or nullopt when no segment has it.
   [[nodiscard]] static std::optional<core::Metadata> FindMetadata(

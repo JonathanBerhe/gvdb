@@ -100,19 +100,18 @@ class ProxyIntegrationTest {
       data_nodes_.push_back(StartDataNode(static_cast<uint32_t>(100 + i)));
     }
 
-    // --- Step 3: Start proxy ---
-    // Post-1.7: proxy takes a single query-node URI (no more static
-    // --data-nodes fallback list). In production this is a dns:///
-    // headless-service URI; here we substitute the data-node address as
-    // the query-node target because the data-node's VectorDBService
-    // happens to implement Search locally, which keeps this test
-    // exercising the same code paths without spinning up a separate
-    // query-node binary. Do NOT take this as "data-nodes serve Search in
-    // production": they do not, because a real deployment always has query-node
-    // pods.
-    proxy_service_ =
-        std::make_unique<service::ProxyService>(std::vector<std::string>{coord_address_},
-                                                data_nodes_[0]->address, gvdb::test::ClusterTls());
+    // --- Step 3: Start the query node, which holds no segments ---
+    query_segment_store_ = std::make_shared<storage::SegmentManager>((dir_ / "query_node").string(),
+                                                                     index_factory_.get());
+    query_service_ = std::make_unique<service::VectorDBService>(
+        query_segment_store_, std::make_shared<compute::QueryExecutor>(*query_segment_store_),
+        service::MakeCachedCoordinatorResolver(coord_address_, *gvdb::test::ClusterTls()),
+        service::VectorDBServiceOptions{.fan_out_tls = gvdb::test::ClusterTls()});
+    query_server_ = StartServer({query_service_.get()}, &query_address_);
+
+    // --- Step 4: Start proxy ---
+    proxy_service_ = std::make_unique<service::ProxyService>(
+        std::vector<std::string>{coord_address_}, query_address_, gvdb::test::ClusterTls());
     proxy_server_ = StartServer({proxy_service_.get()}, &proxy_address_);
 
     // Client connects to proxy
@@ -128,7 +127,10 @@ class ProxyIntegrationTest {
     client_.reset();
     proxy_server_->Shutdown();
     proxy_server_.reset();
-    proxy_service_.reset();  // Its channels dial the coordinator and the data node.
+    proxy_service_.reset();  // Its channels dial every other node.
+    query_server_->Shutdown();
+    query_server_.reset();
+    query_service_.reset();  // Its channels dial the coordinator and the data nodes.
 
     // The coordinator and the data node dial each other: the coordinator's
     // clients dial the data node, and the data node's resolver dials the
@@ -208,6 +210,11 @@ class ProxyIntegrationTest {
 
   storage::InMemoryObjectStore object_store_;
   std::vector<std::unique_ptr<DataNode>> data_nodes_;
+
+  std::shared_ptr<storage::ISegmentStore> query_segment_store_;
+  std::unique_ptr<service::VectorDBService> query_service_;
+  std::unique_ptr<grpc::Server> query_server_;
+  std::string query_address_;
 
   std::unique_ptr<service::ProxyService> proxy_service_;
   std::unique_ptr<grpc::Server> proxy_server_;
@@ -647,20 +654,20 @@ TEST_CASE_FIXTURE(ShardedProxyTest, "A hybrid search finds the vectors of every 
   };
   for (const uint64_t id : {5, 6, 7, 8}) {
     CAPTURE(id);
-    const auto by_text = search("word" + std::to_string(id), std::nullopt, 1);
+    // Only one vector has the word.
+    const auto by_text = search("word" + std::to_string(id), std::nullopt, 3);
     REQUIRE_EQ(by_text.results_size(), 1);
     CHECK_EQ(by_text.results(0).id(), id);
     CHECK_EQ(by_text.results(0).metadata().fields().at("text").string_value(),
              "word" + std::to_string(id));
   }
-  // The nearest vector of each shard has the best rank of its shard.
-  const auto by_vector = search("", 20.0F, 4);
-  std::set<uint64_t> nearest;
-  for (const auto& result : by_vector.results()) nearest.insert(result.id());
-  CHECK_EQ(nearest.size(), 4);
-  CHECK(nearest.contains(20));
-  CHECK_GE(*nearest.begin(), 18);
-  CHECK_LE(*nearest.rbegin(), 22);
+  // The ranks count the vectors of all shards. Vectors 16 and 24 are in the
+  // shard of 20.
+  std::vector<uint64_t> nearest;
+  for (const auto& result : search("", 20.2F, 5).results()) nearest.push_back(result.id());
+  CHECK_EQ(nearest, std::vector<uint64_t>{20, 21, 19, 22, 18});
+  // Vector 21 is second by the vector and first by the text.
+  CHECK_EQ(search("word21", 20.2F, 1).results(0).id(), 21);
 }
 
 TEST_CASE_FIXTURE(ShardedProxyTest, "An upsert writes each vector to its shard") {

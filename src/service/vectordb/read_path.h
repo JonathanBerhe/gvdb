@@ -17,6 +17,7 @@
 #include "core/vector.h"
 #include "rpc/internal_tls.h"
 #include "service/vectordb/collection_resolver.h"
+#include "service/vectordb/hybrid_search.h"
 #include "service/vectordb/segment_locator.h"
 #include "storage/segment/segment_store.h"
 #include "vectordb.pb.h"
@@ -31,9 +32,9 @@ namespace gvdb::service {
                                                       const proto::RangeSearchRequest& request);
 
 // The read side of VectorDBService: search, range search, hybrid search, get
-// and list. Search and range search run on the local segments. On a query
-// node, which holds no segments, they fan out to the data nodes of the
-// shards. The handlers check the permission and the request shape first,
+// and list. The three searches run on the local segments. On a query node,
+// which holds no segments, they fan out to the data nodes of the shards. The
+// handlers check the permission and the request shape first,
 // then call these functions. The functions take proto requests but no gRPC
 // context, so tests call them without a server.
 //
@@ -52,11 +53,11 @@ class ReadPath {
   [[nodiscard]] grpc::Status RangeSearch(const proto::RangeSearchRequest& request,
                                          proto::RangeSearchResponse* response);
 
-  // With a `shard_index`, these three read only that shard of the collection.
-  // Otherwise they read every shard that this node holds.
   [[nodiscard]] grpc::Status HybridSearch(const proto::HybridSearchRequest& request,
-                                          proto::HybridSearchResponse* response,
-                                          std::optional<uint32_t> shard_index = std::nullopt);
+                                          proto::HybridSearchResponse* response);
+
+  // With a `shard_index`, these two read only that shard of the collection.
+  // Otherwise they read every shard that this node holds.
   [[nodiscard]] grpc::Status Get(const proto::GetRequest& request, proto::GetResponse* response,
                                  std::optional<uint32_t> shard_index = std::nullopt);
   [[nodiscard]] grpc::Status ListVectors(const proto::ListVectorsRequest& request,
@@ -92,6 +93,13 @@ class ReadPath {
   grpc::Status SearchDistributed(const proto::SearchRequest* request,
                                  proto::SearchResponse* response, const core::Vector& query,
                                  const std::vector<ShardTarget>& targets);
+
+  // Collects the candidates of every shard in `targets`, which is not empty,
+  // and fuses the ranks.
+  grpc::Status HybridSearchDistributed(const proto::HybridSearchRequest& request,
+                                       const HybridQuery& query,
+                                       const std::vector<ShardTarget>& targets,
+                                       proto::HybridSearchResponse* response);
 
   // Fan out range search to the data nodes of `targets`, which is not empty.
   grpc::Status RangeSearchDistributed(const proto::RangeSearchRequest* request,
