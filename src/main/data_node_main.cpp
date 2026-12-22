@@ -125,10 +125,10 @@ absl::Status Run(const Args& args) {
                           "Data Directory: " + args.data_dir,
                       });
 
-  auto heartbeat =
-      server::StartHeartbeat(args.coordinator_addresses, internal_tls, args.node_id,
-                             args.bind_address, args.advertise_address,
-                             proto::internal::NodeType::NODE_TYPE_DATA_NODE, &primary_term_tracker);
+  auto heartbeat = server::StartHeartbeat(args.coordinator_addresses, internal_tls, args.node_id,
+                                          args.bind_address, args.advertise_address,
+                                          proto::internal::NodeType::NODE_TYPE_DATA_NODE,
+                                          &primary_term_tracker, segment_store);
   server::WaitForShutdown();
 
   // Tell the coordinator that this node drains, so it stops routing new

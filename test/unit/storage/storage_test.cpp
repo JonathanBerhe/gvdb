@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <latch>
 #include <memory>
 #include <numbers>
 #include <set>
@@ -66,6 +67,22 @@ void SetExpiry(storage::Segment& segment, core::VectorId id, int64_t expiry) {
                              {{core::ToUInt64(id), expiry}})
               .ok());
 }
+
+// An index whose build waits until the test lets it go on.
+class WaitingIndex : public index::turboquant::TurboQuantIndex {
+ public:
+  using TurboQuantIndex::TurboQuantIndex;
+
+  absl::Status Build(const std::vector<core::Vector>& vectors,
+                     const std::vector<core::VectorId>& ids) override {
+    started.count_down();
+    go_on.wait();
+    return TurboQuantIndex::Build(vectors, ids);
+  }
+
+  std::latch started{1};
+  std::latch go_on{1};
+};
 
 // Test fixture for storage tests
 class StorageTest {
@@ -159,6 +176,21 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentSearch") {
   REQUIRE(search_result.ok());
 
   CHECK_LE(search_result.value().entries.size(), 10);
+}
+
+TEST_CASE_FIXTURE(StorageTest, "The vector count does not wait for an index build") {
+  storage::Segment segment(core::MakeSegmentId(1), collection_id_, dimension_, metric_);
+  REQUIRE(segment.AddVectors(CreateTestVectors(10), test::SequentialIds(10)).ok());
+
+  auto owned = std::make_unique<WaitingIndex>(dimension_, metric_);
+  auto* index = owned.get();
+  std::thread seal([&] { CHECK(segment.Seal(owned.release()).ok()); });
+  index->started.wait();
+  // With a lock here, the test hangs until its time limit.
+  CHECK_EQ(segment.GetVectorCount(), 10);
+  index->go_on.count_down();
+  seal.join();
+  CHECK_EQ(segment.GetVectorCount(), 10);
 }
 
 TEST_CASE_FIXTURE(StorageTest, "SegmentCannotAddAfterSeal") {

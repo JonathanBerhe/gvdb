@@ -9,6 +9,7 @@
 #include <thread>
 #include "internal.grpc.pb.h"
 #include "rpc/internal_tls.h"
+#include "storage/segment/segment_store.h"
 
 namespace gvdb::cluster {
 
@@ -22,12 +23,14 @@ class HeartbeatSender {
   // feeds its shard_primaries field into the tracker, keeping the data
   // node's local "am I primary for shard X at term Y?" view in sync with
   // the coordinator. The caller owns the tracker, and it must outlive this
-  // HeartbeatSender. Null skips the update (query nodes, tests). The
-  // heartbeats use the mutual TLS of `tls`.
+  // HeartbeatSender. Null skips the update (query nodes, tests). When
+  // segment_store is set too, each heartbeat carries the vector counts of the
+  // node. The heartbeats use the mutual TLS of `tls`.
   HeartbeatSender(std::string coordinator_address, std::shared_ptr<const rpc::InternalTls> tls,
                   int node_id, std::string grpc_address, proto::internal::NodeType node_type,
                   std::atomic<bool>& shutdown_flag,
-                  PrimaryTermTracker* primary_term_tracker = nullptr);
+                  PrimaryTermTracker* primary_term_tracker = nullptr,
+                  std::shared_ptr<const storage::ISegmentStore> segment_store = nullptr);
   ~HeartbeatSender();
 
   // Start sending heartbeats in a background thread
@@ -63,6 +66,7 @@ class HeartbeatSender {
   std::atomic<bool>& shutdown_flag_;
   std::unique_ptr<std::thread> thread_;
   PrimaryTermTracker* const primary_term_tracker_;
+  const std::shared_ptr<const storage::ISegmentStore> segment_store_;
 };
 
 }  // namespace gvdb::cluster

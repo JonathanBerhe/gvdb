@@ -94,6 +94,8 @@ class Coordinator {
   absl::Status DropCollection(const std::string& name);
   absl::StatusOr<meta::CollectionMetadata> GetCollectionMetadata(const std::string& name) const;
   absl::StatusOr<meta::CollectionMetadata> GetCollectionMetadata(core::CollectionId id) const;
+  // total_vectors is the sum of the counts in the last heartbeat of each
+  // healthy data node.
   std::vector<meta::CollectionMetadata> ListCollections() const;
 
   // Failure detection and recovery

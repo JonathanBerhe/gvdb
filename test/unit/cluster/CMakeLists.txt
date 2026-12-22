@@ -9,5 +9,6 @@ gvdb_add_test(cluster_tests DISCOVER
     node_registry_test.cpp
     shard_write_gate_test.cpp
     coordinator_backup_test.cpp
+    vector_counts_test.cpp
   DEPS gvdb::test_cluster_tls gvdb::cluster gvdb::service gvdb::consensus gvdb::compute gvdb::storage gvdb::index gvdb::common gvdb::core gvdb::proto
   TIMEOUT 120 LABELS unit)

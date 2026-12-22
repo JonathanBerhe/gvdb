@@ -7,7 +7,6 @@
 
 #include "absl/strings/str_cat.h"
 #include "common/logger.h"
-#include "common/metrics.h"
 #include "core/type_names.h"
 #include "rpc/proto_conversions.h"
 
@@ -52,8 +51,6 @@ grpc::Status CollectionAdmin::CreateCollection(const proto::CreateCollectionRequ
   response->set_collection_id(core::ToUInt32(*collection_id_result));
   response->set_message("Collection created successfully");
 
-  common::MetricsRegistry::Instance().SetCollectionCount(resolver_.CollectionCount());
-
   return grpc::Status::OK;
 }
 
@@ -66,8 +63,6 @@ grpc::Status CollectionAdmin::DropCollection(const proto::DropCollectionRequest&
 
   auto status = resolver_.DropCollection(request.collection_name());
   if (!status.ok()) return rpc::ToGrpcStatus(status);
-
-  common::MetricsRegistry::Instance().SetCollectionCount(resolver_.CollectionCount());
 
   // Invalidate query cache
   if (auto* cache = query_executor_->GetCache()) {

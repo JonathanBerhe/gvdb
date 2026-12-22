@@ -11,6 +11,7 @@ gvdb_add_executable(gvdb-single-node
     gvdb::compute
     gvdb::config
     gvdb::common
+    absl::cleanup
     absl::strings
 )
 
@@ -26,6 +27,7 @@ gvdb_add_executable(gvdb-coordinator
     gvdb::index
     gvdb::config
     gvdb::common
+    absl::cleanup
 )
 
 gvdb_add_executable(gvdb-data-node

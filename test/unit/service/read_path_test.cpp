@@ -265,7 +265,6 @@ class ShardTargetResolver final : public service::ICollectionResolver {
   std::vector<service::CollectionInfo> ListCollections() override {
     return local_->ListCollections();
   }
-  size_t CollectionCount() override { return local_->CollectionCount(); }
   absl::StatusOr<std::vector<core::SegmentId>> GetSegmentIds(const std::string& name) override {
     return local_->GetSegmentIds(name);
   }

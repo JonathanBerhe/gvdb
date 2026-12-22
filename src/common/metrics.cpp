@@ -93,18 +93,6 @@ MetricsRegistry::MetricsRegistry()
                             .Help("Number of vectors per insert batch")
                             .Register(*registry_);
 
-  // Vector count gauge: labels = {collection}
-  vector_count_ = &prometheus::BuildGauge()
-                       .Name("gvdb_vector_count")
-                       .Help("Current number of vectors per collection")
-                       .Register(*registry_);
-
-  // Collection count gauge
-  collection_count_ = &prometheus::BuildGauge()
-                           .Name("gvdb_collection_count")
-                           .Help("Current number of collections")
-                           .Register(*registry_);
-
   // Pending failed tiered-upload gauge. Non-zero means sealed segments are
   // stranded on local disk and have not reached object storage.
   tiered_upload_failed_pending_ =
@@ -177,6 +165,7 @@ bool MetricsRegistry::StartMetricsServer(int port) {
 
     // Register our registry with the exposer
     exposer_->RegisterCollectable(registry_);
+    exposer_->RegisterCollectable(collection_gauges_);
 
     Logger::Instance().Info("Metrics server started on {}/metrics", bind_address);
     return true;
@@ -299,14 +288,6 @@ void MetricsRegistry::RecordUpdateMetadataLatency(const std::string& collection_
 // ============================================================================
 // System Metrics
 // ============================================================================
-
-void MetricsRegistry::SetVectorCount(const std::string& collection_name, uint64_t count) {
-  vector_count_->Add({{"collection", collection_name}}).Set(static_cast<double>(count));
-}
-
-void MetricsRegistry::SetCollectionCount(uint64_t count) {
-  collection_count_->Add({}).Set(static_cast<double>(count));
-}
 
 void MetricsRegistry::SetPendingFailedUploads(uint64_t count) {
   tiered_upload_failed_pending_->Add({}).Set(static_cast<double>(count));

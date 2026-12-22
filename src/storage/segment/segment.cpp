@@ -135,14 +135,14 @@ void Segment::ApplyUnlocked(const SegmentChange& change) {
     case SegmentChangeKind::kAdd:
       if (!change.metadata.empty()) memory_usage_ += change.ids.size() * kMetadataBytesEstimate;
       InsertUnlocked(change);
-      return;
+      break;
     case SegmentChangeKind::kUpsert:
       RemoveUnlocked(change.ids);
       InsertUnlocked(change);
-      return;
+      break;
     case SegmentChangeKind::kDelete:
       RemoveUnlocked(change.ids);
-      return;
+      break;
     case SegmentChangeKind::kSetMetadata:
       // The scalar indexes list the vector under the values of its metadata.
       // Take it out under the old values and add it under the new ones, or a
@@ -154,9 +154,9 @@ void Segment::ApplyUnlocked(const SegmentChange& change) {
         stored = change.metadata[i];
         scalar_indexes_.IndexVector(id_uint, stored);
       }
-      return;
+      break;
   }
-  std::unreachable();
+  vector_count_ = vectors_.size();
 }
 
 void Segment::InsertUnlocked(const SegmentChange& change) {
@@ -498,6 +498,7 @@ void Segment::KeepShardForRestore(const core::ShardScope& shard) {
   if (others.empty()) return;
 
   RemoveUnlocked(others);
+  vector_count_ = vectors_.size();
   index_.reset();
   text_index_.reset();
   sparse_index_.reset();
@@ -506,15 +507,6 @@ void Segment::KeepShardForRestore(const core::ShardScope& shard) {
 core::SegmentState Segment::GetState() const {
   std::shared_lock lock(mutex_);
   return state_;
-}
-
-size_t Segment::GetVectorCount() const {
-  std::shared_lock lock(mutex_);
-
-  if (index_) {
-    return index_->GetVectorCount();
-  }
-  return vectors_.size();
 }
 
 size_t Segment::GetMemoryUsage() const {

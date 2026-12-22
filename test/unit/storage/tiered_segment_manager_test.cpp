@@ -374,6 +374,26 @@ TEST_CASE_FIXTURE(TieredTest, "A new segment does not take the id of an uploaded
   CHECK_EQ(core::ToUInt32(*created), uploaded.segment_id + 1);
 }
 
+TEST_CASE_FIXTURE(TieredTest, "CountVectors does not load a segment that is only remote") {
+  ManifestEntry uploaded;
+  uploaded.segment_id = 7;
+  uploaded.collection_id = core::ToUInt32(collection_id_);
+  uploaded.dimension = dimension_;
+  uploaded.vector_count = 50;
+  // The manifest is the only object, so a load of the segment would fail.
+  auto object_store = std::make_unique<InMemoryObjectStore>();
+  REQUIRE(object_store->PutObject(kManifestKey, SegmentManifest::Serialize({uploaded})).ok());
+  auto tiered =
+      MakeTieredOver(std::move(object_store), /*upload_threads=*/1, std::chrono::seconds(3)).tiered;
+  REQUIRE(tiered->LoadAllSegments().ok());
+
+  const auto counts = tiered->CountVectors();
+  REQUIRE_EQ(counts.size(), 1);
+  CHECK_EQ(counts[0].segment_id, core::MakeSegmentId(7));
+  CHECK_EQ(counts[0].collection_id, collection_id_);
+  CHECK_EQ(counts[0].vectors, 50);
+}
+
 TEST_CASE_FIXTURE(TieredTest, "DropUploadedSegmentRemovesRemoteCopy") {
   // A long retry delay keeps the marker's failed upload in place for the
   // whole test.

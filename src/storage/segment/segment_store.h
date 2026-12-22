@@ -25,6 +25,12 @@ namespace gvdb::storage {
 // Thread-safety: Implementations must be thread-safe.
 class ISegmentStore {
  public:
+  struct SegmentVectorCount {
+    core::SegmentId segment_id{};
+    core::CollectionId collection_id{};
+    uint64_t vectors = 0;
+  };
+
   virtual ~ISegmentStore() = default;
 
   // Disable copy and move
@@ -106,6 +112,10 @@ class ISegmentStore {
   // Get all segment IDs for a collection
   [[nodiscard]] virtual std::vector<core::SegmentId> GetCollectionSegments(
       core::CollectionId collection_id) const = 0;
+
+  // The vector count of every segment. It does not load a segment that is only
+  // in object storage and does not wait for an index build.
+  [[nodiscard]] virtual std::vector<SegmentVectorCount> CountVectors() const = 0;
 
   // Get segment count
   [[nodiscard]] virtual size_t GetSegmentCount() const = 0;

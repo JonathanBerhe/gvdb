@@ -113,6 +113,8 @@ sudo systemctl start grafana-server
 - `gvdb_vector_count{collection}` - Current vector count per collection
 - `gvdb_collection_count` - Current number of collections
 
+The single-node server exports both gauges. In a cluster, only the coordinator that is the Raft leader exports them. Its vector counts come from the heartbeats of the data nodes, so they can be 10 seconds old.
+
 ## Dashboard Customization
 
 ### Add New Panel
