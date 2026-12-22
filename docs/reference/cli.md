@@ -40,7 +40,6 @@ gvdb-coordinator \
 |------|-------------|
 | `--node-id ID` | Node ID. Unique per coordinator. Default `1`. |
 | `--bind-address ADDR` | gRPC bind address. Default `0.0.0.0:50051`. |
-| `--advertise-address ADDR` | The coordinator reads this flag but does not use it. |
 | `--raft-address ADDR` | Raft bind address. Only the port is used, because NuRaft binds `0.0.0.0`. Default `0.0.0.0:8300`. Raft traffic uses the mutual TLS of `cluster.internal_tls`. |
 | `--raft-advertise-address ADDR` | The Raft address that peers dial. In Kubernetes, set it to the pod FQDN. Default: `--raft-address`. |
 | `--raft-peers LIST` | Raft peers as `id:host:port`. The flag turns on multi-node mode. |
@@ -68,7 +67,6 @@ gvdb-data-node \
 | `--data-dir PATH` | Data folder. Default `/tmp/gvdb/data_node`. |
 | `--coordinator LIST` | Coordinator addresses. The node sends its heartbeat to the first one. Without this flag, the node runs alone. |
 | `--config FILE` | YAML configuration file: the cluster certificate (`cluster.internal_tls`), the object store and the audit log. Required. |
-| `--memory-limit-gb SIZE` | Shown in the startup banner. The data node does not apply this limit. Default `8`. |
 | `--drain-wait-seconds SEC` | At shutdown, the longest time to wait for the coordinator to move the shards off the node. Default `15`. |
 | `--help`, `-h` | Show the usage text. |
 
@@ -90,7 +88,6 @@ gvdb-query-node \
 | `--data-dir PATH` | Cache folder. Default `/tmp/gvdb/query_node`. |
 | `--coordinator LIST` | Coordinator addresses. The node sends its heartbeat to the first one. |
 | `--config FILE` | YAML configuration file: the cluster certificate (`cluster.internal_tls`). Required. |
-| `--memory-limit-gb SIZE` | Shown in the startup banner. The query node does not apply this limit. Default `16`. |
 | `--help`, `-h` | Show the usage text. |
 
 ## `gvdb-proxy`
@@ -120,7 +117,7 @@ The cluster programs read these environment variables. When a variable is set an
 | Variable | Read by | Replaces |
 |----------|---------|----------|
 | `GVDB_BIND_ADDRESS` | coordinator, data node, query node, proxy | `--bind-address` |
-| `GVDB_ADVERTISE_ADDRESS` | coordinator, data node, query node | `--advertise-address` |
+| `GVDB_ADVERTISE_ADDRESS` | data node, query node | `--advertise-address` |
 | `GVDB_DATA_DIR` | coordinator, data node, query node, proxy | `--data-dir` |
 | `GVDB_RAFT_ADDRESS` | coordinator | `--raft-address` |
 | `GVDB_RAFT_ADVERTISE_ADDRESS` | coordinator | `--raft-advertise-address` |

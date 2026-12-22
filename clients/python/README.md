@@ -74,7 +74,7 @@ result = client.import_csv("data.csv", "embeddings")
 result = client.import_h5ad("adata.h5ad", "cells", embedding_key="X_pca")
 ```
 
-All importers accept `mode="upsert"` (default, idempotent) or `mode="stream_insert"` (faster, no resume). See `ImportResult` for batch counts, timing, and failure tracking.
+All importers accept `mode="upsert"` (default, a second run adds no duplicates) or `mode="stream_insert"` (faster, no resume). See `ImportResult` for batch counts, timing, and failure tracking.
 
 ### Optional dependency extras
 
