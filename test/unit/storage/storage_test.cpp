@@ -1478,6 +1478,34 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentUpsertMixed") {
   CHECK_EQ(segment.GetVectorCount(), 5);  // 1 + (2,3 replaced) + 4,5
 }
 
+TEST_CASE_FIXTURE(StorageTest, "A segment counts the bytes of its sparse vectors") {
+  storage::Segment segment(core::MakeSegmentId(1), collection_id_, 4, core::MetricType::L2);
+  const std::vector<core::Vector> vectors = {core::Vector(std::vector<float>{1, 0, 0, 0}),
+                                             core::Vector(std::vector<float>{0, 1, 0, 0})};
+  const auto ids = CreateTestVectorIds(2);
+  const std::unordered_map<uint64_t, core::SparseVector> sparse = {
+      {core::ToUInt64(ids[0]), core::SparseVector({{5, 1.0F}, {9, 1.0F}})}};
+  const size_t dense_bytes = vectors[0].byte_size() + vectors[1].byte_size();
+  const size_t sparse_bytes = sparse.begin()->second.byte_size();
+  REQUIRE_GT(sparse_bytes, 0);
+
+  // A second upsert of the same vectors takes no more memory.
+  for (int i = 0; i < 2; ++i) {
+    REQUIRE(segment.UpsertVectors(vectors, ids, {}, sparse).ok());
+    CHECK_EQ(segment.GetMemoryUsage(), dense_bytes + sparse_bytes);
+  }
+
+  // A loaded segment counts the same bytes, and a delete gives them back.
+  auto bytes = segment.SerializeToBytes();
+  REQUIRE(bytes.ok());
+  auto loaded = storage::Segment::DeserializeFromBytes(*bytes);
+  INFO(loaded.status().message());
+  REQUIRE(loaded.ok());
+  CHECK_EQ((*loaded)->GetMemoryUsage(), dense_bytes + sparse_bytes);
+  REQUIRE((*loaded)->DeleteVectors(ids).ok());
+  CHECK_EQ((*loaded)->GetMemoryUsage(), 0);
+}
+
 // ============================================================================
 // Range Search Tests
 // ============================================================================
