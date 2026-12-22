@@ -1449,6 +1449,134 @@ TEST_CASE_FIXTURE(PrimarySwapTest, "A swap that fails leaves the shard on its pr
   CHECK_EQ(Term(), new_->promoted_terms->back());
 }
 
+// Three data nodes and a collection of one shard with two copies. Each node
+// sends a heartbeat until the test stops it.
+class LostNodeTest {
+ public:
+  LostNodeTest() {
+    shard_manager_ = std::make_shared<ShardManager>(1, ShardingStrategy::HASH);
+    node_registry_ =
+        std::make_shared<NodeRegistry>(std::chrono::seconds(30), [this] { return now_; });
+    factory_ = std::make_shared<MockClientFactory>();
+    for (uint32_t id = 1; id <= 3; ++id) {
+      nodes_[id - 1].list_stored = true;
+      factory_->client_map[Address(id)] = &nodes_[id - 1];
+      REQUIRE(shard_manager_->RegisterNode(core::MakeNodeId(id)).ok());
+    }
+    coordinator_ = std::make_unique<Coordinator>(shard_manager_, node_registry_,
+                                                 CoordinatorOptions{.client_factory = factory_});
+    Pass();
+    REQUIRE(coordinator_
+                ->CreateCollection("docs", 4, core::MetricType::L2, core::IndexType::FLAT,
+                                   /*replication_factor=*/2)
+                .ok());
+    primary_ = Primary();
+    REQUIRE_EQ(Replicas().size(), 1);
+    replica_ = Replicas()[0];
+    third_ = 6 - primary_ - replica_;
+    // The replica has a copy of each segment.
+    *nodes_[replica_ - 1].stored = *nodes_[primary_ - 1].stored;
+  }
+
+  static std::string Address(uint32_t id) { return "node" + std::to_string(id) + ":50051"; }
+
+  // One health check, a minute after the one before.
+  void Pass() {
+    now_ += std::chrono::minutes(1);
+    for (uint32_t id = 1; id <= 3; ++id) {
+      if (down_.contains(id)) continue;
+      proto::internal::NodeInfo info;
+      info.set_node_id(id);
+      info.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+      info.set_status(draining_.contains(id) ? proto::internal::NodeStatus::NODE_STATUS_DRAINING
+                                             : proto::internal::NodeStatus::NODE_STATUS_READY);
+      info.set_grpc_address(Address(id));
+      node_registry_->UpdateNode(info);
+    }
+    coordinator_->RunHealthCheckCycle();
+  }
+
+  uint32_t Primary() const {
+    return core::ToUInt32(shard_manager_->GetPrimaryNode(core::MakeShardId(0)).value());
+  }
+  std::vector<uint32_t> Replicas() const {
+    const auto nodes = shard_manager_->GetReplicaNodes(core::MakeShardId(0)).value();
+    std::vector<uint32_t> ids;
+    ids.reserve(nodes.size());
+    for (const auto node : nodes) {
+      ids.push_back(core::ToUInt32(node));
+    }
+    return ids;
+  }
+
+  std::chrono::steady_clock::time_point now_{std::chrono::hours(1)};
+  std::set<uint32_t> down_;
+  std::set<uint32_t> draining_;
+  std::shared_ptr<ShardManager> shard_manager_;
+  std::shared_ptr<NodeRegistry> node_registry_;
+  std::shared_ptr<MockClientFactory> factory_;
+  std::array<MockClient, 3> nodes_;
+  std::unique_ptr<Coordinator> coordinator_;
+  uint32_t primary_ = 0;
+  uint32_t replica_ = 0;
+  uint32_t third_ = 0;
+};
+
+TEST_CASE_FIXTURE(LostNodeTest, "A shard gets a new replica when a node leaves") {
+  uint32_t expected_primary = replica_;
+  SUBCASE("the primary fails") { down_ = {primary_}; }
+  SUBCASE("the primary drains") { draining_ = {primary_}; }
+  SUBCASE("the replica fails") {
+    down_ = {replica_};
+    expected_primary = primary_;
+  }
+  for (int i = 0; i < 2; ++i) {
+    Pass();
+    CHECK_EQ(Primary(), expected_primary);
+    CHECK_EQ(Replicas(), std::vector<uint32_t>{third_});
+  }
+}
+
+TEST_CASE_FIXTURE(LostNodeTest, "A failover that fails is tried again") {
+  auto& promote_status = *nodes_[replica_ - 1].promote_status;
+  promote_status = {grpc::StatusCode::UNAVAILABLE, "node busy"};
+  down_ = {primary_};
+  Pass();
+  CHECK_EQ(Primary(), primary_);
+  promote_status = grpc::Status::OK;
+  Pass();
+  CHECK_EQ(Primary(), replica_);
+}
+
+TEST_CASE_FIXTURE(LostNodeTest, "A failover waits for a replica that is down too") {
+  down_ = {primary_, replica_};
+  Pass();
+  // The replica has the only other copy, so the shard map must not forget it.
+  CHECK_EQ(Primary(), primary_);
+  CHECK_EQ(Replicas(), std::vector<uint32_t>{replica_});
+  CHECK(nodes_[third_ - 1].copies->empty());
+
+  down_ = {primary_};
+  Pass();
+  CHECK_EQ(Primary(), replica_);
+}
+
+TEST_CASE_FIXTURE(LostNodeTest, "A shard gets no new replica while its primary is down") {
+  down_ = {replica_, third_};
+  Pass();
+  CHECK(Replicas().empty());
+
+  down_ = {primary_};
+  Pass();
+  CHECK_EQ(Primary(), primary_);
+  CHECK(Replicas().empty());
+
+  down_.clear();
+  Pass();
+  CHECK_EQ(Primary(), primary_);
+  CHECK_EQ(Replicas().size(), 1);
+}
+
 // ============================================================================
 // Shard Rebalancing Tests
 // ============================================================================
@@ -1671,6 +1799,19 @@ TEST_CASE_FIXTURE(ShardManagerTest, "SetShardState_Transitions") {
   auto active = shard_manager_->GetShardState(sid);
   REQUIRE(active.ok());
   CHECK_EQ(*active, ShardState::ACTIVE);
+}
+
+TEST_CASE_FIXTURE(ShardManagerTest, "The primary of a shard is not one of its replicas") {
+  const auto shard = core::MakeShardId(0);
+  const auto node1 = core::MakeNodeId(1);
+  const auto node2 = core::MakeNodeId(2);
+  REQUIRE(shard_manager_->SetPrimaryNode(shard, node1).ok());
+  CHECK_FALSE(shard_manager_->AddReplica(shard, node1).ok());
+  REQUIRE(shard_manager_->AddReplica(shard, node2).ok());
+
+  SUBCASE("at the next term") { REQUIRE(shard_manager_->SetPrimaryNode(shard, node2).ok()); }
+  SUBCASE("at a given term") { REQUIRE(shard_manager_->SetPrimaryNode(shard, node2, 9).ok()); }
+  CHECK(shard_manager_->GetReplicaNodes(shard).value().empty());
 }
 
 TEST_CASE_FIXTURE(ShardManagerTest, "SetShardState_NotFound") {

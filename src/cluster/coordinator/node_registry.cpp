@@ -159,6 +159,12 @@ std::vector<RegisteredNode> NodeRegistry::GetRoutableNodesByType(
   return result;
 }
 
+bool NodeRegistry::IsNodeHealthy(uint32_t node_id) const {
+  std::shared_lock lock(mutex_);
+  const auto it = nodes_.find(node_id);
+  return it != nodes_.end() && it->second.IsHealthy(heartbeat_timeout_, clock_());
+}
+
 bool NodeRegistry::IsNodeRoutable(uint32_t node_id) const {
   std::shared_lock lock(mutex_);
   auto it = nodes_.find(node_id);

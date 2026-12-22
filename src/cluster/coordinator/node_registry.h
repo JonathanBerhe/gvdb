@@ -82,6 +82,10 @@ class NodeRegistry {
   // selecting targets for new work (insert, query routing, replica placement).
   std::vector<RegisteredNode> GetRoutableNodesByType(proto::internal::NodeType type) const;
 
+  // Whether the node sent a heartbeat within the timeout. A node that drains
+  // is healthy too.
+  bool IsNodeHealthy(uint32_t node_id) const;
+
   // Convenience: "is this specific node routable right now?" using the
   // registry's configured heartbeat timeout. Callers that only have a node_id
   // should prefer this over constructing a RegisteredNode and calling

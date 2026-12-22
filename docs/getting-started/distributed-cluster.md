@@ -83,7 +83,8 @@ Collections are distributed across data nodes using consistent hashing (150 virt
 ## Replication and fault tolerance
 
 - Data nodes replicate segments for durability; replica count is configurable per collection.
-- The coordinator auto-detects node failures via heartbeat and promotes replicas.
+- If a data node sends no heartbeat for 30 seconds, the coordinator gives each of its primary shards to a healthy replica. If that fails, or if no replica is healthy, the coordinator tries again at each health check (every 5 seconds). The shard takes no writes until then.
+- If a shard has fewer replicas than its collection asks for, the coordinator copies the shard to another healthy data node.
 - When a data node shuts down, the coordinator first gives each of its primary shards to a replica. The shard takes no writes while the replica gets the last changes. The proxy tries a write again for a short time, and then it returns an error, so your client must be able to repeat a write.
 
 ## Persistence and tiered storage

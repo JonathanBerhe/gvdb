@@ -97,10 +97,12 @@ class ShardManager {
   // path (Coordinator::TransferPrimary): the caller has computed the
   // term on its own and wants the term written exactly. Both forms
   // reject term regressions (writing a term ≤ existing primary_term)
-  // because primary_term is monotonic by contract.
+  // because primary_term is monotonic by contract. Both take the node out of
+  // the replicas of the shard.
   absl::Status SetPrimaryNode(core::ShardId shard_id, core::NodeId node_id);
   absl::Status SetPrimaryNode(core::ShardId shard_id, core::NodeId node_id, uint64_t primary_term);
 
+  // Fails when the node is the primary or already a replica of the shard.
   absl::Status AddReplica(core::ShardId shard_id, core::NodeId node_id);
   absl::Status RemoveReplica(core::ShardId shard_id, core::NodeId node_id);
 
