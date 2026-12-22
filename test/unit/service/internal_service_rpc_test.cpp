@@ -304,6 +304,37 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "DeleteSegment_Nonexistent") {
   CHECK(response.message().find("not found") != std::string::npos);
 }
 
+TEST_CASE_FIXTURE(InternalServiceRpcTest, "A search does not find a deleted segment in the cache") {
+  const auto collection = core::MakeCollectionId(1);
+  const auto kept = core::ShardSegmentId(collection, 0);
+  const auto deleted = core::ShardSegmentId(collection, 1);
+  const auto vectors = gvdb::test::RandomVectors(2, 8);
+  for (const auto id : {kept, deleted}) {
+    REQUIRE(
+        segment_store_
+            ->CreateSegmentWithId(id, collection, 8, core::MetricType::L2, core::IndexType::FLAT)
+            .ok());
+  }
+  REQUIRE(segment_store_->WriteVectors(kept, {vectors[0]}, {core::MakeVectorId(1)}).ok());
+  REQUIRE(segment_store_->WriteVectors(deleted, {vectors[1]}, {core::MakeVectorId(2)}).ok());
+
+  auto before = query_executor_->Search(collection, vectors[1], 10);
+  REQUIRE(before.ok());
+  REQUIRE_EQ(before->entries.size(), 2);
+
+  grpc::ServerContext ctx;
+  proto::internal::DeleteSegmentRequest request;
+  request.set_segment_id(core::ToUInt32(deleted));
+  proto::internal::DeleteSegmentResponse response;
+  REQUIRE(service_->DeleteSegment(&ctx, &request, &response).ok());
+  REQUIRE(response.success());
+
+  auto after = query_executor_->Search(collection, vectors[1], 10);
+  REQUIRE(after.ok());
+  REQUIRE_EQ(after->entries.size(), 1);
+  CHECK_EQ(core::ToUInt64(after->entries[0].id), 1);
+}
+
 TEST_CASE_FIXTURE(InternalServiceRpcTest, "GetSegment_InvalidId") {
   auto status = FetchSegment(0).status;
 

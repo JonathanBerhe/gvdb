@@ -48,16 +48,26 @@ class QueryCache {
  public:
   explicit QueryCache(size_t max_entries = 10000);
 
-  // Lookup a cached result. Returns nullopt on miss.
+  // Lookup a cached result. Returns nullopt on miss, and when the result
+  // expired (core::SearchResult::expires_at).
   std::optional<core::SearchResult> Get(const CacheKey& key, uint32_t collection_id);
 
-  // Store a result in the cache.
-  void Put(const CacheKey& key, const core::SearchResult& result, uint32_t collection_id);
+  // The version of a collection. InvalidateCollection changes it.
+  uint64_t Version(uint32_t collection_id) const;
 
-  // Invalidate all entries for a collection (call on insert/delete/drop).
+  // Store a result in the cache. `version` is the version of the collection
+  // from before the search. If it is not the current one, the search possibly
+  // missed a write, and the cache does not take the result.
+  void Put(const CacheKey& key, const core::SearchResult& result, uint32_t collection_id,
+           uint64_t version);
+
+  // Invalidate all entries for a collection. Call it after each change of the
+  // data, not before.
   void InvalidateCollection(uint32_t collection_id);
 
  private:
+  uint64_t VersionLocked(uint32_t collection_id) const;
+
   struct Entry {
     CacheKey key;
     core::SearchResult result;

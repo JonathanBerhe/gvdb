@@ -3,11 +3,17 @@
 
 #include <doctest/doctest.h>
 
+#include <chrono>
+#include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
+#include "compute/query_cache.h"
 #include "compute/query_executor.h"
 #include "core/types.h"
 #include "core/vector.h"
@@ -15,6 +21,7 @@
 #include "storage/segment/segment_manager.h"
 #include "support/temp_dir.h"
 #include "support/vectors.h"
+#include "support/wait.h"
 
 namespace gvdb::compute::test {
 namespace {
@@ -307,6 +314,137 @@ TEST_CASE_FIXTURE(ComputeTest, "SearchDifferentCollections") {
   auto result2 = executor.Search(collection_id_2, query, 10);
   REQUIRE(result2.ok());
   CHECK_EQ(result2.value().entries.size(), 10);
+}
+
+// ============================================================================
+// Query cache
+// ============================================================================
+
+// Calls `on_searched` after a search read the segments and before its caller
+// gets the result.
+class HookedSegmentManager : public storage::SegmentManager {
+ public:
+  using SegmentManager::SegmentManager;
+
+  std::function<void()> on_searched;
+
+  absl::StatusOr<core::SearchResult> SearchCollection(core::CollectionId collection_id,
+                                                      const core::Vector& query,
+                                                      int k) const override {
+    auto result = SegmentManager::SearchCollection(collection_id, query, k);
+    if (on_searched) on_searched();
+    return result;
+  }
+};
+
+// One collection of dimension 2, with a growing segment and an executor that
+// has a cache.
+class CachedSearchTest {
+ public:
+  CachedSearchTest() {
+    auto created = store_.CreateSegment(collection_, 2, core::MetricType::L2);
+    REQUIRE(created.ok());
+    segment_ = store_.GetSegment(*created);
+    REQUIRE(segment_ != nullptr);
+  }
+
+  // Adds a vector at (x, 0) with the metadata {"kind": "a"}.
+  void Add(uint64_t id, float x, std::optional<int64_t> expiry = std::nullopt) {
+    std::unordered_map<uint64_t, int64_t> expiries;
+    if (expiry) expiries[id] = *expiry;
+    core::Metadata metadata;
+    metadata["kind"] = std::string("a");
+    REQUIRE(segment_
+                ->AddVectorsWithMetadata({core::Vector(std::vector<float>{x, 0.0f})},
+                                         {core::MakeVectorId(id)}, {metadata}, expiries)
+                .ok());
+  }
+
+  void Seal() {
+    core::IndexConfig config;
+    config.index_type = core::IndexType::FLAT;
+    config.dimension = 2;
+    config.metric_type = core::MetricType::L2;
+    REQUIRE(store_.SealSegment(segment_->GetId(), config).ok());
+  }
+
+  // The IDs of the nearest vectors to (0, 0), closest first.
+  std::vector<uint64_t> Nearest(int k, const std::string& filter = "") {
+    auto found =
+        executor_.Search(collection_, core::Vector(std::vector<float>{0.0f, 0.0f}), k, filter);
+    REQUIRE(found.ok());
+    std::vector<uint64_t> ids;
+    for (const auto& entry : found->entries) ids.push_back(core::ToUInt64(entry.id));
+    return ids;
+  }
+
+  gvdb::test::ScopedTempDir dir_{"gvdb_cached_search_test"};
+  index::IndexFactory indexes_;
+  HookedSegmentManager store_{dir_.str(), &indexes_};
+  core::CollectionId collection_ = core::MakeCollectionId(1);
+  std::shared_ptr<storage::Segment> segment_;
+  std::shared_ptr<QueryCache> cache_ = std::make_shared<QueryCache>();
+  QueryExecutor executor_{store_, nullptr, cache_};
+};
+
+TEST_CASE("The cache takes only a result of the current version") {
+  constexpr uint32_t kCollection = 1;
+  const std::vector<float> query{0.0f, 0.0f};
+  const auto key = MakeCacheKey(core::MakeCollectionId(kCollection), query.data(), query.size(), 1);
+  const auto result_with = [](uint64_t id) {
+    core::SearchResult result;
+    result.AddEntry(core::MakeVectorId(id), 0.0f);
+    return result;
+  };
+  QueryCache cache;
+  const auto old_version = cache.Version(kCollection);
+  cache.Put(key, result_with(1), kCollection, old_version);
+  cache.InvalidateCollection(kCollection);
+
+  cache.Put(key, result_with(1), kCollection, old_version);
+  CHECK_FALSE(cache.Get(key, kCollection).has_value());
+
+  cache.Put(key, result_with(2), kCollection, cache.Version(kCollection));
+  const auto cached = cache.Get(key, kCollection);
+  REQUIRE(cached.has_value());
+  CHECK(cached->entries.at(0).id == core::MakeVectorId(2));
+}
+
+TEST_CASE_FIXTURE(CachedSearchTest, "A write during a search does not leave the old result") {
+  using Ids = std::vector<uint64_t>;
+  Add(1, 2.0f);
+
+  store_.on_searched = [this] {
+    store_.on_searched = nullptr;
+    Add(2, 1.0f);
+    cache_->InvalidateCollection(core::ToUInt32(collection_));
+  };
+  // The search read the segment before the write.
+  CHECK(Nearest(10) == Ids{1});
+
+  CHECK(Nearest(10) == Ids{2, 1});
+}
+
+TEST_CASE_FIXTURE(CachedSearchTest, "A cached result ends when one of its vectors expires") {
+  using Ids = std::vector<uint64_t>;
+  const int64_t soon = storage::Segment::NowEpochSeconds() + 2;
+  Add(1, 1.0f, soon);
+  Add(2, 2.0f);
+  Add(3, 3.0f, soon + 3600);
+  const std::string filter = "kind = 'a'";
+
+  bool sealed = false;
+  SUBCASE("growing segment") {}
+  SUBCASE("sealed segment") { sealed = true; }
+  if (sealed) Seal();
+
+  REQUIRE(Nearest(2) == Ids{1, 2});
+  REQUIRE(Nearest(2, filter) == Ids{1, 2});
+
+  const auto expired = [&] { return storage::Segment::NowEpochSeconds() >= soon; };
+  REQUIRE(gvdb::test::WaitFor(expired));
+  CHECK(Nearest(2) == Ids{2, 3});
+  CHECK(Nearest(2, filter) == Ids{2, 3});
 }
 
 }  // namespace

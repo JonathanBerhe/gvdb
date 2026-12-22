@@ -368,6 +368,10 @@ class Segment {
   // Compute distance between two vectors using the segment's metric
   [[nodiscard]] float ComputeDistance(const core::Vector& a, const core::Vector& b) const;
 
+  // Sets the time at which the first vector of `result` expires. Caller must
+  // hold the lock.
+  void SetExpiryUnlocked(core::SearchResult& result) const;
+
   // Brute-force search over in-memory vectors. Caller must hold the lock.
   [[nodiscard]] absl::StatusOr<core::SearchResult> BruteForceSearchUnlocked(
       const core::Vector& query, int k) const;
