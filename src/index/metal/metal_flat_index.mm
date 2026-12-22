@@ -9,17 +9,15 @@
 #include <Metal/Metal.hpp>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
-#include <numeric>
 #include <utility>
 
 #include "absl/strings/str_cat.h"
 
-namespace gvdb {
-namespace index {
-namespace metal {
+namespace gvdb::index::metal {
 
 MetalFlatIndex::MetalFlatIndex(core::Dimension dimension, core::MetricType metric)
     : dimension_(dimension), metric_type_(metric) {}
@@ -35,7 +33,7 @@ void MetalFlatIndex::RebuildGpuBuffer() {
   }
 }
 
-std::string MetalFlatIndex::KernelName() const {
+std::string_view MetalFlatIndex::KernelName() const {
   switch (metric_type_) {
     case core::MetricType::L2:
       return "l2_distance";
@@ -50,11 +48,14 @@ std::string MetalFlatIndex::KernelName() const {
 core::SearchResult MetalFlatIndex::TopK(const float* distances, size_t nb, int k) const {
   // The kernels write canonical distances, so the closest come first.
   std::vector<size_t> indices(nb);
-  std::iota(indices.begin(), indices.end(), 0);
+  for (size_t i = 0; i < nb; ++i) {
+    indices[i] = i;
+  }
 
   size_t actual_k = std::min(static_cast<size_t>(k), nb);
-  std::partial_sort(indices.begin(), indices.begin() + actual_k, indices.end(),
-                    [distances](size_t a, size_t b) { return distances[a] < distances[b]; });
+  std::ranges::partial_sort(
+      indices, indices.begin() + static_cast<std::ptrdiff_t>(actual_k),
+      [distances](size_t a, size_t b) { return distances[a] < distances[b]; });
 
   core::SearchResult result(actual_k);
   for (size_t i = 0; i < actual_k; ++i) {
@@ -235,8 +236,8 @@ absl::Status MetalFlatIndex::Serialize(const std::string& path) const {
   }
 
   // Header: dimension, metric, count
-  uint32_t dim = static_cast<uint32_t>(dimension_);
-  uint32_t metric = static_cast<uint32_t>(metric_type_);
+  auto dim = static_cast<uint32_t>(dimension_);
+  auto metric = static_cast<uint32_t>(metric_type_);
   uint64_t count = ids_.size();
 
   file.write(reinterpret_cast<const char*>(&dim), sizeof(dim));
@@ -311,8 +312,6 @@ core::IndexType MetalFlatIndex::GetIndexType() const {
   return core::IndexType::FLAT;  // Drop-in for FLAT: same type
 }
 
-}  // namespace metal
-}  // namespace index
-}  // namespace gvdb
+}  // namespace gvdb::index::metal
 
 #endif  // GVDB_HAS_METAL
