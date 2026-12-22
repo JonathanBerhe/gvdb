@@ -130,8 +130,8 @@ absl::StatusOr<size_t> Coordinator::CopyShard(
         continue;
       }
     }
-    const auto status = ReplicateSegmentData(
-        core::MakeSegmentId(static_cast<uint32_t>(segment.segment_id())), source, target, end);
+    const auto status =
+        ReplicateSegmentData(core::MakeSegmentId(segment.segment_id()), source, target, end);
     result.Update(status);
     if (status.ok()) ++copied;
   }
@@ -174,7 +174,7 @@ absl::Status Coordinator::ReplicateSegmentData(
   };
 
   proto::internal::GetSegmentRequest request;
-  request.set_segment_id(static_cast<uint64_t>(core::ToUInt32(segment_id)));
+  request.set_segment_id(core::ToUInt64(segment_id));
   grpc::ClientContext source_context;
   source_context.set_deadline(deadline);
   auto source = source_client->GetSegment(&source_context, request);
@@ -222,7 +222,7 @@ absl::Status Coordinator::ReplicateSegmentData(
   }
 
   common::Logger::Instance().Info("Replicated segment {} from node {} to node {}",
-                                  core::ToUInt32(segment_id), core::ToUInt32(source_node),
+                                  core::ToUInt64(segment_id), core::ToUInt32(source_node),
                                   core::ToUInt32(target_node));
   return absl::OkStatus();
 }

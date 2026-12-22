@@ -1411,7 +1411,7 @@ TEST_CASE_FIXTURE(PrimarySwapTest, "A swap takes a collection that comes during 
   const auto metadata = coordinator_->GetCollectionMetadata("late");
   REQUIRE(metadata.ok());
   CHECK(std::ranges::contains(*old_->sent,
-                              core::ToUInt32(core::ShardSegmentId(metadata->collection_id, 0))));
+                              core::ToUInt64(core::ShardSegmentId(metadata->collection_id, 0))));
 }
 
 TEST_CASE_FIXTURE(PrimarySwapTest, "A swap that fails leaves the shard on its primary") {
@@ -1653,7 +1653,7 @@ class RebalanceMoveTest {
     const uint32_t collection = core::ToUInt32(metadata->collection_id);
     for (auto& mock : mocks_) mock.stored->clear();
     *mocks_[0].stored = {
-        {core::ToUInt32(core::ShardSegmentId(metadata->collection_id, 0)), collection},
+        {core::ToUInt64(core::ShardSegmentId(metadata->collection_id, 0)), collection},
         {900, collection}};
 
     REQUIRE(shard_manager_->SetPrimaryNode(shard_, node2_).ok());

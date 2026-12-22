@@ -1428,7 +1428,7 @@ TEST_CASE_FIXTURE(StorageTest, "A load reads the saved index and builds only a m
     factory.builds = 0;
     if (!file_exists) {
       REQUIRE(std::filesystem::remove(std::filesystem::path(test_dir_) /
-                                      absl::StrCat("segment_", core::ToUInt32(id)) /
+                                      absl::StrCat("segment_", core::ToUInt64(id)) /
                                       "index.faiss"));
     }
     storage::SegmentManager store(test_dir_, &factory);
@@ -2273,27 +2273,27 @@ TEST_CASE_FIXTURE(RotationTest, "A rotated segment never takes the id of a shard
   REQUIRE(manager_->LoadAllSegments().ok());
   auto rotated = manager_->GetWritableSegment(collection_id_, 0, 0);
   REQUIRE(rotated != nullptr);
-  CHECK_GE(core::ToUInt32(rotated->GetId()), core::kFirstStoreSegmentId);
+  CHECK_GE(core::ToUInt64(rotated->GetId()), core::kFirstStoreSegmentId);
 
   // The second shard of collection 2 moves to this node.
   CHECK(create(second_shard, other).ok());
 }
 
-TEST_CASE_FIXTURE(RotationTest, "A new segment gets an id above every reserved id") {
-  const auto first = manager_->CreateSegment(collection_id_, dimension_, metric_);
-  REQUIRE(first.ok());
-  const auto reserved = core::MakeSegmentId(core::ToUInt32(*first) + 100);
-
-  manager_->ReserveSegmentId(reserved);
-  const auto second = manager_->CreateSegment(collection_id_, dimension_, metric_);
-  REQUIRE(second.ok());
-  CHECK_GT(core::ToUInt32(*second), core::ToUInt32(reserved));
-
-  // The id of a shard changes nothing.
-  manager_->ReserveSegmentId(core::ShardSegmentId(collection_id_, 0));
-  const auto third = manager_->CreateSegment(collection_id_, dimension_, metric_);
-  REQUIRE(third.ok());
-  CHECK_EQ(core::ToUInt32(*third), core::ToUInt32(*second) + 1);
+// Two data nodes start at the same time and copy their segments to each other.
+TEST_CASE_FIXTURE(RotationTest, "Two stores never give the same id to a new segment") {
+  const test::ScopedTempDir other_dir{"gvdb_other_node"};
+  storage::SegmentManager other(other_dir.str(), index_factory_.get(), kTinyMaxSize);
+  std::set<core::SegmentId> ids;
+  constexpr size_t kSegments = 50;
+  for (size_t i = 0; i < kSegments; ++i) {
+    for (auto* store : {manager_.get(), &other}) {
+      const auto id = store->CreateSegment(collection_id_, dimension_, metric_);
+      REQUIRE(id.ok());
+      CHECK_GE(core::ToUInt64(*id), core::kFirstStoreSegmentId);
+      ids.insert(*id);
+    }
+  }
+  CHECK_EQ(ids.size(), 2 * kSegments);
 }
 
 TEST_CASE_FIXTURE(RotationTest, "SetSealCallback_ThreadSafe") {

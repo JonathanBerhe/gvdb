@@ -120,7 +120,7 @@ absl::StatusOr<ShardBackupResult> BackupManager::RunShardBackup(
   auto segment_ids = segment_store->GetShardSegments(collection_id, core::ToUInt16(shard_id));
   // Sort for deterministic manifest ordering: tests rely on it.
   std::ranges::sort(segment_ids, [](core::SegmentId a, core::SegmentId b) {
-    return core::ToUInt32(a) < core::ToUInt32(b);
+    return core::ToUInt64(a) < core::ToUInt64(b);
   });
 
   for (auto seg_id : segment_ids) {

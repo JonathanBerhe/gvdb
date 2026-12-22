@@ -29,7 +29,7 @@ namespace gvdb::storage {
 namespace {
 
 // The last character is the version of the format.
-constexpr std::string_view kMark = "GVDBLOG3";
+constexpr std::string_view kMark = "GVDBLOG4";
 constexpr size_t kFrameBytes = sizeof(uint64_t) + sizeof(uint32_t);
 
 absl::Status FileError(std::string_view what, const std::string& path) {

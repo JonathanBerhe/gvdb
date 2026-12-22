@@ -22,7 +22,7 @@ namespace {
 
 // The start of the byte format of a segment. Change it when the format
 // changes, so that no file or copy is read with the wrong layout.
-constexpr std::string_view kBytesMagic = "GVDBSEG3";
+constexpr std::string_view kBytesMagic = "GVDBSEG4";
 
 }  // namespace
 
@@ -37,11 +37,11 @@ absl::Status Segment::Flush(const std::string& base_path) {
 
   if (!index_) {
     return absl::FailedPreconditionError(
-        absl::StrCat("Segment ", core::ToUInt32(id_), " has no index"));
+        absl::StrCat("Segment ", core::ToUInt64(id_), " has no index"));
   }
 
   // Segment directory (must be created by SegmentManager before calling Flush)
-  std::string segment_path = absl::StrCat(base_path, "/segment_", core::ToUInt32(id_));
+  std::string segment_path = absl::StrCat(base_path, "/segment_", core::ToUInt64(id_));
 
   // The flushed segment is valid when metadata.txt is there, so that file
   // comes last.
@@ -65,7 +65,7 @@ absl::Status Segment::Flush(const std::string& base_path) {
 
   return common::WriteFileAtomically(
       absl::StrCat(segment_path, "/metadata.txt"),
-      absl::StrCat("segment_id=", core::ToUInt32(id_), "\n",                //
+      absl::StrCat("segment_id=", core::ToUInt64(id_), "\n",                //
                    "collection_id=", core::ToUInt32(collection_id_), "\n",  //
                    "shard_index=", shard_index_, "\n",                      //
                    "dimension=", dimension_, "\n",                          //
@@ -138,7 +138,7 @@ absl::StatusOr<std::shared_ptr<SegmentLog>> Segment::WriteLogUnlocked(
 absl::StatusOr<std::unique_ptr<Segment>> Segment::LoadFromLog(const std::string& base_path,
                                                               core::SegmentId id,
                                                               size_t max_segment_size) {
-  const std::string path = absl::StrCat(base_path, "/segment_", core::ToUInt32(id), "/wal.log");
+  const std::string path = absl::StrCat(base_path, "/segment_", core::ToUInt64(id), "/wal.log");
   std::unique_ptr<Segment> segment;
   ASSIGN_OR_RETURN(auto log,
                    SegmentLog::Open(
@@ -146,7 +146,7 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::LoadFromLog(const std::string&
                        [&](const SegmentLogHeader& header) -> absl::Status {
                          if (header.segment_id != id) {
                            return absl::DataLossError(absl::StrCat(
-                               path, " is the log of segment ", core::ToUInt32(header.segment_id)));
+                               path, " is the log of segment ", core::ToUInt64(header.segment_id)));
                          }
                          segment =
                              std::make_unique<Segment>(id, header.collection_id, header.dimension,
@@ -187,7 +187,7 @@ absl::Status Segment::HandOverLog(absl::FunctionRef<absl::Status()> take_path) {
 absl::StatusOr<std::unique_ptr<Segment>> Segment::Load(const std::string& base_path,
                                                        core::SegmentId id) {
   // Read metadata
-  std::string segment_path = absl::StrCat(base_path, "/segment_", core::ToUInt32(id));
+  std::string segment_path = absl::StrCat(base_path, "/segment_", core::ToUInt64(id));
   std::string metadata_path = absl::StrCat(segment_path, "/metadata.txt");
 
   std::ifstream metadata_file(metadata_path);
@@ -241,7 +241,7 @@ void Segment::WriteBytes(std::ostream& ss) const {
 
   // Header: segment_id, collection_id, shard_index, dimension, metric,
   // index_type, state, version
-  uint32_t seg_id = core::ToUInt32(id_);
+  uint64_t seg_id = core::ToUInt64(id_);
   uint32_t coll_id = core::ToUInt32(collection_id_);
   uint32_t dim = dimension_;
   auto metric = static_cast<int32_t>(metric_);
@@ -315,7 +315,7 @@ absl::StatusOr<std::string> Segment::SerializeToBytes() const {
   const uint64_t vector_count = vectors_.size();
 
   common::Logger::Instance().Info("Serialized segment {} ({} vectors, {} bytes)",
-                                  core::ToUInt32(id_), vector_count, ss.str().size());
+                                  core::ToUInt64(id_), vector_count, ss.str().size());
 
   return ss.str();
 }
@@ -331,7 +331,8 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::DeserializeFromBytes(
   ss.seekg(kBytesMagic.size());
 
   // Read header
-  uint32_t seg_id, coll_id, shard_index, dim;
+  uint64_t seg_id;
+  uint32_t coll_id, shard_index, dim;
   int32_t metric, index_type, state;
   uint64_t version;
 

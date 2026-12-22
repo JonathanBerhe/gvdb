@@ -187,7 +187,7 @@ grpc::Status InternalService::ListSegments(grpc::ServerContext* /*context*/,
       if (collection_id != 0 && core::ToUInt32(segment.collection_id) != collection_id) continue;
       if (request->has_shard_id() && segment.shard_index != request->shard_id()) continue;
       auto* info = response->add_segments();
-      info->set_segment_id(core::ToUInt32(segment.segment_id));
+      info->set_segment_id(core::ToUInt64(segment.segment_id));
       info->set_collection_id(core::ToUInt32(segment.collection_id));
       info->set_shard_id(segment.shard_index);
       info->set_vector_count(segment.vectors);

@@ -178,7 +178,7 @@ class LocalCollectionResolver : public ICollectionResolver {
          << ",\"num_shards\":" << entry.num_shards << ",\"segment_ids\":[";
       for (size_t i = 0; i < entry.segment_ids.size(); ++i) {
         if (i) ss << ",";
-        ss << core::ToUInt32(entry.segment_ids[i]);
+        ss << core::ToUInt64(entry.segment_ids[i]);
       }
       ss << "]}";
     }
@@ -237,7 +237,7 @@ class LocalCollectionResolver : public ICollectionResolver {
       if (segs.size() >= 2) {
         std::string inner(segs.substr(1, segs.size() - 2));
         for (absl::string_view piece : absl::StrSplit(inner, ',', absl::SkipEmpty())) {
-          uint32_t sid = 0;
+          uint64_t sid = 0;
           if (absl::SimpleAtoi(piece, &sid)) {
             entry.segment_ids.push_back(core::MakeSegmentId(sid));
           }

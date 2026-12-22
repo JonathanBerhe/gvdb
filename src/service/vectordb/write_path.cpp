@@ -413,7 +413,7 @@ grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
     if (segment->GetState() != core::SegmentState::GROWING) {
       return rpc::ToGrpcStatus(absl::FailedPreconditionError(
           absl::StrCat("Cannot upsert vector ", core::ToUInt64(held.front()), ": segment ",
-                       core::ToUInt32(segment->GetId()), " holds it, and that segment is sealed")));
+                       core::ToUInt64(segment->GetId()), " holds it, and that segment is sealed")));
     }
     for (const auto& id : held) {
       owners[core::ToUInt64(id)] = s;

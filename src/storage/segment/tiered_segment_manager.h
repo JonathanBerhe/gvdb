@@ -72,8 +72,6 @@ class TieredSegmentManager : public ISegmentStore {
   [[nodiscard]] absl::Status ReplaceSegment(std::unique_ptr<Segment> segment,
                                             absl::FunctionRef<absl::Status()> check) override;
 
-  [[nodiscard]] core::SegmentId NewSegmentId() override;
-
   [[nodiscard]] absl::Status WriteVectors(core::SegmentId segment_id,
                                           const std::vector<core::Vector>& vectors,
                                           const std::vector<core::VectorId>& ids) override;
@@ -136,13 +134,13 @@ class TieredSegmentManager : public ISegmentStore {
   // Track in-flight and failed uploads. uploading_ and failed_uploads_ are
   // mutually exclusive: a segment is either being uploaded or waiting to retry.
   mutable std::mutex upload_mutex_;
-  std::unordered_set<uint32_t> uploading_;
-  std::unordered_map<uint32_t, FailedUploadState> failed_uploads_;
+  std::unordered_set<uint64_t> uploading_;
+  std::unordered_map<uint64_t, FailedUploadState> failed_uploads_;
   // Segments that a drop or a new copy removes from the object store. No
   // upload starts for them, a running upload stops between two files, and
   // StopUploads waits on upload_done_cv_ until their upload ends, because an
   // upload records its segment as remote at its end.
-  std::unordered_set<uint32_t> dropping_;
+  std::unordered_set<uint64_t> dropping_;
   std::condition_variable upload_done_cv_;
 
   // Background retry of failed uploads. The thread sleeps on retry_cv_ until a
@@ -165,7 +163,7 @@ class TieredSegmentManager : public ISegmentStore {
     uint64_t size_bytes;
   };
   mutable std::shared_mutex remote_mutex_;
-  std::unordered_map<uint32_t, RemoteSegmentInfo> remote_segments_;
+  std::unordered_map<uint64_t, RemoteSegmentInfo> remote_segments_;
   [[nodiscard]] bool IsRemote(core::SegmentId id) const;
 
   // A load, a drop and a new copy of a segment all change its folder, so each
@@ -173,7 +171,7 @@ class TieredSegmentManager : public ISegmentStore {
   // not lock a second one.
   std::array<std::mutex, 16> folder_mutexes_;
   std::mutex& FolderMutex(core::SegmentId id) {
-    return folder_mutexes_[core::ToUInt32(id) % folder_mutexes_.size()];
+    return folder_mutexes_[core::ToUInt64(id) % folder_mutexes_.size()];
   }
 
   // Stops the uploads of a segment and waits until a running one ends. True
@@ -223,7 +221,7 @@ class TieredSegmentManager : public ISegmentStore {
   void UpdateFailedUploadsMetricLocked() const;
 
   // True while DropSegment drops the segment with this key.
-  [[nodiscard]] bool IsDropping(uint32_t seg_key) const;
+  [[nodiscard]] bool IsDropping(uint64_t seg_key) const;
 
   // Downloads the files of a segment and loads it into the local store. The
   // caller holds the folder mutex of the segment.
@@ -250,7 +248,7 @@ class TieredSegmentManager : public ISegmentStore {
   absl::Status EnsureCollectionIsLocal(core::CollectionId collection_id);
 
   // Build S3 key for a segment file
-  [[nodiscard]] std::string MakeS3Key(uint32_t collection_id, uint32_t segment_id,
+  [[nodiscard]] std::string MakeS3Key(uint32_t collection_id, uint64_t segment_id,
                                       const std::string& filename) const;
 };
 

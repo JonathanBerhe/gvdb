@@ -35,7 +35,7 @@ absl::Status DataNode::ScheduleBuildTask(const BuildTask& task) {
   build_cv_.notify_one();
 
   common::Logger::Instance().Info("Scheduled build task for segment {}, priority: {}",
-                                  core::ToUInt32(task.segment_id), task.priority);
+                                  core::ToUInt64(task.segment_id), task.priority);
 
   return absl::OkStatus();
 }
@@ -45,13 +45,13 @@ absl::Status DataNode::BuildIndex(core::SegmentId segment_id, core::IndexType in
 
   if (segment->GetState() != core::SegmentState::GROWING) {
     return absl::FailedPreconditionError(absl::StrCat(
-        "Segment ", core::ToUInt32(segment_id),
+        "Segment ", core::ToUInt64(segment_id),
         " is not in GROWING state (current: ", std::to_underlying(segment->GetState()), ")"));
   }
 
   if (segment->GetVectorCount() == 0) {
     return absl::FailedPreconditionError(
-        absl::StrCat("Segment ", core::ToUInt32(segment_id), " is empty"));
+        absl::StrCat("Segment ", core::ToUInt64(segment_id), " is empty"));
   }
 
   // Resolve AUTO to a concrete index type + adaptive parameters
@@ -59,13 +59,13 @@ absl::Status DataNode::BuildIndex(core::SegmentId segment_id, core::IndexType in
                                              segment->GetDimension(), segment->GetMetric());
 
   common::Logger::Instance().Info("Building {} index for segment {} ({} vectors, dim={})",
-                                  std::to_underlying(config.index_type), core::ToUInt32(segment_id),
+                                  std::to_underlying(config.index_type), core::ToUInt64(segment_id),
                                   segment->GetVectorCount(), segment->GetDimension());
 
   auto status = segment_store_->SealSegment(segment_id, config);
   if (!status.ok()) {
     common::Logger::Instance().Error("Failed to build index for segment {}: {}",
-                                     core::ToUInt32(segment_id), status.message());
+                                     core::ToUInt64(segment_id), status.message());
     return status;
   }
 
@@ -77,11 +77,11 @@ absl::Status DataNode::BuildIndex(core::SegmentId segment_id, core::IndexType in
   auto flush_status = segment_store_->FlushSegment(segment_id);
   if (!flush_status.ok()) {
     common::Logger::Instance().Error("Failed to flush segment {} after seal: {}",
-                                     core::ToUInt32(segment_id), flush_status.message());
+                                     core::ToUInt64(segment_id), flush_status.message());
   }
 
   common::Logger::Instance().Info("Index built for segment {} (type={}, vectors={})",
-                                  core::ToUInt32(segment_id), std::to_underlying(config.index_type),
+                                  core::ToUInt64(segment_id), std::to_underlying(config.index_type),
                                   segment->GetVectorCount());
 
   return absl::OkStatus();
@@ -104,7 +104,7 @@ size_t DataNode::ProcessBuildQueue() {
       processed++;
     } else {
       common::Logger::Instance().Error("Build task failed for segment {}: {}",
-                                       core::ToUInt32(task.segment_id), status.message());
+                                       core::ToUInt64(task.segment_id), status.message());
     }
   }
 

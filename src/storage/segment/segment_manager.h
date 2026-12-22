@@ -87,8 +87,6 @@ class SegmentManager : public ISegmentStore {
   [[nodiscard]] absl::Status ReplaceSegment(std::unique_ptr<Segment> segment,
                                             absl::FunctionRef<absl::Status()> check) override;
 
-  [[nodiscard]] core::SegmentId NewSegmentId() override;
-
   // ========== Data Operations ==========
 
   [[nodiscard]] absl::Status WriteVectors(core::SegmentId segment_id,
@@ -109,10 +107,6 @@ class SegmentManager : public ISegmentStore {
   [[nodiscard]] absl::Status AddSegments(std::vector<std::unique_ptr<Segment>> segments) override;
 
   [[nodiscard]] std::vector<core::SegmentId> GetAllSegmentIds() const;
-
-  // Never gives `id` to a new segment. A store with a second tier calls this
-  // for the segments that exist only there.
-  void ReserveSegmentId(core::SegmentId id);
 
   void RunTTLSweepLoop(const std::atomic<bool>& shutdown) override;
 
@@ -185,9 +179,6 @@ class SegmentManager : public ISegmentStore {
   // the same temporary log. Taken before mutex_.
   std::mutex install_mutex_;
 
-  // The id of the next segment that this store makes itself.
-  uint32_t next_segment_id_;
-
   // Maximum segment size (passed to new segments)
   size_t max_segment_size_;
 
@@ -202,9 +193,6 @@ class SegmentManager : public ISegmentStore {
   std::thread log_sync_thread_;
 
   // Helper methods
-  // Both need the exclusive lock.
-  [[nodiscard]] core::SegmentId AllocateSegmentId();
-  void ReserveSegmentIdLocked(core::SegmentId id);
   [[nodiscard]] std::string GetSegmentPath(core::SegmentId id) const;
 
   // A new segment with the configuration of the collection, or null when the

@@ -23,8 +23,8 @@ namespace gvdb::storage {
 
 namespace {
 
-// Never 0, the version of a segment without changes.
-uint64_t NewVersion() {
+// Never 0.
+uint64_t RandomNumber() {
   thread_local std::mt19937_64 random = [] {
     std::random_device device;
     std::seed_seq seed{device(), device(), device(), device()};
@@ -43,6 +43,10 @@ Segment::Segment(core::SegmentId id, core::CollectionId collection_id, core::Dim
       dimension_(dimension),
       metric_(metric),
       max_segment_size_(max_segment_size) {}
+
+core::SegmentId Segment::NewId() {
+  return core::MakeSegmentId(core::kFirstStoreSegmentId | RandomNumber());
+}
 
 // ========== Data Operations ==========
 
@@ -100,7 +104,7 @@ absl::Status Segment::Add(const std::vector<core::Vector>& vectors,
   }
 
   if (memory_usage_ + additional_size > max_segment_size_) {
-    return absl::ResourceExhaustedError(absl::StrCat("Segment ", core::ToUInt32(id_),
+    return absl::ResourceExhaustedError(absl::StrCat("Segment ", core::ToUInt64(id_),
                                                      " would exceed max size ", max_segment_size_));
   }
 
@@ -125,7 +129,7 @@ absl::Status Segment::Add(const std::vector<core::Vector>& vectors,
 // ========== Changes ==========
 
 absl::Status Segment::CommitUnlocked(SegmentChange change) {
-  if (change.version == 0) change.version = NewVersion();
+  if (change.version == 0) change.version = RandomNumber();
   if (log_ != nullptr) RETURN_IF_ERROR(log_->Append(change));
   ApplyUnlocked(change);
 
@@ -135,12 +139,12 @@ absl::Status Segment::CommitUnlocked(SegmentChange change) {
     if (log.ok()) {
       log_ = std::move(*log);
       common::Logger::Instance().Info("Rewrote the log of segment {}: {} bytes, {} before",
-                                      core::ToUInt32(id_), log_->size(), old_size);
+                                      core::ToUInt64(id_), log_->size(), old_size);
     } else {
       // The old log is complete, so the segment continues with it.
       log_->PostponeRewrite();
       common::Logger::Instance().Warn("Cannot rewrite the log of segment {}: {}",
-                                      core::ToUInt32(id_), log.status().message());
+                                      core::ToUInt64(id_), log.status().message());
     }
   }
   return absl::OkStatus();
@@ -247,7 +251,7 @@ absl::StatusOr<std::vector<core::Vector>> Segment::ReadVectors(
     const auto it = positions_.find(query_id);
     if (it == positions_.end()) {
       return absl::NotFoundError(absl::StrCat("Vector ID ", core::ToUInt64(query_id),
-                                              " not found in segment ", core::ToUInt32(id_)));
+                                              " not found in segment ", core::ToUInt64(id_)));
     }
     result.push_back(vectors_[it->second.front()]);
   }
@@ -341,7 +345,7 @@ absl::Status Segment::UpdateMetadata(core::VectorId id, const core::Metadata& me
 
   if (!positions_.contains(id)) {
     return absl::NotFoundError(absl::StrCat("Vector ID ", core::ToUInt64(id),
-                                            " not found in segment ", core::ToUInt32(id_)));
+                                            " not found in segment ", core::ToUInt64(id_)));
   }
 
   // A merge updates the existing fields and adds the new ones.
@@ -395,7 +399,7 @@ size_t Segment::SweepExpired() {
       {.kind = SegmentChangeKind::kDelete, .ids = to_delete, .version = version_.load()});
   if (!status.ok()) {
     common::Logger::Instance().Error("TTL sweep delete failed for segment {}: {}",
-                                     core::ToUInt32(id_), status.message());
+                                     core::ToUInt64(id_), status.message());
     return 0;
   }
   return to_delete.size();
@@ -444,7 +448,7 @@ absl::StatusOr<core::Metadata> Segment::GetMetadata(core::VectorId id) const {
   auto it = metadata_map_.find(core::ToUInt64(id));
   if (it == metadata_map_.end() || IsExpired(core::ToUInt64(id), NowEpochSeconds())) {
     return absl::NotFoundError(absl::StrCat("Metadata for vector ", core::ToUInt64(id),
-                                            " not found in segment ", core::ToUInt32(id_)));
+                                            " not found in segment ", core::ToUInt64(id_)));
   }
 
   return it->second;
@@ -463,7 +467,7 @@ absl::Status Segment::Seal(core::IVectorIndex* index) {
 
   if (vectors_.empty()) {
     return absl::FailedPreconditionError(
-        absl::StrCat("Cannot seal empty segment ", core::ToUInt32(id_)));
+        absl::StrCat("Cannot seal empty segment ", core::ToUInt64(id_)));
   }
 
   if (index == nullptr) {
