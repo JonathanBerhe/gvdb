@@ -82,7 +82,7 @@ Collections are distributed across data nodes using consistent hashing (150 virt
 
 A collection has one shard by default. To spread its vectors over several data nodes, set `num_shards` when you create it. The proxy then splits each get, list and write by shard and merges the answers. A query node does the same for each search.
 
-- A get, a list, a search, a range search or a hybrid search needs an answer from each shard that it reads. If the primary data node of a shard does not answer, the request goes to a replica. If no data node of a shard answers, the request fails, because a result without that shard looks complete.
+- A get, a list, a search, a range search or a hybrid search needs an answer from each shard that it reads. If the primary data node of a shard does not answer within 2 seconds, the request goes to a replica. If no data node of a shard answers, the request fails, because a result without that shard looks complete. The time limit for each shard is 5 seconds for a get or a list and 10 seconds for a search.
 - A write to several shards is not atomic. If some shards fail, the other shards keep their part, and the error message says how many shards failed. You can send the same `upsert` or `delete` again. An `insert` fails with `INTERNAL` in this case, because a second `insert` adds the written vectors twice.
 - The limits of a request (50,000 vectors in an `insert`, 10,000 IDs in a `get` or a `delete`) count the whole request, not the part of one shard.
 
