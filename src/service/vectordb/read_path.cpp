@@ -134,10 +134,9 @@ ReadPath::FanOutTargets ReadPath::RouteFanOut(const std::string& collection_name
 const std::vector<ShardTarget>* ReadPath::FansOut(
     const absl::StatusOr<std::vector<core::SegmentId>>& segment_ids, const FanOutTargets& targets) {
   if (!targets || !targets->ok() || (*targets)->empty()) return nullptr;
-  if (segment_ids.ok()) {
-    for (const auto& segment_id : *segment_ids) {
-      if (segment_store_->GetSegment(segment_id)) return nullptr;
-    }
+  // A segment that does not load is on this node too.
+  if (segment_ids.ok() && !absl::IsNotFound(segment_store_->GetAnySegment(*segment_ids).status())) {
+    return nullptr;
   }
   return &**targets;
 }
@@ -200,12 +199,10 @@ grpc::Status ReadPath::Search(const proto::SearchRequest& request,
   }
 
   // Search only when a segment of the collection is here.
-  const bool any_local = std::ranges::any_of(*segment_ids_result, [this](core::SegmentId id) {
-    return segment_store_->GetSegment(id) != nullptr;
-  });
-  if (!any_local) {
+  if (const auto status = segment_store_->GetAnySegment(*segment_ids_result).status();
+      !status.ok()) {
     common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), false);
-    return rpc::ToGrpcStatus(absl::NotFoundError("No segments found"));
+    return rpc::ToGrpcStatus(status);
   }
 
   // Delegate search to QueryExecutor (handles caching, filtering, multi-segment merge)
@@ -218,13 +215,19 @@ grpc::Status ReadPath::Search(const proto::SearchRequest& request,
     return rpc::ToGrpcStatus(search_result.status());
   }
 
-  common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), true);
-
   // The executor searched every local segment of the collection, so the
   // metadata comes from the same segments.
-  const auto searched_segments = request.return_metadata()
-                                     ? locator_.LocalCollectionSegments(collection_id)
-                                     : std::vector<std::shared_ptr<storage::Segment>>{};
+  std::vector<std::shared_ptr<storage::Segment>> searched_segments;
+  if (request.return_metadata()) {
+    auto segments = locator_.LocalCollectionSegments(collection_id);
+    if (!segments.ok()) {
+      common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), false);
+      return rpc::ToGrpcStatus(segments.status());
+    }
+    searched_segments = *std::move(segments);
+  }
+
+  common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), true);
 
   // Build response with optional metadata enrichment
   for (const auto& entry : search_result->entries) {

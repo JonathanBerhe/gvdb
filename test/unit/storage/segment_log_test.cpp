@@ -88,7 +88,7 @@ class LogFixture {
     return std::make_unique<SegmentManager>(path, &index_factory_, max_segment_size_);
   }
   static Segment& Find(SegmentManager& store) {
-    auto segment = store.GetSegment(kSegment);
+    auto segment = store.GetSegment(kSegment).value_or(nullptr);
     REQUIRE_NE(segment, nullptr);
     return *segment;
   }
@@ -262,7 +262,7 @@ TEST_CASE("An empty segment and a rotated segment come back") {
 
   CHECK_EQ(f.Restart().GetVectorCount(), 4);
   CHECK_EQ(f.store().GetCollectionSegments(kCollection).size(), 2);
-  second = f.store().GetSegment(second_id);
+  second = f.store().GetSegment(second_id).value_or(nullptr);
   REQUIRE_NE(second, nullptr);
   CHECK_EQ(Values(*second, {5}), std::vector<float>{5});
   // The limit of the size still counts what is in the segment.
@@ -525,7 +525,7 @@ TEST_CASE("A copy of a growing segment is on disk before its first change") {
   }
   store = open();
   REQUIRE(store->LoadAllSegments().ok());
-  const auto loaded = store->GetSegment(core::MakeSegmentId(5));
+  const auto loaded = store->GetSegment(core::MakeSegmentId(5)).value_or(nullptr);
   REQUIRE_NE(loaded, nullptr);
   CHECK_EQ(loaded->GetVectorCount(), 3001);
   CHECK_EQ(Values(*loaded, {1, 1024, 1025, 3000, 4000}),
@@ -600,7 +600,7 @@ TEST_CASE("A log does not grow without limit when the same vectors change") {
   for (uint64_t round = 1; round <= kRounds; ++round) {
     const core::Vector vector(std::vector<float>(kWide, static_cast<float>(round)));
     const std::vector<core::Vector> vectors(kVectors, vector);
-    REQUIRE(store->GetSegment(kSegment)->UpsertVectors(vectors, ids, {}).ok());
+    REQUIRE(store->GetSegment(kSegment).value()->UpsertVectors(vectors, ids, {}).ok());
     CHECK_LT(fs::file_size(log_path), SegmentLog::kMinRewriteBytes + 2 * round_bytes);
   }
   // The log was rewritten at round 17: one round, and then the last three.
@@ -608,7 +608,7 @@ TEST_CASE("A log does not grow without limit when the same vectors change") {
 
   store = std::make_unique<SegmentManager>(dir.path().string(), &index_factory);
   REQUIRE(store->LoadAllSegments().ok());
-  const auto loaded = store->GetSegment(kSegment);
+  const auto loaded = store->GetSegment(kSegment).value_or(nullptr);
   REQUIRE_NE(loaded, nullptr);
   CHECK_EQ(loaded->GetVectorCount(), kVectors);
   CHECK_EQ(Values(*loaded, {1, kVectors}), std::vector<float>{kRounds, kRounds});
@@ -633,6 +633,7 @@ TEST_CASE("One upsert does not write a large log again") {
     ids.reserve(kVectors);
     for (uint64_t i = 0; i < kVectors; ++i) ids.push_back(Id(next++));
     REQUIRE(store->GetSegment(kSegment)
+                .value()
                 ->AddVectors(std::vector<core::Vector>(kVectors, vector), ids)
                 .ok());
   }
@@ -640,11 +641,11 @@ TEST_CASE("One upsert does not write a large log again") {
   // Also a store that loads the log knows that all of it is in use.
   for (const uint64_t id : {1, 2}) {
     const auto size = fs::file_size(log_path);
-    REQUIRE(store->GetSegment(kSegment)->UpsertVectors({vector}, {Id(id)}, {}).ok());
+    REQUIRE(store->GetSegment(kSegment).value()->UpsertVectors({vector}, {Id(id)}, {}).ok());
     CHECK_GT(fs::file_size(log_path), size);
     store = std::make_unique<SegmentManager>(dir.path().string(), &index_factory);
     REQUIRE(store->LoadAllSegments().ok());
-    CHECK_EQ(store->GetSegment(kSegment)->GetVectorCount(), next - 1);
+    CHECK_EQ(store->GetSegment(kSegment).value()->GetVectorCount(), next - 1);
   }
 }
 

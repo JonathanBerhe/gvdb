@@ -52,7 +52,7 @@ class DataNodeTest {
     auto ids = gvdb::test::SequentialIds(count, next_id_);
     next_id_ += count;
 
-    auto segment = segment_store_->GetSegment(seg_id);
+    auto segment = segment_store_->GetSegment(seg_id).value();
     REQUIRE(segment->AddVectors(vectors, ids).ok());
     return seg_id;
   }
@@ -99,7 +99,7 @@ TEST_CASE_FIXTURE(DataNodeTest, "BuildTask priority ordering") {
 
 TEST_CASE_FIXTURE(DataNodeTest, "BuildIndex seals growing segment") {
   auto seg_id = CreateSegmentWithVectors(50);
-  auto segment = segment_store_->GetSegment(seg_id);
+  auto segment = segment_store_->GetSegment(seg_id).value();
   CHECK_EQ(segment->GetState(), core::SegmentState::GROWING);
 
   auto status = data_node_->BuildIndex(seg_id, core::IndexType::FLAT);
@@ -116,7 +116,7 @@ TEST_CASE_FIXTURE(DataNodeTest, "BuildIndex with HNSW") {
   auto status = data_node_->BuildIndex(seg_id, core::IndexType::HNSW);
   REQUIRE(status.ok());
 
-  auto segment = segment_store_->GetSegment(seg_id);
+  auto segment = segment_store_->GetSegment(seg_id).value();
   CHECK_EQ(segment->GetState(), core::SegmentState::SEALED);
 
   // Verify search works on sealed segment
@@ -211,8 +211,8 @@ TEST_CASE_FIXTURE(DataNodeTest, "ProcessBuildQueue processes all tasks") {
   CHECK_FALSE(data_node_->HasPendingTasks());
 
   // Both segments should be SEALED
-  CHECK_EQ(segment_store_->GetSegment(seg1)->GetState(), core::SegmentState::SEALED);
-  CHECK_EQ(segment_store_->GetSegment(seg2)->GetState(), core::SegmentState::SEALED);
+  CHECK_EQ(segment_store_->GetSegment(seg1).value()->GetState(), core::SegmentState::SEALED);
+  CHECK_EQ(segment_store_->GetSegment(seg2).value()->GetState(), core::SegmentState::SEALED);
 }
 
 TEST_CASE_FIXTURE(DataNodeTest, "ProcessBuildQueue handles failed tasks") {

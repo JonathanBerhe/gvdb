@@ -195,11 +195,8 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::Load(const std::string& base_p
     return absl::NotFoundError(absl::StrCat("Metadata file not found: ", metadata_path));
   }
 
-  // Parse metadata
-  uint32_t collection_id_raw = 0;
+  // vectors.bin has the other values too.
   uint32_t shard_index = 0;
-  core::Dimension dimension = 0;
-  int metric_raw = 0;
   int index_type_raw = 0;
 
   std::string line;
@@ -210,14 +207,8 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::Load(const std::string& base_p
     std::string key = line.substr(0, pos);
     std::string value = line.substr(pos + 1);
 
-    if (key == "collection_id") {
-      collection_id_raw = std::stoul(value);
-    } else if (key == "shard_index") {
+    if (key == "shard_index") {
       shard_index = std::stoul(value);
-    } else if (key == "dimension") {
-      dimension = std::stoul(value);
-    } else if (key == "metric") {
-      metric_raw = std::stoi(value);
     } else if (key == "index_type") {
       index_type_raw = std::stoi(value);
     }
@@ -226,18 +217,15 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::Load(const std::string& base_p
   metadata_file.close();
 
   // vectors.bin holds the vectors, ids, metadata, sparse vectors and expiry
-  // times. A segment without it loads empty.
-  std::unique_ptr<Segment> segment;
+  // times. Every flush writes it, also for a segment without vectors.
   std::string vectors_path = absl::StrCat(segment_path, "/vectors.bin");
   std::ifstream vectors_file(vectors_path, std::ios::binary);
-  if (vectors_file.is_open()) {
-    std::stringstream bytes;
-    bytes << vectors_file.rdbuf();
-    ASSIGN_OR_RETURN(segment, DeserializeFromBytes(bytes.str()));
-  } else {
-    segment = std::make_unique<Segment>(id, core::MakeCollectionId(collection_id_raw), dimension,
-                                        static_cast<core::MetricType>(metric_raw));
+  if (!vectors_file.is_open()) {
+    return absl::NotFoundError(absl::StrCat("Vectors file not found: ", vectors_path));
   }
+  std::stringstream bytes;
+  bytes << vectors_file.rdbuf();
+  ASSIGN_OR_RETURN(auto segment, DeserializeFromBytes(bytes.str()));
   segment->shard_index_ = shard_index;
   segment->index_type_ = static_cast<core::IndexType>(index_type_raw);
   segment->state_ = core::SegmentState::FLUSHED;

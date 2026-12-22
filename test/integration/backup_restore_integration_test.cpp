@@ -437,7 +437,7 @@ TEST_CASE_FIXTURE(BackupRestoreIntegrationTest,
   // auto-seal callback and flush-after-seal do in the server mains.
   size_t sealed = 0;
   for (auto sid : dn_segment_store_->GetAllSegmentIds()) {
-    auto seg = dn_segment_store_->GetSegment(sid);
+    auto seg = dn_segment_store_->GetSegment(sid).value();
     if (!seg || seg->GetState() != core::SegmentState::GROWING || seg->GetVectorCount() == 0) {
       continue;
     }
@@ -509,7 +509,7 @@ TEST_CASE_FIXTURE(BackupRestoreIntegrationTest,
   for (auto sid : dn_segment_store_->GetAllSegmentIds()) {
     auto key = core::ToUInt32(sid);
     if (before_restore.contains(key)) continue;
-    auto seg = dn_segment_store_->GetSegment(sid);
+    auto seg = dn_segment_store_->GetSegment(sid).value();
     if (!seg || seg->GetState() == core::SegmentState::GROWING) continue;
     restored_ids.push_back(key);
     auto seg_dir = dn_segments_dir + "/segment_" + std::to_string(key);
@@ -524,7 +524,7 @@ TEST_CASE_FIXTURE(BackupRestoreIntegrationTest,
     storage::SegmentManager reloaded(dn_segments_dir, index_factory_.get());
     REQUIRE(reloaded.LoadAllSegments().ok());
     for (auto key : restored_ids) {
-      auto seg = reloaded.GetSegment(static_cast<core::SegmentId>(key));
+      auto seg = reloaded.GetSegment(static_cast<core::SegmentId>(key)).value_or(nullptr);
       REQUIRE(seg != nullptr);
       CHECK_GT(seg->GetVectorCount(), 0);
     }

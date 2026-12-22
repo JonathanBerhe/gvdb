@@ -6,6 +6,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include "absl/functional/function_ref.h"
@@ -56,11 +57,26 @@ class ISegmentStore {
                                                          core::MetricType metric,
                                                          core::IndexType index_type) = 0;
 
-  // Get a segment by ID (returns nullptr if not found). The caller shares the
-  // segment with the store, so the segment stays valid when the store drops
-  // it in the meantime.
-  [[nodiscard]] virtual std::shared_ptr<Segment> GetSegment(core::SegmentId id) = 0;
-  [[nodiscard]] virtual std::shared_ptr<const Segment> GetSegment(core::SegmentId id) const = 0;
+  // Get a segment by ID. The store loads a segment that is only in object
+  // storage. NotFound when the store has no segment with this id. Unavailable
+  // when it has the segment but cannot load it: a caller that goes on without
+  // the segment gives an incomplete answer. The caller shares the segment with
+  // the store, so the segment stays valid when the store drops it in the
+  // meantime.
+  [[nodiscard]] virtual absl::StatusOr<std::shared_ptr<Segment>> GetSegment(core::SegmentId id) = 0;
+
+  // The first of the segments that GetSegment gives, for a caller that needs
+  // only the configuration of the collection. When it gives none, the error of
+  // a segment that did not load, or else NotFound.
+  [[nodiscard]] absl::StatusOr<std::shared_ptr<Segment>> GetAnySegment(
+      std::span<const core::SegmentId> ids);
+
+  // Calls `visit` with one segment after another. Skips a segment that was
+  // dropped in the meantime. Stops at the first error, of a segment that did
+  // not load or of `visit`.
+  [[nodiscard]] absl::Status ForEachSegment(
+      std::span<const core::SegmentId> ids,
+      absl::FunctionRef<absl::Status(const std::shared_ptr<Segment>&)> visit);
 
   // Seal a segment (build index, make immutable)
   [[nodiscard]] virtual absl::Status SealSegment(core::SegmentId id,
@@ -94,9 +110,11 @@ class ISegmentStore {
                                                   const std::vector<core::Vector>& vectors,
                                                   const std::vector<core::VectorId>& ids) = 0;
 
-  // Search across all segments in a collection
+  // Search across all segments in a collection. Fails when one of them cannot
+  // be searched, because a result without its vectors would look complete. The
+  // result is empty when the store has no segment of the collection.
   [[nodiscard]] virtual absl::StatusOr<core::SearchResult> SearchCollection(
-      core::CollectionId collection_id, const core::Vector& query, int k) const = 0;
+      core::CollectionId collection_id, const core::Vector& query, int k);
 
   // ========== Active Segment Rotation ==========
 

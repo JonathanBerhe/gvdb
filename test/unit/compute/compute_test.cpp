@@ -107,11 +107,10 @@ TEST_CASE_FIXTURE(ComputeTest, "SearchEmptyCollection") {
   compute::QueryExecutor executor(*segment_manager_);
 
   auto query = CreateTestVectors(1, dimension_)[0];
-  auto result = executor.Search(collection_id_, query, 10);
-
-  // Searching a collection with no segments returns NotFound error
-  CHECK_FALSE(result.ok());
-  CHECK_EQ(result.status().code(), absl::StatusCode::kNotFound);
+  for (const std::string filter : {"", "n >= 0"}) {
+    CAPTURE(filter);
+    CHECK(absl::IsNotFound(executor.Search(collection_id_, query, 10, filter).status()));
+  }
 }
 
 TEST_CASE_FIXTURE(ComputeTest, "SearchWithData") {
@@ -270,10 +269,8 @@ TEST_CASE_FIXTURE(ComputeTest, "SearchAfterSegmentDrop") {
   auto query = CreateTestVectors(1, dimension_)[0];
   auto result = executor.Search(collection_id_, query, 10);
 
-  // After dropping all segments, collection exists but has no results
-  INFO(result.status().message());
-  REQUIRE(result.ok());
-  CHECK_EQ(result.value().entries.size(), 0);
+  // The same as for a collection that never had a segment.
+  CHECK(absl::IsNotFound(result.status()));
 }
 
 TEST_CASE_FIXTURE(ComputeTest, "SearchDifferentCollections") {
@@ -329,8 +326,7 @@ class HookedSegmentManager : public storage::SegmentManager {
   std::function<void()> on_searched;
 
   absl::StatusOr<core::SearchResult> SearchCollection(core::CollectionId collection_id,
-                                                      const core::Vector& query,
-                                                      int k) const override {
+                                                      const core::Vector& query, int k) override {
     auto result = SegmentManager::SearchCollection(collection_id, query, k);
     if (on_searched) on_searched();
     return result;
@@ -344,7 +340,7 @@ class CachedSearchTest {
   CachedSearchTest() {
     auto created = store_.CreateSegment(collection_, 2, core::MetricType::L2);
     REQUIRE(created.ok());
-    segment_ = store_.GetSegment(*created);
+    segment_ = store_.GetSegment(*created).value_or(nullptr);
     REQUIRE(segment_ != nullptr);
   }
 

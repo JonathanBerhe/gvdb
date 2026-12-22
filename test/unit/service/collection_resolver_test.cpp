@@ -279,7 +279,7 @@ TEST_CASE_FIXTURE(LocalResolverFixture, "Local_DropAndRecreateGetsNewIdAndParams
   // The old segments are gone from the store, and the new collection owns
   // only its own segment, created with the new parameters.
   for (const auto& old_segment : *old_segments) {
-    CHECK_EQ(segment_store_->GetSegment(old_segment), nullptr);
+    CHECK(absl::IsNotFound(segment_store_->GetSegment(old_segment).status()));
   }
   CHECK(segment_store_->GetCollectionSegments(*old_id).empty());
 
@@ -289,7 +289,7 @@ TEST_CASE_FIXTURE(LocalResolverFixture, "Local_DropAndRecreateGetsNewIdAndParams
   CHECK_EQ((*new_segments)[0], core::ShardSegmentId(*new_id, 0));
   CHECK_EQ(segment_store_->GetSegmentCount(), 1);
 
-  const auto new_segment = segment_store_->GetSegment((*new_segments)[0]);
+  const auto new_segment = segment_store_->GetSegment((*new_segments)[0]).value_or(nullptr);
   REQUIRE_NE(new_segment, nullptr);
   CHECK_EQ(new_segment->GetCollectionId(), *new_id);
   CHECK_EQ(new_segment->GetDimension(), 1024);

@@ -73,8 +73,9 @@ absl::StatusOr<SegmentStoreParts> BuildSegmentStore(const config::StorageConfig&
 
 void SealFullSegmentsInline(storage::ISegmentStore& segment_store) {
   segment_store.SetSealCallback([&segment_store](core::SegmentId sid, core::IndexType idx_type) {
-    auto seg = segment_store.GetSegment(sid);
-    if (!seg) return;
+    const auto found = segment_store.GetSegment(sid);
+    if (!found.ok()) return;
+    const auto& seg = *found;
     auto config = core::ResolveAutoIndexConfig(idx_type, seg->GetVectorCount(), seg->GetDimension(),
                                                seg->GetMetric());
     common::Logger::Instance().Info("Auto-sealing segment {} ({} vectors, index={})",

@@ -28,6 +28,7 @@
 #include "support/grpc_server.h"
 #include "support/hooked_object_store.h"
 #include "support/temp_dir.h"
+#include "support/unloadable_segment_store.h"
 #include "support/vectors.h"
 #include "support/wait.h"
 
@@ -386,7 +387,7 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "A segment travels in parts") {
     REQUIRE(SendSegment(parts, &response).ok());
     INFO(response.message());
     CHECK(response.success());
-    const auto segment = segment_store_->GetSegment(segment_id);
+    const auto segment = segment_store_->GetSegment(segment_id).value_or(nullptr);
     REQUIRE_NE(segment, nullptr);
     CHECK_EQ(segment->GetVectorCount(), kVectors);
   }
@@ -397,7 +398,7 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "A segment travels in parts") {
     SUBCASE("The first part has no segment id") { parts[0].clear_segment_info(); }
     SUBCASE("There are no parts") { parts.clear(); }
     CHECK_EQ(SendSegment(parts, &response).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
-    CHECK_EQ(segment_store_->GetSegment(segment_id), nullptr);
+    CHECK(absl::IsNotFound(segment_store_->GetSegment(segment_id).status()));
   }
 }
 
@@ -482,7 +483,7 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "ListSegments gives the segments of a 
     CHECK_EQ(segment.shard_id(), 1);
     CHECK_EQ(segment.vector_count(), 3);
     CHECK_EQ(segment.version(),
-             segment_store_->GetSegment(core::ShardSegmentId(docs, 1))->GetVersion());
+             segment_store_->GetSegment(core::ShardSegmentId(docs, 1)).value()->GetVersion());
   }
   CHECK_EQ(listed, expected);
 }
@@ -874,6 +875,51 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "ExecuteShardQuery_NonexistentSegment"
 }
 
 // A bad filter is an INVALID_ARGUMENT error, not an INTERNAL one.
+// The proxy asks a replica after UNAVAILABLE, but not after NOT_FOUND.
+TEST_CASE_FIXTURE(InternalServiceRpcTest, "A segment that does not load is unavailable") {
+  auto store = std::make_shared<gvdb::test::UnloadableSegmentStore>(tmp_dir_.str() + "/node",
+                                                                    index_factory_.get());
+  const auto collection_id = core::MakeCollectionId(4);
+  const auto segment_id = core::ShardSegmentId(collection_id, 0);
+  REQUIRE(store
+              ->CreateSegmentWithId(segment_id, collection_id, 2, core::MetricType::L2,
+                                    core::IndexType::FLAT)
+              .ok());
+  store->unloadable = {segment_id};
+  service_.reset();
+  query_executor_ = std::make_shared<compute::QueryExecutor>(*store);
+  segment_store_ = store;
+  UseTracker(nullptr);
+
+  proto::internal::ExecuteShardQueryRequest query;
+  query.set_collection_id(core::ToUInt32(collection_id));
+  query.add_query_vector(1.0f);
+  query.add_query_vector(2.0f);
+  query.set_top_k(5);
+  grpc::ServerContext query_ctx;
+  proto::internal::ExecuteShardQueryResponse query_response;
+  CHECK_EQ(service_->ExecuteShardQuery(&query_ctx, &query, &query_response).error_code(),
+           grpc::StatusCode::UNAVAILABLE);
+
+  proto::internal::ExecuteHybridShardQueryRequest hybrid;
+  hybrid.set_collection_id(core::ToUInt32(collection_id));
+  grpc::ServerContext hybrid_ctx;
+  proto::internal::ExecuteHybridShardQueryResponse hybrid_response;
+  CHECK_EQ(service_->ExecuteHybridShardQuery(&hybrid_ctx, &hybrid, &hybrid_response).error_code(),
+           grpc::StatusCode::UNAVAILABLE);
+
+  CHECK_EQ(FetchSegment(core::ToUInt32(segment_id)).status.error_code(),
+           grpc::StatusCode::UNAVAILABLE);
+
+  proto::internal::DeleteSegmentRequest remove;
+  remove.set_segment_id(core::ToUInt32(segment_id));
+  grpc::ServerContext remove_ctx;
+  proto::internal::DeleteSegmentResponse remove_response;
+  REQUIRE(service_->DeleteSegment(&remove_ctx, &remove, &remove_response).ok());
+  CHECK_FALSE(remove_response.success());
+  CHECK_EQ(remove_response.message(), "injected load failure");
+}
+
 TEST_CASE_FIXTURE(InternalServiceRpcTest, "ExecuteShardQuery_BadFilterIsInvalidArgument") {
   const auto collection = core::MakeCollectionId(77);
   REQUIRE(segment_store_
@@ -1640,7 +1686,7 @@ class RestoreShardTest : public InternalServiceRpcTest {
 
 TEST_CASE_FIXTURE(RestoreShardTest, "A restore adds no segment after a pause of the primary") {
   // The pause comes while the restore downloads the files of the segment.
-  objects_.on_download = [&] {
+  objects_.on_download = [&](const std::string& /*key*/) {
     proto::internal::PausePrimaryRequest request;
     request.set_shard_id(0);
     request.set_new_term(3);
@@ -1648,10 +1694,12 @@ TEST_CASE_FIXTURE(RestoreShardTest, "A restore adds no segment after a pause of 
     proto::internal::PausePrimaryResponse response;
     CHECK(service_->PausePrimary(&context, &request, &response).ok());
     CHECK(response.success());
+    return absl::OkStatus();
   };
   CHECK_EQ(RestoreShard().error_code(), grpc::StatusCode::ABORTED);
   REQUIRE_EQ(segment_store_->GetCollectionSegments(target_).size(), 1);
-  CHECK_EQ(segment_store_->GetSegment(core::ShardSegmentId(target_, 0))->GetVectorCount(), 0);
+  CHECK_EQ(segment_store_->GetSegment(core::ShardSegmentId(target_, 0)).value()->GetVectorCount(),
+           0);
 }
 
 TEST_CASE_FIXTURE(RestoreShardTest, "A pause waits for the segment that a restore adds") {

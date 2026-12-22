@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <string>
@@ -57,8 +58,7 @@ class TieredSegmentManager : public ISegmentStore {
                                                  core::Dimension dimension, core::MetricType metric,
                                                  core::IndexType index_type) override;
 
-  [[nodiscard]] std::shared_ptr<Segment> GetSegment(core::SegmentId id) override;
-  [[nodiscard]] std::shared_ptr<const Segment> GetSegment(core::SegmentId id) const override;
+  [[nodiscard]] absl::StatusOr<std::shared_ptr<Segment>> GetSegment(core::SegmentId id) override;
 
   [[nodiscard]] absl::Status SealSegment(core::SegmentId id,
                                          const core::IndexConfig& index_config) override;
@@ -77,9 +77,6 @@ class TieredSegmentManager : public ISegmentStore {
   [[nodiscard]] absl::Status WriteVectors(core::SegmentId segment_id,
                                           const std::vector<core::Vector>& vectors,
                                           const std::vector<core::VectorId>& ids) override;
-
-  [[nodiscard]] absl::StatusOr<core::SearchResult> SearchCollection(
-      core::CollectionId collection_id, const core::Vector& query, int k) const override;
 
   void SetSealCallback(SealCallback callback) override;
 
@@ -121,9 +118,7 @@ class TieredSegmentManager : public ISegmentStore {
   static constexpr std::array<const char*, 3> kSegmentFiles = {"metadata.txt", "vectors.bin",
                                                                "index.faiss"};
 
-  // Mutable: const methods may trigger lazy segment loading from S3,
-  // which mutates the local SegmentManager's in-memory segment map.
-  mutable std::unique_ptr<SegmentManager> local_;
+  std::unique_ptr<SegmentManager> local_;
   std::unique_ptr<IObjectStore> object_store_;
   std::unique_ptr<SegmentCache> cache_;
   std::string prefix_;
@@ -171,6 +166,15 @@ class TieredSegmentManager : public ISegmentStore {
   };
   mutable std::shared_mutex remote_mutex_;
   std::unordered_map<uint32_t, RemoteSegmentInfo> remote_segments_;
+  [[nodiscard]] bool IsRemote(core::SegmentId id) const;
+
+  // A load, a drop and a new copy of a segment all change its folder, so each
+  // of them holds the mutex of the segment. Two segments can share a mutex: do
+  // not lock a second one.
+  std::array<std::mutex, 16> folder_mutexes_;
+  std::mutex& FolderMutex(core::SegmentId id) {
+    return folder_mutexes_[core::ToUInt32(id) % folder_mutexes_.size()];
+  }
 
   // Stops the uploads of a segment and waits until a running one ends. True
   // when an upload ran or waited for its retry. Then AllowUploads ends it.
@@ -221,8 +225,14 @@ class TieredSegmentManager : public ISegmentStore {
   // True while DropSegment drops the segment with this key.
   [[nodiscard]] bool IsDropping(uint32_t seg_key) const;
 
-  // Download a segment's files from object storage to local cache
-  absl::Status DownloadSegmentFromS3(core::SegmentId id) const;
+  // Downloads the files of a segment and loads it into the local store. The
+  // caller holds the folder mutex of the segment.
+  absl::StatusOr<std::shared_ptr<Segment>> LoadRemoteSegment(core::SegmentId id,
+                                                             core::CollectionId collection_id);
+
+  // Adds a loaded segment to the cache, and drops the local copies of the
+  // segments that it has no room for. The caller holds no folder mutex.
+  void AddToCache(core::SegmentId id, size_t size_bytes);
 
   // Reads the manifest and tracks its segments as remote, also those that are
   // on local disk. Does nothing after the first success. LoadManifestLocked
@@ -235,12 +245,9 @@ class TieredSegmentManager : public ISegmentStore {
 
   [[nodiscard]] std::string ManifestKey() const;
 
-  // Ensure a remote segment is loaded locally (lazy load)
-  absl::Status EnsureSegmentLoaded(core::SegmentId id) const;
-
   // Loads one segment of the collection when no segment of it is local. The
   // local store takes the configuration of a new segment from another one.
-  void EnsureCollectionIsLocal(core::CollectionId collection_id);
+  absl::Status EnsureCollectionIsLocal(core::CollectionId collection_id);
 
   // Build S3 key for a segment file
   [[nodiscard]] std::string MakeS3Key(uint32_t collection_id, uint32_t segment_id,

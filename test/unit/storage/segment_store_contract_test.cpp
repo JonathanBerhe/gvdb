@@ -106,7 +106,7 @@ TEST_CASE_TEMPLATE("SegmentStore contract: CreateSegment adds a growing segment"
   REQUIRE(segment_id.ok());
   CHECK_EQ(f.store().GetSegmentCount(), 1);
 
-  auto segment = f.store().GetSegment(*segment_id);
+  auto segment = f.store().GetSegment(*segment_id).value_or(nullptr);
   REQUIRE_NE(segment, nullptr);
   CHECK_EQ(segment->GetState(), core::SegmentState::GROWING);
 }
@@ -119,7 +119,7 @@ TEST_CASE_TEMPLATE("SegmentStore contract: WriteVectors then ReadVectors", F,
   auto ids = test::SequentialIds(50);
   REQUIRE(f.store().WriteVectors(segment_id, vectors, ids).ok());
 
-  auto segment = f.store().GetSegment(segment_id);
+  auto segment = f.store().GetSegment(segment_id).value_or(nullptr);
   REQUIRE_NE(segment, nullptr);
   auto read =
       segment->ReadVectors({core::MakeVectorId(1), core::MakeVectorId(25), core::MakeVectorId(50)});
@@ -135,7 +135,7 @@ TEST_CASE_TEMPLATE("SegmentStore contract: SealSegment makes the segment sealed 
   REQUIRE(f.store().WriteVectors(segment_id, vectors, test::SequentialIds(100)).ok());
   REQUIRE(f.store().SealSegment(segment_id, FlatIndexConfig()).ok());
 
-  auto segment = f.store().GetSegment(segment_id);
+  auto segment = f.store().GetSegment(segment_id).value_or(nullptr);
   REQUIRE_NE(segment, nullptr);
   CHECK_EQ(segment->GetState(), core::SegmentState::SEALED);
 
@@ -181,7 +181,7 @@ TEST_CASE_TEMPLATE("SegmentStore contract: DropSegment removes the segment", F,
 
   REQUIRE(f.store().DropSegment(segment_id).ok());
   CHECK_EQ(f.store().GetSegmentCount(), 0);
-  CHECK_EQ(f.store().GetSegment(segment_id), nullptr);
+  CHECK(absl::IsNotFound(f.store().GetSegment(segment_id).status()));
 }
 
 // A request uses a segment without the lock of the store, and a drop of the
@@ -194,13 +194,13 @@ TEST_CASE_TEMPLATE("SegmentStore contract: a dropped segment stays valid for its
   REQUIRE(f.store().WriteVectors(segment_id, vectors, test::SequentialIds(100)).ok());
 
   std::shared_ptr<Segment> segment;
-  SUBCASE("from GetSegment") { segment = f.store().GetSegment(segment_id); }
+  SUBCASE("from GetSegment") { segment = f.store().GetSegment(segment_id).value(); }
   SUBCASE("from GetWritableSegment") {
     segment = f.store().GetWritableSegment(kCollection, /*shard_index=*/0, /*required_bytes=*/0);
   }
   REQUIRE_NE(segment, nullptr);
   REQUIRE(f.store().DropSegment(segment_id, /*delete_files=*/true).ok());
-  CHECK_EQ(f.store().GetSegment(segment_id), nullptr);
+  CHECK(absl::IsNotFound(f.store().GetSegment(segment_id).status()));
 
   CHECK_EQ(segment->GetVectorCount(), 100);
   auto found = segment->Search(vectors[7], 1);
@@ -233,7 +233,7 @@ TEST_CASE_TEMPLATE("SegmentStore contract: ReplaceSegment installs a copy", F,
   SUBCASE("without an old segment") {
     REQUIRE(f.store().DropSegment(segment_id, /*delete_files=*/true).ok());
   }
-  const std::shared_ptr<Segment> old = f.store().GetSegment(segment_id);
+  const std::shared_ptr<Segment> old = f.store().GetSegment(segment_id).value_or(nullptr);
 
   Segment source(segment_id, kCollection, kDimension, kMetric);
   REQUIRE(source.AddVectors(vectors, ids).ok());
@@ -247,14 +247,14 @@ TEST_CASE_TEMPLATE("SegmentStore contract: ReplaceSegment installs a copy", F,
   const auto refused = f.store().ReplaceSegment(
       copy_of_source(), [] { return absl::FailedPreconditionError("not now"); });
   CHECK_EQ(refused.message(), "not now");
-  CHECK_EQ(f.store().GetSegment(segment_id), old);
+  CHECK_EQ(f.store().GetSegment(segment_id).value_or(nullptr), old);
 
   REQUIRE(f.store().ReplaceSegment(copy_of_source(), [] { return absl::OkStatus(); }).ok());
   // A search that started before the install goes on with the old segment.
   if (old != nullptr) CHECK_EQ(old->GetVectorCount(), 1);
 
   const auto check_copy = [&] {
-    const auto copy = f.store().GetSegment(segment_id);
+    const auto copy = f.store().GetSegment(segment_id).value_or(nullptr);
     REQUIRE_NE(copy, nullptr);
     CHECK_EQ(copy->GetVectorCount(), 5);
     CHECK_EQ(copy->GetVersion(), source.GetVersion());
@@ -318,7 +318,7 @@ TEST_CASE_TEMPLATE("SegmentStore contract: AddSegments adds segments that the ca
     REQUIRE(f.store().LoadAllSegments().ok());
     CHECK_EQ(f.store().GetSegmentCount(), 4);
     for (const auto id : ids) {
-      const auto segment = f.store().GetSegment(id);
+      const auto segment = f.store().GetSegment(id).value_or(nullptr);
       REQUIRE_NE(segment, nullptr);
       CHECK_EQ(segment->GetVectorCount(), 5);
     }
@@ -342,7 +342,7 @@ TEST_CASE_TEMPLATE("SegmentStore contract: ListSegments lists each segment", F,
   CHECK_EQ(segments[first].collection_id, kCollection);
   CHECK_EQ(segments[first].vectors, 5);
   CHECK_NE(segments[first].version, 0);
-  CHECK_EQ(segments[first].version, f.store().GetSegment(first)->GetVersion());
+  CHECK_EQ(segments[first].version, f.store().GetSegment(first).value()->GetVersion());
   CHECK_EQ(segments[second].collection_id, other);
   CHECK_EQ(segments[second].vectors, 0);
   CHECK_EQ(segments[second].version, 0);
@@ -382,7 +382,7 @@ TEST_CASE_TEMPLATE("SegmentStore contract: LoadAllSegments recovers a flushed se
   REQUIRE(f.store().LoadAllSegments().ok());
   CHECK_EQ(f.store().GetSegmentCount(), 1);
 
-  auto segment = f.store().GetSegment(segment_id);
+  auto segment = f.store().GetSegment(segment_id).value_or(nullptr);
   REQUIRE_NE(segment, nullptr);
   CHECK_EQ(segment->GetVectorCount(), 3);
   CHECK_EQ(segment->GetVectors(ids, false).found_ids.size(), 3);

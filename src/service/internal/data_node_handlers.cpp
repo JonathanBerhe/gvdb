@@ -120,7 +120,9 @@ absl::Status InternalService::InstallCopy(std::unique_ptr<storage::Segment> segm
   // A growing segment has its log on disk. A sealed one is in memory only
   // until its flush.
   const auto installed = segment_store_->GetSegment(id);
-  if (installed == nullptr || !installed->HasIndex()) return absl::OkStatus();
+  if (absl::IsNotFound(installed.status())) return absl::OkStatus();
+  if (!installed.ok()) return installed.status();
+  if (!(*installed)->HasIndex()) return absl::OkStatus();
   return segment_store_->FlushSegment(id);
 }
 
@@ -134,12 +136,12 @@ grpc::Status InternalService::GetSegment(grpc::ServerContext* /*context*/,
       return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Invalid segment_id");
     }
 
-    auto segment = segment_store_->GetSegment(static_cast<core::SegmentId>(segment_id));
-    if (!segment) {
-      common::Logger::Instance().Debug("GetSegment: segment={} not found", segment_id);
-      return grpc::Status(grpc::StatusCode::NOT_FOUND,
-                          absl::StrFormat("Segment %d not found", segment_id));
+    const auto found = segment_store_->GetSegment(static_cast<core::SegmentId>(segment_id));
+    if (!found.ok()) {
+      common::Logger::Instance().Debug("GetSegment: {}", found.status().message());
+      return rpc::ToGrpcStatus(found.status());
     }
+    const auto& segment = *found;
     auto data = segment->SerializeToBytes();
     if (!data.ok()) {
       common::Logger::Instance().Error("GetSegment: serialization failed: {}",
@@ -218,12 +220,13 @@ grpc::Status InternalService::DeleteSegment(grpc::ServerContext* /*context*/,
 
     // Check if segment exists
     auto seg_id = static_cast<core::SegmentId>(segment_id);
-    auto segment = segment_store_->GetSegment(seg_id);
-    if (!segment) {
+    const auto found = segment_store_->GetSegment(seg_id);
+    if (!found.ok()) {
       response->set_success(false);
-      response->set_message(absl::StrFormat("Segment %lu not found", segment_id));
+      response->set_message(std::string(found.status().message()));
       return grpc::Status::OK;
     }
+    const auto& segment = *found;
 
     // Check segment state before deletion
     auto state = segment->GetState();
@@ -366,8 +369,10 @@ grpc::Status InternalService::ExecuteShardQuery(
 
     const uint32_t shard_id = request->shard_id();
 
-    const auto segments = SegmentLocator::LocalShardSegments(
+    const auto shard_segments = SegmentLocator::LocalShardSegments(
         *segment_store_, core::MakeCollectionId(collection_id), shard_id);
+    if (!shard_segments.ok()) return rpc::ToGrpcStatus(shard_segments.status());
+    const auto& segments = *shard_segments;
     if (segments.empty()) return NoShardSegment(collection_id, shard_id);
 
     // Convert query vector from proto
@@ -440,8 +445,10 @@ grpc::Status InternalService::ExecuteHybridShardQuery(
     grpc::ServerContext* /*context*/,
     const proto::internal::ExecuteHybridShardQueryRequest* request,
     proto::internal::ExecuteHybridShardQueryResponse* response) {
-  const auto segments = SegmentLocator::LocalShardSegments(
+  const auto shard_segments = SegmentLocator::LocalShardSegments(
       *segment_store_, core::MakeCollectionId(request->collection_id()), request->shard_id());
+  if (!shard_segments.ok()) return rpc::ToGrpcStatus(shard_segments.status());
+  const auto& segments = *shard_segments;
   if (segments.empty()) return NoShardSegment(request->collection_id(), request->shard_id());
 
   const auto query = ParseHybridQuery(request->query());

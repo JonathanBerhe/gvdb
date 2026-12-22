@@ -11,16 +11,16 @@
 
 namespace gvdb::test {
 
-// Calls `on_download` before each download to a file. A test uses it to do
-// something in the middle of a restore. Set it only while nothing uses the
+// Calls `on_download` with the key before each download to a file. The download
+// fails when the call returns an error. Set it only while nothing uses the
 // store.
 class HookedObjectStore : public storage::InMemoryObjectStore {
  public:
-  std::function<void()> on_download;
+  std::function<absl::Status(const std::string& key)> on_download;
 
   absl::Status GetObjectToFile(const std::string& key,
                                const std::string& local_file_path) override {
-    if (on_download) on_download();
+    if (on_download) RETURN_IF_ERROR(on_download(key));
     return InMemoryObjectStore::GetObjectToFile(key, local_file_path);
   }
 };

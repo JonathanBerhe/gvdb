@@ -224,7 +224,7 @@ TEST_SUITE("BulkImporter") {
       auto* store = segment_store.get();
       segment_store->SetSealCallback(
           [store](gvdb::core::SegmentId sid, gvdb::core::IndexType idx_type) {
-            auto seg = store->GetSegment(sid);
+            auto seg = store->GetSegment(sid).value_or(nullptr);
             if (!seg) return;
             auto config = gvdb::core::ResolveAutoIndexConfig(idx_type, seg->GetVectorCount(),
                                                              seg->GetDimension(), seg->GetMetric());
@@ -454,7 +454,7 @@ TEST_SUITE("BulkImporter") {
     size_t total = 0;
     for (uint32_t shard = 0; shard < kShards; ++shard) {
       for (const auto segment_id : segment_store->GetShardSegments(collection, shard)) {
-        const auto ids = segment_store->GetSegment(segment_id)->GetAllVectorIds();
+        const auto ids = segment_store->GetSegment(segment_id).value()->GetAllVectorIds();
         total += ids.size();
         CHECK(std::ranges::all_of(ids, [&](core::VectorId id) {
           return core::ShardIndexForVector(core::ToUInt64(id), kShards) == shard;
@@ -485,7 +485,7 @@ TEST_SUITE("BulkImporter") {
     CHECK_GE(status->segments_created, 26);
     std::set<uint64_t> ids;
     for (size_t i = 1; i < segments.size(); ++i) {
-      const auto segment = segment_store->GetSegment(segments[i]);
+      const auto segment = segment_store->GetSegment(segments[i]).value();
       for (const auto id : segment->GetAllVectorIds()) ids.insert(gvdb::core::ToUInt64(id));
       // Only the last one takes more vectors.
       CHECK_EQ(segment->HasIndex(), i + 1 < segments.size());

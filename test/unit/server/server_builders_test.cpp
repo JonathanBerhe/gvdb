@@ -68,7 +68,7 @@ TEST_CASE("Data nodes that share a bucket keep their segments apart") {
   const auto count_after_disk_loss = [&](const std::string& node) -> size_t {
     auto parts = build(node, node + "-new-disk");
     REQUIRE(parts.ok());
-    const auto segment = parts->segment_store->GetSegment(shard);
+    const auto segment = parts->segment_store->GetSegment(shard).value_or(nullptr);
     return segment == nullptr ? 0 : segment->GetVectorCount();
   };
   CHECK_EQ(count_after_disk_loss("node-101"), 10);
@@ -103,7 +103,7 @@ TEST_CASE("A program that seals full segments inline can end its store") {
   const auto next = store->GetWritableSegment(collection, 0, size_t{100} * 1024);
   REQUIRE(next != nullptr);
   CHECK(next->GetId() != shard);
-  const auto full = store->GetSegment(shard);
+  const auto full = store->GetSegment(shard).value_or(nullptr);
   REQUIRE(full != nullptr);
   CHECK_EQ(full->GetState(), core::SegmentState::SEALED);
 

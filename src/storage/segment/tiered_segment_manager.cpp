@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 #include "absl/container/flat_hash_set.h"
+#include "absl/strings/str_cat.h"
 #include "common/logger.h"
 #include "core/status.h"
 
@@ -63,26 +64,40 @@ absl::Status TieredSegmentManager::CreateSegmentWithId(core::SegmentId segment_i
   return local_->CreateSegmentWithId(segment_id, collection_id, dimension, metric, index_type);
 }
 
-std::shared_ptr<Segment> TieredSegmentManager::GetSegment(core::SegmentId id) {
-  // Try local first
-  auto seg = local_->GetSegment(id);
-  if (seg != nullptr) return seg;
+absl::StatusOr<std::shared_ptr<Segment>> TieredSegmentManager::GetSegment(core::SegmentId id) {
+  if (auto local = local_->GetSegment(id); local.ok()) {
+    if (cache_) cache_->Touch(id);
+    return local;
+  }
 
-  // Try lazy load from S3
-  auto status = EnsureSegmentLoaded(id);
-  if (!status.ok()) return nullptr;
+  std::shared_ptr<Segment> segment;
+  size_t size_bytes = 0;
+  {
+    // The first caller loads the segment, and the others wait for it here.
+    const std::scoped_lock lock(FolderMutex(id));
+    if (auto local = local_->GetSegment(id); local.ok()) return local;
 
-  return local_->GetSegment(id);
-}
+    const auto seg_key = core::ToUInt32(id);
+    core::CollectionId collection_id{};
+    {
+      std::shared_lock remote_lock(remote_mutex_);
+      const auto it = remote_segments_.find(seg_key);
+      if (it == remote_segments_.end()) {
+        return absl::NotFoundError(absl::StrCat("Segment not found: ", seg_key));
+      }
+      collection_id = it->second.collection_id;
+      size_bytes = it->second.size_bytes;
+    }
 
-std::shared_ptr<const Segment> TieredSegmentManager::GetSegment(core::SegmentId id) const {
-  const auto seg = local_->GetSegment(id);
-  if (seg != nullptr) return seg;
-
-  auto status = EnsureSegmentLoaded(id);
-  if (!status.ok()) return nullptr;
-
-  return local_->GetSegment(id);
+    auto loaded = LoadRemoteSegment(id, collection_id);
+    if (!loaded.ok()) {
+      return absl::UnavailableError(absl::StrCat(
+          "Segment ", seg_key, " did not load from the object store: ", loaded.status().message()));
+    }
+    segment = *std::move(loaded);
+  }
+  AddToCache(id, size_bytes);
+  return segment;
 }
 
 absl::Status TieredSegmentManager::SealSegment(core::SegmentId id,
@@ -109,9 +124,13 @@ absl::Status TieredSegmentManager::FlushSegment(core::SegmentId id) {
 }
 
 absl::Status TieredSegmentManager::DropSegment(core::SegmentId id, bool delete_files) {
+  // A load that ends after the drop would bring the segment back.
+  const std::scoped_lock lock(FolderMutex(id));
   StopUploads(id);
   std::optional<core::CollectionId> collection_id;
-  if (const auto local = local_->GetSegment(id)) collection_id = local->GetCollectionId();
+  if (const auto local = local_->GetSegment(id); local.ok()) {
+    collection_id = (*local)->GetCollectionId();
+  }
   auto status = local_->DropSegment(id, delete_files);
   DeleteRemoteCopy(id, collection_id);
   AllowUploads(id);
@@ -185,16 +204,13 @@ absl::Status TieredSegmentManager::ReplaceSegment(std::unique_ptr<Segment> segme
   const auto id = segment->GetId();
   const auto collection_id = segment->GetCollectionId();
 
+  const std::scoped_lock lock(FolderMutex(id));
   // The object store can have the old segment. An eviction would delete the
   // new one, and a restart would load the old one.
   const bool had_upload = StopUploads(id);
   const auto status = local_->ReplaceSegment(std::move(segment), check);
   if (status.ok()) {
-    const bool is_remote = [&] {
-      std::shared_lock lock(remote_mutex_);
-      return remote_segments_.contains(core::ToUInt32(id));
-    }();
-    if (had_upload || is_remote) DeleteRemoteCopy(id, collection_id);
+    if (had_upload || IsRemote(id)) DeleteRemoteCopy(id, collection_id);
   }
   AllowUploads(id);
 
@@ -212,36 +228,13 @@ absl::Status TieredSegmentManager::ReplaceSegment(std::unique_ptr<Segment> segme
 core::SegmentId TieredSegmentManager::NewSegmentId() { return local_->NewSegmentId(); }
 
 // ============================================================================
-// Data Operations: delegate with lazy load fallback
+// Data Operations: pure delegation
 // ============================================================================
 
 absl::Status TieredSegmentManager::WriteVectors(core::SegmentId segment_id,
                                                 const std::vector<core::Vector>& vectors,
                                                 const std::vector<core::VectorId>& ids) {
   return local_->WriteVectors(segment_id, vectors, ids);
-}
-
-absl::StatusOr<core::SearchResult> TieredSegmentManager::SearchCollection(
-    core::CollectionId collection_id, const core::Vector& query, int k) const {
-  // Collect remote segment IDs under lock, then load outside the lock
-  // to avoid recursive shared_mutex acquisition (UB per C++ standard).
-  std::vector<core::SegmentId> to_load;
-  {
-    std::shared_lock lock(remote_mutex_);
-    for (const auto& [seg_key, info] : remote_segments_) {
-      if (info.collection_id == collection_id) {
-        auto seg_id = static_cast<core::SegmentId>(seg_key);
-        if (local_->GetSegment(seg_id) == nullptr) {
-          to_load.push_back(seg_id);
-        }
-      }
-    }
-  }
-  for (auto seg_id : to_load) {
-    (void)EnsureSegmentLoaded(seg_id);
-  }
-
-  return local_->SearchCollection(collection_id, query, k);
 }
 
 // ============================================================================
@@ -260,20 +253,22 @@ std::shared_ptr<Segment> TieredSegmentManager::GetWritableSegment(core::Collecti
 
 absl::StatusOr<std::unique_ptr<Segment>> TieredSegmentManager::MakeSegment(
     core::CollectionId collection_id, uint32_t shard_index) {
-  EnsureCollectionIsLocal(collection_id);
+  RETURN_IF_ERROR(EnsureCollectionIsLocal(collection_id));
   return local_->MakeSegment(collection_id, shard_index);
 }
 
 absl::Status TieredSegmentManager::AddSegments(std::vector<std::unique_ptr<Segment>> segments) {
-  for (const auto& segment : segments) EnsureCollectionIsLocal(segment->GetCollectionId());
+  for (const auto& segment : segments) {
+    RETURN_IF_ERROR(EnsureCollectionIsLocal(segment->GetCollectionId()));
+  }
   return local_->AddSegments(std::move(segments));
 }
 
-void TieredSegmentManager::EnsureCollectionIsLocal(core::CollectionId collection_id) {
-  if (!local_->GetCollectionSegments(collection_id).empty()) return;
-  for (const auto id : GetCollectionSegments(collection_id)) {
-    if (GetSegment(id) != nullptr) return;
-  }
+absl::Status TieredSegmentManager::EnsureCollectionIsLocal(core::CollectionId collection_id) {
+  if (!local_->GetCollectionSegments(collection_id).empty()) return absl::OkStatus();
+  const auto status = GetAnySegment(GetCollectionSegments(collection_id)).status();
+  // The local store gives the error for a collection without segments.
+  return absl::IsNotFound(status) ? absl::OkStatus() : status;
 }
 
 void TieredSegmentManager::RunTTLSweepLoop(const std::atomic<bool>& shutdown) {
@@ -356,7 +351,7 @@ size_t TieredSegmentManager::GetSegmentCount() const {
   // Count remote segments not loaded locally
   size_t remote_only = 0;
   for (const auto& [seg_key, _] : remote_segments_) {
-    if (local_->GetSegment(static_cast<core::SegmentId>(seg_key)) == nullptr) {
+    if (!local_->GetSegment(static_cast<core::SegmentId>(seg_key)).ok()) {
       ++remote_only;
     }
   }

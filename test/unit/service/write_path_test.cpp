@@ -26,6 +26,7 @@
 #include "service/vectordb/write_path.h"
 #include "storage/segment/segment_manager.h"
 #include "support/temp_dir.h"
+#include "support/unloadable_segment_store.h"
 #include "support/wait.h"
 
 namespace {
@@ -38,7 +39,7 @@ struct WritePathFixture {
   WritePathFixture() {
     index_factory_ = std::make_unique<index::IndexFactory>();
     segment_store_ =
-        std::make_shared<storage::SegmentManager>(temp_dir_.str(), index_factory_.get());
+        std::make_shared<test::UnloadableSegmentStore>(temp_dir_.str(), index_factory_.get());
     query_executor_ = std::make_shared<compute::QueryExecutor>(*segment_store_);
     resolver_ = service::MakeLocalResolver(segment_store_);
     REQUIRE(resolver_->CreateCollection("c", 4, core::MetricType::L2, core::IndexType::FLAT).ok());
@@ -52,7 +53,7 @@ struct WritePathFixture {
 
   test::ScopedTempDir temp_dir_{"gvdb_write_path_test"};
   std::unique_ptr<index::IndexFactory> index_factory_;
-  std::shared_ptr<storage::ISegmentStore> segment_store_;
+  std::shared_ptr<test::UnloadableSegmentStore> segment_store_;
   std::shared_ptr<compute::QueryExecutor> query_executor_;
   std::unique_ptr<service::ICollectionResolver> resolver_;
   std::unique_ptr<service::SegmentLocator> locator_;
@@ -138,6 +139,34 @@ TEST_CASE_FIXTURE(WritePathFixture, "The write gate checks the shard of every ve
   CHECK_EQ(begin({2, 4, 6}), grpc::StatusCode::OK);
   CHECK_EQ(begin({2, 4, 7}), grpc::StatusCode::ABORTED);
   CHECK_EQ(begin({3}), grpc::StatusCode::ABORTED);
+}
+
+// NOT_FOUND would tell the client that its vectors or its collection are gone.
+TEST_CASE_FIXTURE(WritePathFixture, "A write fails when a segment does not load") {
+  auto write_path = MakeWritePath(nullptr, nullptr);
+  segment_store_->unloadable = *resolver_->GetSegmentIds("c");
+  proto::VectorWithId vector;
+  vector.set_id(1);
+  vector.mutable_vector()->set_dimension(4);
+  for (int d = 0; d < 4; ++d) vector.mutable_vector()->add_values(1);
+
+  proto::InsertRequest insert;
+  insert.set_collection_name("c");
+  *insert.add_vectors() = vector;
+  size_t inserted = 0;
+  CHECK_EQ(write_path.Insert({}, insert, &inserted).error_code(), grpc::StatusCode::UNAVAILABLE);
+
+  proto::UpsertRequest upsert;
+  upsert.set_collection_name("c");
+  *upsert.add_vectors() = vector;
+  storage::Segment::UpsertResult upserted;
+  CHECK_EQ(write_path.Upsert(upsert, &upserted).error_code(), grpc::StatusCode::UNAVAILABLE);
+
+  proto::DeleteRequest remove;
+  remove.set_collection_name("c");
+  remove.add_ids(1);
+  service::WritePath::DeleteOutcome outcome;
+  CHECK_EQ(write_path.Delete(remove, &outcome).error_code(), grpc::StatusCode::UNAVAILABLE);
 }
 
 // A primary swap copies the shard after the pause. An insert that passed the

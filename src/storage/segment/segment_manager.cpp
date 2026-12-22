@@ -232,22 +232,12 @@ absl::Status SegmentManager::CreateSegmentWithId(core::SegmentId segment_id,
   return absl::OkStatus();
 }
 
-std::shared_ptr<Segment> SegmentManager::GetSegment(core::SegmentId id) {
+absl::StatusOr<std::shared_ptr<Segment>> SegmentManager::GetSegment(core::SegmentId id) {
   std::shared_lock lock(mutex_);
 
   auto it = segments_.find(id);
   if (it == segments_.end()) {
-    return nullptr;
-  }
-  return it->second;
-}
-
-std::shared_ptr<const Segment> SegmentManager::GetSegment(core::SegmentId id) const {
-  std::shared_lock lock(mutex_);
-
-  auto it = segments_.find(id);
-  if (it == segments_.end()) {
-    return nullptr;
+    return absl::NotFoundError(absl::StrCat("Segment not found: ", core::ToUInt32(id)));
   }
   return it->second;
 }
@@ -374,7 +364,7 @@ void SegmentManager::RebuildIndexIfMissing(Segment* segment) {
   }
 }
 
-absl::Status SegmentManager::LoadSegment(core::SegmentId id) {
+absl::StatusOr<std::shared_ptr<Segment>> SegmentManager::LoadSegment(core::SegmentId id) {
   // The folder of a segment has the flushed files or the log. It has both
   // when the process stopped after a flush and before the delete of the log.
   // The flushed files are complete then.
@@ -403,12 +393,13 @@ absl::Status SegmentManager::LoadSegment(core::SegmentId id) {
   ReserveSegmentIdLocked(id);
 
   // Store segment
-  segments_[id] = std::move(segment);
+  std::shared_ptr<Segment> loaded = std::move(segment);
+  segments_[id] = loaded;
 
   // Add to collection mapping
   collection_segments_[collection_id].push_back(id);
 
-  return absl::OkStatus();
+  return loaded;
 }
 
 absl::Status SegmentManager::LoadAllSegments() {
@@ -442,7 +433,7 @@ absl::Status SegmentManager::LoadAllSegments() {
         if (segments_.contains(seg_id)) continue;
       }
 
-      auto status = LoadSegment(seg_id);
+      const auto status = LoadSegment(seg_id).status();
       if (status.ok()) {
         loaded++;
       } else {
@@ -542,59 +533,6 @@ absl::Status SegmentManager::WriteVectors(core::SegmentId segment_id,
   }
 
   return it->second->AddVectors(vectors, ids);
-}
-
-absl::StatusOr<core::SearchResult> SegmentManager::SearchCollection(
-    core::CollectionId collection_id, const core::Vector& query, int k) const {
-  std::shared_lock lock(mutex_);
-
-  // Get all segments for collection
-  auto coll_it = collection_segments_.find(collection_id);
-  if (coll_it == collection_segments_.end()) {
-    return absl::NotFoundError(
-        absl::StrCat("Collection not found: ", core::ToUInt32(collection_id)));
-  }
-
-  const auto& segment_ids = coll_it->second;
-  if (segment_ids.empty()) {
-    return core::SearchResult{};  // Empty result
-  }
-
-  // Search each segment and merge results
-  core::SearchResult result;
-  auto& all_results = result.entries;
-
-  for (const auto& segment_id : segment_ids) {
-    auto it = segments_.find(segment_id);
-    if (it == segments_.end()) {
-      continue;  // Skip missing segments
-    }
-
-    // Search sealed, flushed, and growing segments (for real-time queries)
-    // Skip only DROPPED segments
-    if (it->second->GetState() == core::SegmentState::DROPPED) {
-      continue;
-    }
-
-    // A result without the vectors of this segment would look complete.
-    ASSIGN_OR_RETURN(const auto search_result, it->second->Search(query, k));
-    all_results.insert(all_results.end(), search_result.entries.begin(),
-                       search_result.entries.end());
-    result.ExpireAt(search_result.expires_at);
-  }
-
-  // Sort by distance and take top k
-  std::partial_sort(
-      all_results.begin(), all_results.begin() + std::min(k, static_cast<int>(all_results.size())),
-      all_results.end(), [](const core::SearchResultEntry& a, const core::SearchResultEntry& b) {
-        return a.distance < b.distance;
-      });
-
-  // Keep only top k
-  if (all_results.size() > static_cast<size_t>(k)) {
-    all_results.resize(k);
-  }
-  return result;
 }
 
 // ========== Management ==========
@@ -811,9 +749,9 @@ void SegmentManager::RunTTLSweepLoop(const std::atomic<bool>& shutdown) {
 
     auto all_seg_ids = GetAllSegmentIds();
     for (auto seg_id : all_seg_ids) {
-      auto seg = GetSegment(seg_id);
-      if (!seg || seg->GetState() != core::SegmentState::GROWING) continue;
-      size_t swept = seg->SweepExpired();
+      const auto seg = GetSegment(seg_id);
+      if (!seg.ok() || (*seg)->GetState() != core::SegmentState::GROWING) continue;
+      size_t swept = (*seg)->SweepExpired();
       if (swept > 0) {
         common::Logger::Instance().Info("TTL sweep: deleted {} expired vectors from segment {}",
                                         swept, core::ToUInt32(seg_id));
