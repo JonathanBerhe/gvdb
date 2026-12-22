@@ -4,6 +4,7 @@
 # (Raft, heartbeat, drain).
 gvdb_add_library(server
   SOURCES
+    background_threads.cpp
     bootstrap.cpp
     builders.cpp
     cluster_steps.cpp

@@ -49,6 +49,8 @@ client.drop_collection("my_collection")
 
 A collection name has 1 to 255 characters: ASCII letters, digits, `_` and `-`. The server refuses another name with `INVALID_ARGUMENT`.
 
+In a cluster, a create or a drop fails when a data node does not answer. A failed create leaves no collection. After a failed drop, the collection stays in the list without a part of its vectors, and you can drop it again.
+
 ## Writes
 
 ### Insert
@@ -135,6 +137,17 @@ rows = client.get("my_collection", ids=[1, 2, 3], return_metadata=True)
 ```
 
 The method returns a list of dicts with `id`, `vector`, and `metadata`. The `metadata` key is present only if `return_metadata=True` and the vector has metadata.
+
+### List vectors
+
+```python
+page = client.list_vectors("my_collection", limit=20, offset=0, include_metadata=True)
+# page.vectors == [{"id": 1, "vector": [...], "metadata": {...}}, ...]
+# page.total_count == number of vectors in the collection
+# page.has_more is True when more vectors follow the page
+```
+
+The method returns one page of the vectors of the collection as a `ListVectorsResult`. To read every vector, add the length of each page to `offset` until `has_more` is `False`.
 
 ### Search
 
