@@ -122,6 +122,8 @@ Object store settings live in a nested `object_store` block under `storage` in t
 
     The `bucket` field is interpreted as the root directory. The backend reserves a `.gvdb-tmp/` subdirectory for atomic writes; do **not** put application data there. Use this for dev, CI, single-node deployments, and NFS-mounted cold tiers where standing up MinIO would be overkill.
 
+    Several nodes can use the same directory. A write that a crash stops leaves a file in `.gvdb-tmp/`. A node deletes such files at its start when they are older than one day.
+
 ## Enable via Helm
 
 The chart renders the `storage.object_store` block from the `objectStore` values section and starts the config-consuming workloads with `--config`:
