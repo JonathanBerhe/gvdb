@@ -9,6 +9,7 @@
 
 #include "absl/strings/str_cat.h"
 #include "common/logger.h"
+#include "common/metrics.h"
 #include "common/stop_wait.h"
 #include "core/config.h"
 
@@ -24,6 +25,11 @@ std::shared_ptr<IndexBuilder> IndexBuilder::Create(std::shared_ptr<ISegmentStore
         if (const auto locked = weak.lock()) locked->Schedule(segment_id, index_type);
       });
   builder->ScheduleFullSegments();
+  {
+    // The metric is there from the start, also when no segment waits.
+    const std::scoped_lock lock(builder->mutex_);
+    builder->ExportPendingCountLocked();
+  }
   return builder;
 }
 
@@ -58,6 +64,7 @@ void IndexBuilder::Schedule(core::SegmentId segment_id, core::IndexType index_ty
                       .index_type = index_type,
                       .collection_id = collection_id,
                       .bytes = (*found)->GetMemoryUsage()});
+    ExportPendingCountLocked();
     waiting = WaitingSegmentsLocked(collection_id);
   }
   scheduled_.notify_one();
@@ -73,6 +80,10 @@ void IndexBuilder::Schedule(core::SegmentId segment_id, core::IndexType index_ty
 
 size_t IndexBuilder::WaitingSegmentsLocked(core::CollectionId collection_id) const {
   return static_cast<size_t>(std::ranges::count(tasks_, collection_id, &Task::collection_id));
+}
+
+void IndexBuilder::ExportPendingCountLocked() const {
+  common::MetricsRegistry::Instance().SetPendingIndexBuilds(tasks_.size());
 }
 
 void IndexBuilder::PaceWrite(core::CollectionId collection_id, size_t bytes) {
@@ -146,6 +157,7 @@ bool IndexBuilder::BuildNext() {
     const std::scoped_lock lock(mutex_);
     pace_.BuildEnds(status.ok(), WritePace::Clock::now());
     tasks_.pop_front();
+    ExportPendingCountLocked();
   }
   progress_.notify_all();
   return true;

@@ -161,6 +161,14 @@
       "fieldConfig": { "defaults": { "thresholds": { "steps": [{ "color": "blue", "value": null }] } } }
     },
     {
+      "title": "Segments Waiting for Their Index",
+      "type": "timeseries",
+      "gridPos": { "h": 4, "w": 8, "x": 0, "y": 35 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [{ "expr": "gvdb_index_builds_pending", "legendFormat": "{{instance}}" }],
+      "fieldConfig": { "defaults": { "decimals": 0, "min": 0 } }
+    },
+    {
       "title": "Vectors per Collection",
       "type": "bargauge",
       "gridPos": { "h": 8, "w": 8, "x": 8, "y": 31 },

@@ -5,12 +5,14 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "common/collection_gauges.h"
 #include "prometheus/counter.h"
 #include "prometheus/exposer.h"
 #include "prometheus/gauge.h"
 #include "prometheus/histogram.h"
+#include "prometheus/metric_family.h"
 #include "prometheus/registry.h"
 
 namespace gvdb::common {
@@ -46,6 +48,11 @@ class MetricsRegistry {
    * @brief Stop metrics server
    */
   void StopMetricsServer();
+
+  /**
+   * @brief The metrics that a scrape of the endpoint returns now
+   */
+  [[nodiscard]] std::vector<prometheus::MetricFamily> Collect() const;
 
   // ============================================================================
   // Insert Metrics
@@ -129,6 +136,14 @@ class MetricsRegistry {
    */
   void SetPendingFailedUploads(uint64_t count);
 
+  /**
+   * @brief Update the gauge of full segments that wait for their index, with
+   *        the one that the server builds now. When writes come faster than the
+   *        index builds, it grows, and searches become slower.
+   * @param count Number of segments that wait
+   */
+  void SetPendingIndexBuilds(uint64_t count);
+
   // ============================================================================
   // Rebalance Metrics
   // ============================================================================
@@ -209,6 +224,7 @@ class MetricsRegistry {
 
   // System gauges
   prometheus::Family<prometheus::Gauge>* tiered_upload_failed_pending_;
+  prometheus::Family<prometheus::Gauge>* index_builds_pending_;
 
   // Auto-rebalance counters
   prometheus::Family<prometheus::Counter>* rebalance_moves_;
