@@ -171,7 +171,7 @@ collection.
 | Sparse vectors | yes |
 | TTL expiry timestamps | yes |
 | Collection metadata (dimension, metric, index type, shard count, replication factor) | yes |
-| Indexes (`index.faiss`) | yes, copied as-is for sealed segments. A restore builds the index again |
+| Indexes (`index.faiss`) | yes, copied as-is for sealed segments. A restore builds the index again from the vectors. |
 | GROWING segment state | yes, snapshotted via `Segment::SerializeToBytes` under a shared lock |
 | Coordinator metadata for collections **other** than the one being backed up | no |
 | Raft state / cluster topology | no |

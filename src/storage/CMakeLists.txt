@@ -6,6 +6,7 @@ gvdb_add_library(storage
     segment/segment.cpp
     segment/segment_search.cpp
     segment/segment_io.cpp
+    segment/segment_log.cpp
     segment/segment_manager.cpp
     segment/scalar_index.cpp
     segment/segment_cache.cpp
@@ -27,12 +28,15 @@ gvdb_add_library(storage
     gvdb::core
     gvdb::index
     gvdb::common
+    absl::flat_hash_map
+    absl::function_ref
+    absl::inlined_vector
     absl::status
     absl::statusor
     absl::strings
   PRIVATE_DEPS
+    absl::crc32c
     absl::flat_hash_set
-    absl::function_ref
 )
 
 if(GVDB_WITH_S3)

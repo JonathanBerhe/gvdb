@@ -344,6 +344,9 @@ absl::Status IVFTurboQuantIndex::Serialize(const std::string& path) const {
     }
   }
 
+  if (!out) {
+    return absl::InternalError(absl::StrCat("Cannot write file: ", path));
+  }
   return absl::OkStatus();
 }
 
@@ -355,7 +358,11 @@ absl::Status IVFTurboQuantIndex::Deserialize(const std::string& path) {
     return absl::InternalError(absl::StrCat("Cannot open file: ", path));
   }
 
-  uint32_t magic;
+  const auto truncated = [&path] {
+    return absl::DataLossError(absl::StrCat("Index at ", path, " is truncated"));
+  };
+
+  uint32_t magic = 0;
   in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
   if (magic != 0x49545151) {
     return absl::InternalError("Invalid IVF_TURBOQUANT file magic");
@@ -373,14 +380,15 @@ absl::Status IVFTurboQuantIndex::Deserialize(const std::string& path) {
   in.read(reinterpret_cast<char*>(&qjl), sizeof(qjl));
   int32_t qjl_d;
   in.read(reinterpret_cast<char*>(&qjl_d), sizeof(qjl_d));
+  uint8_t tr;
+  in.read(reinterpret_cast<char*>(&tr), sizeof(tr));
+  if (!in) return truncated();
 
   dimension_ = dim;
   metric_type_ = static_cast<core::MetricType>(metric);
 
   codec_ = std::make_unique<TurboQuantCodec>(dimension_, bw, qjl != 0, qjl_d);
 
-  uint8_t tr;
-  in.read(reinterpret_cast<char*>(&tr), sizeof(tr));
   trained_ = tr != 0;
 
   // Read centroids
@@ -392,12 +400,14 @@ absl::Status IVFTurboQuantIndex::Deserialize(const std::string& path) {
 
     std::vector<float> centroids(static_cast<size_t>(nlist_) * dimension_);
     in.read(reinterpret_cast<char*>(centroids.data()), centroids.size() * sizeof(float));
+    if (!in) return truncated();
     coarse_quantizer_->add(nlist_, centroids.data());
   }
 
   // Read clusters
   uint64_t total;
   in.read(reinterpret_cast<char*>(&total), sizeof(total));
+  if (!in) return truncated();
 
   clusters_.resize(nlist_);
   total_vectors_ = 0;
@@ -409,6 +419,7 @@ absl::Status IVFTurboQuantIndex::Deserialize(const std::string& path) {
     auto& cluster = clusters_[c];
     uint64_t n;
     in.read(reinterpret_cast<char*>(&n), sizeof(n));
+    if (!in) return truncated();
     cluster.num_vectors = n;
     if (n == 0) continue;
 
@@ -433,8 +444,10 @@ absl::Status IVFTurboQuantIndex::Deserialize(const std::string& path) {
       cluster.ids[i] = core::MakeVectorId(id);
     }
 
+    if (!in) return truncated();
     total_vectors_ += n;
   }
+  if (total_vectors_ != total) return truncated();
 
   return absl::OkStatus();
 }

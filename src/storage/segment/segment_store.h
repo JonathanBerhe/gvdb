@@ -99,7 +99,8 @@ class ISegmentStore {
 
   // ========== Management ==========
 
-  // Load all previously-flushed segments from persistent storage (startup)
+  // Load all segments from persistent storage (startup): the flushed ones, and
+  // the growing ones from their logs.
   [[nodiscard]] virtual absl::Status LoadAllSegments() = 0;
 
   // Get all segment IDs for a collection

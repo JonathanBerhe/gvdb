@@ -616,7 +616,6 @@ TEST_CASE_FIXTURE(ServiceWriteTest, "An upsert writes the sparse vectors of the 
 TEST_CASE_FIXTURE(ServiceWriteTest, "An upsert of a vector in a sealed segment writes nothing") {
   CreateCollection("upsert_sealed");
   InsertOk("upsert_sealed", {MakeVector(1, {1, 0, 0, 0}, "old")});
-  auto* sealed = SegmentOf("upsert_sealed", 1);
   SealSegmentOf("upsert_sealed", 1);
   InsertOk("upsert_sealed", {MakeVector(2, {0, 1, 0, 0}, "old")});
 
@@ -632,20 +631,30 @@ TEST_CASE_FIXTURE(ServiceWriteTest, "An upsert of a vector in a sealed segment w
   CHECK_EQ(IdsOf(Get("upsert_sealed", {1, 2, 3})), std::set<uint64_t>{1, 2});
   CHECK_EQ(NameOf(GetOne("upsert_sealed", 1)), "old");
   CHECK_EQ(NameOf(GetOne("upsert_sealed", 2)), "old");
+}
 
-  // An expired vector does not exist for a client, so it does not stop an
-  // upsert, and its old metadata does not come back.
-  sealed->SetExpiry(core::MakeVectorId(1), 1);
-  auto status = upsert();
+// An expired vector does not exist for a client, so it does not stop an
+// upsert, and its old metadata does not come back.
+TEST_CASE_FIXTURE(ServiceWriteTest, "An upsert ignores an expired vector in a sealed segment") {
+  CreateCollection("upsert_expired");
+  InsertOk("upsert_expired", {MakeVector(2, {0, 1, 0, 0}, "old")});
+  REQUIRE(SegmentOf("upsert_expired", 2)
+              ->AddVectorsWithMetadata({core::Vector(std::vector<float>{1, 0, 0, 0})},
+                                       {core::MakeVectorId(1)},
+                                       {{{"name", core::MetadataValue(std::string("old"))}}},
+                                       /*expiry_entries=*/{{1, 1}})
+              .ok());
+  SealSegmentOf("upsert_expired", 2);
+
+  proto::UpsertResponse resp;
+  auto status = Upsert("upsert_expired", {MakeVector(1, {0, 0, 1, 1}, "new")}, &resp);
   INFO(status.error_message());
   REQUIRE(status.ok());
-  CHECK_EQ(resp.inserted_count(), 2);
-  CHECK_EQ(resp.updated_count(), 1);
-  auto range = RangeSearch("upsert_sealed", {0, 0, 0, 0}, 100.0f);
-  CHECK_EQ(range.results_size(), 3);
-  for (const auto& r : range.results()) {
-    CHECK_EQ(r.metadata().fields().at("name").string_value(), "new");
-  }
+  CHECK_EQ(resp.inserted_count(), 1);
+  CHECK_EQ(resp.updated_count(), 0);
+  auto range = RangeSearch("upsert_expired", {0, 0, 0, 0}, 100.0f);
+  CHECK_EQ(range.results_size(), 2);
+  CHECK_EQ(NameOf(GetOne("upsert_expired", 1)), "new");
 }
 
 // Segments of 64 bytes, for four vectors of dimension 4. A full segment stays
