@@ -254,13 +254,14 @@ TEST_CASE_FIXTURE(NodeRegistryTest, "DetectFailedNodesReturnsStaleIds") {
   // Refresh only node 2
   registry_.UpdateNode(MakeNodeInfo(2, proto::internal::NODE_TYPE_QUERY_NODE));
 
-  auto failed_ids = registry_.DetectFailedNodes();
-  CHECK_EQ(failed_ids.size(), 2);
+  const auto failed = registry_.DetectFailedNodes();
+  CHECK_EQ(failed.size(), 2);
 
   // Should contain nodes 1 and 3 but not 2
   bool has_node1 = false;
   bool has_node3 = false;
-  for (auto id : failed_ids) {
+  for (const auto& [id, passes] : failed) {
+    CHECK_EQ(passes, 1);
     if (id == 1) has_node1 = true;
     if (id == 3) has_node3 = true;
     CHECK_NE(id, 2);
@@ -479,7 +480,28 @@ TEST_CASE_FIXTURE(NodeRegistryTest, "GetDrainingNodesExcludesStaleDraining") {
   // Stale draining node 3 is now in the failed set.
   auto failed = registry_.DetectFailedNodes();
   REQUIRE_EQ(failed.size(), 1);
-  CHECK_EQ(failed[0], 3u);
+  CHECK_EQ(failed[0].node_id, 3u);
+}
+
+TEST_CASE_FIXTURE(NodeRegistryTest, "ExpectNode reports a node that sends no heartbeat") {
+  registry_.UpdateNode(MakeNodeInfo(1, proto::internal::NODE_TYPE_DATA_NODE));
+  for (const uint32_t id : {1U, 2U, 3U}) registry_.ExpectNode(id, 40ms);
+  // Only the first heartbeat registers a node.
+  CHECK_EQ(registry_.GetAllNodes().size(), 1);
+  Advance(39ms);
+  CHECK(registry_.DetectFailedNodes().empty());
+
+  registry_.UpdateNode(MakeNodeInfo(2, proto::internal::NODE_TYPE_DATA_NODE));
+  Advance(1ms);
+  for (const uint64_t passes : {1U, 2U}) {
+    const auto failed = registry_.DetectFailedNodes();
+    REQUIRE_EQ(failed.size(), 1);
+    CHECK_EQ(failed[0].node_id, 3U);
+    CHECK_EQ(failed[0].passes, passes);
+  }
+
+  registry_.UpdateNode(MakeNodeInfo(3, proto::internal::NODE_TYPE_DATA_NODE));
+  CHECK(registry_.DetectFailedNodes().empty());
 }
 
 // A heartbeat ends a failure, so the count of missed passes starts again.

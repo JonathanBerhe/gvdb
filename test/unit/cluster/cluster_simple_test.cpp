@@ -1454,17 +1454,12 @@ TEST_CASE_FIXTURE(PrimarySwapTest, "A swap that fails leaves the shard on its pr
 class LostNodeTest {
  public:
   LostNodeTest() {
-    shard_manager_ = std::make_shared<ShardManager>(1, ShardingStrategy::HASH);
-    node_registry_ =
-        std::make_shared<NodeRegistry>(std::chrono::seconds(30), [this] { return now_; });
     factory_ = std::make_shared<MockClientFactory>();
     for (uint32_t id = 1; id <= 3; ++id) {
       nodes_[id - 1].list_stored = true;
       factory_->client_map[Address(id)] = &nodes_[id - 1];
-      REQUIRE(shard_manager_->RegisterNode(core::MakeNodeId(id)).ok());
     }
-    coordinator_ = std::make_unique<Coordinator>(shard_manager_, node_registry_,
-                                                 CoordinatorOptions{.client_factory = factory_});
+    StartCoordinator();
     Pass();
     REQUIRE(coordinator_
                 ->CreateCollection("docs", 4, core::MetricType::L2, core::IndexType::FLAT,
@@ -1476,6 +1471,18 @@ class LostNodeTest {
     third_ = 6 - primary_ - replica_;
     // The replica has a copy of each segment.
     *nodes_[replica_ - 1].stored = *nodes_[primary_ - 1].stored;
+  }
+
+  // A second call is a restart: only the saved registry stays.
+  void StartCoordinator() {
+    coordinator_.reset();
+    shard_manager_ = std::make_shared<ShardManager>(1, ShardingStrategy::HASH);
+    node_registry_ =
+        std::make_shared<NodeRegistry>(std::chrono::seconds(30), [this] { return now_; });
+    coordinator_ = std::make_unique<Coordinator>(
+        shard_manager_, node_registry_,
+        CoordinatorOptions{.client_factory = factory_, .registry_dir = dir_.str()});
+    REQUIRE(coordinator_->LoadRegistry().ok());
   }
 
   static std::string Address(uint32_t id) { return "node" + std::to_string(id) + ":50051"; }
@@ -1509,6 +1516,7 @@ class LostNodeTest {
     return ids;
   }
 
+  test::ScopedTempDir dir_{"gvdb_lost_node_test"};
   std::chrono::steady_clock::time_point now_{std::chrono::hours(1)};
   std::set<uint32_t> down_;
   std::set<uint32_t> draining_;
@@ -1575,6 +1583,36 @@ TEST_CASE_FIXTURE(LostNodeTest, "A shard gets no new replica while its primary i
   Pass();
   CHECK_EQ(Primary(), primary_);
   CHECK_EQ(Replicas().size(), 1);
+}
+
+TEST_CASE_FIXTURE(LostNodeTest, "A restarted coordinator replaces a node that stays away") {
+  uint32_t expected_primary = replica_;
+  SUBCASE("the primary") { down_ = {primary_}; }
+  SUBCASE("the replica") {
+    down_ = {replica_};
+    expected_primary = primary_;
+  }
+  StartCoordinator();
+  // The whole cluster can start at the same time, so the node gets 5 minutes.
+  for (int minute = 1; minute < 5; ++minute) {
+    Pass();
+    CHECK_EQ(Primary(), primary_);
+    CHECK_EQ(Replicas(), std::vector<uint32_t>{replica_});
+  }
+  Pass();
+  CHECK_EQ(Primary(), expected_primary);
+  CHECK_EQ(Replicas(), std::vector<uint32_t>{third_});
+}
+
+TEST_CASE_FIXTURE(LostNodeTest, "A node that comes back after a restart keeps its shards") {
+  down_ = {primary_, replica_};
+  StartCoordinator();
+  for (int minute = 1; minute < 10; ++minute) {
+    if (minute == 4) down_.clear();
+    Pass();
+    CHECK_EQ(Primary(), primary_);
+    CHECK_EQ(Replicas(), std::vector<uint32_t>{replica_});
+  }
 }
 
 // ============================================================================

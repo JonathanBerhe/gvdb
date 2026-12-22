@@ -3,6 +3,7 @@
 //
 // The collection registry and the shard map on disk, as JSON.
 
+#include <chrono>
 #include <mutex>
 #include <sstream>
 #include <utility>
@@ -15,6 +16,16 @@
 #include "common/logger.h"
 
 namespace gvdb::cluster {
+
+namespace {
+
+// How long a restarted coordinator waits for the first heartbeat of a node
+// that has shards. It is longer than the heartbeat timeout, because the data
+// nodes can start at the same time as the coordinator and load their segments
+// first. A failover in that time loses the writes that no replica has.
+constexpr std::chrono::minutes kReturnTime{5};
+
+}  // namespace
 
 // =============================================================================
 // Registry persistence
@@ -182,6 +193,13 @@ absl::Status Coordinator::LoadRegistry() {
       }
     }
     ++restored_shards;
+  }
+  for (const auto& shard : shard_manager_->GetAllShards()) {
+    if (shard.primary_node == core::kInvalidNodeId) continue;
+    node_registry_->ExpectNode(core::ToUInt32(shard.primary_node), kReturnTime);
+    for (const auto replica : shard.replica_nodes) {
+      node_registry_->ExpectNode(core::ToUInt32(replica), kReturnTime);
+    }
   }
 
   common::Logger::Instance().Info(
