@@ -7,6 +7,7 @@
 #include <grpcpp/support/server_interceptor.h>
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <string>
@@ -75,8 +76,13 @@ void PrintBanner(const std::string& node_name, const std::vector<std::string>& i
 // second while the program waits. Prints the shutdown notice at the end.
 void WaitForShutdown(const std::function<void()>& every_second = {});
 
-// Stops the gRPC server, then the metrics endpoint.
-void StopServing(grpc::Server& server);
+// How long the gRPC server waits for the calls in flight when it stops.
+inline constexpr std::chrono::milliseconds kServerShutdownGrace = std::chrono::seconds(10);
+
+// Stops the gRPC server, then the metrics endpoint. The server stops taking
+// calls at once, and cancels the calls that still run after `grace`, so a
+// client that keeps its call or its connection open cannot block the stop.
+void StopServing(grpc::Server& server, std::chrono::milliseconds grace = kServerShutdownGrace);
 
 // The same status with `prefix` before its message.
 absl::Status WithPrefix(std::string_view prefix, const absl::Status& status);
