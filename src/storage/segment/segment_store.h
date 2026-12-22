@@ -28,6 +28,7 @@ class ISegmentStore {
   struct SegmentVectorCount {
     core::SegmentId segment_id{};
     core::CollectionId collection_id{};
+    uint32_t shard_index = 0;
     uint64_t vectors = 0;
   };
 
@@ -93,11 +94,14 @@ class ISegmentStore {
   // Register a callback for segment rotation events.
   virtual void SetSealCallback(SealCallback callback) = 0;
 
-  // Get a writable GROWING segment for a collection.
+  // Get a writable GROWING segment for one shard of a collection. The caller
+  // writes only vectors of that shard to it, because the cluster copies,
+  // moves and deletes the segments of a shard together.
   // If the active segment is full, rotates: creates a new segment,
   // invokes the seal callback for the old one, and returns the new one.
   [[nodiscard]] virtual Segment* GetWritableSegment(core::CollectionId collection_id,
-                                                    size_t required_bytes = 0) = 0;
+                                                    uint32_t shard_index,
+                                                    size_t required_bytes) = 0;
 
   // Run TTL sweep loop: blocks until shutdown. Sweeps expired vectors from
   // GROWING segments at periodic interval.
@@ -112,6 +116,10 @@ class ISegmentStore {
   // Get all segment IDs for a collection
   [[nodiscard]] virtual std::vector<core::SegmentId> GetCollectionSegments(
       core::CollectionId collection_id) const = 0;
+
+  // Get the segment IDs of one shard of a collection
+  [[nodiscard]] virtual std::vector<core::SegmentId> GetShardSegments(
+      core::CollectionId collection_id, uint32_t shard_index) const = 0;
 
   // The vector count of every segment. It does not load a segment that is only
   // in object storage and does not wait for an index build.

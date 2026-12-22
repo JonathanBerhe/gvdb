@@ -30,11 +30,20 @@ inline VectorId MakeVectorId(uint64_t value) { return VectorId{value}; }
 inline CollectionId MakeCollectionId(uint32_t value) { return CollectionId{value}; }
 inline SegmentId MakeSegmentId(uint32_t value) { return SegmentId{value}; }
 
-// The segment that holds one shard of a collection. The coordinator, the
-// resolvers and the restore path all derive segment ids this way, so a
-// collection has at most 1000 shards.
+inline constexpr uint32_t kMaxShardsPerCollection = 1000;
+
+// The first segment of one shard of a collection. The coordinator, the
+// resolvers and the restore path all derive segment ids this way.
 inline SegmentId ShardSegmentId(CollectionId cid, uint32_t shard_index) {
-  return static_cast<SegmentId>(ToUInt32(cid) * 1000 + shard_index);
+  return static_cast<SegmentId>(ToUInt32(cid) * kMaxShardsPerCollection + shard_index);
+}
+
+// The shard of a segment that has its id from ShardSegmentId. Shard 0 for all
+// other ids.
+inline uint32_t ShardIndexOfSegment(CollectionId cid, SegmentId id) {
+  // An id below the first one wraps to a large number.
+  const uint32_t shard_index = ToUInt32(id) - ToUInt32(ShardSegmentId(cid, 0));
+  return shard_index < kMaxShardsPerCollection ? shard_index : 0;
 }
 
 // A segment store numbers the segments that it makes itself, for example when
@@ -50,17 +59,6 @@ inline uint32_t ShardIndexForVector(uint64_t vector_id, uint32_t num_shards) {
   return static_cast<uint32_t>(vector_id % num_shards);
 }
 
-// One shard of a collection: the vectors that ShardIndexForVector maps to
-// `shard_index`. A node can keep the vectors of a shard in any segment of the
-// collection, so a search for one shard keeps only the ids in this scope.
-struct ShardScope {
-  uint32_t shard_index = 0;
-  uint32_t num_shards = 1;
-
-  [[nodiscard]] bool Contains(uint64_t vector_id) const {
-    return ShardIndexForVector(vector_id, num_shards) == shard_index;
-  }
-};
 inline ShardId MakeShardId(uint16_t value) { return ShardId{value}; }
 inline NodeId MakeNodeId(uint32_t value) { return NodeId{value}; }
 

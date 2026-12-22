@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <iterator>
 #include <mutex>
 #include <ranges>
 #include <system_error>
@@ -540,6 +541,24 @@ std::vector<core::SegmentId> SegmentManager::GetCollectionSegments(
   return it->second;
 }
 
+std::vector<core::SegmentId> SegmentManager::GetShardSegments(core::CollectionId collection_id,
+                                                              uint32_t shard_index) const {
+  std::shared_lock lock(mutex_);
+  return ShardSegmentsLocked(collection_id, shard_index);
+}
+
+std::vector<core::SegmentId> SegmentManager::ShardSegmentsLocked(core::CollectionId collection_id,
+                                                                 uint32_t shard_index) const {
+  std::vector<core::SegmentId> ids;
+  const auto collection = collection_segments_.find(collection_id);
+  if (collection == collection_segments_.end()) return ids;
+  std::ranges::copy_if(collection->second, std::back_inserter(ids), [&](core::SegmentId id) {
+    const auto it = segments_.find(id);
+    return it != segments_.end() && it->second->GetShardIndex() == shard_index;
+  });
+  return ids;
+}
+
 std::vector<ISegmentStore::SegmentVectorCount> SegmentManager::CountVectors() const {
   std::shared_lock lock(mutex_);
   std::vector<SegmentVectorCount> counts;
@@ -547,6 +566,7 @@ std::vector<ISegmentStore::SegmentVectorCount> SegmentManager::CountVectors() co
   for (const auto& [id, segment] : segments_) {
     counts.push_back({.segment_id = id,
                       .collection_id = segment->GetCollectionId(),
+                      .shard_index = segment->GetShardIndex(),
                       .vectors = segment->GetVectorCount()});
   }
   return counts;
@@ -573,83 +593,66 @@ void SegmentManager::SetSealCallback(SealCallback callback) {
   seal_callback_ = std::move(callback);
 }
 
-Segment* SegmentManager::GetWritableSegment(core::CollectionId collection_id,
+Segment* SegmentManager::GetWritableSegment(core::CollectionId collection_id, uint32_t shard_index,
                                             size_t required_bytes) {
   std::unique_lock lock(mutex_);
 
-  auto coll_it = collection_segments_.find(collection_id);
-  if (coll_it == collection_segments_.end() || coll_it->second.empty()) {
+  const auto accepts_batch = [required_bytes](const Segment& segment) {
+    return segment.CanAcceptWrites() && (required_bytes == 0 || segment.CanFit(required_bytes));
+  };
+  // The newest segment of the shard that has room for the batch, or null.
+  const auto find_writable = [&]() -> Segment* {
+    for (const auto id : std::views::reverse(ShardSegmentsLocked(collection_id, shard_index))) {
+      auto* segment = segments_.at(id).get();
+      if (accepts_batch(*segment)) return segment;
+    }
     return nullptr;
-  }
+  };
+  if (auto* segment = find_writable()) return segment;
 
-  auto& seg_ids = coll_it->second;
-
-  // Find existing writable segment that can fit the batch (scan newest first)
-  for (auto& seg_id : std::views::reverse(seg_ids)) {
-    auto seg_it = segments_.find(seg_id);
-    if (seg_it != segments_.end()) {
-      auto* seg = seg_it->second.get();
-      if (seg->CanAcceptWrites() && (required_bytes == 0 || seg->CanFit(required_bytes))) {
-        return seg;
+  // No writable segment: need to rotate. Any segment of the collection has
+  // the configuration for the new one.
+  const Segment* ref = nullptr;
+  if (auto it = collection_segments_.find(collection_id); it != collection_segments_.end()) {
+    for (const auto id : it->second) {
+      if (auto segment = segments_.find(id); segment != segments_.end()) {
+        ref = segment->second.get();
+        break;
       }
     }
   }
+  if (ref == nullptr) return nullptr;
 
-  // No writable segment: need to rotate.
-  // Get config from any existing segment in this collection.
-  Segment* ref = nullptr;
-  for (auto& sid : seg_ids) {
-    auto seg_it = segments_.find(sid);
-    if (seg_it != segments_.end()) {
-      ref = seg_it->second.get();
-      break;
-    }
-  }
-  if (!ref) return nullptr;
+  const auto dim = ref->GetDimension();
+  const auto metric = ref->GetMetric();
+  const auto idx_type = ref->GetIndexType();
 
-  auto dim = ref->GetDimension();
-  auto metric = ref->GetMetric();
-  auto idx_type = ref->GetIndexType();
-
-  // Snapshot IDs before dropping lock for callbacks, because iterating a reference
-  // into collection_segments_ while the lock is released is unsafe if the
-  // callback modifies the map (e.g. CreateSegment appends to the vector).
   if (seal_callback_) {
-    std::vector<core::SegmentId> ids_snapshot(seg_ids.begin(), seg_ids.end());
-    for (auto& sid : ids_snapshot) {
-      auto seg_it = segments_.find(sid);
-      if (seg_it == segments_.end()) continue;
-      auto* seg = seg_it->second.get();
-      if (seg->GetState() == core::SegmentState::GROWING && seg->GetVectorCount() > 0 &&
-          (!seg->CanAcceptWrites() || (required_bytes > 0 && !seg->CanFit(required_bytes)))) {
+    // The callback runs without the lock, so another thread can drop a
+    // segment of this list before its turn.
+    for (const auto id : ShardSegmentsLocked(collection_id, shard_index)) {
+      auto it = segments_.find(id);
+      if (it == segments_.end()) continue;
+      const auto& segment = *it->second;
+      if (segment.GetState() == core::SegmentState::GROWING && segment.GetVectorCount() > 0 &&
+          !accepts_batch(segment)) {
         lock.unlock();
-        seal_callback_(sid, idx_type);
+        seal_callback_(id, idx_type);
         lock.lock();
       }
     }
   }
 
-  // Re-lookup after callbacks: the map may have been modified while unlocked
-  coll_it = collection_segments_.find(collection_id);
-  if (coll_it == collection_segments_.end() || coll_it->second.empty()) {
-    return nullptr;
-  }
-  auto& seg_ids_refreshed = coll_it->second;
-
-  // Re-check: another thread or callback may have created a writable segment
-  for (auto& it : std::views::reverse(seg_ids_refreshed)) {
-    auto seg_it = segments_.find(it);
-    if (seg_it != segments_.end()) {
-      auto* seg = seg_it->second.get();
-      if (seg->CanAcceptWrites() && (required_bytes == 0 || seg->CanFit(required_bytes))) {
-        return seg;
-      }
-    }
-  }
+  // Another thread can drop the collection or make a writable segment while
+  // the callback runs.
+  auto coll_it = collection_segments_.find(collection_id);
+  if (coll_it == collection_segments_.end() || coll_it->second.empty()) return nullptr;
+  if (auto* segment = find_writable()) return segment;
 
   // Create new GROWING segment
   auto new_id = AllocateSegmentId();
   auto new_seg = std::make_unique<Segment>(new_id, collection_id, dim, metric, max_segment_size_);
+  new_seg->shard_index_ = shard_index;
   new_seg->index_type_ = idx_type;
   if (auto status = StartLog(*new_seg); !status.ok()) {
     common::Logger::Instance().Error("Cannot make a new segment for collection {}: {}",
@@ -658,11 +661,12 @@ Segment* SegmentManager::GetWritableSegment(core::CollectionId collection_id,
   }
   auto* ptr = new_seg.get();
   segments_[new_id] = std::move(new_seg);
-  seg_ids_refreshed.push_back(new_id);
+  coll_it->second.push_back(new_id);
 
   common::Logger::Instance().Info(
-      "Rotated: created new segment {} for collection {} (dim={}, metric={})",
-      core::ToUInt32(new_id), core::ToUInt32(collection_id), dim, static_cast<int>(metric));
+      "Rotated: created new segment {} for collection {} shard {} (dim={}, metric={})",
+      core::ToUInt32(new_id), core::ToUInt32(collection_id), shard_index, dim,
+      static_cast<int>(metric));
 
   return ptr;
 }

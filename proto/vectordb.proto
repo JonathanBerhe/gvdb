@@ -79,7 +79,7 @@ message CreateCollectionRequest {
   }
   IndexType index_type = 4;
 
-  uint32 num_shards = 5;  // Number of shards (0 = default 1)
+  uint32 num_shards = 5;  // Number of shards (0 = default 1, at most 1000)
 }
 
 message CreateCollectionResponse {

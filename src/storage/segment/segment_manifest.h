@@ -15,6 +15,7 @@ namespace gvdb::storage {
 struct ManifestEntry {
   uint32_t segment_id = 0;
   uint32_t collection_id = 0;
+  uint32_t shard_index = 0;
   int32_t dimension = 0;
   int32_t metric = 0;      // MetricType as int
   int32_t index_type = 0;  // IndexType as int

@@ -32,6 +32,7 @@ constexpr uint32_t kUploadErrorThreshold = 5;
 // so its vectors do not change after the upload.
 bool DescribesSegment(const ManifestEntry& entry, const Segment& segment) {
   return entry.collection_id == core::ToUInt32(segment.GetCollectionId()) &&
+         entry.shard_index == segment.GetShardIndex() &&
          static_cast<core::Dimension>(entry.dimension) == segment.GetDimension() &&
          static_cast<core::MetricType>(entry.metric) == segment.GetMetric() &&
          entry.vector_count == segment.GetVectorCount();
@@ -89,6 +90,7 @@ absl::Status TieredSegmentManager::UploadSegmentToS3(core::SegmentId id) {
   ManifestEntry entry;
   entry.segment_id = seg_key;
   entry.collection_id = col_id;
+  entry.shard_index = seg->GetShardIndex();
   entry.dimension = seg->GetDimension();
   entry.metric = static_cast<int32_t>(seg->GetMetric());
   entry.index_type = static_cast<int32_t>(seg->GetIndexType());
@@ -108,9 +110,9 @@ absl::Status TieredSegmentManager::UploadSegmentToS3(core::SegmentId id) {
   // Track as remote
   {
     std::unique_lock lock(remote_mutex_);
-    remote_segments_[seg_key] =
-        RemoteSegmentInfo{seg->GetCollectionId(), seg->GetDimension(),   seg->GetMetric(),
-                          seg->GetIndexType(),    seg->GetVectorCount(), entry.size_bytes};
+    remote_segments_[seg_key] = RemoteSegmentInfo{
+        seg->GetCollectionId(), seg->GetShardIndex(),  seg->GetDimension(), seg->GetMetric(),
+        seg->GetIndexType(),    seg->GetVectorCount(), entry.size_bytes};
   }
 
   // Segment uploaded successfully
@@ -335,6 +337,7 @@ absl::Status TieredSegmentManager::LoadManifestLocked() {
     }
     remote_segments_[e.segment_id] =
         RemoteSegmentInfo{static_cast<core::CollectionId>(e.collection_id),
+                          e.shard_index,
                           static_cast<core::Dimension>(e.dimension),
                           static_cast<core::MetricType>(e.metric),
                           static_cast<core::IndexType>(e.index_type),

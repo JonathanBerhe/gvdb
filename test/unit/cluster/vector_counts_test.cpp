@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 #include "cluster/datanode/primary_term_tracker.h"
 #include "core/types.h"
@@ -47,9 +48,17 @@ TEST_CASE("CountPrimaryVectors leaves out the replicas of other nodes") {
   add_shard(docs, 1, 20);
   add_shard(docs, 2, 40);
   add_shard(images, 1, 80);
-  const auto rotated = store.CreateSegment(docs, kDimension, core::MetricType::L2);
-  REQUIRE(rotated.ok());
-  write(*rotated, 5);
+  // Shards 0 and 1 also have a second segment, because their first one is
+  // sealed.
+  core::IndexConfig flat;
+  flat.index_type = core::IndexType::FLAT;
+  flat.dimension = kDimension;
+  for (const auto& [shard, count] : {std::pair{0U, 5UL}, std::pair{1U, 160UL}}) {
+    REQUIRE(store.SealSegment(core::ShardSegmentId(docs, shard), flat).ok());
+    const auto* second = store.GetWritableSegment(docs, shard, 0);
+    REQUIRE(second != nullptr);
+    write(second->GetId(), count);
+  }
 
   PrimaryTermTracker tracker;
   REQUIRE(tracker.RecordPrimary(0, 1));

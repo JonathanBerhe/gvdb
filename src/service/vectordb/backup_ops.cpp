@@ -42,8 +42,8 @@ grpc::Status BackupOps::BackupCollection(const proto::BackupCollectionRequest& r
   }
 
   // Dispatch to coordinator-side multi-shard orchestration when wired
-  // (coordinator binary). Falls through to the local single-shard path
-  // on a single-node binary.
+  // (coordinator binary). Falls through to the local path on a single-node
+  // binary.
   if (coordinator_) {
     auto result = coordinator_->StartBackupDistributed(request.collection_name(), *target,
                                                        request.backup_id());
@@ -57,9 +57,8 @@ grpc::Status BackupOps::BackupCollection(const proto::BackupCollectionRequest& r
     return grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "Backup is not configured on this server");
   }
 
-  // Single-shard path: resolve collection metadata for the manifest.
-  // The resolver knows the collection's id, dimension, metric, index
-  // type, and shard count.
+  // Local path: resolve collection metadata for the manifest. The resolver
+  // knows the collection's id, dimension, metric, index type, and shards.
   auto collections = resolver_.ListCollections();
   const service::CollectionInfo* coll_info = nullptr;
   for (const auto& c : collections) {
@@ -73,12 +72,13 @@ grpc::Status BackupOps::BackupCollection(const proto::BackupCollectionRequest& r
                         "Collection not found: " + request.collection_name());
   }
 
-  auto result = backup_manager_->StartBackupSingleShard(
+  auto shard_segments = resolver_.GetSegmentIds(request.collection_name());
+  if (!shard_segments.ok()) return rpc::ToGrpcStatus(shard_segments.status());
+
+  auto result = backup_manager_->StartBackupLocal(
       request.collection_name(), coll_info->collection_id, coll_info->dimension,
-      coll_info->metric_type, coll_info->index_type,
-      /*num_shards=*/1,
-      /*replication_factor=*/1, core::MakeShardId(0),
-      /*primary_term=*/0, *target, segment_store_, request.backup_id());
+      coll_info->metric_type, coll_info->index_type, static_cast<uint32_t>(shard_segments->size()),
+      *target, segment_store_, request.backup_id());
   if (!result.ok()) {
     return rpc::ToGrpcStatus(result.status());
   }
@@ -171,7 +171,7 @@ grpc::Status BackupOps::GetBackupStatus(const proto::GetBackupStatusRequest& req
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "backup_id is required");
   }
   // Coordinator owns the multi-shard job state; query it when wired.
-  // Otherwise consult the local single-shard BackupManager.
+  // Otherwise consult the local BackupManager.
   absl::StatusOr<storage::BackupJobStatus> status =
       coordinator_
           ? coordinator_->GetDistributedBackupStatus(request.backup_id())

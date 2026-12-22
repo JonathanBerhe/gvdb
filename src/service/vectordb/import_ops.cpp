@@ -42,8 +42,14 @@ grpc::Status ImportOps::BulkImport(const proto::BulkImportRequest& request,
     return rpc::ToGrpcStatus(space.status());
   }
 
-  auto result = bulk_importer_->StartImport(request.collection_name(), *collection_id,
-                                            space->dimension, request.source_uri());
+  auto shard_segments = resolver_.GetSegmentIds(request.collection_name());
+  if (!shard_segments.ok()) {
+    return rpc::ToGrpcStatus(shard_segments.status());
+  }
+
+  auto result = bulk_importer_->StartImport(
+      request.collection_name(), *collection_id, space->dimension,
+      static_cast<uint32_t>(shard_segments->size()), request.source_uri());
 
   if (!result.ok()) {
     return rpc::ToGrpcStatus(result.status());

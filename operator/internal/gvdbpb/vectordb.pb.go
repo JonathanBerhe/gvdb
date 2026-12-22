@@ -703,7 +703,7 @@ type CreateCollectionRequest struct {
 	Dimension      uint32                             `protobuf:"varint,2,opt,name=dimension,proto3" json:"dimension,omitempty"`
 	Metric         CreateCollectionRequest_MetricType `protobuf:"varint,3,opt,name=metric,proto3,enum=gvdb.proto.CreateCollectionRequest_MetricType" json:"metric,omitempty"`
 	IndexType      CreateCollectionRequest_IndexType  `protobuf:"varint,4,opt,name=index_type,json=indexType,proto3,enum=gvdb.proto.CreateCollectionRequest_IndexType" json:"index_type,omitempty"`
-	NumShards      uint32                             `protobuf:"varint,5,opt,name=num_shards,json=numShards,proto3" json:"num_shards,omitempty"` // Number of shards (0 = default 1)
+	NumShards      uint32                             `protobuf:"varint,5,opt,name=num_shards,json=numShards,proto3" json:"num_shards,omitempty"` // Number of shards (0 = default 1, at most 1000)
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }

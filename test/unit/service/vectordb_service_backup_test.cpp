@@ -141,10 +141,11 @@ class BackupServiceFixtureBase {
     // test_dir_ is the first member, so it removes the folder last.
   }
 
-  void CreateCollection(const std::string& name) {
+  void CreateCollection(const std::string& name, uint32_t num_shards = 1) {
     grpc::ServerContext context;
     proto::CreateCollectionRequest request;
     request.set_collection_name(name);
+    request.set_num_shards(num_shards);
     request.set_dimension(kDim);
     request.set_metric(proto::CreateCollectionRequest::L2);
     request.set_index_type(proto::CreateCollectionRequest::FLAT);
@@ -417,28 +418,18 @@ TEST_CASE_FIXTURE(BackupServiceTest, "LocalTargetBackupDropRestoreAndSearch") {
   CHECK(fs::is_regular_file(manifest_file));
 }
 
-TEST_CASE_FIXTURE(BackupServiceTest, "A single node restores every shard of a cluster backup") {
-  CreatePopulatedSource();
-  const auto source =
-      service::MakeLocalResolver(segment_store_, data_dir_)->GetCollectionId(kSource);
-  REQUIRE(source.ok());
+TEST_CASE_FIXTURE(BackupServiceTest, "A single node backs up and restores every shard") {
+  CreateCollection(kSource, /*num_shards=*/2);
+  InsertVectors(kSource);
 
-  // The backup of a cluster with two shards, as the coordinator makes it.
-  const storage::BackupTarget target = storage::S3BackupTarget{kBucket, kS3Prefix};
-  auto backup = backup_manager_->StartBackupDistributed(
-      kSource, *source, static_cast<core::Dimension>(kDim), core::MetricType::L2,
-      core::IndexType::FLAT, /*replication_factor=*/1, {core::MakeShardId(0), core::MakeShardId(1)},
-      /*primary_terms=*/{1, 1}, target,
-      [&](const std::string& backup_id, core::ShardId shard, uint64_t term,
-          const storage::BackupTarget& shard_target) {
-        return backup_manager_->RunShardBackup(backup_id, *source, shard, term, shard_target,
-                                               segment_store_);
-      });
-  REQUIRE(backup.ok());
-  REQUIRE_EQ(WaitForBackup(*backup).state(), proto::BACKUP_COMPLETED);
+  proto::BackupCollectionResponse backup;
+  REQUIRE(Backup(kSource, S3Target(), &backup).ok());
+  const auto backed_up = WaitForBackup(backup.backup_id());
+  REQUIRE_EQ(backed_up.state(), proto::BACKUP_COMPLETED);
+  CHECK_EQ(backed_up.shards_completed(), 2);
 
   proto::RestoreCollectionResponse restore;
-  REQUIRE(Restore(S3Target(), *backup, kRestored, /*overwrite=*/false, &restore).ok());
+  REQUIRE(Restore(S3Target(), backup.backup_id(), kRestored, /*overwrite=*/false, &restore).ok());
   const auto done = WaitForRestore(restore.restore_id());
   INFO("restore error: " << done.error_message());
   REQUIRE_EQ(done.state(), proto::BACKUP_COMPLETED);

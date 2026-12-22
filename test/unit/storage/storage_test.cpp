@@ -1319,21 +1319,23 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentSerializeDeserializeStatePreservation") {
   CHECK_EQ(deserialized->GetVectorCount(), 5);
 }
 
-TEST_CASE_FIXTURE(StorageTest, "SegmentDeserializeInvalidData") {
-  // Empty data
-  std::string empty_bytes;
-  auto result1 = storage::Segment::DeserializeFromBytes(empty_bytes);
-  CHECK_FALSE(result1.ok());
+TEST_CASE_FIXTURE(StorageTest, "Bytes that are not a complete segment do not load") {
+  storage::Segment segment(core::MakeSegmentId(1), collection_id_, dimension_, metric_);
+  REQUIRE(segment.AddVectors(CreateTestVectors(5), CreateTestVectorIds(5)).ok());
+  const auto bytes = segment.SerializeToBytes();
+  REQUIRE(bytes.ok());
+  REQUIRE(storage::Segment::DeserializeFromBytes(*bytes).ok());
 
-  // Truncated data (just a few bytes)
-  std::string truncated_bytes = "abcd";
-  auto result2 = storage::Segment::DeserializeFromBytes(truncated_bytes);
-  CHECK_FALSE(result2.ok());
-
-  // Invalid header
-  std::string invalid_bytes(100, 'x');  // Random data
-  auto result3 = storage::Segment::DeserializeFromBytes(invalid_bytes);
-  CHECK_FALSE(result3.ok());
+  std::string invalid;
+  SUBCASE("no data") {}
+  SUBCASE("random data") { invalid = std::string(100, 'x'); }
+  SUBCASE("the header is cut") { invalid = bytes->substr(0, 20); }
+  SUBCASE("the vectors are cut") { invalid = bytes->substr(0, 100); }
+  SUBCASE("another version of the format") {
+    invalid = *bytes;
+    invalid[7] = '1';
+  }
+  CHECK(absl::IsInvalidArgument(storage::Segment::DeserializeFromBytes(invalid).status()));
 }
 
 // ============================================================================
@@ -2120,7 +2122,7 @@ TEST_CASE_FIXTURE(RotationTest, "GetWritableSegment_RotatesOnExhaustion") {
   size_t batch_bytes = size_t{10} * dimension_ * sizeof(float);  // 160 bytes
 
   // GetWritableSegment with required_bytes should trigger rotation
-  auto* new_seg = manager_->GetWritableSegment(collection_id_, batch_bytes);
+  auto* new_seg = manager_->GetWritableSegment(collection_id_, 0, batch_bytes);
   REQUIRE(new_seg != nullptr);
   CHECK_NE(new_seg->GetId(), original_id);  // Must be a different segment
   CHECK(new_seg->CanAcceptWrites());
@@ -2155,7 +2157,7 @@ TEST_CASE_FIXTURE(RotationTest, "SealCallback_InvokedOnRotation") {
   CHECK_FALSE(seg->CanAcceptWrites());
 
   // GetWritableSegment should fire callback for the full segment
-  auto* new_seg = manager_->GetWritableSegment(collection_id_);
+  auto* new_seg = manager_->GetWritableSegment(collection_id_, 0, 0);
   REQUIRE(new_seg != nullptr);
   CHECK_NE(new_seg->GetId(), original_id);
 
@@ -2181,14 +2183,69 @@ TEST_CASE_FIXTURE(RotationTest, "RotationPreservesCollectionMapping") {
   REQUIRE(s1->AddVectors(vecs, ids).ok());
 
   // Rotate collection 1: should not affect collection 2
-  auto* new_seg = manager_->GetWritableSegment(cid1);
+  auto* new_seg = manager_->GetWritableSegment(cid1, 0, 0);
   REQUIRE(new_seg != nullptr);
   CHECK_EQ(new_seg->GetCollectionId(), cid1);
 
   // Collection 2's segment should be unchanged
-  auto* s2 = manager_->GetWritableSegment(cid2);
+  auto* s2 = manager_->GetWritableSegment(cid2, 0, 0);
   REQUIRE(s2 != nullptr);
   CHECK_EQ(s2->GetId(), *seg2);
+}
+
+TEST_CASE_FIXTURE(RotationTest, "Each shard rotates to a segment of its own") {
+  const auto shard_segment = [&](uint32_t shard) {
+    return core::ShardSegmentId(collection_id_, shard);
+  };
+  for (uint32_t shard = 0; shard < 2; ++shard) {
+    REQUIRE(manager_
+                ->CreateSegmentWithId(shard_segment(shard), collection_id_, dimension_, metric_,
+                                      core::IndexType::FLAT)
+                .ok());
+  }
+  std::vector<core::SegmentId> sealed;
+  manager_->SetSealCallback(
+      [&sealed](core::SegmentId id, core::IndexType) { sealed.push_back(id); });
+  // The segment of shard 1 is full. Shard 0 has room, but not for shard 1.
+  REQUIRE(manager_->WriteVectors(shard_segment(1), MakeVectors(64), MakeIds(64)).ok());
+  const auto* second = manager_->GetWritableSegment(collection_id_, 1, 0);
+  REQUIRE(second != nullptr);
+  const auto second_id = second->GetId();
+  CHECK(second_id != shard_segment(0));
+  CHECK_EQ(second->GetShardIndex(), 1);
+  CHECK_EQ(second->GetIndexType(), core::IndexType::FLAT);
+  CHECK_EQ(sealed, std::vector{shard_segment(1)});
+  CHECK_EQ(manager_->GetWritableSegment(collection_id_, 0, 0)->GetId(), shard_segment(0));
+
+  // This node has no segment of shard 7 yet. The new one takes its
+  // configuration from the other shards.
+  const auto* first_of_shard = manager_->GetWritableSegment(collection_id_, 7, 0);
+  REQUIRE(first_of_shard != nullptr);
+  CHECK_EQ(first_of_shard->GetShardIndex(), 7);
+  CHECK_EQ(first_of_shard->GetDimension(), dimension_);
+
+  // The shard of a segment comes back from its log and from its flushed
+  // files.
+  REQUIRE(manager_->WriteVectors(second_id, MakeVectors(4), MakeIds(4, 65)).ok());
+  const auto shard_1 = std::vector{shard_segment(1), second_id};
+  bool flush = false;
+  SUBCASE("from the log") {}
+  SUBCASE("from the flushed files") { flush = true; }
+  if (flush) {
+    core::IndexConfig flat;
+    flat.index_type = core::IndexType::FLAT;
+    flat.dimension = dimension_;
+    flat.metric_type = metric_;
+    REQUIRE(manager_->SealSegment(second_id, flat).ok());
+    REQUIRE(manager_->FlushSegment(second_id).ok());
+  }
+  manager_.reset();
+  manager_ =
+      std::make_unique<storage::SegmentManager>(test_dir_, index_factory_.get(), kTinyMaxSize);
+  REQUIRE(manager_->LoadAllSegments().ok());
+  auto loaded = manager_->GetShardSegments(collection_id_, 1);
+  std::ranges::sort(loaded);
+  CHECK_EQ(loaded, shard_1);
 }
 
 TEST_CASE_FIXTURE(RotationTest, "A rotated segment never takes the id of a shard") {
@@ -2218,7 +2275,7 @@ TEST_CASE_FIXTURE(RotationTest, "A rotated segment never takes the id of a shard
   manager_ =
       std::make_unique<storage::SegmentManager>(test_dir_, index_factory_.get(), kTinyMaxSize);
   REQUIRE(manager_->LoadAllSegments().ok());
-  auto* rotated = manager_->GetWritableSegment(collection_id_);
+  auto* rotated = manager_->GetWritableSegment(collection_id_, 0, 0);
   REQUIRE(rotated != nullptr);
   CHECK_GE(core::ToUInt32(rotated->GetId()), core::kFirstStoreSegmentId);
 
@@ -2264,7 +2321,7 @@ TEST_CASE_FIXTURE(RotationTest, "SetSealCallback_ThreadSafe") {
 
   // Main thread calls GetWritableSegment (reads seal_callback_)
   for (int i = 0; i < 100; ++i) {
-    auto* ws = manager_->GetWritableSegment(collection_id_);
+    auto* ws = manager_->GetWritableSegment(collection_id_, 0, 0);
     CHECK(ws != nullptr);
   }
 
@@ -2296,7 +2353,7 @@ TEST_CASE_FIXTURE(RotationTest, "SealCallback_ModifiesMap_NoInvalidation") {
 
   // GetWritableSegment triggers rotation → callback → CreateSegment.
   // Must not crash from iterator invalidation.
-  auto* new_seg = manager_->GetWritableSegment(collection_id_);
+  auto* new_seg = manager_->GetWritableSegment(collection_id_, 0, 0);
   REQUIRE(new_seg != nullptr);
   CHECK(new_seg->CanAcceptWrites());
 }

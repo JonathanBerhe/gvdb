@@ -589,6 +589,93 @@ TEST_CASE_FIXTURE(DistributedDataNodeTest, "A segment of several megabytes moves
   }));
 }
 
+TEST_CASE_FIXTURE(DistributedDataNodeTest, "The copy of a shard has the vectors of that shard") {
+  proto::CreateCollectionRequest create_req;
+  create_req.set_collection_name("two_shards");
+  create_req.set_dimension(4);
+  create_req.set_num_shards(2);
+  proto::CreateCollectionResponse create_resp;
+  grpc::ServerContext create_ctx;
+  REQUIRE(coord_vectordb_service_->CreateCollection(&create_ctx, &create_req, &create_resp).ok());
+  const auto collection = core::MakeCollectionId(create_resp.collection_id());
+
+  proto::InsertRequest insert_req;
+  insert_req.set_collection_name("two_shards");
+  for (uint64_t id = 1; id <= 6; ++id) {
+    auto* entry = insert_req.add_vectors();
+    entry->set_id(id);
+    entry->mutable_vector()->set_dimension(4);
+    for (int i = 0; i < 4; ++i) entry->mutable_vector()->add_values(static_cast<float>(id));
+  }
+  proto::InsertResponse insert_resp;
+  grpc::ServerContext insert_ctx;
+  REQUIRE(dn_vectordb_service_->Insert(&insert_ctx, &insert_req, &insert_resp).ok());
+
+  proto::internal::NodeInfo node;
+  node.set_node_id(200);
+  node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+  node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
+  node.set_grpc_address(StartSecondDataNode());
+  node_registry_->UpdateNode(node);
+
+  for (uint32_t shard : {0U, 1U}) {
+    CAPTURE(shard);
+    const auto segment_id = core::ShardSegmentId(collection, shard);
+    auto status = coordinator_->ReplicateSegmentData(segment_id, core::MakeNodeId(100),
+                                                     core::MakeNodeId(200));
+    INFO(status.message());
+    REQUIRE(status.ok());
+    const auto* copy = dn2_segment_store_->GetSegment(segment_id);
+    REQUIRE_NE(copy, nullptr);
+    CHECK_EQ(copy->HeldIds({1, 2, 3, 4, 5, 6}).size(), 3);
+    for (const auto id : copy->HeldIds({1, 2, 3, 4, 5, 6})) {
+      CHECK_EQ(core::ShardIndexForVector(core::ToUInt64(id), 2), shard);
+    }
+  }
+}
+
+TEST_CASE_FIXTURE(DistributedDataNodeTest,
+                  "A data node without shard 0 takes the writes of its shard") {
+  proto::internal::NodeInfo node;
+  node.set_node_id(200);
+  node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+  node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
+  node.set_grpc_address(StartSecondDataNode());
+  node_registry_->UpdateNode(node);
+
+  proto::CreateCollectionRequest create_req;
+  create_req.set_collection_name("spread");
+  create_req.set_dimension(4);
+  create_req.set_num_shards(2);
+  proto::CreateCollectionResponse create_resp;
+  grpc::ServerContext create_ctx;
+  REQUIRE(coord_vectordb_service_->CreateCollection(&create_ctx, &create_req, &create_resp).ok());
+  const auto collection = core::MakeCollectionId(create_resp.collection_id());
+
+  // One node has shard 0 only, the other one shard 1 only.
+  const bool first_has_shard_1 =
+      dn_segment_store_->GetSegment(core::ShardSegmentId(collection, 1)) != nullptr;
+  auto store = first_has_shard_1 ? dn_segment_store_ : dn2_segment_store_;
+  REQUIRE_NE(store->GetSegment(core::ShardSegmentId(collection, 1)), nullptr);
+  REQUIRE_EQ(store->GetSegment(core::ShardSegmentId(collection, 0)), nullptr);
+  service::VectorDBService data_node(
+      store, std::make_shared<compute::QueryExecutor>(*store),
+      service::MakeCachedCoordinatorResolver(coord_server_address_, *gvdb::test::ClusterTls()));
+
+  proto::InsertRequest insert_req;
+  insert_req.set_collection_name("spread");
+  auto* entry = insert_req.add_vectors();
+  entry->set_id(1);
+  entry->mutable_vector()->set_dimension(4);
+  for (int i = 0; i < 4; ++i) entry->mutable_vector()->add_values(1.0F);
+  proto::InsertResponse insert_resp;
+  grpc::ServerContext insert_ctx;
+  auto status = data_node.Insert(&insert_ctx, &insert_req, &insert_resp);
+  INFO(status.error_message());
+  REQUIRE(status.ok());
+  CHECK_EQ(insert_resp.inserted_count(), 1);
+}
+
 // Test: Coordinator handles failed node by promoting replica
 TEST_CASE_FIXTURE(DistributedDataNodeTest, "FailoverPromotion") {
   // Stand up a real second data node so PreparePromote during failover

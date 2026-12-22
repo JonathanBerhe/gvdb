@@ -113,6 +113,7 @@ class BulkImporter {
   [[nodiscard]] absl::StatusOr<std::string> StartImport(const std::string& collection_name,
                                                         core::CollectionId collection_id,
                                                         core::Dimension dimension,
+                                                        uint32_t num_shards,
                                                         const std::string& source_uri);
 
   // Get current job status snapshot.
@@ -127,11 +128,17 @@ class BulkImporter {
  private:
   // Execute the import (runs on thread pool)
   void ExecuteImport(const std::shared_ptr<ImportJob>& job, core::CollectionId collection_id,
-                     core::Dimension dimension);
+                     core::Dimension dimension, uint32_t num_shards);
 
   // Import a NumPy .npy file
   absl::Status ImportNpy(const std::shared_ptr<ImportJob>& job, const std::string& local_path,
-                         core::CollectionId collection_id, core::Dimension expected_dim);
+                         core::CollectionId collection_id, core::Dimension expected_dim,
+                         uint32_t num_shards);
+
+  // Writes the vectors of one shard to its segments.
+  absl::Status WriteShard(const std::shared_ptr<ImportJob>& job, core::CollectionId collection_id,
+                          uint32_t shard_index, const std::vector<core::Vector>& vectors,
+                          const std::vector<core::VectorId>& ids);
 
   // Parse s3://bucket/key URI into object store key
   static absl::StatusOr<std::string> ParseS3Uri(const std::string& uri);

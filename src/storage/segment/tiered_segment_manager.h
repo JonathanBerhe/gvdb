@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "absl/functional/function_ref.h"
 #include "common/thread_pool.h"
 #include "storage/objstore/object_store.h"
 #include "storage/segment/segment_cache.h"
@@ -78,8 +79,8 @@ class TieredSegmentManager : public ISegmentStore {
 
   void SetSealCallback(SealCallback callback) override;
 
-  [[nodiscard]] Segment* GetWritableSegment(core::CollectionId collection_id,
-                                            size_t required_bytes = 0) override;
+  [[nodiscard]] Segment* GetWritableSegment(core::CollectionId collection_id, uint32_t shard_index,
+                                            size_t required_bytes) override;
 
   void RunTTLSweepLoop(const std::atomic<bool>& shutdown) override;
 
@@ -87,6 +88,9 @@ class TieredSegmentManager : public ISegmentStore {
 
   [[nodiscard]] std::vector<core::SegmentId> GetCollectionSegments(
       core::CollectionId collection_id) const override;
+
+  [[nodiscard]] std::vector<core::SegmentId> GetShardSegments(core::CollectionId collection_id,
+                                                              uint32_t shard_index) const override;
 
   [[nodiscard]] std::vector<SegmentVectorCount> CountVectors() const override;
 
@@ -147,6 +151,7 @@ class TieredSegmentManager : public ISegmentStore {
   // The segments in object storage. A segment can be local too.
   struct RemoteSegmentInfo {
     core::CollectionId collection_id;
+    uint32_t shard_index;
     core::Dimension dimension;
     core::MetricType metric;
     core::IndexType index_type;
@@ -155,6 +160,12 @@ class TieredSegmentManager : public ISegmentStore {
   };
   mutable std::shared_mutex remote_mutex_;
   std::unordered_map<uint32_t, RemoteSegmentInfo> remote_segments_;
+
+  // `ids` and the segments that `matches` accepts and that are only in object
+  // storage.
+  [[nodiscard]] std::vector<core::SegmentId> WithRemoteSegments(
+      std::vector<core::SegmentId> ids,
+      absl::FunctionRef<bool(const RemoteSegmentInfo&)> matches) const;
 
   // The manifest in the object store lists the uploaded segments. Only this
   // store writes it, so the copy here is current once it is loaded.

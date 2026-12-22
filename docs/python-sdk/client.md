@@ -39,7 +39,7 @@ client.create_collection(
     metric="l2",              # "l2" | "ip" | "cosine"
     index_type="hnsw",        # "flat" | "hnsw" | "ivf_flat" | "ivf_pq"
                               # | "ivf_sq" | "turboquant" | "ivf_turboquant" | "auto"
-    num_shards=0,             # 0 = server default
+    num_shards=0,             # 0 = server default, at most 1000
 )
 # returns the new collection_id (int)
 

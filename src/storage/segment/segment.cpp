@@ -24,9 +24,9 @@ Segment::Segment(core::SegmentId id, core::CollectionId collection_id, core::Dim
                  core::MetricType metric, size_t max_segment_size)
     : id_(id),
       collection_id_(collection_id),
+      shard_index_(core::ShardIndexOfSegment(collection_id, id)),
       dimension_(dimension),
       metric_(metric),
-
       max_segment_size_(max_segment_size) {}
 
 // ========== Data Operations ==========
@@ -488,21 +488,6 @@ void Segment::SetCollectionIdForRestore(core::CollectionId collection_id) {
 void Segment::SetSegmentIdForRestore(core::SegmentId segment_id) {
   std::unique_lock lock(mutex_);
   id_ = segment_id;
-}
-
-void Segment::KeepShardForRestore(const core::ShardScope& shard) {
-  std::unique_lock lock(mutex_);
-  std::vector<core::VectorId> others;
-  std::ranges::copy_if(vector_ids_, std::back_inserter(others), [&](core::VectorId id) {
-    return !shard.Contains(core::ToUInt64(id));
-  });
-  if (others.empty()) return;
-
-  RemoveUnlocked(others);
-  vector_count_ = vectors_.size();
-  index_.reset();
-  text_index_.reset();
-  sparse_index_.reset();
 }
 
 core::SegmentState Segment::GetState() const {
