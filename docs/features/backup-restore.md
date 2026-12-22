@@ -33,6 +33,11 @@ contains only the segments of that shard. The shards can thus go to
 other nodes than before, and a single node can restore the backup of a
 cluster.
 
+A restored segment is a write to its shard, so only the primary of the
+shard takes it. If the primary of a shard moves to another node during the
+restore, the restore fails and the target collection holds only a part of
+the vectors. Start the restore again in overwrite mode.
+
 The top-level manifest is written **last**. A backup that crashes
 mid-flight leaves orphan segment objects but no manifest, so a restore
 that can't find the top manifest treats the backup as nonexistent.

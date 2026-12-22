@@ -9,10 +9,12 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include "absl/functional/function_ref.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "cluster/datanode/shard_write_gate.h"
@@ -608,9 +610,28 @@ grpc::Status InternalService::RestoreShard(grpc::ServerContext* /*context*/,
     return rpc::ToGrpcStatus(source.status());
   }
 
+  // Each segment is a write to the shard. A pause of the primary waits for it,
+  // and after the pause a new segment would stay on this node only.
+  const auto commit = [&](absl::FunctionRef<absl::Status()> add) -> absl::Status {
+    cluster::PrimaryTermTracker::WriteStart write;
+    if (primary_term_tracker_ != nullptr) {
+      write = primary_term_tracker_->BeginWrite(request->shard_id(), std::nullopt);
+      if (write.decision != cluster::PrimaryTermTracker::AcceptDecision::Accept) {
+        return absl::AbortedError(
+            absl::StrCat("this node is not the primary of shard ", request->shard_id(),
+                         ", so the restore is not complete. Start the restore again."));
+      }
+    }
+    auto status = add();
+    // A search before the end of the restore must not hide its vectors.
+    if (auto* cache = query_executor_->GetCache()) {
+      cache->InvalidateCollection(request->target_collection_id());
+    }
+    return status;
+  };
   auto status = restore_manager_->RunShardRestore(
       *source, request->backup_id(), core::MakeCollectionId(request->target_collection_id()),
-      core::MakeShardId(static_cast<uint16_t>(request->shard_id())), segment_store_);
+      core::MakeShardId(static_cast<uint16_t>(request->shard_id())), segment_store_, commit);
   if (!status.ok()) {
     response->set_success(false);
     response->set_message(std::string(status.message()));
