@@ -664,7 +664,8 @@ TEST_CASE_FIXTURE(ShardedProxyTest, "A hybrid search finds the vectors of every 
   // The ranks count the vectors of all shards. Vectors 16 and 24 are in the
   // shard of 20.
   std::vector<uint64_t> nearest;
-  for (const auto& result : search("", 20.2F, 5).results()) nearest.push_back(result.id());
+  const auto by_vector = search("", 20.2F, 5);
+  for (const auto& result : by_vector.results()) nearest.push_back(result.id());
   CHECK_EQ(nearest, std::vector<uint64_t>{20, 21, 19, 22, 18});
   // Vector 21 is second by the vector and first by the text.
   CHECK_EQ(search("word21", 20.2F, 1).results(0).id(), 21);
