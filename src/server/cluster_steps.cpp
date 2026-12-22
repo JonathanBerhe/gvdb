@@ -137,17 +137,23 @@ namespace {
 
 using InternalStub = proto::internal::InternalService::Stub;
 
-void SetPollDeadline(grpc::ClientContext& context) {
-  context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(2));
+using TimePoint = std::chrono::steady_clock::time_point;
+
+// A poll takes 2 seconds at most, and it ends when the whole wait ends.
+void SetPollDeadline(grpc::ClientContext& context, TimePoint end) {
+  const auto left =
+      std::chrono::duration_cast<std::chrono::milliseconds>(end - std::chrono::steady_clock::now());
+  context.set_deadline(std::chrono::system_clock::now() +
+                       std::min<std::chrono::milliseconds>(left, std::chrono::seconds(2)));
 }
 
 // Whether the shard map still gives a shard to the node.
-absl::StatusOr<bool> HasShards(InternalStub& stub, uint32_t node_id) {
+absl::StatusOr<bool> HasShards(InternalStub& stub, uint32_t node_id, TimePoint end) {
   proto::internal::GetShardAssignmentsRequest request;
   request.set_collection_id(0);  // all collections
   proto::internal::GetShardAssignmentsResponse response;
   grpc::ClientContext context;
-  SetPollDeadline(context);
+  SetPollDeadline(context, end);
   if (const auto status = stub.GetShardAssignments(&context, request, &response); !status.ok()) {
     return absl::UnavailableError(status.error_message());
   }
@@ -157,10 +163,10 @@ absl::StatusOr<bool> HasShards(InternalStub& stub, uint32_t node_id) {
 }
 
 // Whether another data node can take the shards of the node.
-absl::StatusOr<bool> OtherDataNodeIsReady(InternalStub& stub, uint32_t node_id) {
+absl::StatusOr<bool> OtherDataNodeIsReady(InternalStub& stub, uint32_t node_id, TimePoint end) {
   proto::internal::GetClusterHealthResponse response;
   grpc::ClientContext context;
-  SetPollDeadline(context);
+  SetPollDeadline(context, end);
   const auto status = stub.GetClusterHealth(&context, {}, &response);
   if (!status.ok()) return absl::UnavailableError(status.error_message());
   return std::ranges::any_of(response.nodes(), [&](const auto& node) {
@@ -170,46 +176,56 @@ absl::StatusOr<bool> OtherDataNodeIsReady(InternalStub& stub, uint32_t node_id) 
   });
 }
 
-}  // namespace
-
-bool WaitForDrainCompletion(const std::string& coordinators, int node_id, const DrainWait& wait,
-                            const rpc::InternalTls& tls) {
-  if (coordinators.empty() || wait.timeout.count() <= 0) return false;
-  const auto stub =
-      proto::internal::InternalService::NewStub(rpc::MakeLeaderChannel(tls, coordinators));
-  const auto id = static_cast<uint32_t>(node_id);
-
-  const auto start = std::chrono::steady_clock::now();
+// Waits until the coordinator moved every shard off the node, or returns why
+// the node waits no longer.
+absl::Status WaitUntilNoShards(InternalStub& stub, uint32_t node_id, const DrainWait& wait,
+                               TimePoint end) {
   // The last time when the shards could move.
-  auto last_hope = start;
-  std::string reason;
+  auto last_hope = std::chrono::steady_clock::now();
   while (true) {
-    const auto has_shards = HasShards(*stub, id);
-    if (has_shards.ok() && !*has_shards) {
-      common::Logger::Instance().Info("Drain: no shard is on this node any more");
-      return true;
-    }
-    const auto other_node = OtherDataNodeIsReady(*stub, id);
+    const auto has_shards = HasShards(stub, node_id, end);
+    if (has_shards.ok() && !*has_shards) return absl::OkStatus();
+    const auto other_node = OtherDataNodeIsReady(stub, node_id, end);
     const auto now = std::chrono::steady_clock::now();
+    if (now + wait.poll >= end) return absl::DeadlineExceededError("the time to wait is over");
     if (has_shards.ok() && other_node.ok() && *other_node) {
       last_hope = now;
-    } else {
-      reason = other_node.ok() && has_shards.ok()
-                   ? "no other data node is ready"
-                   : absl::StrCat("the leader of the coordinators does not answer: ",
-                                  (has_shards.ok() ? other_node : has_shards).status().message());
-      if (now - last_hope >= wait.give_up) break;
-    }
-    if (now + wait.poll - start >= wait.timeout) {
-      reason = absl::StrCat("the time of ", wait.timeout.count() / 1000, " seconds is over");
-      break;
+    } else if (now - last_hope >= wait.give_up) {
+      if (has_shards.ok() && other_node.ok()) {
+        return absl::UnavailableError("no other data node is ready");
+      }
+      return absl::UnavailableError(
+          absl::StrCat("the leader of the coordinators does not answer: ",
+                       (has_shards.ok() ? other_node : has_shards).status().message()));
     }
     std::this_thread::sleep_for(wait.poll);
   }
+}
+
+}  // namespace
+
+bool DrainNode(cluster::HeartbeatSender& heartbeat, const std::string& coordinators, int node_id,
+               const DrainWait& wait, const rpc::InternalTls& tls) {
+  const auto end = std::chrono::steady_clock::now() + wait.timeout;
+  // Without a leader that answers, no shard can move.
+  const auto limit = std::min(wait.timeout, wait.give_up);
+  const bool told =
+      heartbeat.Drain(std::max<std::chrono::milliseconds>(limit, std::chrono::seconds(1)));
+
+  absl::Status status = absl::UnavailableError("the leader of the coordinators does not answer");
+  if (told) {
+    const auto stub =
+        proto::internal::InternalService::NewStub(rpc::MakeLeaderChannel(tls, coordinators));
+    status = WaitUntilNoShards(*stub, static_cast<uint32_t>(node_id), wait, end);
+  }
+  if (status.ok()) {
+    common::Logger::Instance().Info("Drain: no shard is on this node any more");
+    return true;
+  }
   common::Logger::Instance().Warn(
-      "Drain: this node stops and still has shards, because {}. A shard without another copy is "
-      "not available until the node starts again",
-      reason);
+      "Drain: this node stops and can still have shards, because {}. A shard without another copy "
+      "is not available until the node starts again",
+      status.message());
   return false;
 }
 

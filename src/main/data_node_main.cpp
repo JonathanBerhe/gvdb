@@ -125,11 +125,9 @@ absl::Status Run(const Args& args) {
 
   // The coordinator gives a node that drains no new work and moves its shards
   // to other nodes. This node answers and sends heartbeats until then.
-  if (heartbeat) heartbeat->Drain();
-  if (in_cluster) {
-    server::WaitForDrainCompletion(args.coordinators, args.node_id,
-                                   {.timeout = std::chrono::seconds(args.drain_wait_seconds)},
-                                   *internal_tls);
+  if (heartbeat) {
+    server::DrainNode(*heartbeat, args.coordinators, args.node_id,
+                      {.timeout = std::chrono::seconds(args.drain_wait_seconds)}, *internal_tls);
   }
   // The index build that ran at the signal went on in the meantime.
   background.StopAndJoin();

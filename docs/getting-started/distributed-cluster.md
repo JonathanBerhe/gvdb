@@ -113,6 +113,7 @@ A data node that gets `SIGTERM` first gives its shards away (it drains). It answ
 - The shard takes no writes while the new primary gets the last changes. The proxy tries a write again for a short time, and then it returns an error, so your client must be able to repeat a write.
 - The data node waits for its shards for at most [`--drain-wait-seconds`](../reference/cli.md#gvdb-data-node). In Kubernetes, this is `dataNode.terminationGracePeriodSeconds` minus 15 seconds. If your shards are large, use a higher value. The [operator](../operations/deploy-operator.md#drain-of-a-data-node) moves the shards before it stops the pod, without a time limit. A shard that has no replica and did not move is not available until the node starts again.
 - If no other data node is ready for 10 seconds, or if no coordinator answers for 10 seconds, the data node stops with its shards.
+- A query node has no shards. It only tells the coordinator that it stops, and waits for the answer for at most 5 seconds.
 - When a data node or a query node stopped after its drain and has no shards, the coordinator forgets it after 30 seconds. It then no longer counts as a failed node.
 
 ### Coordinators

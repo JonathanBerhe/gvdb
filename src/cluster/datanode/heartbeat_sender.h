@@ -3,10 +3,11 @@
 
 #pragma once
 
-#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include "internal.grpc.pb.h"
@@ -42,40 +43,52 @@ class HeartbeatSender {
   // Sends the heartbeats from a background thread until Stop().
   void Start();
 
-  // Ends the heartbeats. The destructor calls it too.
+  // Ends the heartbeats, also one that waits for an answer. The destructor
+  // calls it too.
   void Stop();
 
   // Says in this and every later heartbeat that the node drains, so the
   // coordinator gives it no new work and moves its shards to other nodes. The
   // heartbeats of the background thread go on, because a node without them
-  // counts as failed. Sends the first one at once, and tries it a second time
-  // when it fails. Returns whether the leader acknowledged it.
-  bool Drain();
+  // counts as failed. The thread sends the first one at once. Returns whether
+  // the leader acknowledged one before `limit` is over. Call Start() first.
+  bool Drain(std::chrono::milliseconds limit);
 
   // Sends one heartbeat to the leader, and then to the other coordinators.
-  // Returns whether the leader acknowledged it.
+  // Returns whether the leader acknowledged it. After Start(), only the
+  // background thread calls it.
   bool SendHeartbeat();
 
  private:
   void SendLoop();
   bool SendToLeader(const proto::internal::HeartbeatRequest& request);
   void SendToOthers(const proto::internal::HeartbeatRequest& request);
+  // Stop() cancels the call.
+  using Stub = proto::internal::InternalService::Stub;
+  grpc::Status Send(Stub& stub, const proto::internal::HeartbeatRequest& request,
+                    std::chrono::seconds timeout, proto::internal::HeartbeatResponse* response);
 
   const std::string coordinators_;
   std::shared_ptr<const rpc::InternalTls> tls_;
   int node_id_;
   std::string grpc_address_;
   proto::internal::NodeType node_type_;
-  std::atomic<bool> stop_{false};
   std::unique_ptr<std::thread> thread_;
   PrimaryTermTracker* const primary_term_tracker_;
   const std::shared_ptr<const storage::ISegmentStore> segment_store_;
 
-  // One heartbeat at a time, so none says "ready" after one that says
-  // "draining". Guards the members below.
-  std::mutex send_mutex_;
+  std::mutex mutex_;
+  // Stop(), Drain(), or a leader that acknowledged the drain.
+  std::condition_variable changed_;
+  bool stop_ = false;
   bool draining_ = false;
-  using Stub = proto::internal::InternalService::Stub;
+  // Drain() waits for the next heartbeat.
+  bool send_now_ = false;
+  bool drain_acknowledged_ = false;
+  // The call that waits for an answer, or null.
+  grpc::ClientContext* running_ = nullptr;
+
+  // Only for the thread that sends.
   const std::unique_ptr<Stub> leader_;
   // By address, from the last answer of the leader.
   std::map<std::string, std::unique_ptr<Stub>> others_;

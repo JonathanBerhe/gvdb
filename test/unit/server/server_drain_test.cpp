@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include "internal.grpc.pb.h"
@@ -26,12 +27,24 @@ using namespace std::chrono_literals;
 // answers.
 class FakeCoordinator final : public proto::internal::InternalService::Service {
  public:
+  grpc::Status Heartbeat(grpc::ServerContext* context,
+                         const proto::internal::HeartbeatRequest* request,
+                         proto::internal::HeartbeatResponse* response) override {
+    if (request->node_info().status() == proto::internal::NodeStatus::NODE_STATUS_DRAINING) {
+      ++draining;
+    }
+    WaitWhile(heartbeats_hang, *context);
+    response->set_acknowledged(true);
+    return grpc::Status::OK;
+  }
+
   grpc::Status GetShardAssignments(
-      grpc::ServerContext* /*context*/,
-      const proto::internal::GetShardAssignmentsRequest* /*request*/,
+      grpc::ServerContext* context, const proto::internal::GetShardAssignmentsRequest* /*request*/,
       proto::internal::GetShardAssignmentsResponse* response) override {
     auto* shard = response->add_assignments();
     const bool named = ++polls <= polls_with_shards;
+    if (polls == failing_poll) return grpc::Status(grpc::StatusCode::INTERNAL, "broken");
+    WaitWhile(polls_hang, *context);
     shard->set_primary_node_id(named && !as_replica ? 101 : 102);
     shard->add_node_ids(named && as_replica ? 101 : 103);
     return grpc::Status::OK;
@@ -55,14 +68,28 @@ class FakeCoordinator final : public proto::internal::InternalService::Service {
   int polls_with_shards = 0;
   bool as_replica = false;
   bool other_node_ready = true;
+  int failing_poll = 0;
+  bool heartbeats_hang = false;
+  bool polls_hang = false;
   std::atomic<int> polls{0};
+  // The heartbeats that say that the node drains.
+  std::atomic<int> draining{0};
+
+ private:
+  // Until the client gives up.
+  static void WaitWhile(bool hangs, const grpc::ServerContext& context) {
+    while (hangs && !context.IsCancelled()) std::this_thread::sleep_for(5ms);
+  }
 };
 
-bool Wait(const std::string& coordinators, std::chrono::milliseconds timeout,
-          std::chrono::milliseconds give_up) {
-  return server::WaitForDrainCompletion(coordinators, 101,
-                                        {.timeout = timeout, .poll = 5ms, .give_up = give_up},
-                                        *test::ClusterTls());
+bool Drain(const std::string& coordinators, std::chrono::milliseconds timeout,
+           std::chrono::milliseconds give_up) {
+  const auto heartbeat =
+      server::StartHeartbeat(coordinators, test::ClusterTls(), 101, "data-1:50060", "",
+                             proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+  return server::DrainNode(*heartbeat, coordinators, 101,
+                           {.timeout = timeout, .poll = 5ms, .give_up = give_up},
+                           *test::ClusterTls());
 }
 
 TEST_CASE("A data node that stops waits until it has no shards") {
@@ -74,7 +101,7 @@ TEST_CASE("A data node that stops waits until it has no shards") {
     coordinator.polls_with_shards = 3;
     coordinator.as_replica = true;
   }
-  CHECK(Wait(server.address(), 20s, 20s));
+  CHECK(Drain(server.address(), 20s, 20s));
   CHECK_EQ(coordinator.polls, coordinator.polls_with_shards + 1);
 }
 
@@ -83,29 +110,43 @@ TEST_CASE("A data node that stops does not wait without need") {
   coordinator.polls_with_shards = 1'000'000;
   test::TestGrpcServer server({&coordinator});
   const auto start = std::chrono::steady_clock::now();
-  SUBCASE("the time is over") { CHECK_FALSE(Wait(server.address(), 100ms, 20s)); }
   SUBCASE("no other data node is ready") {
     coordinator.other_node_ready = false;
-    CHECK_FALSE(Wait(server.address(), 20s, 100ms));
+    CHECK_FALSE(Drain(server.address(), 20s, 100ms));
   }
   SUBCASE("no coordinator answers") {
     const std::string address = server.address();
     server.Shutdown();
-    CHECK_FALSE(Wait(address, 20s, 100ms));
-  }
-  SUBCASE("the node waits for no drain") {
-    CHECK_FALSE(Wait(server.address(), 0ms, 20s));
-    CHECK_EQ(coordinator.polls, 0);
+    CHECK_FALSE(Drain(address, 20s, 100ms));
   }
   CHECK_LT(std::chrono::steady_clock::now() - start, 10s);
 }
 
 TEST_CASE("A data node waits as long as another one can take its shards") {
   FakeCoordinator coordinator;
+  // These polls take longer than the time to give up.
   coordinator.polls_with_shards = 60;
+  SUBCASE("the leader always answers") {}
+  SUBCASE("the leader does not answer one late poll") { coordinator.failing_poll = 55; }
   const test::TestGrpcServer server({&coordinator});
-  // The 60 polls take longer than the time to give up.
-  CHECK(Wait(server.address(), 20s, 100ms));
+  CHECK(Drain(server.address(), 20s, 200ms));
+}
+
+TEST_CASE("The drain of a data node keeps its time limit") {
+  FakeCoordinator coordinator;
+  coordinator.polls_with_shards = 1'000'000;
+  std::chrono::milliseconds timeout = 1200ms;
+  SUBCASE("the shards stay") {}
+  SUBCASE("the leader hangs at the heartbeats") { coordinator.heartbeats_hang = true; }
+  SUBCASE("the leader hangs at the polls") { coordinator.polls_hang = true; }
+  SUBCASE("the node waits for no drain") { timeout = 0ms; }
+  const test::TestGrpcServer server({&coordinator});
+  const auto start = std::chrono::steady_clock::now();
+  // The end of the heartbeats counts too.
+  CHECK_FALSE(Drain(server.address(), timeout, 20s));
+  CHECK_LT(std::chrono::steady_clock::now() - start, timeout + 700ms);
+  if (!coordinator.heartbeats_hang) CHECK_GT(coordinator.draining, 0);
+  CHECK_EQ(coordinator.polls > 0, timeout > 0ms && !coordinator.heartbeats_hang);
 }
 
 }  // namespace
