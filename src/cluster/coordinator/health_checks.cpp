@@ -24,7 +24,7 @@ constexpr std::chrono::milliseconds kSleepStep{100};
 
 // A shard can stay without a primary for a long time. The log says so when the
 // node fails, and then about once a minute.
-constexpr uint32_t kPassesPerReport = 12;
+constexpr uint64_t kPassesPerReport = 12;
 
 }  // namespace
 
@@ -370,21 +370,21 @@ void Coordinator::CheckReplication() {
 }
 
 void Coordinator::DetectFailedNodes() {
-  for (const uint32_t node_id : node_registry_->DetectFailedNodes()) {
-    // The registry reports a node on every pass while it stays down.
-    RegisteredNode node;
-    const bool first_pass = node_registry_->GetNode(node_id, &node) && node.missed_heartbeats == 1;
-    if (first_pass) {
-      common::Logger::Instance().Warn("Node {} failed (heartbeat timeout)", node_id);
+  for (const auto& node : node_registry_->DetectFailedNodes()) {
+    if (node.passes == 1) {
+      common::Logger::Instance().Warn("Node {} failed (heartbeat timeout)", node.node_id);
     }
-    // A failover can fail, or wait for a replica. So each pass tries again as
+    // The registry reports a node on every pass while it stays down. A
+    // failover can fail, or wait for a replica. So each pass tries again as
     // long as the shard map names the node.
-    const auto id = core::MakeNodeId(node_id);
-    if (first_pass || !shard_manager_->GetShardsForNode(id).empty()) HandleFailedNode(id);
+    const auto id = core::MakeNodeId(node.node_id);
+    if (node.passes == 1 || !shard_manager_->GetShardsForNode(id).empty()) {
+      HandleFailedNode(id, node.passes % kPassesPerReport == 1);
+    }
   }
 }
 
-void Coordinator::HandleFailedNode(core::NodeId failed_node_id) {
+void Coordinator::HandleFailedNode(core::NodeId failed_node_id, bool report) {
   size_t shards_without_primary = 0;
   bool replicas_changed = false;
   for (const auto& shard : shard_manager_->GetShardsForNode(failed_node_id)) {
@@ -420,9 +420,6 @@ void Coordinator::HandleFailedNode(core::NodeId failed_node_id) {
           core::ToUInt16(shard.shard_id), status.message());
     }
   }
-  RegisteredNode node;
-  const bool report = node_registry_->GetNode(core::ToUInt32(failed_node_id), &node) &&
-                      node.missed_heartbeats % kPassesPerReport == 1;
   if (shards_without_primary > 0 && report) {
     common::Logger::Instance().Error(
         "Node {} failed, and no healthy node has a replica for {} of its shards. They take no "

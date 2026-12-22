@@ -123,8 +123,9 @@ class Coordinator {
       core::SegmentId segment_id, core::NodeId source_node, core::NodeId target_node,
       std::optional<std::chrono::system_clock::time_point> end = std::nullopt);
 
-  // Handle failed node: reassign shards, promote replicas
-  void HandleFailedNode(core::NodeId failed_node_id);
+  // Handle failed node: reassign shards, promote replicas. `report` logs an
+  // error when shards stay without a primary.
+  void HandleFailedNode(core::NodeId failed_node_id, bool report = true);
 
   // Fires a debounced ExecuteRebalancePlan whenever a new healthy data
   // node appears in the registry that the coordinator hasn't seen before.
