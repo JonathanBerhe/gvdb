@@ -220,8 +220,8 @@ TEST_SUITE("BulkImporter") {
       auto seg_result = segment_store->CreateSegment(collection_id, dim, metric);
       REQUIRE(seg_result.ok());
 
-      // Wire seal callback (inline seal like single-node)
-      auto store = segment_store;
+      // Seal a full segment inline, like the single node.
+      auto* store = segment_store.get();
       segment_store->SetSealCallback(
           [store](gvdb::core::SegmentId sid, gvdb::core::IndexType idx_type) {
             auto seg = store->GetSegment(sid);

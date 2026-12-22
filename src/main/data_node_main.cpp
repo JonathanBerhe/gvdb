@@ -19,7 +19,6 @@
 #include "compute/query_executor.h"
 #include "config/config.h"
 #include "core/status.h"
-#include "core/types.h"
 #include "internal.pb.h"
 #include "server/background_threads.h"
 #include "server/bootstrap.h"
@@ -62,12 +61,7 @@ absl::Status Run(const Args& args) {
                                              "node-" + std::to_string(args.node_id)));
   auto segment_store = storage.segment_store;
   auto bulk_importer = server::MakeBulkImporter(storage, args.data_dir);
-  auto data_node =
-      std::make_shared<cluster::DataNode>(std::move(storage.index_factory), segment_store);
-  // A full segment goes to the background index builder.
-  segment_store->SetSealCallback([data_node](core::SegmentId sid, core::IndexType idx_type) {
-    (void)data_node->ScheduleBuildTask({sid, idx_type, 100});
-  });
+  auto data_node = cluster::DataNode::Create(segment_store);
   auto query_executor = std::make_shared<compute::QueryExecutor>(
       *segment_store, nullptr, std::make_shared<compute::QueryCache>(10000));
 

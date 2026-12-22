@@ -10,7 +10,6 @@
 #include <queue>
 #include "absl/status/status.h"
 #include "core/types.h"
-#include "index/index_factory.h"
 #include "storage/segment/segment_store.h"
 
 namespace gvdb::cluster {
@@ -29,8 +28,9 @@ struct BuildTask {
 // Data node handles index building
 class DataNode {
  public:
-  DataNode(std::unique_ptr<index::IndexFactory> index_factory,
-           std::shared_ptr<storage::ISegmentStore> segment_store);
+  // Creates the data node of a store. The store then schedules a build task
+  // for each full segment. It does not keep the data node alive.
+  static std::shared_ptr<DataNode> Create(std::shared_ptr<storage::ISegmentStore> segment_store);
   ~DataNode() = default;
 
   // Index building
@@ -51,7 +51,8 @@ class DataNode {
   bool HasPendingTasks() const;
 
  private:
-  std::unique_ptr<index::IndexFactory> index_factory_;
+  explicit DataNode(std::shared_ptr<storage::ISegmentStore> segment_store);
+
   std::shared_ptr<storage::ISegmentStore> segment_store_;
 
   mutable std::mutex queue_mutex_;

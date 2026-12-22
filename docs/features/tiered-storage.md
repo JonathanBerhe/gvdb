@@ -38,7 +38,7 @@ graph LR
 ```
 
 - `TieredSegmentManager` composes the local `SegmentManager` + `IObjectStore` + an LRU `SegmentCache`.
-- **Sealed** segments upload asynchronously after local flush.
+- **Sealed** segments upload asynchronously after local flush. When the server stops after a `SIGTERM` or `SIGINT`, it first finishes the uploads in its queue. If the process ends before that, the next start uploads the rest.
 - **Growing** segments are on the local disk only, in their [write-ahead log](persistence.md#write-ahead-log).
 - **Reads** hit local disk first; on miss, the segment downloads to the cache.
 - A **manifest** in the bucket lists every segment for fast startup discovery (no `ListObjects` scan). A restart uploads only the local segments that the manifest does not list.

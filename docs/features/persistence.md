@@ -27,7 +27,7 @@ Each growing segment has a log file, `<data-dir>/segments/segment_<id>/wal.log`.
 
 - The server writes a change to the log before it changes the segment and before it confirms the write. If the log cannot take the change, for example because the disk is full, the request fails and nothing changes.
 - The end of the process loses no confirmed write, also when the process ends with `SIGKILL`.
-- The server syncs the logs to the disk every second. A power loss or a crash of the machine can lose the confirmed writes of the last second.
+- The server syncs the logs to the disk every second, and one last time when it stops after a `SIGTERM` or `SIGINT`. A power loss or a crash of the machine can lose the confirmed writes of the last second.
 - If the same vectors change many times, the log becomes larger than the segment. When a log is larger than 64 MB and doubled in size, the server writes it again from the current content of the segment.
 - A flush saves the segment and then deletes its log.
 

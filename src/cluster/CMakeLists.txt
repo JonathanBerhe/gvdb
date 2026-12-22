@@ -28,7 +28,6 @@ gvdb_add_library(cluster
   PUBLIC_DEPS
     gvdb::core
     gvdb::consensus
-    gvdb::index
     gvdb::storage
     gvdb::compute
     gvdb::meta
