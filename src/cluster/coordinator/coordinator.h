@@ -110,6 +110,10 @@ class Coordinator {
   void StartHealthCheckLoop();
   void StopHealthCheckLoop();
 
+  // One pass of the checks: drain, failure, new nodes, replication and, every
+  // kRepairIntervalCycles passes, consistency. The health check loop calls it.
+  void RunHealthCheckCycle();
+
   // Read repair: run consistency check (public for testing)
   void RunConsistencyCheck();
 
@@ -257,9 +261,6 @@ class Coordinator {
   std::atomic<bool> running_{false};
   std::unique_ptr<std::thread> health_check_thread_;
   void HealthCheckLoop();
-  // One pass of the checks: drain, failure, new nodes, replication and, every
-  // kRepairIntervalCycles passes, consistency.
-  void RunHealthCheckCycle();
   [[nodiscard]] bool IsLeader() const { return !is_leader_ || is_leader_(); }
   // Marks every healthy data node that is not draining as known, so that
   // DetectNewDataNodes counts only nodes that join later.

@@ -170,6 +170,18 @@ absl::StatusOr<ShardManager::PrimaryView> ShardManager::GetPrimaryNodeAndTerm(
   return PrimaryView{it->second.primary_node, it->second.primary_term};
 }
 
+namespace {
+
+// A shard counts its copies as the primary plus the replicas, so the primary
+// is not one of the replicas.
+void MakePrimary(ShardInfo& shard, core::NodeId node_id, uint64_t primary_term) {
+  shard.primary_node = node_id;
+  shard.primary_term = primary_term;
+  std::erase(shard.replica_nodes, node_id);
+}
+
+}  // namespace
+
 // Single-arg setter: auto-increments primary_term. The auto-bump is
 // always at least the prior term + 1; callers that want full control
 // over the term value (e.g. the two-phase swap orchestrator) should
@@ -186,8 +198,7 @@ absl::Status ShardManager::SetPrimaryNode(core::ShardId shard_id, core::NodeId n
   // not skip the bump when node_id matches the current primary because
   // term is also used by drain-and-restore-on-same-node paths to reset
   // the stale-write rejection horizon.
-  it->second.primary_node = node_id;
-  it->second.primary_term += 1;
+  MakePrimary(it->second, node_id, it->second.primary_term + 1);
   common::Logger::Instance().Info("Set primary node for shard {} to node {} (term={})",
                                   core::ToUInt16(shard_id), core::ToUInt32(node_id),
                                   it->second.primary_term);
@@ -213,8 +224,7 @@ absl::Status ShardManager::SetPrimaryNode(core::ShardId shard_id, core::NodeId n
         " must be strictly greater than current term ", it->second.primary_term));
   }
 
-  it->second.primary_node = node_id;
-  it->second.primary_term = primary_term;
+  MakePrimary(it->second, node_id, primary_term);
   common::Logger::Instance().Info("Set primary node for shard {} to node {} (explicit term={})",
                                   core::ToUInt16(shard_id), core::ToUInt32(node_id), primary_term);
   return absl::OkStatus();
@@ -225,6 +235,11 @@ absl::Status ShardManager::AddReplica(core::ShardId shard_id, core::NodeId node_
   auto it = shards_.find(shard_id);
   if (it == shards_.end()) {
     return absl::NotFoundError(absl::StrCat("Shard not found: ", core::ToUInt16(shard_id)));
+  }
+
+  if (node_id == it->second.primary_node) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        "Node ", core::ToUInt32(node_id), " is the primary of shard ", core::ToUInt16(shard_id)));
   }
 
   // Check if already a replica
