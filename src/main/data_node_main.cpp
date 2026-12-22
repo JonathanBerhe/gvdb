@@ -7,7 +7,6 @@
 #include <chrono>
 #include <memory>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -22,6 +21,7 @@
 #include "core/status.h"
 #include "core/types.h"
 #include "internal.pb.h"
+#include "server/background_threads.h"
 #include "server/bootstrap.h"
 #include "server/builders.h"
 #include "server/cluster_steps.h"
@@ -40,7 +40,6 @@ struct Args {
   std::string data_dir = "/tmp/gvdb/data_node";
   std::string config_file;
   std::vector<std::string> coordinator_addresses;
-  size_t memory_limit_gb = 8;
   // How long shutdown waits for the coordinator to move the shards off this
   // node. In Kubernetes, terminationGracePeriodSeconds bounds it.
   int drain_wait_seconds = 15;
@@ -113,8 +112,9 @@ absl::Status Run(const Args& args) {
       server::StartGrpcServer(args.bind_address, {internal_service.get(), vectordb_service.get()},
                               internal_tls->ServerCredentials(), std::move(interceptors)));
 
-  std::thread build_thread([data_node] { data_node->RunBuildLoop(server::ShutdownFlag()); });
-  std::thread ttl_sweep_thread([data_node] { data_node->RunTTLSweepLoop(server::ShutdownFlag()); });
+  server::BackgroundThreads background(server::ShutdownFlag());
+  background.Start([data_node] { data_node->RunBuildLoop(server::ShutdownFlag()); });
+  background.Start([data_node] { data_node->RunTTLSweepLoop(server::ShutdownFlag()); });
 
   server::PrintBanner("GVDB Data Node",
                       {
@@ -122,7 +122,6 @@ absl::Status Run(const Args& args) {
                           "gRPC Service: " + args.bind_address,
                           "Metrics: http://0.0.0.0:" + std::to_string(metrics_port) + "/metrics",
                           "Data Directory: " + args.data_dir,
-                          "Memory Limit: " + std::to_string(args.memory_limit_gb) + " GB",
                       });
 
   auto heartbeat =
@@ -135,8 +134,7 @@ absl::Status Run(const Args& args) {
   // work at once. DrainAndStop joins the heartbeat loop first, so no READY
   // heartbeat can overwrite the DRAINING one.
   if (heartbeat) heartbeat->DrainAndStop();
-  build_thread.join();
-  ttl_sweep_thread.join();
+  background.StopAndJoin();
   heartbeat.reset();
 
   // Keep serving until the coordinator moved the shards off this node:
@@ -168,8 +166,6 @@ int main(int argc, char** argv) {
                 &args.coordinator_addresses);
   flags.AddString("--config", "FILE", "YAML config file (for S3/MinIO settings)",
                   &args.config_file);
-  flags.AddSize("--memory-limit-gb", "SIZE", "Memory limit in GB (default: 8)",
-                &args.memory_limit_gb);
   flags.AddInt("--drain-wait-seconds", "SEC",
                "Max seconds to wait for shard drain on shutdown (default: 15)",
                &args.drain_wait_seconds);

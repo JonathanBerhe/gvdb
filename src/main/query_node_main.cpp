@@ -8,7 +8,6 @@
 #include <utility>
 #include <vector>
 
-#include "cluster/query_node.h"
 #include "common/logger.h"
 #include "compute/query_executor.h"
 #include "core/status.h"
@@ -32,7 +31,6 @@ struct Args {
   std::string data_dir = "/tmp/gvdb/query_node";
   std::string config_file;
   std::vector<std::string> coordinator_addresses;
-  size_t memory_limit_gb = 16;
 };
 
 absl::Status Run(const Args& args) {
@@ -49,10 +47,6 @@ absl::Status Run(const Args& args) {
   auto segment_manager =
       std::make_shared<storage::SegmentManager>(args.data_dir + "/cache", index_factory.get());
   auto query_executor = std::make_shared<compute::QueryExecutor>(*segment_manager);
-  // The service does not use the query node yet. Only it and the banner
-  // read the memory limit.
-  auto query_node = std::make_unique<cluster::QueryNode>(
-      segment_manager, query_executor, args.memory_limit_gb * 1024ULL * 1024ULL * 1024ULL);
 
   auto resolver =
       args.coordinator_addresses.empty()
@@ -72,7 +66,6 @@ absl::Status Run(const Args& args) {
                           "gRPC Service: " + args.bind_address,
                           "Metrics: http://0.0.0.0:" + std::to_string(metrics_port) + "/metrics",
                           "Cache Directory: " + args.data_dir,
-                          "Cache Memory Limit: " + std::to_string(args.memory_limit_gb) + " GB",
                       });
 
   auto heartbeat = server::StartHeartbeat(args.coordinator_addresses, internal_tls, args.node_id,
@@ -106,8 +99,6 @@ int main(int argc, char** argv) {
   flags.AddList("--coordinator", "ADDR", "Coordinator addresses (comma-separated)",
                 &args.coordinator_addresses);
   flags.AddString("--config", "FILE", "YAML configuration file", &args.config_file);
-  flags.AddSize("--memory-limit-gb", "SIZE", "Memory limit for caching in GB (default: 16)",
-                &args.memory_limit_gb);
   if (auto exit_code = flags.Parse(argc, argv)) return *exit_code;
   return gvdb::server::RunMain([&] { return gvdb::Run(args); });
 }
