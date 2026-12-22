@@ -85,7 +85,8 @@ absl::Status Run(const Args& args) {
       service::VectorDBServiceOptions{.rbac_store = rbac_store,
                                       .bulk_importer = server::MakeBulkImporter(storage, data_dir),
                                       .backup_manager = backup.backup,
-                                      .restore_manager = backup.restore});
+                                      .restore_manager = backup.restore,
+                                      .index_builder = index_builder});
 
   // The source reads the resolver of the service, so the cleanup removes it
   // before the service ends.

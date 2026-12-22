@@ -28,8 +28,10 @@
 #include "storage/backup/backup_manager.h"
 #include "storage/segment/segment_manager.h"
 #include "support/grpc_server.h"
+#include "support/held_index_builder.h"
 #include "support/temp_dir.h"
 #include "support/wait.h"
+#include "support/write_gate.h"
 #include "vectordb.grpc.pb.h"
 
 namespace {
@@ -1199,6 +1201,46 @@ TEST_CASE("StreamInsertWaitsForABackup") {
   pause->unlock();
   CHECK_EQ(insert.get(), grpc::StatusCode::OK);
   CHECK_EQ(f.TotalCount(coll), 1);
+}
+
+TEST_CASE("NewVectorsWaitForTheIndexBuilds") {
+  // The first collection of the service.
+  test::HeldIndexBuilder builds(core::MakeCollectionId(1));
+  const auto backups = std::make_shared<storage::BackupManager>(storage::BackupManagerOptions{});
+  ServiceWriteServerTest f(storage::Segment::kMaxSegmentSize,
+                           {.backup_manager = backups, .index_builder = builds.Get()});
+  const std::string coll = "behind";
+  f.CreateCollection(coll);
+  f.InsertOk(coll, {MakeVector(1, {1, 0, 0, 0})});
+  // The next write of new vectors has a long turn before it.
+  builds.Get()->PaceWrite(core::MakeCollectionId(1), test::kHugeWrite);
+
+  std::vector<std::future<grpc::StatusCode>> writes;
+  writes.push_back(std::async(std::launch::async, [&] {
+    proto::InsertResponse resp;
+    return f.Insert(coll, {MakeVector(2, {1, 0, 0, 0})}, &resp).error_code();
+  }));
+  writes.push_back(std::async(std::launch::async, [&] {
+    proto::InsertRequest message;
+    message.set_collection_name(coll);
+    *message.add_vectors() = MakeVector(3, {1, 0, 0, 0});
+    proto::InsertResponse resp;
+    return f.StreamInsert({message}, &resp).error_code();
+  }));
+  writes.push_back(std::async(std::launch::async, [&] {
+    proto::UpsertResponse resp;
+    return f.Upsert(coll, {MakeVector(4, {1, 0, 0, 0})}, &resp).error_code();
+  }));
+  for (const auto& write : writes) {
+    CHECK_EQ(write.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+  }
+  CHECK_EQ(f.TotalCount(coll), 1);
+  // A backup and a primary swap must not wait for these writes.
+  CHECK(test::CanPauseWrites(backups->WriteGate(), 0));
+
+  builds.Release();
+  for (auto& write : writes) CHECK_EQ(write.get(), grpc::StatusCode::OK);
+  CHECK_EQ(f.TotalCount(coll), 4);
 }
 
 TEST_CASE_FIXTURE(ServiceWriteServerTest, "StreamInsertUnknownCollectionFails") {

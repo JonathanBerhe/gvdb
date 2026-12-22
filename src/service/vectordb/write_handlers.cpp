@@ -87,6 +87,7 @@ grpc::Status VectorDBService::Upsert(grpc::ServerContext* context,
                                    request->vectors().size()));
   RETURN_IF_ERROR(ObserveRoutedCollection(context, request->collection_name()));
   RETURN_IF_ERROR(CheckRequest(*request));
+  write_path_.WaitForIndexBuilds(request->collection_name(), request->ByteSizeLong());
 
   WritePath::RunningWrites running;
   RETURN_IF_ERROR(write_path_.BeginWrite(rpc::ReadPrimaryTermHeader(context),

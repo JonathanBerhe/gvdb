@@ -25,6 +25,7 @@ Header-only helpers that every test links (`#include "support/<file>.h"`, namesp
 | `wait.h` | `WaitFor`: polls a condition with a timeout, instead of a fixed sleep |
 | `grpc_server.h` | `TestGrpcServer`: an in-process gRPC server on a free port, with the mutual TLS of the test cluster |
 | `vectors.h` | `RandomVectors` (seeded) and `SequentialIds` |
+| `held_index_builder.h` | `HeldIndexBuilder`: an index builder with many waiting segments, whose first build waits for the test |
 
 The cluster processes use mutual TLS in the tests too. `support/cluster_tls.h` (`ClusterTlsFiles`, `ClusterTls`, `ForeignClusterTlsFiles`) generates a CA and a certificate for `localhost`, `127.0.0.1` and `::1` when a test process first needs them. A test that includes it, or `grpc_server.h`, lists `gvdb::test_cluster_tls` in its `DEPS`. Give a component under test `test::ClusterTls()`, and connect to a cluster server with `test::ClusterTls()->MakeChannel(address)`.
 
@@ -41,7 +42,7 @@ A contract is a set of cases that every implementation of an interface must pass
 | `config/` | `config_test.cpp` | YAML configuration |
 | `auth/` | `rbac_test.cpp` | API keys, roles, permissions |
 | `index/` | `index_test.cpp`, `sparse_index_test.cpp`, `turboquant_test.cpp` | FLAT, HNSW, IVF, sparse and TurboQuant indexes |
-| `storage/` | `storage_test.cpp`, `object_store_test.cpp`, `segment_cache_test.cpp`, `segment_manifest_test.cpp`, `tiered_segment_manager_test.cpp`, `segment_store_contract_test.cpp`, `bulk_import_test.cpp`, `backup_manifest_test.cpp`, `backup_manager_test.cpp`, `shard_write_gate_test.cpp`, `index_builder_test.cpp` | Segment lifecycle and persistence, object store contract (in-memory, filesystem), `CreateObjectStore`, segment cache, tiered storage, segment store contract (`SegmentManager`, `TieredSegmentManager`), bulk import, backup and restore engines, the wait between writes and a backup, index builds in the background |
+| `storage/` | `storage_test.cpp`, `object_store_test.cpp`, `segment_cache_test.cpp`, `segment_manifest_test.cpp`, `tiered_segment_manager_test.cpp`, `segment_store_contract_test.cpp`, `bulk_import_test.cpp`, `backup_manifest_test.cpp`, `backup_manager_test.cpp`, `shard_write_gate_test.cpp`, `index_builder_test.cpp`, `write_pace_test.cpp` | Segment lifecycle and persistence, object store contract (in-memory, filesystem), `CreateObjectStore`, segment cache, tiered storage, segment store contract (`SegmentManager`, `TieredSegmentManager`), bulk import, backup and restore engines, the wait between writes and a backup, index builds in the background |
 | `compute/` | `compute_test.cpp` | Parallel query execution |
 | `cluster/` | `cluster_simple_test.cpp`, `node_registry_test.cpp`, `coordinator_backup_test.cpp`, `internal_client_test.cpp`, `primary_term_tracker_test.cpp` | ShardManager, Coordinator, node registry, backup fan-out, gRPC client, primary terms |
 | `consensus/` | `consensus_test.cpp`, `consensus_persistence_test.cpp` | Timestamp oracle, Raft peer parsing, single-node Raft, RocksDB log store |

@@ -45,16 +45,44 @@ void IndexBuilder::ScheduleFullSegments() {
 }
 
 void IndexBuilder::Schedule(core::SegmentId segment_id, core::IndexType index_type) {
+  const auto found = store_->GetSegment(segment_id);
+  if (!found.ok()) return;
+  const auto collection_id = (*found)->GetCollectionId();
+  size_t waiting = 0;
   {
     const std::scoped_lock lock(mutex_);
     // The store names a full segment again at each rotation of its shard
     // until the build starts.
     if (std::ranges::contains(tasks_, segment_id, &Task::segment_id)) return;
-    tasks_.push_back({.segment_id = segment_id, .index_type = index_type});
+    tasks_.push_back({.segment_id = segment_id,
+                      .index_type = index_type,
+                      .collection_id = collection_id,
+                      .bytes = (*found)->GetMemoryUsage()});
+    waiting = WaitingSegmentsLocked(collection_id);
   }
   scheduled_.notify_one();
   common::Logger::Instance().Info("Segment {} is full and waits for its index",
                                   core::ToUInt64(segment_id));
+  if (waiting == kSlowWritesFrom) {
+    common::Logger::Instance().Warn(
+        "{} segments of collection {} wait for their index. New vectors for this collection now "
+        "wait for the index builds",
+        waiting, core::ToUInt32(collection_id));
+  }
+}
+
+size_t IndexBuilder::WaitingSegmentsLocked(core::CollectionId collection_id) const {
+  return static_cast<size_t>(std::ranges::count(tasks_, collection_id, &Task::collection_id));
+}
+
+void IndexBuilder::PaceWrite(core::CollectionId collection_id, size_t bytes) {
+  std::unique_lock lock(mutex_);
+  const auto may_write = [&] {
+    return stopped_ || WaitingSegmentsLocked(collection_id) < kSlowWritesFrom;
+  };
+  if (may_write()) return;
+  const auto now = WritePace::Clock::now();
+  progress_.wait_until(lock, now + pace_.TakeTurn(bytes, now), may_write);
 }
 
 size_t IndexBuilder::PendingCount() const {
@@ -103,6 +131,7 @@ bool IndexBuilder::BuildNext() {
     const std::scoped_lock lock(mutex_);
     if (tasks_.empty()) return false;
     task = tasks_.front();
+    pace_.BuildStarts(task.bytes, WritePace::Clock::now());
   }
   const auto status = Build(task.segment_id, task.index_type);
   if (absl::IsNotFound(status) || absl::IsFailedPrecondition(status)) {
@@ -113,8 +142,12 @@ bool IndexBuilder::BuildNext() {
     common::Logger::Instance().Error("Failed to build the index of segment {}: {}",
                                      core::ToUInt64(task.segment_id), status.message());
   }
-  const std::scoped_lock lock(mutex_);
-  tasks_.pop_front();
+  {
+    const std::scoped_lock lock(mutex_);
+    pace_.BuildEnds(status.ok(), WritePace::Clock::now());
+    tasks_.pop_front();
+  }
+  progress_.notify_all();
   return true;
 }
 
@@ -127,6 +160,11 @@ void IndexBuilder::Run(const std::atomic<bool>& stop) {
     scheduled_.wait_for(lock, common::kStopCheckInterval,
                         [&] { return stop.load() || !tasks_.empty(); });
   }
+  {
+    const std::scoped_lock lock(mutex_);
+    stopped_ = true;
+  }
+  progress_.notify_all();
 }
 
 }  // namespace gvdb::storage

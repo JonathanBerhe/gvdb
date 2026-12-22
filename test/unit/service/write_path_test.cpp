@@ -71,7 +71,7 @@ struct WritePathFixture {
 
   service::WritePath MakeWritePath(cluster::PrimaryTermTracker* tracker,
                                    storage::ShardWriteGate* gate) {
-    return {segment_store_, query_executor_, *resolver_, *locator_, tracker, gate};
+    return {segment_store_, query_executor_, *resolver_, *locator_, tracker, gate, nullptr};
   }
 
   test::ScopedTempDir temp_dir_{"gvdb_write_path_test"};

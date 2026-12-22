@@ -17,7 +17,9 @@ GROWING  →  SEALING  →  SEALED  →  FLUSHED
 
 Each segment holds the vectors of one shard. A shard has **one growing segment** for its writes. When a write does not fit any more, the shard gets a new growing segment, and the full one waits for its index.
 
-The server builds one index at a time in the background, and writes do not wait for it. Until its index is ready, a full segment stays in memory and in its log, and searches scan its vectors. If writes come faster than the builds for a long time, more segments wait and searches become slower. The results are complete in any case.
+The server builds one index at a time in the background, and writes do not wait for it. Until its index is ready, a full segment stays in memory and in its log, and searches scan its vectors. The results are complete, but each segment that waits makes the searches of its collection slower.
+
+If writes come faster than the builds, the segments that wait pile up. From four of them in one collection, inserts and upserts into that collection slow down to the speed of the builds. Each request then waits up to 5 seconds before it starts, and it does not fail. The log of the server shows a warning. To load data faster, use more CPU cores, or an index type with a faster build.
 
 When the server stops, it ends the build that runs. The other full segments get their index after the next start.
 

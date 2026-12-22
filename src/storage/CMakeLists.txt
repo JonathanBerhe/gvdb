@@ -16,6 +16,7 @@ gvdb_add_library(storage
     segment/segment_store.cpp
     segment/tiered_segment_manager.cpp
     segment/tiered_segment_sync.cpp
+    segment/write_pace.cpp
     objstore/object_store.cpp
     objstore/object_store_factory.cpp
     objstore/filesystem_object_store.cpp

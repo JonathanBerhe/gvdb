@@ -13,6 +13,7 @@
 #include "core/status.h"
 #include "core/types.h"
 #include "storage/segment/segment_store.h"
+#include "storage/segment/write_pace.h"
 
 namespace gvdb::storage {
 
@@ -22,18 +23,29 @@ namespace gvdb::storage {
 // GROWING: searches scan its vectors, and its log keeps them on the disk.
 class IndexBuilder {
  public:
+  // From this number of waiting segments in a collection, its writes slow down.
+  static constexpr size_t kSlowWritesFrom = 4;
+
   // The store then schedules each segment that becomes full. The builder also
   // schedules the full segments that the store has already, because the
   // process can stop before their builds. The store does not keep the builder
   // alive.
   [[nodiscard]] static std::shared_ptr<IndexBuilder> Create(std::shared_ptr<ISegmentStore> store);
 
-  // Does nothing for a segment that already waits for its build.
+  // Does nothing for a segment that already waits for its build, or that is
+  // gone.
   void Schedule(core::SegmentId segment_id, core::IndexType index_type);
 
   // The number of segments that wait for their build, with the one that the
   // builder builds now.
   [[nodiscard]] size_t PendingCount() const;
+
+  // A write of new vectors calls this before it starts. When many segments of
+  // the collection wait for their index, the function waits too, so that all
+  // writes together are as fast as the builds. Without this, a client that
+  // writes faster makes each search of the collection slower and slower. The
+  // wait ends after WritePace::kLongestWait, or when enough builds end.
+  void PaceWrite(core::CollectionId collection_id, size_t bytes);
 
   // Builds the next scheduled segment. False when there is none. Only one
   // thread can call this function or `Run`.
@@ -50,11 +62,16 @@ class IndexBuilder {
   struct Task {
     core::SegmentId segment_id;
     core::IndexType index_type;
+    core::CollectionId collection_id;
+    size_t bytes;
   };
 
   explicit IndexBuilder(std::shared_ptr<ISegmentStore> store);
 
   void ScheduleFullSegments();
+
+  // The caller holds the mutex.
+  [[nodiscard]] size_t WaitingSegmentsLocked(core::CollectionId collection_id) const;
 
   std::shared_ptr<ISegmentStore> store_;
 
@@ -62,6 +79,12 @@ class IndexBuilder {
   std::condition_variable scheduled_;
   // The segment that the builder builds now stays at the front.
   std::deque<Task> tasks_;
+
+  // The end of a build, or of `Run`.
+  std::condition_variable progress_;
+  WritePace pace_;
+  // `Run` ended, so nothing builds the segments that wait.
+  bool stopped_ = false;
 };
 
 }  // namespace gvdb::storage
