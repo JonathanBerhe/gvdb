@@ -91,6 +91,8 @@ println!(
 );
 ```
 
+`upsert` replaces an existing id in the segment that holds it, and adds a new id. The new record replaces the whole old one, with its metadata, sparse vector and TTL. When an id comes twice in one call, the last entry wins. When a sealed segment holds one of the ids, the call fails with `FAILED_PRECONDITION` and writes nothing. See [Segment lifecycle](../features/persistence.md#segment-lifecycle).
+
 ### Stream insert
 
 Use `stream_insert` to split a large slice into gRPC client-streaming chunks:

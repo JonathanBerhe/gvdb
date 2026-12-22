@@ -79,10 +79,14 @@ result = client.upsert(
     "my_collection",
     ids=[1, 2],
     vectors=[[0.1]*768, [0.2]*768],
-    metadata=[{"cat": "a"}, {"cat": "b"}],
+    metadata=[{"cat": "a"}, {"cat": "b"}],     # optional
+    sparse_vectors=[{42: 0.8}, {137: 0.3}],    # optional, dict[int, float]
+    ttl_seconds=[3600, 0],                     # optional; 0 = no expiration
 )
 # result == {"upserted_count": 2, "inserted_count": 1, "updated_count": 1}
 ```
+
+`upsert` replaces an existing id in the segment that holds it, and adds a new id. The new record replaces the whole old one. An existing vector loses its old metadata, sparse vector and TTL when the call does not give new ones. When an id comes twice in one call, the last entry wins. When a sealed segment holds one of the ids, the call fails with `FAILED_PRECONDITION` and writes nothing. See [Segment lifecycle](../features/persistence.md#segment-lifecycle).
 
 ### Stream insert
 
@@ -95,6 +99,8 @@ total = client.stream_insert(
     vectors=big_vector_list,
     batch_size=10_000,
     metadata=None,
+    sparse_vectors=None,   # optional, dict[int, float] per vector
+    ttl_seconds=None,      # optional, one value per vector
 )
 ```
 
@@ -131,6 +137,17 @@ rows = client.get("my_collection", ids=[1, 2, 3], return_metadata=True)
 ```
 
 The method returns a list of dicts with `id`, `vector`, and `metadata`. The `metadata` key is present only if `return_metadata=True` and the vector has metadata.
+
+### List vectors
+
+```python
+page = client.list_vectors("my_collection", limit=20, offset=0, include_metadata=True)
+# page.vectors == [{"id": 1, "vector": [...], "metadata": {...}}, ...]
+# page.total_count == number of vectors in the collection
+# page.has_more is True when more vectors follow the page
+```
+
+The method returns one page of the vectors of the collection as a `ListVectorsResult`. To read every vector, add the length of each page to `offset` until `has_more` is `False`.
 
 ### Search
 
@@ -182,9 +199,9 @@ results = client.hybrid_search(
     text_query="running shoes",       # optional
     sparse_query={42: 0.7, 137: 0.5}, # optional; dict[int, float]
     top_k=10,
-    vector_weight=0.5,                # weights are linear, not RRF
+    vector_weight=0.5,                # optional, 0.5 when not set; 0 turns a query off
     text_weight=0.5,
-    sparse_weight=0.0,
+    sparse_weight=0.5,
     text_field="text",                # metadata field for BM25
     filter_expression="",
     return_metadata=True,

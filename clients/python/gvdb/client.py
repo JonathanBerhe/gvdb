@@ -21,6 +21,19 @@ class SearchResult:
 
 
 @dataclass
+class ListVectorsResult:
+    """One page of :meth:`GVDBClient.list_vectors`.
+
+    Each vector is a dict with ``id`` and ``vector``, and ``metadata`` when the
+    page includes metadata and the vector has some.
+    """
+
+    vectors: list[dict]
+    total_count: int
+    has_more: bool
+
+
+@dataclass
 class CollectionInfo:
     """Collection metadata."""
 
@@ -245,26 +258,9 @@ class GVDBClient:
             sparse_vectors: Optional list of sparse vectors as {dim_index: value} dicts.
             ttl_seconds: Optional per-vector TTL in seconds (0 = no expiration).
         """
-        proto_vectors = []
-        for i, (vid, vec) in enumerate(zip(ids, vectors)):
-            v = pb.VectorWithId(
-                id=vid,
-                vector=pb.Vector(values=vec, dimension=len(vec)),
-            )
-            if metadata and i < len(metadata) and metadata[i]:
-                v.metadata.CopyFrom(_to_proto_metadata(metadata[i]))
-            if sparse_vectors and i < len(sparse_vectors) and sparse_vectors[i]:
-                sv = sparse_vectors[i]
-                sorted_indices = sorted(sv.keys())
-                v.sparse_vector.CopyFrom(
-                    pb.SparseVector(
-                        indices=sorted_indices,
-                        values=[sv[k] for k in sorted_indices],
-                    )
-                )
-            if ttl_seconds and i < len(ttl_seconds) and ttl_seconds[i] > 0:
-                v.ttl_seconds = ttl_seconds[i]
-            proto_vectors.append(v)
+        proto_vectors = _to_proto_vectors(
+            ids, vectors, metadata, sparse_vectors, ttl_seconds
+        )
 
         resp = self._stub.Insert(
             pb.InsertRequest(collection_name=collection, vectors=proto_vectors),
@@ -281,21 +277,29 @@ class GVDBClient:
         *,
         batch_size: int = 10000,
         metadata: Optional[list[dict]] = None,
+        sparse_vectors: Optional[list[dict[int, float]]] = None,
+        ttl_seconds: Optional[list[int]] = None,
     ) -> int:
-        """Stream insert vectors in batches. Returns total number inserted."""
+        """Stream insert vectors in batches. Returns total number inserted.
+
+        Args:
+            sparse_vectors: Optional list of sparse vectors as {dim_index: value} dicts.
+            ttl_seconds: Optional per-vector TTL in seconds (0 = no expiration).
+        """
 
         def _chunks():
             for start in range(0, len(ids), batch_size):
                 end = min(start + batch_size, len(ids))
-                proto_vectors = []
-                for i in range(start, end):
-                    v = pb.VectorWithId(
-                        id=ids[i],
-                        vector=pb.Vector(values=vectors[i], dimension=len(vectors[i])),
-                    )
-                    if metadata and i < len(metadata) and metadata[i]:
-                        v.metadata.CopyFrom(_to_proto_metadata(metadata[i]))
-                    proto_vectors.append(v)
+                proto_vectors = _to_proto_vectors(
+                    ids[start:end],
+                    # An index, not a slice: too few vectors must be an error.
+                    [vectors[i] for i in range(start, end)],
+                    metadata=metadata[start:end] if metadata else None,
+                    sparse_vectors=sparse_vectors[start:end]
+                    if sparse_vectors
+                    else None,
+                    ttl_seconds=ttl_seconds[start:end] if ttl_seconds else None,
+                )
                 yield pb.InsertRequest(
                     collection_name=collection, vectors=proto_vectors
                 )
@@ -347,35 +351,38 @@ class GVDBClient:
         text_query: str = "",
         sparse_query: Optional[dict[int, float]] = None,
         top_k: int = 10,
-        vector_weight: float = 0.5,
-        text_weight: float = 0.5,
-        sparse_weight: float = 0.0,
+        vector_weight: Optional[float] = None,
+        text_weight: Optional[float] = None,
+        sparse_weight: Optional[float] = None,
         text_field: str = "text",
         filter_expression: str = "",
         return_metadata: bool = False,
     ) -> list[SearchResult]:
-        """Hybrid search combining vector similarity, BM25 text, and sparse retrieval."""
+        """Hybrid search combining vector similarity, BM25 text, and sparse retrieval.
+
+        Each weight sets the share of its query in the fused ranking. The
+        server uses 0.5 for a query whose weight is ``None``, and uses a set
+        weight as given, also 0. A weight must be 0 or more, and at least one
+        query needs a weight above 0.
+        """
         req = pb.HybridSearchRequest(
             collection_name=collection,
             text_query=text_query,
             top_k=top_k,
-            vector_weight=vector_weight,
-            text_weight=text_weight,
             text_field=text_field,
-            sparse_weight=sparse_weight,
         )
+        if vector_weight is not None:
+            req.vector_weight = vector_weight
+        if text_weight is not None:
+            req.text_weight = text_weight
+        if sparse_weight is not None:
+            req.sparse_weight = sparse_weight
         if query_vector:
             req.query_vector.CopyFrom(
                 pb.Vector(values=query_vector, dimension=len(query_vector))
             )
         if sparse_query:
-            sorted_indices = sorted(sparse_query.keys())
-            req.sparse_query.CopyFrom(
-                pb.SparseVector(
-                    indices=sorted_indices,
-                    values=[sparse_query[k] for k in sorted_indices],
-                )
-            )
+            req.sparse_query.CopyFrom(_to_proto_sparse(sparse_query))
         if filter_expression:
             req.filter = filter_expression
         if return_metadata:
@@ -403,18 +410,21 @@ class GVDBClient:
         ids: list[int],
         vectors: list[list[float]],
         metadata: Optional[list[dict]] = None,
+        sparse_vectors: Optional[list[dict[int, float]]] = None,
+        ttl_seconds: Optional[list[int]] = None,
     ) -> dict:
-        """Upsert vectors (insert or replace). Returns counts."""
-        proto_vectors = []
-        for i, (vid, vec) in enumerate(zip(ids, vectors)):
-            v = pb.VectorWithId(
-                id=vid,
-                vector=pb.Vector(values=vec, dimension=len(vec)),
-            )
-            if metadata and i < len(metadata) and metadata[i]:
-                v.metadata.CopyFrom(_to_proto_metadata(metadata[i]))
-            proto_vectors.append(v)
+        """Upsert vectors (insert or replace). Returns counts.
 
+        An upsert replaces the whole record. An existing vector loses its old
+        metadata, sparse vector and TTL when the call does not give new ones.
+
+        Args:
+            sparse_vectors: Optional list of sparse vectors as {dim_index: value} dicts.
+            ttl_seconds: Optional per-vector TTL in seconds (0 = no expiration).
+        """
+        proto_vectors = _to_proto_vectors(
+            ids, vectors, metadata, sparse_vectors, ttl_seconds
+        )
         resp = self._stub.Upsert(
             pb.UpsertRequest(collection_name=collection, vectors=proto_vectors),
             timeout=self._timeout,
@@ -496,6 +506,46 @@ class GVDBClient:
                 entry["metadata"] = _from_proto_metadata(v.metadata)
             results.append(entry)
         return results
+
+    def list_vectors(
+        self,
+        collection: str,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+        include_metadata: bool = False,
+    ) -> ListVectorsResult:
+        """List the vectors of a collection, one page at a time.
+
+        Args:
+            collection: Collection name.
+            limit: The most vectors in the page.
+            offset: The number of vectors to skip.
+            include_metadata: Return the metadata of each vector.
+
+        Returns:
+            The page, the number of vectors in the collection, and whether
+            more vectors follow the page.
+        """
+        resp = self._stub.ListVectors(
+            pb.ListVectorsRequest(
+                collection_name=collection,
+                limit=limit,
+                offset=offset,
+                include_metadata=include_metadata,
+            ),
+            timeout=self._timeout,
+            metadata=self._metadata,
+        )
+        vectors = []
+        for v in resp.vectors:
+            entry = {"id": v.id, "vector": list(v.vector.values)}
+            if v.metadata.fields:
+                entry["metadata"] = _from_proto_metadata(v.metadata)
+            vectors.append(entry)
+        return ListVectorsResult(
+            vectors=vectors, total_count=resp.total_count, has_more=resp.has_more
+        )
 
     def delete(self, collection: str, ids: list[int]) -> int:
         """Delete vectors by ID. Returns number deleted."""
@@ -940,6 +990,36 @@ def _to_backup_target(
     if s3_bucket is not None:
         return pb.BackupTarget(s3=pb.S3Target(bucket=s3_bucket, prefix=s3_prefix or ""))
     return pb.BackupTarget(local=pb.LocalTarget(path=local_path))
+
+
+def _to_proto_vectors(
+    ids: list[int],
+    vectors: list[list[float]],
+    metadata: Optional[list[dict]] = None,
+    sparse_vectors: Optional[list[dict[int, float]]] = None,
+    ttl_seconds: Optional[list[int]] = None,
+) -> list[pb.VectorWithId]:
+    """Build the proto vectors of an insert, a stream insert or an upsert."""
+    proto_vectors = []
+    for i, (vid, vec) in enumerate(zip(ids, vectors)):
+        v = pb.VectorWithId(
+            id=vid,
+            vector=pb.Vector(values=vec, dimension=len(vec)),
+        )
+        if metadata and i < len(metadata) and metadata[i]:
+            v.metadata.CopyFrom(_to_proto_metadata(metadata[i]))
+        if sparse_vectors and i < len(sparse_vectors) and sparse_vectors[i]:
+            v.sparse_vector.CopyFrom(_to_proto_sparse(sparse_vectors[i]))
+        if ttl_seconds and i < len(ttl_seconds) and ttl_seconds[i] > 0:
+            v.ttl_seconds = ttl_seconds[i]
+        proto_vectors.append(v)
+    return proto_vectors
+
+
+def _to_proto_sparse(sparse: dict[int, float]) -> pb.SparseVector:
+    """Convert a {dim_index: value} dict. The server needs sorted indices."""
+    indices = sorted(sparse)
+    return pb.SparseVector(indices=indices, values=[sparse[k] for k in indices])
 
 
 def _to_proto_metadata(meta: dict) -> pb.Metadata:
