@@ -18,13 +18,11 @@ spec:
       size: 1Gi
   dataNode:
     replicas: 2
-    memoryLimitGb: 4
     terminationGracePeriodSeconds: 60
     storage:
       size: 5Gi
   queryNode:
     replicas: 1
-    memoryLimitGb: 4
     storage:
       size: 2Gi
   proxy:

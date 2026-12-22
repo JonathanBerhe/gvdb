@@ -3,7 +3,6 @@
 
 #pragma once
 
-#include <cstddef>
 #include <functional>
 #include <optional>
 #include <ostream>
@@ -26,7 +25,6 @@ class FlagSet {
   void AddString(std::string name, std::string value_name, std::string help, std::string* target,
                  std::string env = "");
   void AddInt(std::string name, std::string value_name, std::string help, int* target);
-  void AddSize(std::string name, std::string value_name, std::string help, std::size_t* target);
   // A comma-separated list. Each use of the flag appends its items. The
   // environment variable replaces the whole list.
   void AddList(std::string name, std::string value_name, std::string help,
@@ -39,9 +37,9 @@ class FlagSet {
 
   // Reads the flags in argv, then the environment variables. Returns
   // nullopt when the program must run. Otherwise returns the exit code:
-  // 0 after --help or -h, 1 after an unknown flag or a flag without its
-  // value. Both cases print the usage text. A value that is not a number
-  // for an integer flag throws std::invalid_argument.
+  // 0 after --help or -h, 1 after an unknown flag, a flag without its value,
+  // or a value that an integer flag cannot read. Each case prints the usage
+  // text.
   std::optional<int> Parse(int argc, char** argv);
 
   void PrintUsage(std::ostream& out, const std::string& program) const;
@@ -54,6 +52,11 @@ class FlagSet {
     std::string env;
     std::function<void(const std::string&)> set;
     std::function<void(const std::string&)> set_from_env;
+    // For an integer flag: reads the value, stores it and returns true, or
+    // returns false when the value is not a number of the right kind. Then
+    // `expected` names that kind for the error message.
+    std::function<bool(const std::string&)> parse = nullptr;
+    std::string expected = {};
   };
 
   const Flag* Find(const std::string& name) const;
