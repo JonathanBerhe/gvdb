@@ -136,6 +136,17 @@ rows = client.get("my_collection", ids=[1, 2, 3], return_metadata=True)
 
 The method returns a list of dicts with `id`, `vector`, and `metadata`. The `metadata` key is present only if `return_metadata=True` and the vector has metadata.
 
+### List vectors
+
+```python
+page = client.list_vectors("my_collection", limit=20, offset=0, include_metadata=True)
+# page.vectors == [{"id": 1, "vector": [...], "metadata": {...}}, ...]
+# page.total_count == number of vectors in the collection
+# page.has_more is True when more vectors follow the page
+```
+
+The method returns one page of the vectors of the collection as a `ListVectorsResult`. To read every vector, add the length of each page to `offset` until `has_more` is `False`.
+
 ### Search
 
 ```python
@@ -186,9 +197,9 @@ results = client.hybrid_search(
     text_query="running shoes",       # optional
     sparse_query={42: 0.7, 137: 0.5}, # optional; dict[int, float]
     top_k=10,
-    vector_weight=0.5,                # weights are linear, not RRF
+    vector_weight=0.5,                # optional, 0.5 when not set; 0 turns a query off
     text_weight=0.5,
-    sparse_weight=0.0,
+    sparse_weight=0.5,
     text_field="text",                # metadata field for BM25
     filter_expression="",
     return_metadata=True,

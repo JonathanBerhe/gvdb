@@ -3,7 +3,10 @@
 
 #include <doctest/doctest.h>
 
+#include <atomic>
+#include <chrono>
 #include <filesystem>
+#include <thread>
 
 #include "cluster/datanode/data_node.h"
 #include "core/types.h"
@@ -224,6 +227,23 @@ TEST_CASE_FIXTURE(DataNodeTest, "ProcessBuildQueue handles failed tasks") {
 
   size_t processed = data_node_->ProcessBuildQueue();
   CHECK_EQ(processed, 1);  // Only the valid one succeeds
+}
+
+// The program joins the loops after the shutdown flag is set. Each loop ends
+// within one step of common::kStopCheckInterval, not after its interval:
+// 5 s for the build loop and 30 s for the TTL sweep before the fix.
+TEST_CASE_FIXTURE(DataNodeTest, "The build loop and the TTL sweep end soon after shutdown") {
+  std::atomic<bool> shutdown{false};
+  std::thread build([&] { data_node_->RunBuildLoop(shutdown); });
+  std::thread sweep([&] { data_node_->RunTTLSweepLoop(shutdown); });
+  // Let both loops reach their wait.
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+  const auto start = std::chrono::steady_clock::now();
+  shutdown = true;
+  build.join();
+  sweep.join();
+  CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
 }
 
 }  // namespace

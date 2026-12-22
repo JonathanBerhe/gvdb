@@ -21,6 +21,19 @@ class SearchResult:
 
 
 @dataclass
+class ListVectorsResult:
+    """One page of :meth:`GVDBClient.list_vectors`.
+
+    Each vector is a dict with ``id`` and ``vector``, and ``metadata`` when the
+    page includes metadata and the vector has some.
+    """
+
+    vectors: list[dict]
+    total_count: int
+    has_more: bool
+
+
+@dataclass
 class CollectionInfo:
     """Collection metadata."""
 
@@ -338,23 +351,32 @@ class GVDBClient:
         text_query: str = "",
         sparse_query: Optional[dict[int, float]] = None,
         top_k: int = 10,
-        vector_weight: float = 0.5,
-        text_weight: float = 0.5,
-        sparse_weight: float = 0.0,
+        vector_weight: Optional[float] = None,
+        text_weight: Optional[float] = None,
+        sparse_weight: Optional[float] = None,
         text_field: str = "text",
         filter_expression: str = "",
         return_metadata: bool = False,
     ) -> list[SearchResult]:
-        """Hybrid search combining vector similarity, BM25 text, and sparse retrieval."""
+        """Hybrid search combining vector similarity, BM25 text, and sparse retrieval.
+
+        Each weight sets the share of its query in the fused ranking. The
+        server uses 0.5 for a query whose weight is ``None``, and uses a set
+        weight as given, also 0. A weight must be 0 or more, and at least one
+        query needs a weight above 0.
+        """
         req = pb.HybridSearchRequest(
             collection_name=collection,
             text_query=text_query,
             top_k=top_k,
-            vector_weight=vector_weight,
-            text_weight=text_weight,
             text_field=text_field,
-            sparse_weight=sparse_weight,
         )
+        if vector_weight is not None:
+            req.vector_weight = vector_weight
+        if text_weight is not None:
+            req.text_weight = text_weight
+        if sparse_weight is not None:
+            req.sparse_weight = sparse_weight
         if query_vector:
             req.query_vector.CopyFrom(
                 pb.Vector(values=query_vector, dimension=len(query_vector))
@@ -484,6 +506,46 @@ class GVDBClient:
                 entry["metadata"] = _from_proto_metadata(v.metadata)
             results.append(entry)
         return results
+
+    def list_vectors(
+        self,
+        collection: str,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+        include_metadata: bool = False,
+    ) -> ListVectorsResult:
+        """List the vectors of a collection, one page at a time.
+
+        Args:
+            collection: Collection name.
+            limit: The most vectors in the page.
+            offset: The number of vectors to skip.
+            include_metadata: Return the metadata of each vector.
+
+        Returns:
+            The page, the number of vectors in the collection, and whether
+            more vectors follow the page.
+        """
+        resp = self._stub.ListVectors(
+            pb.ListVectorsRequest(
+                collection_name=collection,
+                limit=limit,
+                offset=offset,
+                include_metadata=include_metadata,
+            ),
+            timeout=self._timeout,
+            metadata=self._metadata,
+        )
+        vectors = []
+        for v in resp.vectors:
+            entry = {"id": v.id, "vector": list(v.vector.values)}
+            if v.metadata.fields:
+                entry["metadata"] = _from_proto_metadata(v.metadata)
+            vectors.append(entry)
+        return ListVectorsResult(
+            vectors=vectors, total_count=resp.total_count, has_more=resp.has_more
+        )
 
     def delete(self, collection: str, ids: list[int]) -> int:
         """Delete vectors by ID. Returns number deleted."""

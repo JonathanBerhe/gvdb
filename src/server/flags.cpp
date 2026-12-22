@@ -10,6 +10,8 @@
 #include <string_view>
 #include <utility>
 
+#include "absl/strings/numbers.h"
+
 namespace gvdb::server {
 
 namespace {
@@ -45,14 +47,34 @@ void FlagSet::AddString(std::string name, std::string value_name, std::string he
 }
 
 void FlagSet::AddInt(std::string name, std::string value_name, std::string help, int* target) {
-  AddValue(std::move(name), std::move(value_name), std::move(help),
-           [target](const std::string& value) { *target = std::stoi(value); });
+  Flag flag;
+  flag.name = std::move(name);
+  flag.value_name = std::move(value_name);
+  flag.help = std::move(help);
+  flag.parse = [target](const std::string& value) {
+    int parsed = 0;
+    if (!absl::SimpleAtoi(value, &parsed)) return false;
+    *target = parsed;
+    return true;
+  };
+  flag.expected = "an integer";
+  flags_.push_back(std::move(flag));
 }
 
 void FlagSet::AddSize(std::string name, std::string value_name, std::string help,
                       std::size_t* target) {
-  AddValue(std::move(name), std::move(value_name), std::move(help),
-           [target](const std::string& value) { *target = std::stoull(value); });
+  Flag flag;
+  flag.name = std::move(name);
+  flag.value_name = std::move(value_name);
+  flag.help = std::move(help);
+  flag.parse = [target](const std::string& value) {
+    std::size_t parsed = 0;
+    if (!absl::SimpleAtoi(value, &parsed)) return false;
+    *target = parsed;
+    return true;
+  };
+  flag.expected = "a non-negative integer";
+  flags_.push_back(std::move(flag));
 }
 
 void FlagSet::AddList(std::string name, std::string value_name, std::string help,
@@ -95,7 +117,17 @@ std::optional<int> FlagSet::Parse(int argc, char** argv) {
       PrintUsage(std::cout, program);
       return 1;
     }
-    flag->set(takes_value ? std::string(argv[++i]) : std::string());
+    const std::string value = takes_value ? std::string(argv[++i]) : std::string();
+    if (flag->parse) {
+      if (!flag->parse(value)) {
+        std::cerr << "Invalid value for " << arg << ": " << value << " is not " << flag->expected
+                  << std::endl;
+        PrintUsage(std::cout, program);
+        return 1;
+      }
+      continue;
+    }
+    flag->set(value);
   }
 
   for (const Flag& flag : flags_) {
