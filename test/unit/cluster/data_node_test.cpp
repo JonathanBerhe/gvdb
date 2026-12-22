@@ -31,11 +31,12 @@ using namespace gvdb::cluster;
 
 class DataNodeTest {
  public:
+  static constexpr size_t kSegmentMaxBytes = size_t{1024} * 1024;
+
   DataNodeTest() {
-    auto factory = std::make_unique<index::IndexFactory>();
-    factory_ptr_ = factory.get();
-    segment_store_ = std::make_shared<storage::SegmentManager>(test_dir_.str(), factory_ptr_);
-    data_node_ = std::make_unique<DataNode>(std::move(factory), segment_store_);
+    segment_store_ = std::make_shared<storage::SegmentManager>(test_dir_.str(), &index_factory_,
+                                                               kSegmentMaxBytes);
+    data_node_ = DataNode::Create(segment_store_);
 
     collection_id_ = core::MakeCollectionId(1);
     dimension_ = 32;
@@ -58,9 +59,9 @@ class DataNodeTest {
 
   // Declared first, so the folder is removed after every other member is gone.
   gvdb::test::ScopedTempDir test_dir_{"gvdb_data_node_test"};
-  index::IndexFactory* factory_ptr_;
+  index::IndexFactory index_factory_;
   std::shared_ptr<storage::ISegmentStore> segment_store_;
-  std::unique_ptr<DataNode> data_node_;
+  std::shared_ptr<DataNode> data_node_;
   core::CollectionId collection_id_;
   core::Dimension dimension_;
   core::MetricType metric_;
@@ -161,10 +162,8 @@ TEST_CASE("BuildIndex flushes sealed segment to the tiered object store") {
   const std::string cache_dir = (tmp / "cache").string();
   std::filesystem::create_directories(dir);
 
-  auto factory = std::make_unique<index::IndexFactory>();
-  auto* factory_ptr = factory.get();
-
-  auto local = std::make_unique<storage::SegmentManager>(dir, factory_ptr);
+  index::IndexFactory factory;
+  auto local = std::make_unique<storage::SegmentManager>(dir, &factory);
   auto object_store = std::make_unique<storage::InMemoryObjectStore>();
   auto* store = object_store.get();  // non-owning, for inspection
   auto cache = std::make_unique<storage::SegmentCache>(cache_dir, 256 * 1024 * 1024);
@@ -172,7 +171,7 @@ TEST_CASE("BuildIndex flushes sealed segment to the tiered object store") {
       std::move(local), std::move(object_store), std::move(cache), "test-prefix",
       /*upload_threads=*/1);
 
-  cluster::DataNode data_node(std::move(factory), tiered);
+  const auto data_node = cluster::DataNode::Create(tiered);
 
   auto collection_id = core::MakeCollectionId(1);
   auto dimension = static_cast<core::Dimension>(32);
@@ -184,7 +183,7 @@ TEST_CASE("BuildIndex flushes sealed segment to the tiered object store") {
   // Before BuildIndex, nothing has been uploaded.
   CHECK_EQ(store->ObjectCount(), 0);
 
-  REQUIRE(data_node.BuildIndex(seg_id, core::IndexType::FLAT).ok());
+  REQUIRE(data_node->BuildIndex(seg_id, core::IndexType::FLAT).ok());
 
   // BuildIndex seals + flushes; the flush schedules an async upload. Wait
   // until the upload has written the segment files and the manifest.
@@ -227,6 +226,29 @@ TEST_CASE_FIXTURE(DataNodeTest, "ProcessBuildQueue handles failed tasks") {
 
   size_t processed = data_node_->ProcessBuildQueue();
   CHECK_EQ(processed, 1);  // Only the valid one succeeds
+}
+
+TEST_CASE_FIXTURE(DataNodeTest, "The store schedules a build task for a full segment") {
+  // 8191 vectors of 128 bytes leave room for one more.
+  const auto full = CreateSegmentWithVectors(kSegmentMaxBytes / 128 - 1);
+  auto next = segment_store_->GetWritableSegment(collection_id_, 0, 1024);
+  REQUIRE(next != nullptr);
+  CHECK(next->GetId() != full);
+  CHECK_EQ(data_node_->GetPendingTaskCount(), 1);
+
+  // The store works without its data node, and it does not keep it alive.
+  const std::weak_ptr<DataNode> weak_node = data_node_;
+  data_node_.reset();
+  CHECK(weak_node.expired());
+  REQUIRE(next->AddVectors(gvdb::test::RandomVectors(kSegmentMaxBytes / 128 - 1, dimension_),
+                           gvdb::test::SequentialIds(kSegmentMaxBytes / 128 - 1, next_id_))
+              .ok());
+  CHECK(segment_store_->GetWritableSegment(collection_id_, 0, 1024) != nullptr);
+
+  // The end of the store syncs the logs and waits for the uploads that run.
+  const std::weak_ptr<storage::ISegmentStore> weak_store = segment_store_;
+  segment_store_.reset();
+  CHECK(weak_store.expired());
 }
 
 // The program joins the loops after the shutdown flag is set. Each loop ends

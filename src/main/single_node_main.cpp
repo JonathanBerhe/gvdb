@@ -78,7 +78,7 @@ absl::Status Run(const Args& args) {
   auto segment_store = storage.segment_store;
   auto query_executor = std::make_shared<compute::QueryExecutor>(
       *segment_store, nullptr, std::make_shared<compute::QueryCache>(10000));
-  server::SealFullSegmentsInline(segment_store);
+  server::SealFullSegmentsInline(*segment_store);
 
   // The coordinator restores the collection registry from the data folder.
   // Without it, a restart orphans every collection, although the segments

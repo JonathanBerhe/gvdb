@@ -104,7 +104,9 @@ class ISegmentStore {
   // Parameters: (old_segment_id, index_type_to_build)
   using SealCallback = std::function<void(core::SegmentId, core::IndexType)>;
 
-  // Register a callback for segment rotation events.
+  // Register a callback for segment rotation events. The store owns the
+  // callback, so the callback must not own the store: such a cycle keeps the
+  // store and its threads alive until the process ends.
   virtual void SetSealCallback(SealCallback callback) = 0;
 
   // Get a writable GROWING segment for one shard of a collection. The caller
