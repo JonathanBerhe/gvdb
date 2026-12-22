@@ -195,9 +195,9 @@ collection.
 
 ## Non-goals (today)
 
-- **Incremental backups.** The proto and manifest carry
-  `incremental_from` / `parent_segment_ids` placeholders, but full
-  backups are always taken.
+- **Incremental backups.** Each backup is a full backup.
+- **Retention.** GVDB and the operator do not delete old backups. To
+  delete them, use a lifecycle rule of the bucket.
 - **WAL-based PITR.** Backups are point-in-time snapshots, not
   log-based PITR.
 - **Client-side encryption.** Rely on S3 SSE / MinIO encrypt-at-rest.
