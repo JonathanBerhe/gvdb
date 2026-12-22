@@ -350,7 +350,7 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::DeserializeFromBytes(
           ss.read(reinterpret_cast<char*>(&val), sizeof(val));
           entries.emplace_back(idx, val);
         }
-        segment->sparse_vectors_[vid_raw] = core::SparseVector(std::move(entries));
+        segment->SetSparseUnlocked(vid_raw, core::SparseVector(std::move(entries)));
       }
     }
   }
