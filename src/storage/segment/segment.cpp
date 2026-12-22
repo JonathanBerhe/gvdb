@@ -493,9 +493,8 @@ void Segment::SetSegmentIdForRestore(core::SegmentId segment_id) {
 void Segment::KeepShardForRestore(const core::ShardScope& shard) {
   std::unique_lock lock(mutex_);
   std::vector<core::VectorId> others;
-  std::ranges::copy_if(vector_ids_, std::back_inserter(others), [&](core::VectorId id) {
-    return !shard.Contains(core::ToUInt64(id));
-  });
+  std::ranges::copy_if(vector_ids_, std::back_inserter(others),
+                       [&](core::VectorId id) { return !shard.Contains(core::ToUInt64(id)); });
   if (others.empty()) return;
 
   RemoveUnlocked(others);
