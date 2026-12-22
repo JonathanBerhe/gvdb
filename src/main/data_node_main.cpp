@@ -40,7 +40,6 @@ struct Args {
   std::string data_dir = "/tmp/gvdb/data_node";
   std::string config_file;
   std::vector<std::string> coordinator_addresses;
-  size_t memory_limit_gb = 8;
   // How long shutdown waits for the coordinator to move the shards off this
   // node. In Kubernetes, terminationGracePeriodSeconds bounds it.
   int drain_wait_seconds = 15;
@@ -124,7 +123,6 @@ absl::Status Run(const Args& args) {
                           "gRPC Service: " + args.bind_address,
                           "Metrics: http://0.0.0.0:" + std::to_string(metrics_port) + "/metrics",
                           "Data Directory: " + args.data_dir,
-                          "Memory Limit: " + std::to_string(args.memory_limit_gb) + " GB",
                       });
 
   auto heartbeat = server::StartHeartbeat(args.coordinator_addresses, internal_tls, args.node_id,
@@ -169,8 +167,6 @@ int main(int argc, char** argv) {
                 &args.coordinator_addresses);
   flags.AddString("--config", "FILE", "YAML config file (for S3/MinIO settings)",
                   &args.config_file);
-  flags.AddSize("--memory-limit-gb", "SIZE", "Memory limit in GB (default: 8)",
-                &args.memory_limit_gb);
   flags.AddInt("--drain-wait-seconds", "SEC",
                "Max seconds to wait for shard drain on shutdown (default: 15)",
                &args.drain_wait_seconds);

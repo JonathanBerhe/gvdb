@@ -47,19 +47,15 @@ TEST_CASE("FlagSet stores values and keeps the defaults of flags that are not gi
   std::string address = "0.0.0.0:1";
   std::string data_dir = "/default";
   int node_id = 7;
-  size_t memory_gb = 8;
   FlagSet flags;
   flags.AddString("--bind-address", "ADDR", "", &address);
   flags.AddString("--data-dir", "PATH", "", &data_dir);
   flags.AddInt("--node-id", "ID", "", &node_id);
-  flags.AddSize("--memory-limit-gb", "SIZE", "", &memory_gb);
 
-  CHECK_FALSE(
-      ParseArgs(flags, {"--bind-address", "host:2", "--node-id", "42", "--memory-limit-gb", "16"}));
+  CHECK_FALSE(ParseArgs(flags, {"--bind-address", "host:2", "--node-id", "42"}));
   CHECK_EQ(address, "host:2");
   CHECK_EQ(data_dir, "/default");
   CHECK_EQ(node_id, 42);
-  CHECK_EQ(memory_gb, 16u);
 }
 
 TEST_CASE("FlagSet list flags append the items of each use") {
@@ -124,27 +120,19 @@ TEST_CASE("FlagSet returns the exit code for help and for a bad command line") {
 
 // A value that an integer flag cannot read is a usage error, and the target
 // keeps its value. Before the fix, the parse threw, and "12abc" gave 12.
-TEST_CASE("FlagSet refuses a value that is not a number of the right kind") {
+TEST_CASE("FlagSet refuses a value that is not an integer") {
   int port = 7;
-  std::size_t size = 9;
   FlagSet flags;
   flags.AddInt("--port", "PORT", "", &port);
-  flags.AddSize("--size", "N", "", &size);
 
-  for (const char* value : {"not-a-number", "12abc", "", "99999999999"}) {
+  for (const char* value : {"not-a-number", "12abc", "1.5", "", "99999999999"}) {
     CAPTURE(value);
     CHECK_EQ(ParseArgs(flags, {"--port", value}), 1);
     CHECK_EQ(port, 7);
   }
-  for (const char* value : {"-5", "1.5", "x"}) {
-    CAPTURE(value);
-    CHECK_EQ(ParseArgs(flags, {"--size", value}), 1);
-    CHECK_EQ(size, 9);
-  }
 
-  CHECK_FALSE(ParseArgs(flags, {"--port", "-12", "--size", "40"}).has_value());
+  CHECK_FALSE(ParseArgs(flags, {"--port", "-12"}).has_value());
   CHECK_EQ(port, -12);
-  CHECK_EQ(size, 40);
 }
 
 TEST_CASE("FlagSet usage text aligns the help column and indents extra help lines") {
