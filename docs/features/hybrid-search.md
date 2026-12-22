@@ -93,6 +93,12 @@ A document is a result only if at least one query with a weight above `0` finds 
 
 The BM25 score of a document uses the word statistics of its segment, not of the whole collection.
 
+## Speed
+
+Each segment keeps one BM25 index in memory for each `text_field` that a search named, and one index for its sparse vectors. The first search that needs an index builds it, so this search is slower than the next ones.
+
+Each write to a segment drops its indexes, and the next hybrid search builds them again. A sealed segment does not change, so it builds each index only once while it is loaded.
+
 ## Return shape
 
 Each `SearchResult` carries `id`, `distance` (the RRF sum, a higher value is a better match), and optional `metadata`. There is no separate `score` field. Use `distance` for both pure vector and hybrid results.

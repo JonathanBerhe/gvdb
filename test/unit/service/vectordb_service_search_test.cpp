@@ -4,6 +4,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -757,6 +758,49 @@ TEST_CASE_FIXTURE(HybridSearchTest, "HybridSearchRanksTheCombinedMatchFirst") {
     REQUIRE(r.has_metadata());
     CHECK_EQ(r.metadata().fields().at("text").string_value(), text_by_id.at(r.id()));
   }
+}
+
+// Two requests at the same time can name different text fields. Each one must
+// search its own field.
+TEST_CASE_FIXTURE(HybridSearchTest, "HybridSearchesOfTwoTextFieldsDoNotMix") {
+  constexpr const char* kTwoFields = "two_fields";
+  CreateCollection(kTwoFields, 4);
+  proto::InsertRequest insert;
+  insert.set_collection_name(kTwoFields);
+  for (uint64_t id = 1; id <= 40; ++id) {
+    auto* vector = insert.add_vectors();
+    vector->set_id(id);
+    SetProtoVector({1, 0, 0, 0}, vector->mutable_vector());
+    // Odd ids have the word in the title, and even ids have it in the body.
+    SetStringField(vector->mutable_metadata(), id % 2 == 1 ? "title" : "body", "shoes");
+  }
+  proto::InsertResponse inserted;
+  REQUIRE(Insert(insert, &inserted).ok());
+
+  std::atomic<int> wrong = 0;
+  const auto search = [&](const char* field, uint64_t remainder) {
+    for (int i = 0; i < 100; ++i) {
+      proto::HybridSearchRequest request;
+      request.set_collection_name(kTwoFields);
+      request.set_text_field(field);
+      request.set_text_query("shoes");
+      request.set_top_k(20);
+      proto::HybridSearchResponse response;
+      const bool right = HybridSearch(request, &response).ok() && response.results_size() == 20 &&
+                         std::ranges::all_of(response.results(), [&](const auto& result) {
+                           return result.id() % 2 == remainder;
+                         });
+      if (!right) ++wrong;
+    }
+  };
+  std::vector<std::thread> threads;
+  threads.reserve(8);
+  for (int i = 0; i < 4; ++i) {
+    threads.emplace_back(search, "title", 1);
+    threads.emplace_back(search, "body", 0);
+  }
+  for (auto& thread : threads) thread.join();
+  CHECK_EQ(wrong.load(), 0);
 }
 
 // A vector index whose searches fail. Every other call goes to a real index.

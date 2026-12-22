@@ -7,8 +7,6 @@
 #include <utility>
 
 #include "core/status.h"
-#include "index/bm25_index.h"
-#include "index/sparse_index.h"
 #include "rpc/proto_conversions.h"
 
 namespace gvdb::service {
@@ -16,8 +14,10 @@ namespace gvdb::service {
 absl::StatusOr<HybridQuery> ParseHybridQuery(const proto::HybridSearchRequest& request) {
   HybridQuery query;
   query.top_k = request.top_k();
-  query.text = request.text_query();
-  query.text_field = request.text_field().empty() ? "text" : request.text_field();
+  if (!request.text_query().empty()) {
+    query.text = {.field = request.text_field().empty() ? "text" : request.text_field(),
+                  .text = request.text_query()};
+  }
   if (!request.filter().empty()) {
     ASSIGN_OR_RETURN(query.filter, core::FilterParser::parse(request.filter()));
   }
@@ -27,7 +27,7 @@ absl::StatusOr<HybridQuery> ParseHybridQuery(const proto::HybridSearchRequest& r
   if (!request.sparse_query().indices().empty()) {
     ASSIGN_OR_RETURN(query.sparse, rpc::FromProto(request.sparse_query()));
   }
-  if (!query.dense && query.text.empty() && !query.sparse) {
+  if (!query.dense && !query.text && !query.sparse) {
     return absl::InvalidArgumentError(
         "At least one of query_vector, text_query, or sparse_query must be provided");
   }
@@ -41,7 +41,8 @@ absl::StatusOr<HybridQuery> ParseHybridQuery(const proto::HybridSearchRequest& r
   auto& weights = query.weights;
   weights.dense =
       weight_of(query.dense.has_value(), request.has_vector_weight(), request.vector_weight());
-  weights.text = weight_of(!query.text.empty(), request.has_text_weight(), request.text_weight());
+  weights.text =
+      weight_of(query.text.has_value(), request.has_text_weight(), request.text_weight());
   weights.sparse =
       weight_of(query.sparse.has_value(), request.has_sparse_weight(), request.sparse_weight());
   for (const float weight : {weights.dense, weights.text, weights.sparse}) {
@@ -61,19 +62,12 @@ absl::StatusOr<core::HybridCandidates> CollectHybridCandidates(
     const std::vector<std::shared_ptr<storage::Segment>>& segments, const HybridQuery& query) {
   const size_t count = core::HybridCandidateCount(query.top_k);
   const core::Vector* dense = query.dense && query.weights.dense > 0.0F ? &*query.dense : nullptr;
-  const std::string text = query.weights.text > 0.0F ? query.text : "";
+  const auto* text = query.text && query.weights.text > 0.0F ? &*query.text : nullptr;
   const core::SparseVector* sparse =
       query.sparse && query.weights.sparse > 0.0F ? &*query.sparse : nullptr;
 
   core::HybridCandidates candidates;
   for (const auto& segment : segments) {
-    if (!text.empty()) {
-      RETURN_IF_ERROR(
-          segment->BuildTextIndex(std::make_unique<index::BM25Index>(), query.text_field));
-    }
-    if (sparse != nullptr) {
-      RETURN_IF_ERROR(segment->BuildSparseIndex(std::make_unique<index::SparseIndex>()));
-    }
     ASSIGN_OR_RETURN(const auto found,
                      segment->SearchHybrid(dense, text, sparse, count, query.filter.get()));
     candidates.Append(found);

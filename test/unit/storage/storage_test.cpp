@@ -22,9 +22,7 @@
 #include "core/type_names.h"
 #include "core/types.h"
 #include "core/vector.h"
-#include "index/bm25_index.h"
 #include "index/index_factory.h"
-#include "index/sparse_index.h"
 #include "index/turboquant/turboquant_index.h"
 #include "storage/segment/batch_splitter.h"
 #include "storage/segment/segment.h"
@@ -417,7 +415,7 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentSearchesRefuseAQueryOfAnotherDimension") 
     CHECK(absl::IsInvalidArgument(segment.SearchWithFilter(query, 2, *filter).status()));
     CHECK(absl::IsInvalidArgument(segment.SearchRange(query, 10.0F).status()));
     CHECK(absl::IsInvalidArgument(segment.SearchRangeWithFilter(query, 10.0F, *filter).status()));
-    CHECK(absl::IsInvalidArgument(segment.SearchHybrid(&query, "a", nullptr, 2).status()));
+    CHECK(absl::IsInvalidArgument(segment.SearchHybrid(&query, nullptr, nullptr, 2).status()));
   };
 
   SUBCASE("a growing segment") { check_every_search(); }
@@ -482,7 +480,7 @@ TEST_CASE_FIXTURE(StorageTest, "SealedSearchFindsTheFarMatchesOfASelectiveFilter
 
   SUBCASE("a hybrid search with a filter that only far vectors pass") {
     auto filter = Filter("rare = 'yes'");
-    auto result = segment.SearchHybrid(&query, "", nullptr, 5, filter.get());
+    auto result = segment.SearchHybrid(&query, nullptr, nullptr, 5, filter.get());
     REQUIRE(result.ok());
     CHECK_EQ(ids_of(result->dense), std::vector<uint64_t>{996, 997, 998, 999, 1000});
   }
@@ -1542,9 +1540,8 @@ TEST_CASE_FIXTURE(StorageTest, "FlushAndLoadKeepSparseVectorsAndExpiry") {
   CHECK_EQ(found.not_found_ids[0], core::MakeVectorId(3));
 
   // The sparse vectors survive: a sparse-only search finds vector 2.
-  REQUIRE((*loaded)->BuildSparseIndex(std::make_unique<index::SparseIndex>()).ok());
   const core::SparseVector query({{7, 1.0F}});
-  auto result = (*loaded)->SearchHybrid(nullptr, "", &query, 5);
+  auto result = (*loaded)->SearchHybrid(nullptr, nullptr, &query, 5);
   REQUIRE(result.ok());
   CHECK(result->dense.empty());
   REQUIRE_FALSE(result->sparse.empty());
@@ -1569,11 +1566,11 @@ TEST_CASE_FIXTURE(StorageTest, "SearchHybridSkipsExpiredVectors") {
               .AddVectorsWithMetadata(vectors, ids, metadata,
                                       {{3, storage::Segment::NowEpochSeconds() - 10}})
               .ok());
-  REQUIRE(segment.BuildTextIndex(std::make_unique<index::BM25Index>(), "text").ok());
 
   // The query vector is vector 3, and the text matches every vector.
   const core::Vector query(std::vector<float>{3.0F, 0.0F, 0.0F, 0.0F});
-  auto result = segment.SearchHybrid(&query, "shoes", nullptr, 5);
+  const storage::Segment::TextQuery text{.field = "text", .text = "shoes"};
+  auto result = segment.SearchHybrid(&query, &text, nullptr, 5);
   REQUIRE(result.ok());
   for (const auto& list : {result->dense, result->text}) {
     CHECK_EQ(list.size(), 2);
