@@ -917,7 +917,6 @@ class MockClient : public IInternalServiceClient {
   grpc::Status get_status;
   // ReplicateSegment accepts this many parts and answers with the status.
   size_t accepted_parts = 3;
-  grpc::Status replicate_status;
   // What a call of ReplicateSegment got: the bytes, and whether the sender
   // ended the stream after its last part.
   struct Copy {
@@ -926,13 +925,19 @@ class MockClient : public IInternalServiceClient {
   };
   // The factory hands out copies of a mock, and the coordinator keeps the
   // copy that it got first. The members below are shared, so they reach the
-  // test through every copy. The hook runs inside ReplicateSegment, as a
-  // change that happens during a shard move.
+  // test through every copy. The hooks run inside ReplicateSegment and
+  // PausePrimary, as a change that happens during a shard move.
   std::shared_ptr<std::vector<Copy>> copies = std::make_shared<std::vector<Copy>>();
   // The IDs that GetSegment got.
   std::shared_ptr<std::vector<uint64_t>> sent = std::make_shared<std::vector<uint64_t>>();
   std::shared_ptr<std::atomic<int>> delete_segment_calls = std::make_shared<std::atomic<int>>(0);
   std::shared_ptr<std::function<void()>> on_replicate = std::make_shared<std::function<void()>>();
+  std::shared_ptr<std::function<void()>> on_pause = std::make_shared<std::function<void()>>();
+  std::shared_ptr<grpc::Status> replicate_status = std::make_shared<grpc::Status>();
+  std::shared_ptr<grpc::Status> pause_status = std::make_shared<grpc::Status>();
+  std::shared_ptr<grpc::Status> promote_status = std::make_shared<grpc::Status>();
+  // The terms that PreparePromote got.
+  std::shared_ptr<std::vector<uint64_t>> promoted_terms = std::make_shared<std::vector<uint64_t>>();
 
   // The segments of the node by id, with their collection. ListSegments
   // reports them when `list_stored` is set. A create or a delete fails with
@@ -967,7 +972,7 @@ class MockClient : public IInternalServiceClient {
           copies->push_back({.data = data, .complete = complete});
           if (*on_replicate) (*on_replicate)();
           resp->set_success(true);
-          return replicate_status;
+          return *replicate_status;
         },
         accepted_parts);
   }
@@ -1004,18 +1009,18 @@ class MockClient : public IInternalServiceClient {
     }
     return grpc::Status::OK;
   }
-  // Read-repair tests don't drive a primary swap; default the two-phase
-  // RPCs to OK so the abstract base contract is satisfied. A dedicated
-  // primary-swap test harness exercises them with assertions.
   grpc::Status PausePrimary(grpc::ClientContext*, const proto::internal::PausePrimaryRequest&,
                             proto::internal::PausePrimaryResponse* resp) override {
+    if (*on_pause) (*on_pause)();
     resp->set_success(true);
-    return grpc::Status::OK;
+    return *pause_status;
   }
-  grpc::Status PreparePromote(grpc::ClientContext*, const proto::internal::PreparePromoteRequest&,
+  grpc::Status PreparePromote(grpc::ClientContext*,
+                              const proto::internal::PreparePromoteRequest& request,
                               proto::internal::PreparePromoteResponse* resp) override {
+    promoted_terms->push_back(request.new_term());
     resp->set_success(true);
-    return grpc::Status::OK;
+    return *promote_status;
   }
   // Read-repair tests don't drive a backup; default the backup-orchestration
   // RPCs to OK so the abstract base contract is satisfied. A dedicated
@@ -1186,7 +1191,7 @@ TEST_CASE_FIXTURE(ReadRepairTest, "A copy of a segment reports the node that fai
   }
   SUBCASE("The target ends the call between two parts") {
     replica_mock_.accepted_parts = 1;
-    replica_mock_.replicate_status = {grpc::StatusCode::INTERNAL, "No memory"};
+    *replica_mock_.replicate_status = {grpc::StatusCode::INTERNAL, "No memory"};
     expected = "ReplicateSegment to node 2 failed: No memory";
   }
 
@@ -1339,6 +1344,89 @@ TEST_CASE_FIXTURE(CollectionSegmentsTest, "Collections share the shards of the c
     CHECK_FALSE(Create("second").ok());
     CHECK_EQ(PrimaryOf(0), primary);
   }
+}
+
+// A drain gives the shard of a collection with two copies to the other node.
+class PrimarySwapTest : public CollectionSegmentsTest {
+ public:
+  PrimarySwapTest() {
+    REQUIRE(Create("docs", 2).ok());
+    old_id_ = PrimaryOf(0);
+    old_ = &nodes_[core::ToUInt32(old_id_) - 1];
+    new_ = &nodes_[2 - core::ToUInt32(old_id_)];
+    // The new primary needs a copy of the segment.
+    new_->stored->clear();
+    old_->promoted_terms->clear();
+    REQUIRE_FALSE(old_->stored->empty());
+  }
+
+  uint64_t Term() const {
+    return shard_manager_->GetPrimaryNodeAndTerm(core::MakeShardId(0)).value().term;
+  }
+
+  core::NodeId old_id_{};
+  MockClient* old_ = nullptr;
+  MockClient* new_ = nullptr;
+};
+
+TEST_CASE_FIXTURE(PrimarySwapTest, "A swap copies the shard before and after the pause") {
+  const uint64_t term = Term();
+  size_t copies_at_pause = 0;
+  *old_->on_pause = [&] { copies_at_pause = new_->copies->size(); };
+
+  coordinator_->HandleDrainingNode(old_id_);
+  CHECK_NE(PrimaryOf(0), old_id_);
+  CHECK_EQ(Term(), term + 1);
+  CHECK_EQ(copies_at_pause, 1);
+  CHECK_EQ(new_->copies->size(), 2);
+  CHECK_EQ(*new_->promoted_terms, std::vector<uint64_t>{term + 1});
+  CHECK(old_->promoted_terms->empty());
+}
+
+TEST_CASE_FIXTURE(PrimarySwapTest, "A swap takes a collection that comes during the pause") {
+  *old_->on_pause = [&] { REQUIRE(Create("late").ok()); };
+  coordinator_->HandleDrainingNode(old_id_);
+  CHECK_NE(PrimaryOf(0), old_id_);
+
+  const auto metadata = coordinator_->GetCollectionMetadata("late");
+  REQUIRE(metadata.ok());
+  CHECK(std::ranges::contains(*old_->sent,
+                              core::ToUInt32(core::ShardSegmentId(metadata->collection_id, 0))));
+}
+
+TEST_CASE_FIXTURE(PrimarySwapTest, "A swap that fails leaves the shard on its primary") {
+  const uint64_t term = Term();
+  SUBCASE("before the pause") {
+    *new_->replicate_status = down_;
+    bool paused = false;
+    *old_->on_pause = [&] { paused = true; };
+    coordinator_->HandleDrainingNode(old_id_);
+    CHECK_EQ(PrimaryOf(0), old_id_);
+    CHECK_EQ(Term(), term);
+    CHECK_FALSE(paused);
+  }
+  SUBCASE("after the pause") {
+    SUBCASE("the old primary cannot stop its writes") { *old_->pause_status = down_; }
+    SUBCASE("the last copy fails") {
+      *old_->on_pause = [&] { *new_->replicate_status = down_; };
+    }
+    SUBCASE("the new primary refuses the promotion") { *new_->promote_status = down_; }
+    coordinator_->HandleDrainingNode(old_id_);
+    CHECK_EQ(PrimaryOf(0), old_id_);
+    // The old primary refuses the term that it had before the pause.
+    CHECK_EQ(Term(), term + 1);
+    CHECK_EQ(*old_->promoted_terms, std::vector<uint64_t>{term + 1});
+  }
+
+  // The next check tries again.
+  *old_->on_pause = nullptr;
+  for (auto* status :
+       {old_->pause_status.get(), new_->replicate_status.get(), new_->promote_status.get()}) {
+    *status = grpc::Status::OK;
+  }
+  coordinator_->HandleDrainingNode(old_id_);
+  CHECK_NE(PrimaryOf(0), old_id_);
+  CHECK_EQ(Term(), new_->promoted_terms->back());
 }
 
 // ============================================================================

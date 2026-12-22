@@ -100,7 +100,7 @@ absl::Status Run(const Args& args) {
                              : service::MakeLocalResolver(segment_store, args.data_dir);
   auto vectordb_service = std::make_unique<service::VectorDBService>(
       segment_store, query_executor, std::move(resolver),
-      service::VectorDBServiceOptions{.bulk_importer = bulk_importer,
+      service::VectorDBServiceOptions{.bulk_importer = std::move(bulk_importer),
                                       .backup_manager = backup.backup,
                                       .restore_manager = backup.restore,
                                       .primary_term_tracker = tracker,

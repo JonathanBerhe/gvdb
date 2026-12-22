@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "common/thread_pool.h"
 #include "core/status.h"
 #include "core/types.h"
@@ -31,6 +32,13 @@ enum class ImportState {
   FAILED = 3,
   CANCELLED = 4,
 };
+
+// Gives the segments of an import to the collection with a call of `add`. The
+// function can wait before the call, or return an error without the call: the
+// collection then stays as it is. While it waits it looks at `cancelled`, and
+// returns CancelledError when that is true.
+using ImportCommit = std::function<absl::Status(absl::FunctionRef<absl::Status()> add,
+                                                const std::atomic<bool>& cancelled)>;
 
 // ============================================================================
 // ImportJob - Tracks the lifecycle of a single bulk import operation
@@ -53,8 +61,7 @@ struct ImportJob {
 
   std::atomic<bool> cancelled{false};
 
-  // Runs after the collection has the vectors.
-  std::function<void()> on_imported;
+  ImportCommit commit;
 
   std::chrono::steady_clock::time_point start_time;
 
@@ -103,14 +110,14 @@ class BulkImporter {
   ~BulkImporter() = default;
 
   // Start an async import job. Returns job_id immediately.
-  // The collection must already exist. The caller resolves metadata. The job
-  // calls `on_imported` after the collection has the vectors.
+  // The collection must already exist. The caller resolves metadata. Without a
+  // `commit`, the job adds the segments at once.
   [[nodiscard]] absl::StatusOr<std::string> StartImport(const std::string& collection_name,
                                                         core::CollectionId collection_id,
                                                         core::Dimension dimension,
                                                         uint32_t num_shards,
                                                         const std::string& source_uri,
-                                                        std::function<void()> on_imported = {});
+                                                        ImportCommit commit = {});
 
   // Get current job status snapshot.
   [[nodiscard]] absl::StatusOr<ImportJobStatus> GetStatus(const std::string& import_id) const;

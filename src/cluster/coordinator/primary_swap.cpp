@@ -1,7 +1,14 @@
 // Copyright 2026 jonathanberhe
 // Licensed under the Apache License, Version 2.0
 //
-// The two-phase primary swap of a shard.
+// The primary swap of a shard.
+
+#include <chrono>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <shared_mutex>
 
 #include "absl/strings/str_cat.h"
 #include "cluster/coordinator/coordinator.h"
@@ -11,16 +18,20 @@
 
 namespace gvdb::cluster {
 
-// Two-phase primary swap. Bumps the per-shard term, pauses the old
-// primary, prepares the new primary, then commits the assignment in
-// ShardManager. Each step is idempotent on the data-node side so a
-// reconcile retry after a transient failure is safe; we surface the
-// first failing status and let the caller's reconcile loop pick up
-// next pass.
-//
-// `old_node` may be kInvalidNodeId (cold-promote case, no current
-// primary, e.g. during recovery from a multi-failure where the shard
-// was unowned). PausePrimary is then skipped.
+namespace {
+
+constexpr std::chrono::seconds kPromoteTimeout{5};
+
+// Longer than the time that a data node waits for its running writes
+// (InternalServiceOptions::running_write_limit).
+constexpr std::chrono::seconds kPauseTimeout{30};
+
+// The shard takes no writes during the last copy, so the copy has a limit.
+// After it, the old primary goes on, and the next try has less to copy.
+constexpr std::chrono::seconds kPausedCopyTime{60};
+
+}  // namespace
+
 absl::Status Coordinator::TransferPrimary(core::ShardId shard_id, core::NodeId old_node,
                                           core::NodeId new_node) {
   if (new_node == core::kInvalidNodeId) {
@@ -33,97 +44,159 @@ absl::Status Coordinator::TransferPrimary(core::ShardId shard_id, core::NodeId o
                                                    core::ToUInt16(shard_id), ", node ",
                                                    core::ToUInt32(new_node), "): refusing no-op"));
   }
-
-  // 1. Compute the next term. We must read the current term atomically
-  //    with the primary so a concurrent rebalance can't pair us with a
-  //    primary from a different swap. If the shard has no entry yet
-  //    (NotFound), treat current_term as 0; the cold-promote bumps to 1.
-  uint64_t current_term = 0;
-  {
-    auto view = shard_manager_->GetPrimaryNodeAndTerm(shard_id);
-    if (view.ok()) {
-      current_term = view->term;
-    }
-    // NotFound is acceptable: shard was never claimed (cold-promote).
-  }
-  const uint64_t new_term = current_term + 1;
-
-  // 2. PausePrimary on the old node. Skipped when old_node is invalid
-  //    (cold-promote: no one currently owns the shard).
-  if (old_node != core::kInvalidNodeId) {
-    auto* old_client = GetOrCreateDataNodeClient(old_node);
-    if (!old_client) {
-      // No client typically means single-node / non-distributed mode
-      // (factory not wired): fall through to the commit step. A real
-      // distributed cluster with a missing client is a transient
-      // unreachability we surface as Unavailable.
-      if (client_factory_) {
-        return absl::UnavailableError(absl::StrCat("TransferPrimary: cannot dial old primary node ",
-                                                   core::ToUInt32(old_node), " for shard ",
-                                                   core::ToUInt16(shard_id)));
-      }
-    } else {
-      proto::internal::PausePrimaryRequest req;
-      req.set_shard_id(core::ToUInt16(shard_id));
-      req.set_new_term(new_term);
-      req.set_new_primary_node_id(core::ToUInt32(new_node));
-      proto::internal::PausePrimaryResponse resp;
-      grpc::ClientContext ctx;
-      auto status = old_client->PausePrimary(&ctx, req, &resp);
-      if (!status.ok()) {
-        return absl::UnavailableError(absl::StrCat(
-            "TransferPrimary: PausePrimary on node ", core::ToUInt32(old_node), " for shard ",
-            core::ToUInt16(shard_id), " failed: ", status.error_message()));
-      }
-      if (!resp.success()) {
-        return absl::FailedPreconditionError(
-            absl::StrCat("TransferPrimary: PausePrimary on node ", core::ToUInt32(old_node),
-                         " for shard ", core::ToUInt16(shard_id), " refused: ", resp.message()));
-      }
-    }
+  if (old_node != core::kInvalidNodeId && client_factory_) {
+    return SwapPrimary(shard_id, old_node, new_node);
   }
 
-  // 3. PreparePromote on the new node. Required: the new primary must
-  //    accept writes at new_term before we commit, or proxies will
-  //    route to a node that rejects them.
-  auto* new_client = GetOrCreateDataNodeClient(new_node);
-  if (!new_client) {
-    if (client_factory_) {
-      return absl::UnavailableError(absl::StrCat("TransferPrimary: cannot dial new primary node ",
-                                                 core::ToUInt32(new_node), " for shard ",
-                                                 core::ToUInt16(shard_id)));
-    }
-    // Single-node / tests: no prepare step needed; fall through to commit.
-  } else {
-    proto::internal::PreparePromoteRequest req;
-    req.set_shard_id(core::ToUInt16(shard_id));
-    req.set_new_term(new_term);
-    proto::internal::PreparePromoteResponse resp;
-    grpc::ClientContext ctx;
-    auto status = new_client->PreparePromote(&ctx, req, &resp);
-    if (!status.ok()) {
-      return absl::UnavailableError(absl::StrCat(
-          "TransferPrimary: PreparePromote on node ", core::ToUInt32(new_node), " for shard ",
-          core::ToUInt16(shard_id), " failed: ", status.error_message()));
-    }
-    if (!resp.success()) {
-      return absl::FailedPreconditionError(
-          absl::StrCat("TransferPrimary: PreparePromote on node ", core::ToUInt32(new_node),
-                       " for shard ", core::ToUInt16(shard_id), " refused: ", resp.message()));
-    }
-  }
-
-  // 4. Commit the assignment with the explicit term. Term-aware overload
-  //    rejects regression so a concurrent swap that already advanced
-  //    the term gets surfaced rather than silently overwritten.
+  // Nobody can give the data of the shard to the new node: the old primary
+  // failed, or the cluster has no data nodes to call.
+  const auto view = shard_manager_->GetPrimaryNodeAndTerm(shard_id);
+  // A shard without a primary starts at term 1.
+  const uint64_t new_term = view.ok() ? view->term + 1 : 1;
+  RETURN_IF_ERROR(PromoteOnNode(shard_id, new_node, new_term));
   RETURN_IF_ERROR(shard_manager_->SetPrimaryNode(shard_id, new_node, new_term));
-
-  common::Logger::Instance().Info("TransferPrimary: shard={} old_node={} new_node={} new_term={}",
-                                  core::ToUInt16(shard_id),
-                                  old_node == core::kInvalidNodeId ? 0u : core::ToUInt32(old_node),
-                                  core::ToUInt32(new_node), new_term);
   PersistRegistry();
+  common::Logger::Instance().Info("TransferPrimary: shard={} new_node={} new_term={}",
+                                  core::ToUInt16(shard_id), core::ToUInt32(new_node), new_term);
   return absl::OkStatus();
+}
+
+absl::Status Coordinator::SwapPrimary(core::ShardId shard_id, core::NodeId old_node,
+                                      core::NodeId new_node) {
+  const std::scoped_lock copy_lock(CopyMutex(shard_id));
+  ASSIGN_OR_RETURN(const auto view, shard_manager_->GetPrimaryNodeAndTerm(shard_id));
+  if (view.node_id != old_node) {
+    return absl::FailedPreconditionError(absl::StrCat("Node ", core::ToUInt32(old_node),
+                                                      " is not the primary of shard ",
+                                                      core::ToUInt16(shard_id), " any more"));
+  }
+  const uint64_t new_term = view.term + 1;
+
+  // Most of the data goes to the new node while the old one still takes
+  // writes.
+  std::map<core::CollectionId, uint32_t> collections;
+  {
+    std::shared_lock lock(collection_mutex_);
+    collections = CollectionsOnShardLocked(shard_id);
+  }
+  RETURN_IF_ERROR(CopyShards(collections, old_node, new_node, std::nullopt));
+
+  auto status = PauseOnNode(shard_id, old_node, new_node, new_term);
+  if (status.ok()) status = CopyAndPromote(shard_id, old_node, new_node, new_term);
+  if (!status.ok()) {
+    ResumePrimary(shard_id, old_node, new_node, new_term);
+    return status;
+  }
+  common::Logger::Instance().Info("TransferPrimary: shard={} old_node={} new_node={} new_term={}",
+                                  core::ToUInt16(shard_id), core::ToUInt32(old_node),
+                                  core::ToUInt32(new_node), new_term);
+  return absl::OkStatus();
+}
+
+absl::Status Coordinator::CopyAndPromote(core::ShardId shard_id, core::NodeId old_node,
+                                         core::NodeId new_node, uint64_t new_term) {
+  const auto end = std::chrono::system_clock::now() + kPausedCopyTime;
+  std::map<core::CollectionId, uint32_t> copied;
+  while (true) {
+    std::shared_lock lock(collection_mutex_);
+    auto collections = CollectionsOnShardLocked(shard_id);
+    std::erase_if(collections,
+                  [&](const auto& collection) { return copied.contains(collection.first); });
+    if (collections.empty()) {
+      // A create holds the mutex until its collection is in the registry, so
+      // no collection comes between the last look and the new shard map.
+      RETURN_IF_ERROR(PromoteOnNode(shard_id, new_node, new_term));
+      RETURN_IF_ERROR(shard_manager_->SetPrimaryNode(shard_id, new_node, new_term));
+      PersistRegistryLocked();
+      return absl::OkStatus();
+    }
+    lock.unlock();
+    RETURN_IF_ERROR(CopyShards(collections, old_node, new_node, end));
+    copied.merge(collections);
+  }
+}
+
+absl::Status Coordinator::CopyShards(const std::map<core::CollectionId, uint32_t>& collections,
+                                     core::NodeId source, core::NodeId target,
+                                     std::optional<std::chrono::system_clock::time_point> end) {
+  for (const auto& [collection_id, shard_index] : collections) {
+    const auto copied = CopyShard(collection_id, shard_index, source, target, end);
+    if (absl::IsNotFound(copied.status())) {
+      // The source has no data that the shard can lose.
+      common::Logger::Instance().Warn("Nothing to copy: {}", copied.status().message());
+      continue;
+    }
+    RETURN_IF_ERROR(copied.status());
+  }
+  return absl::OkStatus();
+}
+
+void Coordinator::ResumePrimary(core::ShardId shard_id, core::NodeId old_node,
+                                core::NodeId new_node, uint64_t new_term) {
+  // The old node refuses the term that it had before the pause. The shard map
+  // refuses the new term when a failover used it in the meantime.
+  if (const auto status = shard_manager_->SetPrimaryNode(shard_id, old_node, new_term);
+      !status.ok()) {
+    common::Logger::Instance().Warn("Shard {} does not go back to node {}: {}",
+                                    core::ToUInt16(shard_id), core::ToUInt32(old_node),
+                                    status.message());
+    return;
+  }
+  PersistRegistry();
+  if (const auto status = PromoteOnNode(shard_id, old_node, new_term); !status.ok()) {
+    // The next heartbeat of the node also gives it the term.
+    common::Logger::Instance().Warn("Shard {} takes no writes on node {} yet: {}",
+                                    core::ToUInt16(shard_id), core::ToUInt32(old_node),
+                                    status.message());
+  }
+  // The new node has the promotion when only its answer was lost.
+  if (const auto status = PauseOnNode(shard_id, new_node, old_node, new_term + 1); !status.ok()) {
+    common::Logger::Instance().Debug("Node {} is not told about the primary of shard {}: {}",
+                                     core::ToUInt32(new_node), core::ToUInt16(shard_id),
+                                     status.message());
+  }
+}
+
+absl::Status Coordinator::PauseOnNode(core::ShardId shard_id, core::NodeId node_id,
+                                      core::NodeId new_primary, uint64_t new_term) {
+  auto* client = GetOrCreateDataNodeClient(node_id);
+  if (!client) {
+    return absl::UnavailableError(
+        absl::StrCat("No connection to data node ", core::ToUInt32(node_id)));
+  }
+  proto::internal::PausePrimaryRequest request;
+  request.set_shard_id(core::ToUInt16(shard_id));
+  request.set_new_term(new_term);
+  request.set_new_primary_node_id(core::ToUInt32(new_primary));
+  proto::internal::PausePrimaryResponse response;
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + kPauseTimeout);
+  auto status = RpcResult(client->PausePrimary(&context, request, &response), response);
+  if (status.ok()) return status;
+  return absl::Status(status.code(),
+                      absl::StrCat("PausePrimary of shard ", core::ToUInt16(shard_id), " on node ",
+                                   core::ToUInt32(node_id), ": ", status.message()));
+}
+
+absl::Status Coordinator::PromoteOnNode(core::ShardId shard_id, core::NodeId node_id,
+                                        uint64_t new_term) {
+  if (!client_factory_) return absl::OkStatus();
+  auto* client = GetOrCreateDataNodeClient(node_id);
+  if (!client) {
+    return absl::UnavailableError(
+        absl::StrCat("No connection to data node ", core::ToUInt32(node_id)));
+  }
+  proto::internal::PreparePromoteRequest request;
+  request.set_shard_id(core::ToUInt16(shard_id));
+  request.set_new_term(new_term);
+  proto::internal::PreparePromoteResponse response;
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + kPromoteTimeout);
+  auto status = RpcResult(client->PreparePromote(&context, request, &response), response);
+  if (status.ok()) return status;
+  return absl::Status(
+      status.code(), absl::StrCat("PreparePromote of shard ", core::ToUInt16(shard_id), " on node ",
+                                  core::ToUInt32(node_id), ": ", status.message()));
 }
 
 }  // namespace gvdb::cluster

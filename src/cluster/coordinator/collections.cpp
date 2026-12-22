@@ -30,14 +30,6 @@ namespace {
 // during these calls, so a data node that hangs must not block them.
 constexpr auto kSegmentRpcTimeout = std::chrono::seconds(10);
 
-// The error of an RPC whose response also reports success.
-template <typename Response>
-absl::Status RpcResult(const grpc::Status& status, const Response& response) {
-  if (!status.ok()) return rpc::FromGrpcStatus(status);
-  if (!response.success()) return absl::InternalError(response.message());
-  return absl::OkStatus();
-}
-
 }  // namespace
 
 absl::StatusOr<core::CollectionId> Coordinator::CreateCollection(
@@ -117,20 +109,10 @@ absl::Status Coordinator::CreateShardSegment(const meta::CollectionMetadata& met
   // Without this push the record arrives with the next heartbeat, and until
   // then each insert fails. The heartbeat also repairs a failed push, so a
   // failure here does not fail the create.
-  {
-    proto::internal::PreparePromoteRequest request;
-    request.set_shard_id(core::ToUInt16(shard_id));
-    request.set_new_term(view->term);
-    proto::internal::PreparePromoteResponse response;
-    grpc::ClientContext context;
-    context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(2));
-    auto status = RpcResult(client->PreparePromote(&context, request, &response), response);
-    if (!status.ok()) {
-      common::Logger::Instance().Warn(
-          "CreateCollection: initial PreparePromote for shard {} on node {} did not apply ({}); "
-          "write gate will sync via heartbeat",
-          core::ToUInt16(shard_id), core::ToUInt32(node_id), status.message());
-    }
+  if (const auto status = PromoteOnNode(shard_id, node_id, view->term); !status.ok()) {
+    common::Logger::Instance().Warn(
+        "CreateCollection: the write gate gets its term with the next heartbeat: {}",
+        status.message());
   }
 
   proto::internal::CreateSegmentRequest request;
@@ -246,9 +228,18 @@ absl::Status Coordinator::DeleteSegmentsOnNode(core::CollectionId collection_id,
 }
 
 bool Coordinator::IsShardInUse(core::ShardId shard_id) const {
-  return std::ranges::any_of(collections_ | std::views::values, [&](const auto& metadata) {
-    return std::ranges::contains(metadata.shard_ids, shard_id);
-  });
+  return !CollectionsOnShardLocked(shard_id).empty();
+}
+
+std::map<core::CollectionId, uint32_t> Coordinator::CollectionsOnShardLocked(
+    core::ShardId shard_id) const {
+  std::map<core::CollectionId, uint32_t> result;
+  for (const auto& [collection_id, metadata] : collections_) {
+    const auto it = std::ranges::find(metadata.shard_ids, shard_id);
+    if (it == metadata.shard_ids.end()) continue;
+    result[collection_id] = static_cast<uint32_t>(it - metadata.shard_ids.begin());
+  }
+  return result;
 }
 
 void Coordinator::ReleaseShards(const meta::CollectionMetadata& metadata) {

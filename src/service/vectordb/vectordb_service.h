@@ -38,7 +38,9 @@ struct VectorDBServiceOptions {
 
   // Checks the permission of each request. Null turns off RBAC.
   std::shared_ptr<auth::RbacStore> rbac_store = nullptr;
-  // Runs BulkImport. Null makes the import RPCs return UNIMPLEMENTED.
+  // Runs BulkImport. Null makes the import RPCs return UNIMPLEMENTED. The
+  // service ends the running imports in its destructor, so the caller keeps no
+  // reference to the importer.
   std::shared_ptr<storage::BulkImporter> bulk_importer = nullptr;
   // Run the local backup and restore. Null makes these RPCs return
   // UNIMPLEMENTED.
@@ -48,8 +50,8 @@ struct VectorDBServiceOptions {
   // when this node is not the primary of the shard at the term of the
   // request. Null skips the check (single node, query node, tests).
   cluster::PrimaryTermTracker* primary_term_tracker = nullptr;
-  // The backup write fence. The write path returns ABORTED while a backup
-  // freezes the shard. Null skips the check.
+  // The backup write fence. The write path returns RESOURCE_EXHAUSTED while a
+  // backup freezes the shard. Null skips the check.
   cluster::ShardWriteGate* shard_write_gate = nullptr;
   // The mutual TLS of the fan-out of a search to the data nodes of the
   // shards. Only a query node sets it, because it holds no segments. A data
@@ -170,8 +172,8 @@ class VectorDBService final : public proto::VectorDBService::Service {
                                        const std::string& collection_name);
 
   // The members are initialized in this order: the parts below resolver_
-  // keep references to it, the paths to locator_, and backup_ and import_ to
-  // guard_.
+  // keep references to it, the paths to locator_, backup_ and import_ to
+  // guard_, and import_ to write_path_.
   std::shared_ptr<storage::ISegmentStore> segment_store_;
   std::shared_ptr<compute::QueryExecutor> query_executor_;
   std::unique_ptr<ICollectionResolver> resolver_;

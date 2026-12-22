@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <numeric>
+#include <optional>
 #include <ranges>
 #include <span>
 #include <string>
@@ -17,10 +18,10 @@
 #include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
-#include "cluster/datanode/primary_term_tracker.h"
 #include "cluster/datanode/shard_write_gate.h"
 #include "common/logger.h"
 #include "common/metrics.h"
+#include "core/status.h"
 #include "core/vector.h"
 #include "rpc/proto_conversions.h"
 #include "storage/segment/batch_splitter.h"
@@ -60,16 +61,10 @@ WritePath::WritePath(std::shared_ptr<storage::ISegmentStore> segment_store,
       primary_term_tracker_(primary_term_tracker),
       shard_write_gate_(shard_write_gate) {}
 
-grpc::Status WritePath::CheckGate(const rpc::PrimaryTermFromHeader& header,
-                                  const std::string& collection_name,
-                                  uint64_t sample_vector_id) const {
-  // Single-node / tests / query-nodes: no tracker plumbed in, gate is
-  // a no-op for the primary-term check. The shard-freeze fence is
-  // consulted independently: a single-node BackupManager binary can
-  // still freeze writes during a snapshot even without a tracker.
-  const bool has_tracker = primary_term_tracker_ != nullptr;
-  const bool has_freeze_gate = shard_write_gate_ != nullptr;
-  if (!has_tracker && !has_freeze_gate) return grpc::Status::OK;
+grpc::Status WritePath::BeginWrite(const rpc::PrimaryTermFromHeader& header,
+                                   const std::string& collection_name, uint64_t sample_vector_id,
+                                   RunningWrites* running) const {
+  if (primary_term_tracker_ == nullptr && shard_write_gate_ == nullptr) return grpc::Status::OK;
 
   // Map the request to a shard via the same hash the proxy uses
   // (core::ShardIndexForVector). num_shards comes from the resolver's segment
@@ -85,39 +80,45 @@ grpc::Status WritePath::CheckGate(const rpc::PrimaryTermFromHeader& header,
     return grpc::Status::OK;
   }
   const auto num_shards = static_cast<uint32_t>(seg_ids->size());
-  const uint32_t shard_id = core::ShardIndexForVector(sample_vector_id, num_shards);
+  return BeginWriteToShard(header, core::ShardIndexForVector(sample_vector_id, num_shards),
+                           running);
+}
 
+grpc::Status WritePath::BeginWriteToAll(const rpc::PrimaryTermFromHeader& header,
+                                        uint32_t num_shards, RunningWrites* running) const {
+  for (uint32_t shard_id = 0; shard_id < num_shards; ++shard_id) {
+    RETURN_IF_ERROR(BeginWriteToShard(header, shard_id, running));
+  }
+  return grpc::Status::OK;
+}
+
+grpc::Status WritePath::BeginWriteToShard(const rpc::PrimaryTermFromHeader& header,
+                                          uint32_t shard_id, RunningWrites* running) const {
   // Per-shard backup freeze: a frozen shard rejects writes for the
   // duration of an in-flight backup, regardless of primary-term state.
   // Checked BEFORE the primary-term check because a frozen shard's
-  // term is fine: we just need writes to back off briefly.
-  if (has_freeze_gate &&
+  // term is fine: we just need writes to back off briefly. A single node has
+  // this gate too, but no tracker.
+  if (shard_write_gate_ != nullptr &&
       shard_write_gate_->IsFrozen(core::MakeShardId(static_cast<uint16_t>(shard_id)))) {
     return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED,
                         absl::StrCat("shard ", shard_id,
                                      " is frozen for backup; retry after the backup completes"));
   }
 
-  if (!has_tracker) return grpc::Status::OK;
-  // A client that does not send the header is either an older proxy (rolling
-  // upgrade) or a single-node tool that talks directly to the data node.
-  // Accept it with a debug log, so a real misconfiguration shows in the
-  // metrics instead of breaking the request.
-  if (!header.has_term) {
-    common::Logger::Instance().Debug("Write to '{}' has no {} header; accepting (back-compat path)",
-                                     collection_name, rpc::kPrimaryTermHeader);
-    return grpc::Status::OK;
-  }
-  if (header.parse_error) {
+  if (primary_term_tracker_ == nullptr) return grpc::Status::OK;
+  if (header.has_term && header.parse_error) {
     return grpc::Status(
         grpc::StatusCode::INVALID_ARGUMENT,
         std::string("malformed ") + rpc::kPrimaryTermHeader + " header (must be decimal uint64)");
   }
 
   using D = cluster::PrimaryTermTracker::AcceptDecision;
-  const D decision = primary_term_tracker_->EvaluateWrite(shard_id, header.term);
-  switch (decision) {
+  auto start = primary_term_tracker_->BeginWrite(
+      shard_id, header.has_term ? std::optional(header.term) : std::nullopt);
+  switch (start.decision) {
     case D::Accept:
+      running->push_back(std::move(start.running));
       return grpc::Status::OK;
     case D::StaleTerm: {
       // The proxy's cached routing has the wrong term. ABORTED tells
@@ -161,10 +162,8 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
   // The first vector's id is the shard sample: the proxy splits per shard
   // before it sends, so all vectors in an RPC share a shard. A malformed
   // client that sends mixed shards still gets the gate of the dominant one.
-  if (auto gate = CheckGate(header, request.collection_name(), request.vectors(0).id());
-      !gate.ok()) {
-    return gate;
-  }
+  RunningWrites running;
+  RETURN_IF_ERROR(BeginWrite(header, request.collection_name(), request.vectors(0).id(), &running));
 
   // Get all segment IDs for this collection
   auto segment_ids_result = resolver_.GetSegmentIds(request.collection_name());

@@ -136,18 +136,8 @@ absl::Status Coordinator::ExecuteSingleMove(const ShardManager::RebalanceMove& m
                                   shard_key, core::ToUInt32(move.source_node),
                                   core::ToUInt32(move.target_node));
 
-  // 3. Copy the segments of the shard to the target
-  const auto copied = CopyShard(collection_id, shard_index, move.source_node, move.target_node);
-  if (!copied.ok()) {
-    common::Logger::Instance().Error("Rebalance: replication failed for shard {}: {}", shard_key,
-                                     copied.status().message());
-    return abort_move(copied.status());
-  }
-
-  // 4. Update shard mapping. Primary moves go through the two-phase
-  //    swap so a write in flight from a stale-routing proxy bounces
-  //    with ABORTED instead of committing on the demoted node.
-  //    Replica moves just edit the assignment list.
+  // 3. Copy the segments of the shard to the target and update the shard map.
+  //    TransferPrimary does both for a primary.
   if (move.is_primary) {
     auto xfer_status = TransferPrimary(move.shard_id, move.source_node, move.target_node);
     if (!xfer_status.ok()) {
@@ -157,6 +147,13 @@ absl::Status Coordinator::ExecuteSingleMove(const ShardManager::RebalanceMove& m
       return abort_move(xfer_status);
     }
   } else {
+    const std::scoped_lock copy_lock(CopyMutex(move.shard_id));
+    const auto copied = CopyShard(collection_id, shard_index, move.source_node, move.target_node);
+    if (!copied.ok()) {
+      common::Logger::Instance().Error("Rebalance: replication failed for shard {}: {}", shard_key,
+                                       copied.status().message());
+      return abort_move(copied.status());
+    }
     // A replica move changes the map before it deletes any data. When the
     // map refuses a change, the source keeps its segment.
     if (auto status = shard_manager_->AddReplica(move.shard_id, move.target_node); !status.ok()) {
@@ -174,7 +171,7 @@ absl::Status Coordinator::ExecuteSingleMove(const ShardManager::RebalanceMove& m
     }
   }
 
-  // 5. Delete the segments of the shard from the source (best-effort). The
+  // 4. Delete the segments of the shard from the source (best-effort). The
   //    shard map no longer names the source for this shard.
   if (auto status = DeleteSegmentsOnNode(collection_id, shard_index, move.source_node);
       !status.ok()) {
@@ -184,7 +181,7 @@ absl::Status Coordinator::ExecuteSingleMove(const ShardManager::RebalanceMove& m
         status.message());
   }
 
-  // 6. Set shard back to ACTIVE. The map already holds the move, so it is
+  // 5. Set shard back to ACTIVE. The map already holds the move, so it is
   //    saved also when the shard stays MIGRATING.
   auto active_status = shard_manager_->SetShardState(move.shard_id, ShardState::ACTIVE);
   PersistRegistry();

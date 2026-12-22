@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <memory>
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/shard_manager.h"
@@ -54,6 +55,9 @@ struct InternalServiceOptions {
   // PreparePromote change. Null makes these RPCs return
   // FAILED_PRECONDITION (coordinator, query node).
   cluster::PrimaryTermTracker* primary_term_tracker = nullptr;
+  // PausePrimary waits this long for the running writes of the shard. The
+  // coordinator waits 30 seconds for its answer.
+  std::chrono::milliseconds running_write_limit{20'000};
   // The backup write fence of FreezeWrites and UnfreezeWrites. Null makes
   // these RPCs return UNIMPLEMENTED.
   cluster::ShardWriteGate* shard_write_gate = nullptr;
@@ -212,6 +216,7 @@ class InternalService final : public proto::internal::InternalService::Service {
   std::shared_ptr<storage::BackupManager> backup_manager_;
   std::shared_ptr<storage::RestoreManager> restore_manager_;
   cluster::PrimaryTermTracker* primary_term_tracker_;
+  std::chrono::milliseconds running_write_limit_;
   cluster::ShardWriteGate* shard_write_gate_;
 };
 

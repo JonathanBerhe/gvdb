@@ -84,6 +84,7 @@ Collections are distributed across data nodes using consistent hashing (150 virt
 
 - Data nodes replicate segments for durability; replica count is configurable per collection.
 - The coordinator auto-detects node failures via heartbeat and promotes replicas.
+- When a data node shuts down, the coordinator first gives each of its primary shards to a replica. The shard takes no writes while the replica gets the last changes. The proxy tries a write again for a short time, and then it returns an error, so your client must be able to repeat a write.
 
 ## Persistence and tiered storage
 

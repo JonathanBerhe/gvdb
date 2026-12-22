@@ -30,6 +30,7 @@
 #include <mutex>
 #include <string>
 
+#include "core/status.h"
 #include "internal.grpc.pb.h"
 #include "rpc/primary_term_header.h"
 #include "service/proxy/proxy_service.h"
@@ -45,6 +46,8 @@ namespace gvdb::test {
 class PrimarySwapCoordinator : public proto::internal::InternalService::Service {
  public:
   std::atomic<int> route_query_calls{0};
+  // The shards of the collection. All have the same primary.
+  int num_shards = 1;
 
   void Push(std::string addr, uint64_t term) {
     std::scoped_lock lock(mu_);
@@ -66,16 +69,18 @@ class PrimarySwapCoordinator : public proto::internal::InternalService::Service 
       if (queue_.size() > 1) queue_.pop_front();
     }
     response->set_collection_id(1);
-    response->add_target_shard_ids(0);
-    response->add_target_node_ids(101);
-    response->add_target_node_addresses(v.address);
-    auto* shard_opts = response->add_per_shard_options();
-    shard_opts->set_shard_id(0);
-    auto* primary = shard_opts->add_options();
-    primary->set_node_id(101);
-    primary->set_node_address(v.address);
-    primary->set_is_primary(true);
-    primary->set_primary_term(v.term);
+    for (int shard = 0; shard < num_shards; ++shard) {
+      response->add_target_shard_ids(shard);
+      response->add_target_node_ids(101);
+      response->add_target_node_addresses(v.address);
+      auto* shard_opts = response->add_per_shard_options();
+      shard_opts->set_shard_id(shard);
+      auto* primary = shard_opts->add_options();
+      primary->set_node_id(101);
+      primary->set_node_address(v.address);
+      primary->set_is_primary(true);
+      primary->set_primary_term(v.term);
+    }
     return grpc::Status::OK;
   }
 
@@ -116,6 +121,20 @@ class PrimarySwapDataNode : public proto::VectorDBService::Service {
   grpc::Status Upsert(grpc::ServerContext* context, const proto::UpsertRequest* request,
                       proto::UpsertResponse* response) override {
     upsert_calls++;
+    RETURN_IF_ERROR(CheckGate(context));
+    response->set_upserted_count(request->vectors_size());
+    return grpc::Status::OK;
+  }
+
+  grpc::Status Insert(grpc::ServerContext* context, const proto::InsertRequest* request,
+                      proto::InsertResponse* response) override {
+    RETURN_IF_ERROR(CheckGate(context));
+    response->set_inserted_count(request->vectors_size());
+    return grpc::Status::OK;
+  }
+
+ private:
+  grpc::Status CheckGate(grpc::ServerContext* context) {
     // Unknown-shard check precedes term evaluation, as on a real node.
     int remaining = fail_precondition_remaining_.load();
     while (remaining > 0 &&
@@ -141,11 +160,9 @@ class PrimarySwapDataNode : public proto::VectorDBService::Service {
                                 " got_term=" + std::to_string(header.term));
       }
     }
-    response->set_upserted_count(request->vectors_size());
     return grpc::Status::OK;
   }
 
- private:
   std::atomic<uint64_t> accepted_term_;
   std::atomic<int> fail_precondition_remaining_{0};
 };
@@ -265,6 +282,34 @@ TEST_CASE_FIXTURE(PrimarySwapTest, "UpsertRetriesAcrossSwapMidFlight") {
   // mock_b accepted the retry.
   CHECK_EQ(mock_b_->upsert_calls.load(), 1);
   CHECK_EQ(mock_b_->aborted_calls.load(), 0);
+}
+
+// The old primary takes no writes while the new one gets its last data. The
+// coordinator names the new primary only after that, so a proxy that asks at
+// once gets the old one again.
+TEST_CASE_FIXTURE(PrimarySwapTest, "A write waits for the end of a primary swap") {
+  for (int i = 0; i < 3; ++i) coord_->Push(mock_a_address_, /*term=*/1);
+  coord_->Push(mock_b_address_, /*term=*/2);
+  mock_a_->SetAcceptedTerm(2);
+
+  grpc::Status status;
+  SUBCASE("an upsert") {
+    status = IssueUpsert(123);
+    CHECK_EQ(mock_b_->upsert_calls.load(), 1);
+  }
+  SUBCASE("an insert into several shards") {
+    coord_->num_shards = 4;
+    proto::InsertRequest request;
+    request.set_collection_name("primary_swap_test");
+    for (uint64_t id = 1; id <= 40; ++id) request.add_vectors()->set_id(id);
+    proto::InsertResponse response;
+    grpc::ClientContext context;
+    status = client_->Insert(&context, request, &response);
+    CHECK_EQ(response.inserted_count(), 40);
+  }
+  INFO(status.error_message());
+  CHECK(status.ok());
+  CHECK(mock_a_->aborted_calls.load() >= 2);
 }
 
 // Exhausted re-routes: coordinator never advances past the stale view,

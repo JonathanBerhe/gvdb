@@ -67,7 +67,7 @@ gvdb-data-node \
 | `--data-dir PATH` | Data folder. Default `/tmp/gvdb/data_node`. |
 | `--coordinator LIST` | Coordinator addresses. The node sends its heartbeat to the first one. Without this flag, the node runs alone. |
 | `--config FILE` | YAML configuration file: the cluster certificate (`cluster.internal_tls`), the object store and the audit log. Required. |
-| `--drain-wait-seconds SEC` | At shutdown, the longest time to wait for the coordinator to move the shards off the node. Default `15`. |
+| `--drain-wait-seconds SEC` | At shutdown, the longest time to wait for the coordinator to move the shards off the node. The new primary of a shard first gets the data that it does not have. If your shards are large, increase the value. Default `15`. |
 | `--help`, `-h` | Show the usage text. |
 
 ## `gvdb-query-node`

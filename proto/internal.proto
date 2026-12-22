@@ -453,13 +453,18 @@ message TransferLeadershipResponse {
 // the write-path primary-term gate provides.
 //
 // The orchestrator (Coordinator::TransferPrimary) runs:
-//   1. PausePrimary(A, shard, new_term, B) — A stops accepting writes
-//      for `shard`. Writes from a stale-routing proxy now bounce with
-//      ABORTED and the proxy retries via fresh RouteQuery.
-//   2. PreparePromote(B, shard, new_term) — B records itself as primary
+//   1. Copy the shard from A to B while A takes writes.
+//   2. PausePrimary(A, shard, new_term, B): A stops accepting writes
+//      for `shard` and waits for the running ones. Writes from a
+//      stale-routing proxy now bounce with ABORTED and the proxy retries
+//      via fresh RouteQuery.
+//   3. Copy to B what changed since the first copy.
+//   4. PreparePromote(B, shard, new_term): B records itself as primary
 //      at the bumped term so it accepts writes the moment the proxy
 //      learns the new routing.
-//   3. Commit in ShardManager — RouteQuery now returns B@new_term.
+//   5. Commit in ShardManager: RouteQuery now returns B@new_term.
+// When a step after the pause fails, A stays the primary: it gets a
+// PreparePromote at new_term.
 //
 // Both RPCs are idempotent so the coordinator's reconcile loop can
 // replay them after a transient failure without corrupting state.

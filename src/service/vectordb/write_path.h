@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "cluster/datanode/primary_term_tracker.h"
 #include "compute/query_executor.h"
 #include "core/types.h"
 #include "rpc/primary_term_header.h"
@@ -23,7 +24,6 @@
 
 namespace gvdb {
 namespace cluster {
-class PrimaryTermTracker;
 class ShardWriteGate;
 }  // namespace cluster
 
@@ -49,21 +49,30 @@ class WritePath {
             SegmentLocator& locator, cluster::PrimaryTermTracker* primary_term_tracker,
             cluster::ShardWriteGate* shard_write_gate);
 
-  // The per-write gate. `sample_vector_id` picks the shard with the hash
-  // that the proxy uses (core::ShardIndexForVector).
+  // The running writes of a request, one for each shard that it writes to.
+  using RunningWrites = std::vector<cluster::PrimaryTermTracker::RunningWrite>;
+
+  // The gate of one write. `sample_vector_id` picks the shard with the hash
+  // that the proxy uses (core::ShardIndexForVector). The caller keeps
+  // `running` until the write ends: a primary swap waits for it before the
+  // last copy of the shard.
   //
   //   - No tracker and no freeze gate (single node, query node, tests): OK.
   //   - The resolver has no segment for the collection: OK, so that the
   //     handler returns its own error.
   //   - The shard is frozen for a backup: RESOURCE_EXHAUSTED.
   //   - No tracker: OK.
-  //   - No term header (an older client): OK.
   //   - A malformed term header: INVALID_ARGUMENT.
-  //   - A stale term, or this node is not the primary: ABORTED.
+  //   - A stale term, or this node is not the primary: ABORTED. A request
+  //     without a term header needs the primary at any term.
   //   - The tracker does not know the shard: FAILED_PRECONDITION.
-  [[nodiscard]] grpc::Status CheckGate(const rpc::PrimaryTermFromHeader& header,
-                                       const std::string& collection_name,
-                                       uint64_t sample_vector_id) const;
+  [[nodiscard]] grpc::Status BeginWrite(const rpc::PrimaryTermFromHeader& header,
+                                        const std::string& collection_name,
+                                        uint64_t sample_vector_id, RunningWrites* running) const;
+
+  // The same gate for a write to each of the shards 0 to num_shards - 1.
+  [[nodiscard]] grpc::Status BeginWriteToAll(const rpc::PrimaryTermFromHeader& header,
+                                             uint32_t num_shards, RunningWrites* running) const;
 
   // The most vectors that one Insert request, or one message of a
   // StreamInsert, can hold.
@@ -71,7 +80,7 @@ class WritePath {
 
   // Writes an Insert request, or one message of a StreamInsert. It refuses
   // an empty batch and a batch of more than kMaxInsertBatch vectors with
-  // INVALID_ARGUMENT, and runs CheckGate for the shard of the first vector.
+  // INVALID_ARGUMENT, and runs BeginWrite for the shard of the first vector.
   // Then it groups the vectors by shard, splits each shard batch into ranges
   // that fit an empty segment, and writes each range to a writable segment
   // of the collection, with metadata, sparse vectors and TTL. Sets
@@ -105,6 +114,9 @@ class WritePath {
                                             proto::UpdateMetadataResponse* response);
 
  private:
+  [[nodiscard]] grpc::Status BeginWriteToShard(const rpc::PrimaryTermFromHeader& header,
+                                               uint32_t shard_id, RunningWrites* running) const;
+
   // Drops the cached query results of the collection.
   void InvalidateCache(core::CollectionId collection_id) const;
 

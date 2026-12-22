@@ -3,14 +3,13 @@
 
 #pragma once
 
-// Include-what-you-use note: this header uses std::shared_mutex (member
-// field) and std::unordered_map. The implementation file additionally
-// uses std::unique_lock (from <mutex>) and must include it explicitly:
-// libstdc++ does not transitively expose unique_lock through
-// <shared_mutex>, even though libc++ happens to.
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
-#include <shared_mutex>
+#include <mutex>
+#include <optional>
 #include <unordered_map>
+#include <utility>
 
 namespace gvdb::cluster {
 
@@ -65,11 +64,47 @@ class PrimaryTermTracker {
     UnknownShard,
   };
 
-  // Evaluate whether a write tagged with `request_term` should be
-  // accepted. Pure: no side effects. Caller maps the decision to a
-  // grpc::Status (ABORTED for StaleTerm/NotPrimary, FAILED_PRECONDITION
-  // for UnknownShard).
-  AcceptDecision EvaluateWrite(uint32_t shard_id, uint64_t request_term) const;
+  // A write that the tracker accepted. It counts as running until the object
+  // ends, and the tracker must outlive it. An empty object counts nothing.
+  class RunningWrite {
+   public:
+    RunningWrite() = default;
+    RunningWrite(RunningWrite&& other) noexcept
+        : tracker_(std::exchange(other.tracker_, nullptr)), shard_id_(other.shard_id_) {}
+    RunningWrite& operator=(RunningWrite&& other) noexcept {
+      std::swap(tracker_, other.tracker_);
+      std::swap(shard_id_, other.shard_id_);
+      return *this;
+    }
+    ~RunningWrite() {
+      if (tracker_ != nullptr) tracker_->EndWrite(shard_id_);
+    }
+
+   private:
+    friend class PrimaryTermTracker;
+    RunningWrite(PrimaryTermTracker* tracker, uint32_t shard_id)
+        : tracker_(tracker), shard_id_(shard_id) {}
+
+    PrimaryTermTracker* tracker_ = nullptr;
+    uint32_t shard_id_ = 0;
+  };
+
+  struct WriteStart {
+    AcceptDecision decision;
+    // Empty when the write is refused.
+    RunningWrite running;
+  };
+
+  // Accepts or refuses a write to the shard at `request_term`. Without a term,
+  // any term of this primary is good. Caller maps the decision to a
+  // grpc::Status (ABORTED for StaleTerm/NotPrimary, FAILED_PRECONDITION for
+  // UnknownShard).
+  [[nodiscard]] WriteStart BeginWrite(uint32_t shard_id, std::optional<uint64_t> request_term);
+
+  // Waits until no write to the shard runs. After RecordNotPrimary the shard
+  // accepts no new write, so its data then stays as it is. Returns false when
+  // a write still runs after `limit`.
+  [[nodiscard]] bool WaitForWrites(uint32_t shard_id, std::chrono::milliseconds limit);
 
   // Diagnostic accessors for tests + logs. Returns whether an entry
   // exists for this shard, plus its last-known term.
@@ -86,8 +121,13 @@ class PrimaryTermTracker {
     uint64_t term = 0;
   };
 
-  mutable std::shared_mutex mu_;
+  void EndWrite(uint32_t shard_id);
+
+  mutable std::mutex mu_;
   std::unordered_map<uint32_t, Entry> table_;
+  // The number of running writes by shard. A shard without one has no entry.
+  std::unordered_map<uint32_t, uint32_t> running_;
+  std::condition_variable write_ended_;
 };
 
 }  // namespace gvdb::cluster

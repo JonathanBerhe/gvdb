@@ -9,15 +9,17 @@
 #include <grpcpp/grpcpp.h>
 
 #include "core/status.h"
+#include "rpc/primary_term_header.h"
 #include "service/vectordb/vectordb_service.h"
 
 namespace gvdb::service {
 
-grpc::Status VectorDBService::BulkImport(grpc::ServerContext* /*context*/,
+grpc::Status VectorDBService::BulkImport(grpc::ServerContext* context,
                                          const proto::BulkImportRequest* request,
                                          proto::BulkImportResponse* response) {
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::INSERT, request->collection_name()));
-  return import_.BulkImport(*request, response);
+  RETURN_IF_ERROR(ObserveRoutedCollection(context, request->collection_name()));
+  return import_.BulkImport(rpc::ReadPrimaryTermHeader(context), *request, response);
 }
 
 grpc::Status VectorDBService::GetImportStatus(grpc::ServerContext* /*context*/,

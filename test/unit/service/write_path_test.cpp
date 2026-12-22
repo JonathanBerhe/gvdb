@@ -8,8 +8,11 @@
 
 #include <doctest/doctest.h>
 
+#include <chrono>
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include "cluster/datanode/primary_term_tracker.h"
 #include "cluster/datanode/shard_write_gate.h"
@@ -22,6 +25,7 @@
 #include "service/vectordb/write_path.h"
 #include "storage/segment/segment_manager.h"
 #include "support/temp_dir.h"
+#include "support/wait.h"
 
 namespace {
 
@@ -55,7 +59,7 @@ struct WritePathFixture {
 
 enum class Tracker { kNone, kEmpty, kPrimaryAt5, kNotPrimaryAt7 };
 
-TEST_CASE_FIXTURE(WritePathFixture, "WritePath::CheckGate decisions") {
+TEST_CASE_FIXTURE(WritePathFixture, "WritePath::BeginWrite decisions") {
   const rpc::PrimaryTermFromHeader no_header{};
   const rpc::PrimaryTermFromHeader malformed{.has_term = true, .parse_error = true, .term = 0};
   auto term = [](uint64_t t) { return rpc::PrimaryTermFromHeader{.has_term = true, .term = t}; };
@@ -80,8 +84,10 @@ TEST_CASE_FIXTURE(WritePathFixture, "WritePath::CheckGate decisions") {
        grpc::StatusCode::RESOURCE_EXHAUSTED},
       {"unknown collection defers to the handler", Tracker::kPrimaryAt5, false, false, "missing",
        term(4), grpc::StatusCode::OK},
-      {"no term header is accepted", Tracker::kPrimaryAt5, false, false, "c", no_header,
+      {"no term header, primary", Tracker::kPrimaryAt5, false, false, "c", no_header,
        grpc::StatusCode::OK},
+      {"no term header, not the primary", Tracker::kNotPrimaryAt7, false, false, "c", no_header,
+       grpc::StatusCode::ABORTED},
       {"malformed term header", Tracker::kPrimaryAt5, false, false, "c", malformed,
        grpc::StatusCode::INVALID_ARGUMENT},
       {"primary at the request term", Tracker::kPrimaryAt5, false, false, "c", term(5),
@@ -103,9 +109,56 @@ TEST_CASE_FIXTURE(WritePathFixture, "WritePath::CheckGate decisions") {
 
     auto write_path = MakeWritePath(row.tracker == Tracker::kNone ? nullptr : &tracker,
                                     row.freeze_gate ? &gate : nullptr);
-    auto status = write_path.CheckGate(row.header, row.collection, /*sample_vector_id=*/42);
+    service::WritePath::RunningWrites running;
+    auto status =
+        write_path.BeginWrite(row.header, row.collection, /*sample_vector_id=*/42, &running);
     CHECK_EQ(status.error_code(), row.expected);
+    // The write runs until the caller lets it go.
+    const bool runs = row.tracker != Tracker::kNone && status.ok() && row.collection[0] == 'c';
+    CHECK_EQ(tracker.WaitForWrites(0, std::chrono::milliseconds(0)), !runs);
+    running.clear();
+    CHECK(tracker.WaitForWrites(0, std::chrono::milliseconds(0)));
   }
+}
+
+// A primary swap copies the shard after the pause. An insert that passed the
+// gate before the pause must not add vectors after that copy.
+TEST_CASE_FIXTURE(WritePathFixture, "No insert changes the shard after the pause") {
+  cluster::PrimaryTermTracker tracker;
+  REQUIRE(tracker.RecordPrimary(0, 5));
+  auto write_path = MakeWritePath(&tracker, nullptr);
+  const auto vectors = [&] {
+    size_t count = 0;
+    for (const auto& segment : segment_store_->ListSegments()) count += segment.vectors;
+    return count;
+  };
+
+  grpc::Status last;
+  std::thread writer([&] {
+    const rpc::PrimaryTermFromHeader header{.has_term = true, .term = 5};
+    for (uint64_t next_id = 1; last.ok(); next_id += 100) {
+      proto::InsertRequest request;
+      request.set_collection_name("c");
+      for (uint64_t id = next_id; id < next_id + 100; ++id) {
+        auto* vector = request.add_vectors();
+        vector->set_id(id);
+        vector->mutable_vector()->set_dimension(4);
+        for (int d = 0; d < 4; ++d) vector->mutable_vector()->add_values(1);
+      }
+      size_t inserted = 0;
+      last = write_path.Insert(header, request, &inserted);
+    }
+  });
+  const bool started = test::WaitFor([&] { return vectors() > 0; }, std::chrono::seconds(30));
+  tracker.RecordNotPrimary(0, 5);
+  const bool ended = tracker.WaitForWrites(0, std::chrono::seconds(30));
+  const size_t at_pause = vectors();
+  writer.join();
+
+  CHECK(started);
+  CHECK(ended);
+  CHECK_EQ(last.error_code(), grpc::StatusCode::ABORTED);
+  CHECK_EQ(vectors(), at_pause);
 }
 
 }  // namespace
