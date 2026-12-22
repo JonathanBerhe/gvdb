@@ -18,7 +18,8 @@ CoordinatorService::CoordinatorService(std::shared_ptr<cluster::Coordinator> coo
       admin_(*resolver_, std::move(query_executor)),
       // Backups fan out to the shards through the coordinator, so the
       // coordinator needs no local managers or segment store.
-      backup_(*resolver_, /*segment_store=*/nullptr, guard_, /*backup_manager=*/nullptr,
+      backup_(*resolver_, /*segment_store=*/nullptr, /*query_executor=*/nullptr, guard_,
+              /*backup_manager=*/nullptr,
               /*restore_manager=*/nullptr, std::move(coordinator)) {
   common::Logger::Instance().Info("CoordinatorService initialized");
 }

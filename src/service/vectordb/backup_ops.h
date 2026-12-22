@@ -7,6 +7,7 @@
 
 #include <memory>
 
+#include "compute/query_executor.h"
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/request_guard.h"
 #include "storage/segment/segment_store.h"
@@ -35,7 +36,8 @@ namespace service {
 class BackupOps {
  public:
   BackupOps(ICollectionResolver& resolver, std::shared_ptr<storage::ISegmentStore> segment_store,
-            const RequestGuard& guard, std::shared_ptr<storage::BackupManager> backup_manager,
+            std::shared_ptr<compute::QueryExecutor> query_executor, const RequestGuard& guard,
+            std::shared_ptr<storage::BackupManager> backup_manager,
             std::shared_ptr<storage::RestoreManager> restore_manager,
             std::shared_ptr<cluster::Coordinator> coordinator);
 
@@ -58,6 +60,7 @@ class BackupOps {
  private:
   ICollectionResolver& resolver_;
   std::shared_ptr<storage::ISegmentStore> segment_store_;
+  std::shared_ptr<compute::QueryExecutor> query_executor_;
   const RequestGuard& guard_;
   std::shared_ptr<storage::BackupManager> backup_manager_;
   std::shared_ptr<storage::RestoreManager> restore_manager_;

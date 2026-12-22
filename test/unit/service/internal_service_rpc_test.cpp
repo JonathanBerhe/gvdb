@@ -4,6 +4,7 @@
 #include <doctest/doctest.h>
 #include <grpcpp/grpcpp.h>
 #include <chrono>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <set>
@@ -20,9 +21,12 @@
 #include "internal.grpc.pb.h"
 #include "rpc/message_limits.h"
 #include "service/internal/internal_service.h"
+#include "storage/backup/backup_manager.h"
+#include "storage/backup/restore_manager.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_manager.h"
 #include "support/grpc_server.h"
+#include "support/hooked_object_store.h"
 #include "support/temp_dir.h"
 #include "support/vectors.h"
 #include "support/wait.h"
@@ -1407,6 +1411,132 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "PausePrimary_FailsClosedWithoutTracke
 
   CHECK_FALSE(resp.success());
   CHECK_EQ(status.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+}
+
+// ============================================================================
+// RestoreShard
+// ============================================================================
+
+// Calls `on_add` before each segment that a restore adds.
+class HookedSegmentStore : public storage::SegmentManager {
+ public:
+  using SegmentManager::SegmentManager;
+
+  std::function<void()> on_add;
+
+  absl::Status AddReplicatedSegment(std::unique_ptr<storage::Segment> segment) override {
+    if (on_add) on_add();
+    return SegmentManager::AddReplicatedSegment(std::move(segment));
+  }
+};
+
+// A data node that is the primary of shard 0 at term 2, with a backup of two
+// vectors and an empty collection for the restore.
+class RestoreShardTest : public InternalServiceRpcTest {
+ public:
+  RestoreShardTest() {
+    service_.reset();
+    auto store =
+        std::make_shared<HookedSegmentStore>(tmp_dir_.str() + "/node", index_factory_.get());
+    hooked_store_ = store.get();
+    query_executor_ = std::make_shared<compute::QueryExecutor>(
+        *store, nullptr, std::make_shared<compute::QueryCache>());
+    segment_store_ = std::move(store);
+
+    for (const auto collection : {source_, target_}) {
+      REQUIRE(segment_store_
+                  ->CreateSegmentWithId(core::ShardSegmentId(collection, 0), collection, 8,
+                                        core::MetricType::L2, core::IndexType::FLAT)
+                  .ok());
+    }
+    REQUIRE(segment_store_
+                ->WriteVectors(core::ShardSegmentId(source_, 0), vectors_,
+                               gvdb::test::SequentialIds(vectors_.size(), 1))
+                .ok());
+
+    storage::BackupManagerOptions backup;
+    backup.default_object_store = &objects_;
+    backup.s3_bucket = "bucket";
+    backup.flushed_segments_root = tmp_dir_.str() + "/node";
+    backup.tmp_dir = tmp_dir_.str() + "/backup";
+    storage::BackupManager backups(std::move(backup));
+    const auto id = backups.StartBackupLocal(
+        "source", source_, 8, core::MetricType::L2, core::IndexType::FLAT, /*num_shards=*/1,
+        storage::S3BackupTarget{"bucket", ""}, segment_store_, "backup-1");
+    REQUIRE(id.ok());
+    REQUIRE(gvdb::test::WaitFor(
+        [&] { return backups.GetStatus(*id)->state == storage::BackupState::COMPLETED; }));
+
+    storage::RestoreManagerOptions restore;
+    restore.default_object_store = &objects_;
+    restore.s3_bucket = "bucket";
+    restore.staging_dir = tmp_dir_.str() + "/restore";
+    CHECK(tracker_.RecordPrimary(0, 2));
+    service_ = std::make_unique<InternalService>(
+        shard_manager_, segment_store_, query_executor_,
+        InternalServiceOptions{
+            .restore_manager = std::make_shared<storage::RestoreManager>(std::move(restore)),
+            .primary_term_tracker = &tracker_});
+  }
+
+  grpc::Status RestoreShard() {
+    proto::internal::RestoreShardRequest request;
+    request.set_backup_id("backup-1");
+    request.set_target_collection_id(core::ToUInt32(target_));
+    request.set_shard_id(0);
+    request.mutable_source()->mutable_s3()->set_bucket("bucket");
+    grpc::ServerContext context;
+    proto::internal::RestoreShardResponse response;
+    return service_->RestoreShard(&context, &request, &response);
+  }
+
+  // The number of vectors that a search in the restored collection finds.
+  size_t Found() {
+    const auto found = query_executor_->Search(target_, vectors_[0], 10);
+    REQUIRE(found.ok());
+    return found->entries.size();
+  }
+
+ protected:
+  const core::CollectionId source_ = core::MakeCollectionId(4);
+  const core::CollectionId target_ = core::MakeCollectionId(5);
+  const std::vector<core::Vector> vectors_ = gvdb::test::RandomVectors(2, 8, 1);
+  gvdb::test::HookedObjectStore objects_;
+  PrimaryTermTracker tracker_;
+  HookedSegmentStore* hooked_store_ = nullptr;  // segment_store_
+};
+
+TEST_CASE_FIXTURE(RestoreShardTest, "A restore adds no segment after a pause of the primary") {
+  // The pause comes while the restore downloads the files of the segment.
+  objects_.on_download = [&] {
+    proto::internal::PausePrimaryRequest request;
+    request.set_shard_id(0);
+    request.set_new_term(3);
+    grpc::ServerContext context;
+    proto::internal::PausePrimaryResponse response;
+    CHECK(service_->PausePrimary(&context, &request, &response).ok());
+    CHECK(response.success());
+  };
+  CHECK_EQ(RestoreShard().error_code(), grpc::StatusCode::ABORTED);
+  REQUIRE_EQ(segment_store_->GetCollectionSegments(target_).size(), 1);
+  CHECK_EQ(segment_store_->GetSegment(core::ShardSegmentId(target_, 0))->GetVectorCount(), 0);
+}
+
+TEST_CASE_FIXTURE(RestoreShardTest, "A pause waits for the segment that a restore adds") {
+  bool waits = false;
+  hooked_store_->on_add = [&] { waits = !tracker_.WaitForWrites(0, std::chrono::milliseconds(0)); };
+  const auto status = RestoreShard();
+  INFO(status.error_message());
+  REQUIRE(status.ok());
+  CHECK(waits);
+  CHECK(tracker_.WaitForWrites(0, std::chrono::milliseconds(0)));
+}
+
+TEST_CASE_FIXTURE(RestoreShardTest, "A search after the restore of a shard finds its data") {
+  // The cache keeps this result.
+  CHECK_EQ(Found(), 0);
+  REQUIRE(RestoreShard().ok());
+  CHECK_EQ(Found(), vectors_.size());
 }
 
 }  // namespace
