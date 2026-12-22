@@ -55,19 +55,16 @@ case "$ORDINAL" in
     ;;
 esac
 NODE_ID=$((ORDINAL + 1))
-ADVERTISE="${HOSTNAME}.%s.%s.svc.%s:%d"
 RAFT_ADVERTISE="${HOSTNAME}.%s.%s.svc.%s:%d"
 exec /usr/local/bin/gvdb-coordinator \
   --node-id $NODE_ID \
   --bind-address 0.0.0.0:%d \
-  --advertise-address $ADVERTISE \
   --raft-address 0.0.0.0:%d \
   --raft-advertise-address $RAFT_ADVERTISE \
   --data-dir /data/gvdb/coordinator \
   --config /etc/gvdb/config.yaml \
   %s
 `,
-		svcName, cluster.Namespace, domain, CoordinatorGRPCPort,
 		svcName, cluster.Namespace, domain, CoordinatorRaftPort,
 		CoordinatorGRPCPort,
 		CoordinatorRaftPort,

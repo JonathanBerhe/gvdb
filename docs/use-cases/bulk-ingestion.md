@@ -76,7 +76,7 @@ Cell IDs become vector IDs; `obs` columns become metadata.
 
 ## Idempotency and resume
 
-All importers default to `mode="upsert"`, which is idempotent — re-running a partial import will not produce duplicates. Use `mode="stream_insert"` for the fastest path when you don't need resume.
+All importers default to `mode="upsert"`, so a second run of a partial import does not produce duplicates. A second run fails with `FAILED_PRECONDITION` when a [sealed segment](../features/persistence.md#segment-lifecycle) already holds one of its ids. Use `mode="stream_insert"` for the fastest path when you don't need resume.
 
 ## ImportResult
 

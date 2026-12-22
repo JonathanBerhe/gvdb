@@ -148,6 +148,18 @@ Segment::GetVectorsResult Segment::GetVectors(const std::vector<core::VectorId>&
   return result;
 }
 
+std::vector<core::VectorId> Segment::HeldIds(const std::unordered_set<uint64_t>& ids) const {
+  std::shared_lock lock(mutex_);
+
+  const int64_t now = NowEpochSeconds();
+  std::vector<core::VectorId> held;
+  for (const auto& id : vector_ids_) {
+    const uint64_t id_uint = core::ToUInt64(id);
+    if (ids.contains(id_uint) && !IsExpired(id_uint, now)) held.push_back(id);
+  }
+  return held;
+}
+
 absl::StatusOr<Segment::DeleteVectorsResult> Segment::DeleteVectorsUnlocked(
     const std::vector<core::VectorId>& ids) {
   // Caller must hold unique_lock on mutex_
@@ -197,7 +209,7 @@ absl::StatusOr<Segment::DeleteVectorsResult> Segment::DeleteVectorsUnlocked(
       scalar_indexes_.RemoveVector(id_uint, md_it->second);
       metadata_map_.erase(md_it);
     }
-    sparse_vectors_.erase(id_uint);
+    EraseSparseUnlocked(id_uint);
     expiry_map_.erase(id_uint);
 
     // Remove vector and ID using swap-and-pop for efficiency
@@ -338,11 +350,23 @@ absl::Status Segment::AddVectorsWithSparse(
   // Store sparse vectors
   std::unique_lock lock(mutex_);
   for (const auto& [vid, sv] : sparse) {
-    sparse_vectors_[vid] = sv;
-    memory_usage_ += sv.byte_size();
+    SetSparseUnlocked(vid, sv);
   }
 
   return absl::OkStatus();
+}
+
+void Segment::SetSparseUnlocked(uint64_t id, core::SparseVector sparse) {
+  EraseSparseUnlocked(id);
+  memory_usage_ += sparse.byte_size();
+  sparse_vectors_.emplace(id, std::move(sparse));
+}
+
+void Segment::EraseSparseUnlocked(uint64_t id) {
+  auto it = sparse_vectors_.find(id);
+  if (it == sparse_vectors_.end()) return;
+  memory_usage_ -= it->second.byte_size();
+  sparse_vectors_.erase(it);
 }
 
 // ========== TTL ==========
@@ -381,6 +405,7 @@ size_t Segment::SweepExpired() {
 absl::StatusOr<Segment::UpsertResult> Segment::UpsertVectors(
     const std::vector<core::Vector>& vectors, const std::vector<core::VectorId>& ids,
     const std::vector<core::Metadata>& metadata,
+    const std::unordered_map<uint64_t, core::SparseVector>& sparse,
     const std::unordered_map<uint64_t, int64_t>& expiry_entries) {
   std::unique_lock lock(mutex_);
 
@@ -412,7 +437,7 @@ absl::StatusOr<Segment::UpsertResult> Segment::UpsertVectors(
 
         memory_usage_ -= vectors_[j].byte_size();
         metadata_map_.erase(id_uint);
-        sparse_vectors_.erase(id_uint);
+        EraseSparseUnlocked(id_uint);
         expiry_map_.erase(id_uint);
 
         // Swap-and-pop
@@ -437,6 +462,10 @@ absl::StatusOr<Segment::UpsertResult> Segment::UpsertVectors(
       scalar_indexes_.IndexVector(id_uint, metadata[i]);
     }
 
+    if (auto sparse_it = sparse.find(id_uint); sparse_it != sparse.end()) {
+      SetSparseUnlocked(id_uint, sparse_it->second);
+    }
+
     // Apply TTL for this vector if provided
     auto expiry_it = expiry_entries.find(id_uint);
     if (expiry_it != expiry_entries.end()) {
@@ -457,7 +486,7 @@ absl::StatusOr<core::Metadata> Segment::GetMetadata(core::VectorId id) const {
   std::shared_lock lock(mutex_);
 
   auto it = metadata_map_.find(core::ToUInt64(id));
-  if (it == metadata_map_.end()) {
+  if (it == metadata_map_.end() || IsExpired(core::ToUInt64(id), NowEpochSeconds())) {
     return absl::NotFoundError(absl::StrCat("Metadata for vector ", core::ToUInt64(id),
                                             " not found in segment ", core::ToUInt32(id_)));
   }

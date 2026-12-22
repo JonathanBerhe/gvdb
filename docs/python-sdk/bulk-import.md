@@ -29,7 +29,7 @@ Every `import_*` helper accepts these kwargs:
 | Arg | Default | Description |
 |-----|---------|-------------|
 | `batch_size` | `10_000` | Rows per insert RPC |
-| `mode` | `"upsert"` | `"upsert"` (idempotent, safe to re-run) or `"stream_insert"` (faster) |
+| `mode` | `"upsert"` | `"upsert"` (a second run adds no duplicates) or `"stream_insert"` (faster) |
 | `metric` | `"cosine"` | Distance metric when auto-creating the collection |
 | `index_type` | `"auto"` | Index type when auto-creating the collection |
 | `max_retries` | `3` | Retries per batch on transient errors |
