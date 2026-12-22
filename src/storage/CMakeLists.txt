@@ -11,6 +11,7 @@ gvdb_add_library(storage
     segment/scalar_index.cpp
     segment/segment_cache.cpp
     segment/segment_manifest.cpp
+    segment/segment_store.cpp
     segment/tiered_segment_manager.cpp
     segment/tiered_segment_sync.cpp
     objstore/object_store.cpp

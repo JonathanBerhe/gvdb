@@ -407,7 +407,7 @@ TEST_CASE_FIXTURE(BackupServiceTest, "S3TargetBackupDropRestoreAndSearch") {
 TEST_CASE_FIXTURE(BackupServiceTest, "A search during a restore does not hide its data") {
   // The restored collection is empty here, and the cache keeps the result.
   std::atomic<bool> searched = false;
-  object_store_->on_download = [&] {
+  object_store_->on_download = [&](const std::string& /*key*/) {
     grpc::ServerContext context;
     proto::SearchRequest request;
     request.set_collection_name(kRestored);
@@ -416,6 +416,7 @@ TEST_CASE_FIXTURE(BackupServiceTest, "A search during a restore does not hide it
     request.set_top_k(1);
     proto::SearchResponse response;
     if (service_->Search(&context, &request, &response).ok()) searched = true;
+    return absl::OkStatus();
   };
   BackupDropRestoreAndCheck(S3Target());
   CHECK(searched);

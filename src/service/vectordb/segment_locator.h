@@ -25,6 +25,9 @@ class SegmentLocator {
   SegmentLocator(std::shared_ptr<storage::ISegmentStore> segment_store,
                  ICollectionResolver& resolver);
 
+  // The three functions below fail with Unavailable when a segment does not
+  // load from object storage, because the caller would miss its vectors.
+
   // Every segment on this node that may hold vectors of the collection: the
   // shard-primary segments of the resolver, then every rotated segment that
   // the store tracks for the collection, without duplicates and with the
@@ -38,14 +41,14 @@ class SegmentLocator {
 
   // Every segment of the collection in the local store, with the rotated
   // ones.
-  [[nodiscard]] std::vector<std::shared_ptr<storage::Segment>> LocalCollectionSegments(
-      core::CollectionId collection_id) const;
+  [[nodiscard]] absl::StatusOr<std::vector<std::shared_ptr<storage::Segment>>>
+  LocalCollectionSegments(core::CollectionId collection_id) const;
 
   // The segments of one shard that `segment_store` holds. A shard has more than
   // one segment after its first one was full.
-  [[nodiscard]] static std::vector<std::shared_ptr<storage::Segment>> LocalShardSegments(
-      storage::ISegmentStore& segment_store, core::CollectionId collection_id,
-      uint32_t shard_index);
+  [[nodiscard]] static absl::StatusOr<std::vector<std::shared_ptr<storage::Segment>>>
+  LocalShardSegments(storage::ISegmentStore& segment_store, core::CollectionId collection_id,
+                     uint32_t shard_index);
 
   // The metadata of `id` from the first segment in `segments` that has it,
   // or nullopt when no segment has it.

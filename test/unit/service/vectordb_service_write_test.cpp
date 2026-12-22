@@ -279,7 +279,7 @@ class ServiceWriteTest {
       if (c.collection_name() != name) continue;
       for (const auto& segment_id :
            segment_store_->GetCollectionSegments(core::MakeCollectionId(c.collection_id()))) {
-        auto segment = segment_store_->GetSegment(segment_id);
+        auto segment = segment_store_->GetSegment(segment_id).value_or(nullptr);
         REQUIRE(segment != nullptr);
         if (!segment->HeldIds({id}).empty()) return segment;
       }
@@ -716,7 +716,7 @@ TEST_CASE_FIXTURE(SmallSegmentUpsertTest, "Each segment has the vectors of one s
     CHECK_EQ(segments.size(), 3);
     size_t count = 0;
     for (const auto segment : segments) {
-      for (const auto id : segment_store_->GetSegment(segment)->GetAllVectorIds()) {
+      for (const auto id : segment_store_->GetSegment(segment).value()->GetAllVectorIds()) {
         CHECK_EQ(core::ShardIndexForVector(core::ToUInt64(id), kShards), shard);
         ++count;
       }

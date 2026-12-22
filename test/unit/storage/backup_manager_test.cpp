@@ -28,6 +28,7 @@
 #include "storage/objstore/object_store.h"
 #include "storage/segment/segment_manager.h"
 #include "support/temp_dir.h"
+#include "support/unloadable_segment_store.h"
 #include "support/vectors.h"
 #include "support/wait.h"
 
@@ -69,7 +70,7 @@ struct BackupFixture {
   std::string flushed_root;
   std::string tmp_root;
   std::unique_ptr<index::IndexFactory> factory;
-  std::shared_ptr<SegmentManager> store;
+  std::shared_ptr<gvdb::test::UnloadableSegmentStore> store;
   std::unique_ptr<InMemoryObjectStore> object_store;
   core::CollectionId collection_id{1};
   core::Dimension dimension = 4;
@@ -82,7 +83,7 @@ struct BackupFixture {
     fs::create_directories(flushed_root);
     fs::create_directories(tmp_root);
     factory = std::make_unique<index::IndexFactory>();
-    store = std::make_shared<SegmentManager>(flushed_root, factory.get());
+    store = std::make_shared<gvdb::test::UnloadableSegmentStore>(flushed_root, factory.get());
     object_store = std::make_unique<InMemoryObjectStore>();
   }
 
@@ -98,7 +99,7 @@ struct BackupFixture {
   core::SegmentId SeedGrowingSegment(size_t n) {
     auto sid_or = store->CreateSegment(collection_id, dimension, metric);
     REQUIRE(sid_or.ok());
-    auto seg = store->GetSegment(*sid_or);
+    auto seg = store->GetSegment(*sid_or).value_or(nullptr);
     REQUIRE(seg != nullptr);
     std::vector<core::Vector> vectors;
     std::vector<core::VectorId> ids;
@@ -294,10 +295,46 @@ TEST_SUITE("RestoreManager") {
     // 4. The restored store should now have a segment with our 5 vectors.
     auto segs = restore_store->GetCollectionSegments(collection_id);
     REQUIRE_EQ(segs.size(), 1u);
-    auto restored = restore_store->GetSegment(segs[0]);
+    auto restored = restore_store->GetSegment(segs[0]).value_or(nullptr);
     REQUIRE(restored != nullptr);
     CHECK_EQ(restored->GetVectorCount(), 5u);
     CHECK_EQ(restored->GetDimension(), dimension);
+  }
+
+  TEST_CASE_FIXTURE(BackupFixture, "A backup fails when a segment does not load") {
+    const auto segment = SeedGrowingSegment(3);
+    store->unloadable = {segment};
+    BackupManager backups(MakeBackupOptions());
+    const auto backup =
+        backups.StartBackupLocal("c", collection_id, dimension, metric, index_type,
+                                 /*num_shards=*/1, MakeS3Target("p"), store, "bk-outage");
+    REQUIRE(backup.ok());
+    CHECK_EQ(WaitForBackup(backups, *backup), BackupState::FAILED);
+  }
+
+  TEST_CASE_FIXTURE(BackupFixture, "A restore keeps a segment of the target that does not load") {
+    SeedGrowingSegment(3);
+    BackupManager backups(MakeBackupOptions());
+    const auto backup =
+        backups.StartBackupLocal("c", collection_id, dimension, metric, index_type,
+                                 /*num_shards=*/1, MakeS3Target("p"), store, "bk-target");
+    REQUIRE(backup.ok());
+    REQUIRE_EQ(WaitForBackup(backups, *backup), BackupState::COMPLETED);
+
+    const core::CollectionId target{2};
+    const auto target_segment = core::ShardSegmentId(target, 0);
+    REQUIRE(store->CreateSegmentWithId(target_segment, target, dimension, metric, index_type).ok());
+    WriteIds(target_segment, 101, 5);
+    store->unloadable = {target_segment};
+    RestoreManager restores(MakeRestoreOptions());
+    const auto restore = restores.StartRestoreLocal(MakeS3Target("p"), "bk-target", target, "t",
+                                                    {core::MakeShardId(0)}, store);
+    REQUIRE(restore.ok());
+    CHECK_EQ(WaitForRestore(restores, *restore), BackupState::FAILED);
+    store->unloadable.clear();
+    const auto kept = store->GetSegment(target_segment);
+    REQUIRE(kept.ok());
+    CHECK_EQ((*kept)->GetVectorCount(), 5);
   }
 
   TEST_CASE_FIXTURE(BackupFixture, "A restore of two shards gives each vector back once") {
@@ -346,7 +383,7 @@ TEST_SUITE("RestoreManager") {
     const auto ids_of_shard = [&](uint32_t shard) {
       std::vector<uint64_t> ids;
       for (const auto segment : restored->GetShardSegments(target, shard)) {
-        for (const auto vector_id : restored->GetSegment(segment)->GetAllVectorIds()) {
+        for (const auto vector_id : restored->GetSegment(segment).value()->GetAllVectorIds()) {
           ids.push_back(core::ToUInt64(vector_id));
         }
       }
@@ -393,7 +430,7 @@ TEST_SUITE("RestoreManager") {
             .RunShardRestore(MakeS3Target("p"), "bk-empty", target, core::MakeShardId(1), restored)
             .ok());
     REQUIRE_EQ(restored->GetCollectionSegments(target).size(), 1);
-    CHECK_EQ(restored->GetSegment(target_shard1)->GetVectorCount(), 0);
+    CHECK_EQ(restored->GetSegment(target_shard1).value()->GetVectorCount(), 0);
   }
 
   TEST_CASE_FIXTURE(BackupFixture, "ReadManifest returns the parsed top manifest") {

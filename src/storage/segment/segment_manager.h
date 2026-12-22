@@ -70,8 +70,7 @@ class SegmentManager : public ISegmentStore {
                                                  core::Dimension dimension, core::MetricType metric,
                                                  core::IndexType index_type) override;
 
-  [[nodiscard]] std::shared_ptr<Segment> GetSegment(core::SegmentId id) override;
-  [[nodiscard]] std::shared_ptr<const Segment> GetSegment(core::SegmentId id) const override;
+  [[nodiscard]] absl::StatusOr<std::shared_ptr<Segment>> GetSegment(core::SegmentId id) override;
 
   [[nodiscard]] absl::Status SealSegment(core::SegmentId id,
                                          const core::IndexConfig& index_config) override;
@@ -80,7 +79,8 @@ class SegmentManager : public ISegmentStore {
 
   [[nodiscard]] absl::Status DropSegment(core::SegmentId id, bool delete_files = false) override;
 
-  [[nodiscard]] absl::Status LoadSegment(core::SegmentId id);
+  // Loads a segment from its files. AlreadyExists when the store has it.
+  [[nodiscard]] absl::StatusOr<std::shared_ptr<Segment>> LoadSegment(core::SegmentId id);
 
   [[nodiscard]] absl::Status AddReplicatedSegment(std::unique_ptr<Segment> segment) override;
 
@@ -94,9 +94,6 @@ class SegmentManager : public ISegmentStore {
   [[nodiscard]] absl::Status WriteVectors(core::SegmentId segment_id,
                                           const std::vector<core::Vector>& vectors,
                                           const std::vector<core::VectorId>& ids) override;
-
-  [[nodiscard]] absl::StatusOr<core::SearchResult> SearchCollection(
-      core::CollectionId collection_id, const core::Vector& query, int k) const override;
 
   // ========== Active Segment Rotation ==========
 

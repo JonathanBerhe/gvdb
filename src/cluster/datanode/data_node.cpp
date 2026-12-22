@@ -41,10 +41,7 @@ absl::Status DataNode::ScheduleBuildTask(const BuildTask& task) {
 }
 
 absl::Status DataNode::BuildIndex(core::SegmentId segment_id, core::IndexType index_type) {
-  auto segment = segment_store_->GetSegment(segment_id);
-  if (!segment) {
-    return absl::NotFoundError(absl::StrCat("Segment not found: ", core::ToUInt32(segment_id)));
-  }
+  ASSIGN_OR_RETURN(const auto segment, segment_store_->GetSegment(segment_id));
 
   if (segment->GetState() != core::SegmentState::GROWING) {
     return absl::FailedPreconditionError(absl::StrCat(

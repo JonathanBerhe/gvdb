@@ -31,6 +31,7 @@
 #include "support/cluster_tls.h"
 #include "support/grpc_server.h"
 #include "support/temp_dir.h"
+#include "support/unloadable_segment_store.h"
 #include "support/vectors.h"
 #include "vectordb.grpc.pb.h"
 
@@ -47,7 +48,7 @@ struct ReadPathFixture {
   ReadPathFixture() {
     index_factory_ = std::make_unique<index::IndexFactory>();
     segment_store_ =
-        std::make_shared<storage::SegmentManager>(temp_dir_.str(), index_factory_.get());
+        std::make_shared<test::UnloadableSegmentStore>(temp_dir_.str(), index_factory_.get());
     query_executor_ = std::make_shared<compute::QueryExecutor>(*segment_store_);
     resolver_ = service::MakeLocalResolver(segment_store_);
     REQUIRE(
@@ -73,7 +74,7 @@ struct ReadPathFixture {
 
   test::ScopedTempDir temp_dir_{"gvdb_read_path_test"};
   std::unique_ptr<index::IndexFactory> index_factory_;
-  std::shared_ptr<storage::ISegmentStore> segment_store_;
+  std::shared_ptr<test::UnloadableSegmentStore> segment_store_;
   std::shared_ptr<compute::QueryExecutor> query_executor_;
   std::unique_ptr<service::ICollectionResolver> resolver_;
   std::vector<core::Vector> vectors_;
@@ -174,6 +175,60 @@ TEST_CASE_FIXTURE(ReadPathFixture, "A search fails when one of its segments fail
   hybrid.set_top_k(3);
   proto::HybridSearchResponse hybrid_response;
   CHECK_FALSE(read_path_->HybridSearch(hybrid, &hybrid_response).ok());
+}
+
+TEST_CASE_FIXTURE(ReadPathFixture, "A read fails when a segment does not load") {
+  const auto collection_id = resolver_->GetCollectionId("c");
+  REQUIRE(collection_id.ok());
+  const auto first = resolver_->GetSegmentIds("c")->at(0);
+  const auto second =
+      segment_store_->CreateSegment(*collection_id, kDimension, core::MetricType::L2);
+  REQUIRE(second.ok());
+
+  SUBCASE("the first segment of the shard") { segment_store_->unloadable = {first}; }
+  SUBCASE("a later segment") { segment_store_->unloadable = {*second}; }
+  SUBCASE("every segment") { segment_store_->unloadable = {first, *second}; }
+
+  for (const std::string filter : {"", "n >= 0"}) {
+    CAPTURE(filter);
+    proto::SearchRequest search;
+    search.set_collection_name("c");
+    *search.mutable_query_vector() = Query();
+    search.set_top_k(3);
+    search.set_filter(filter);
+    proto::SearchResponse search_response;
+    CHECK_EQ(read_path_->Search(search, &search_response).error_code(),
+             grpc::StatusCode::UNAVAILABLE);
+
+    proto::RangeSearchRequest range;
+    range.set_collection_name("c");
+    *range.mutable_query_vector() = Query();
+    range.set_radius(1e6F);
+    range.set_filter(filter);
+    proto::RangeSearchResponse range_response;
+    CHECK_EQ(read_path_->RangeSearch(range, &range_response).error_code(),
+             grpc::StatusCode::UNAVAILABLE);
+  }
+
+  proto::HybridSearchRequest hybrid;
+  hybrid.set_collection_name("c");
+  *hybrid.mutable_query_vector() = Query();
+  hybrid.set_top_k(3);
+  proto::HybridSearchResponse hybrid_response;
+  CHECK_EQ(read_path_->HybridSearch(hybrid, &hybrid_response).error_code(),
+           grpc::StatusCode::UNAVAILABLE);
+
+  proto::GetRequest get;
+  get.set_collection_name("c");
+  get.add_ids(1);
+  proto::GetResponse get_response;
+  CHECK_EQ(read_path_->Get(get, &get_response).error_code(), grpc::StatusCode::UNAVAILABLE);
+
+  proto::ListVectorsRequest list;
+  list.set_collection_name("c");
+  proto::ListVectorsResponse list_response;
+  CHECK_EQ(read_path_->ListVectors(list, &list_response).error_code(),
+           grpc::StatusCode::UNAVAILABLE);
 }
 
 TEST_CASE_FIXTURE(ReadPathFixture, "ReadPath::ListVectors pages through the collection") {
@@ -502,7 +557,7 @@ TEST_CASE_FIXTURE(NoLocalSegmentFixture,
   proto::SearchResponse search_response;
   const auto search_status = read_path->Search(SearchRequest(), &search_response);
   CHECK_EQ(search_status.error_code(), grpc::StatusCode::NOT_FOUND);
-  CHECK_EQ(search_status.error_message(), "No segments found");
+  CHECK_EQ(search_status.error_message(), "Segment not found");
 
   proto::HybridSearchResponse hybrid_response;
   const auto hybrid_status = read_path->HybridSearch(HybridSearchRequest(), &hybrid_response);

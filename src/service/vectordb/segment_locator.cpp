@@ -3,13 +3,30 @@
 
 #include "service/vectordb/segment_locator.h"
 
-#include <unordered_set>
+#include <span>
 #include <utility>
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/strings/str_cat.h"
 #include "core/status.h"
 
 namespace gvdb::service {
+
+namespace {
+
+using Segments = std::vector<std::shared_ptr<storage::Segment>>;
+
+// Adds the segments `ids` of the store to `segments`.
+absl::Status AppendSegments(storage::ISegmentStore& store, std::span<const core::SegmentId> ids,
+                            Segments& segments) {
+  segments.reserve(segments.size() + ids.size());
+  return store.ForEachSegment(ids, [&](const auto& segment) {
+    segments.push_back(segment);
+    return absl::OkStatus();
+  });
+}
+
+}  // namespace
 
 SegmentLocator::SegmentLocator(std::shared_ptr<storage::ISegmentStore> segment_store,
                                ICollectionResolver& resolver)
@@ -32,32 +49,17 @@ absl::StatusOr<std::vector<std::shared_ptr<storage::Segment>>> SegmentLocator::C
     return absl::NotFoundError("Segment not found");
   }
 
-  std::vector<std::shared_ptr<storage::Segment>> segments;
-  std::unordered_set<uint32_t> seen;
-  bool have_collection = false;
-  core::CollectionId collection_id{};
-
-  for (const auto& seg_id : shard_segment_ids) {
-    auto segment = segment_store_->GetSegment(seg_id);
-    if (!segment) continue;
-    if (!have_collection) {
-      collection_id = segment->GetCollectionId();
-      have_collection = true;
-    }
-    if (seen.insert(core::ToUInt32(seg_id)).second) {
-      segments.push_back(segment);
-    }
-  }
-
-  if (!have_collection) {
+  Segments segments;
+  RETURN_IF_ERROR(AppendSegments(*segment_store_, shard_segment_ids, segments));
+  if (segments.empty()) {
     return absl::NotFoundError("Segment not found");
   }
 
-  for (const auto& seg_id : segment_store_->GetCollectionSegments(collection_id)) {
-    if (!seen.insert(core::ToUInt32(seg_id)).second) continue;
-    auto segment = segment_store_->GetSegment(seg_id);
-    if (segment) segments.push_back(segment);
-  }
+  absl::flat_hash_set<core::SegmentId> seen;
+  for (const auto& segment : segments) seen.insert(segment->GetId());
+  auto rotated_ids = segment_store_->GetCollectionSegments(segments.front()->GetCollectionId());
+  std::erase_if(rotated_ids, [&](core::SegmentId id) { return seen.contains(id); });
+  RETURN_IF_ERROR(AppendSegments(*segment_store_, rotated_ids, segments));
 
   return segments;
 }
@@ -66,7 +68,7 @@ absl::StatusOr<std::vector<std::shared_ptr<storage::Segment>>> SegmentLocator::S
     const std::string& collection_name, uint32_t shard_index) {
   ASSIGN_OR_RETURN(const core::CollectionId collection_id,
                    resolver_.GetCollectionId(collection_name));
-  auto segments = LocalShardSegments(*segment_store_, collection_id, shard_index);
+  ASSIGN_OR_RETURN(auto segments, LocalShardSegments(*segment_store_, collection_id, shard_index));
   if (segments.empty()) {
     return absl::NotFoundError(absl::StrCat("This node has no segment of shard ", shard_index,
                                             " of collection '", collection_name, "'"));
@@ -74,21 +76,19 @@ absl::StatusOr<std::vector<std::shared_ptr<storage::Segment>>> SegmentLocator::S
   return segments;
 }
 
-std::vector<std::shared_ptr<storage::Segment>> SegmentLocator::LocalShardSegments(
+absl::StatusOr<std::vector<std::shared_ptr<storage::Segment>>> SegmentLocator::LocalShardSegments(
     storage::ISegmentStore& segment_store, core::CollectionId collection_id, uint32_t shard_index) {
-  std::vector<std::shared_ptr<storage::Segment>> segments;
-  for (const auto& seg_id : segment_store.GetShardSegments(collection_id, shard_index)) {
-    if (auto segment = segment_store.GetSegment(seg_id)) segments.push_back(std::move(segment));
-  }
+  Segments segments;
+  RETURN_IF_ERROR(AppendSegments(
+      segment_store, segment_store.GetShardSegments(collection_id, shard_index), segments));
   return segments;
 }
 
-std::vector<std::shared_ptr<storage::Segment>> SegmentLocator::LocalCollectionSegments(
-    core::CollectionId collection_id) const {
-  std::vector<std::shared_ptr<storage::Segment>> segments;
-  for (const auto& seg_id : segment_store_->GetCollectionSegments(collection_id)) {
-    if (auto segment = segment_store_->GetSegment(seg_id)) segments.push_back(segment);
-  }
+absl::StatusOr<std::vector<std::shared_ptr<storage::Segment>>>
+SegmentLocator::LocalCollectionSegments(core::CollectionId collection_id) const {
+  Segments segments;
+  RETURN_IF_ERROR(AppendSegments(*segment_store_,
+                                 segment_store_->GetCollectionSegments(collection_id), segments));
   return segments;
 }
 

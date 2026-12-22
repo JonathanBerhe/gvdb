@@ -28,7 +28,10 @@ absl::Status AddRestoredSegment(std::unique_ptr<Segment> segment, core::SegmentI
                                 ISegmentStore& store) {
   core::SegmentId id = shard_segment_id;
   const auto shard_segment = store.GetSegment(shard_segment_id);
-  if (shard_segment == nullptr || shard_segment->GetVectorCount() == 0) {
+  if (!shard_segment.ok() && !absl::IsNotFound(shard_segment.status())) {
+    return shard_segment.status();
+  }
+  if (!shard_segment.ok() || (*shard_segment)->GetVectorCount() == 0) {
     (void)store.DropSegment(shard_segment_id, /*delete_files=*/false);
   } else {
     id = store.NewSegmentId();
@@ -39,7 +42,7 @@ absl::Status AddRestoredSegment(std::unique_ptr<Segment> segment, core::SegmentI
   // A sealed segment becomes a growing one when its index cannot be built,
   // so the state is read after the install.
   const auto installed = store.GetSegment(id);
-  if (installed != nullptr && installed->GetState() == core::SegmentState::GROWING) {
+  if (installed.ok() && (*installed)->GetState() == core::SegmentState::GROWING) {
     return absl::OkStatus();
   }
 

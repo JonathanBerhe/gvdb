@@ -176,14 +176,9 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
 
   // Any segment gives the dimension and the metric of the collection. A data
   // node has only the segments of its own shards.
-  std::shared_ptr<const storage::Segment> first_segment;
-  for (const auto& id : segment_ids) {
-    first_segment = segment_store_->GetSegment(id);
-    if (first_segment != nullptr) break;
-  }
-  if (!first_segment) {
-    return rpc::ToGrpcStatus(absl::NotFoundError("Segment not found"));
-  }
+  const auto any_segment = segment_store_->GetAnySegment(segment_ids);
+  if (!any_segment.ok()) return rpc::ToGrpcStatus(any_segment.status());
+  const std::shared_ptr<const storage::Segment> first_segment = *any_segment;
 
   // Convert proto vectors and group by shard
   struct ShardBatch {

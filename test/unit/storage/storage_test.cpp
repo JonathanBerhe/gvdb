@@ -46,7 +46,7 @@ std::unique_ptr<core::FilterNode> Filter(const std::string& expression) {
 
 // The ids of the ten nearest vectors in segment 1 of `store`.
 std::vector<core::VectorId> Search(storage::SegmentManager& store, const core::Vector& query) {
-  auto segment = store.GetSegment(core::MakeSegmentId(1));
+  auto segment = store.GetSegment(core::MakeSegmentId(1)).value_or(nullptr);
   REQUIRE_NE(segment, nullptr);
   auto result = segment->Search(query, 10);
   INFO(result.status().message());
@@ -1436,7 +1436,7 @@ TEST_CASE_FIXTURE(StorageTest, "A load reads the saved index and builds only a m
     storage::SegmentManager store(test_dir_, &factory);
     REQUIRE(store.LoadAllSegments().ok());
     CHECK_EQ(factory.builds, file_exists ? 0 : 1);
-    auto segment = store.GetSegment(id);
+    auto segment = store.GetSegment(id).value_or(nullptr);
     REQUIRE_NE(segment, nullptr);
     CHECK(segment->HasIndex());
     CHECK(segment->GetState() == core::SegmentState::SEALED);
@@ -1516,7 +1516,7 @@ TEST_CASE_FIXTURE(StorageTest, "FlushAndLoadKeepSparseVectorsAndExpiry") {
   // Vector 3 expired ten seconds ago.
   const std::unordered_map<uint64_t, int64_t> expiry = {
       {3, storage::Segment::NowEpochSeconds() - 10}};
-  auto segment = sm->GetSegment(seg_id);
+  auto segment = sm->GetSegment(seg_id).value_or(nullptr);
   REQUIRE_NE(segment, nullptr);
   const std::vector<core::Metadata> metadata(3);
   auto added = segment->AddVectorsWithSparse(vectors, ids, metadata, sparse, expiry);
@@ -2110,7 +2110,7 @@ TEST_CASE_FIXTURE(RotationTest, "GetWritableSegment_RotatesOnExhaustion") {
   // Fill segment to near capacity (60 * 16 = 960 bytes, capacity is 1024)
   auto vecs = MakeVectors(60);
   auto ids = MakeIds(60);
-  auto seg = manager_->GetSegment(original_id);
+  auto seg = manager_->GetSegment(original_id).value_or(nullptr);
   REQUIRE(seg != nullptr);
   REQUIRE(seg->AddVectors(vecs, ids).ok());
 
@@ -2149,7 +2149,7 @@ TEST_CASE_FIXTURE(RotationTest, "SealCallback_InvokedOnRotation") {
   // Fill the segment completely (64 vectors * 16 bytes = 1024 = max)
   auto vecs = MakeVectors(64);
   auto ids = MakeIds(64);
-  auto seg = manager_->GetSegment(original_id);
+  auto seg = manager_->GetSegment(original_id).value();
   REQUIRE(seg->AddVectors(vecs, ids).ok());
 
   // Segment is now full: CanAcceptWrites = false (memory >= max)
@@ -2178,7 +2178,7 @@ TEST_CASE_FIXTURE(RotationTest, "RotationPreservesCollectionMapping") {
   // Fill collection 1's segment completely
   auto vecs = MakeVectors(64);
   auto ids = MakeIds(64);
-  auto s1 = manager_->GetSegment(*seg1);
+  auto s1 = manager_->GetSegment(*seg1).value();
   REQUIRE(s1->AddVectors(vecs, ids).ok());
 
   // Rotate collection 1: should not affect collection 2
@@ -2306,7 +2306,7 @@ TEST_CASE_FIXTURE(RotationTest, "SetSealCallback_ThreadSafe") {
   // Fill segment to trigger rotation path in GetWritableSegment
   auto vecs = MakeVectors(64);
   auto ids = MakeIds(64);
-  auto seg = manager_->GetSegment(*seg_result);
+  auto seg = manager_->GetSegment(*seg_result).value();
   REQUIRE(seg->AddVectors(vecs, ids).ok());
 
   std::atomic<bool> done{false};
@@ -2347,7 +2347,7 @@ TEST_CASE_FIXTURE(RotationTest, "SealCallback_ModifiesMap_NoInvalidation") {
   // Fill segment completely (64 * 16 = 1024 = max)
   auto vecs = MakeVectors(64);
   auto ids = MakeIds(64);
-  auto seg = manager_->GetSegment(*seg_result);
+  auto seg = manager_->GetSegment(*seg_result).value();
   REQUIRE(seg->AddVectors(vecs, ids).ok());
 
   // GetWritableSegment triggers rotation → callback → CreateSegment.

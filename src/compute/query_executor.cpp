@@ -47,14 +47,16 @@ absl::StatusOr<core::SearchResult> QueryExecutor::Search(core::CollectionId coll
   }
 
   // Validate dimension against collection
-  auto seg_ids = segment_store_->GetCollectionSegments(collection_id);
-  if (!seg_ids.empty()) {
-    auto first_seg = segment_store_->GetSegment(seg_ids[0]);
-    if (first_seg && query.dimension() != first_seg->GetDimension()) {
-      return absl::InvalidArgumentError(
-          absl::StrFormat("Query vector dimension mismatch: expected %d, got %d",
-                          first_seg->GetDimension(), query.dimension()));
-    }
+  const auto seg_ids = segment_store_->GetCollectionSegments(collection_id);
+  if (seg_ids.empty()) {
+    return absl::NotFoundError(
+        absl::StrFormat("Collection not found: %d", core::ToUInt32(collection_id)));
+  }
+  if (const auto any_segment = segment_store_->GetAnySegment(seg_ids);
+      any_segment.ok() && query.dimension() != (*any_segment)->GetDimension()) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Query vector dimension mismatch: expected %d, got %d",
+                        (*any_segment)->GetDimension(), query.dimension()));
   }
 
   // Check cache. The version comes before the search, so the cache refuses the
@@ -79,19 +81,16 @@ absl::StatusOr<core::SearchResult> QueryExecutor::Search(core::CollectionId coll
     result = segment_store_->SearchCollection(collection_id, query, top_k);
   } else {
     // Filter-aware search: iterate segments and merge
-    auto seg_ids = segment_store_->GetCollectionSegments(collection_id);
     std::vector<core::SearchResult> partial_results;
-    for (const auto& seg_id : seg_ids) {
-      auto segment = segment_store_->GetSegment(seg_id);
-      if (!segment) continue;
-      ASSIGN_OR_RETURN(auto seg_result, segment->SearchWithFilter(query, top_k, *parsed_filter));
-      partial_results.push_back(std::move(seg_result));
-    }
-    if (partial_results.empty()) {
-      result = core::SearchResult{};
-    } else {
-      result = MergeResults(partial_results, top_k);
-    }
+    RETURN_IF_ERROR(segment_store_->ForEachSegment(
+        segment_store_->GetCollectionSegments(collection_id),
+        [&](const auto& segment) -> absl::Status {
+          ASSIGN_OR_RETURN(auto seg_result,
+                           segment->SearchWithFilter(query, top_k, *parsed_filter));
+          partial_results.push_back(std::move(seg_result));
+          return absl::OkStatus();
+        }));
+    result = MergeResults(partial_results, top_k);
   }
 
   if (result.ok()) {

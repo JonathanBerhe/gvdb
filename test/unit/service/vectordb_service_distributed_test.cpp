@@ -166,7 +166,7 @@ TEST_CASE_FIXTURE(VectorDBServiceDistributedTest, "MetadataCacheReusedOnSecondSe
     ids.push_back(core::MakeVectorId(i + 1));
   }
 
-  auto segment = segment_store_->GetSegment(segment_id);
+  auto segment = segment_store_->GetSegment(segment_id).value_or(nullptr);
   REQUIRE_NE(segment, nullptr);
   auto add_status = segment->AddVectors(vectors, ids);
   REQUIRE(add_status.ok());
@@ -253,7 +253,7 @@ TEST_CASE_FIXTURE(VectorDBServiceDistributedTest, "CoordinatorLookupErrorIsNotCa
               ->CreateSegmentWithId(segment_id, core::MakeCollectionId(42), 128,
                                     core::MetricType::L2, core::IndexType::FLAT)
               .ok());
-  auto segment = segment_store_->GetSegment(segment_id);
+  auto segment = segment_store_->GetSegment(segment_id).value_or(nullptr);
   REQUIRE_NE(segment, nullptr);
   REQUIRE(
       segment->AddVectors({core::Vector(std::vector<float>(128, 1.0f))}, {core::MakeVectorId(1)})
@@ -352,7 +352,7 @@ TEST_CASE_FIXTURE(VectorDBServiceDistributedTest, "GetVectors in distributed mod
     ids.push_back(core::MakeVectorId(i + 1));
   }
 
-  auto segment = segment_store_->GetSegment(segment_id);
+  auto segment = segment_store_->GetSegment(segment_id).value_or(nullptr);
   REQUIRE_NE(segment, nullptr);
   REQUIRE(segment->AddVectors(vectors, ids).ok());
 
@@ -391,7 +391,7 @@ TEST_CASE_FIXTURE(VectorDBServiceDistributedTest, "DeleteVectors in distributed 
     ids.push_back(core::MakeVectorId(i + 1));
   }
 
-  auto segment = segment_store_->GetSegment(segment_id);
+  auto segment = segment_store_->GetSegment(segment_id).value_or(nullptr);
   REQUIRE_NE(segment, nullptr);
   REQUIRE(segment->AddVectors(vectors, ids).ok());
 

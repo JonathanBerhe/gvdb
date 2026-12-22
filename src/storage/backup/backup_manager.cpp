@@ -125,9 +125,11 @@ absl::StatusOr<ShardBackupResult> BackupManager::RunShardBackup(
 
   for (auto seg_id : segment_ids) {
     const auto seg = segment_store->GetSegment(seg_id);
-    if (seg == nullptr) continue;
+    if (absl::IsNotFound(seg.status())) continue;
+    // A backup without the segment would look complete.
+    if (!seg.ok()) return seg.status();
 
-    auto export_or = SegmentExporter::Export(*seg, opts_.flushed_segments_root, opts_.tmp_dir);
+    auto export_or = SegmentExporter::Export(**seg, opts_.flushed_segments_root, opts_.tmp_dir);
     if (!export_or.ok()) {
       return export_or.status();
     }

@@ -329,14 +329,14 @@ TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "The repair makes a replica equal t
   REQUIRE(collection_id.ok());
   auto [primary, replica] = StoresOf("repair", 0);
   const auto segment_id = core::ShardSegmentId(*collection_id, 0);
-  const auto segment = primary.GetSegment(segment_id);
+  const auto segment = primary.GetSegment(segment_id).value_or(nullptr);
   REQUIRE_NE(segment, nullptr);
 
   // The replica gets its first copy.
   REQUIRE(segment->AddVectors(VectorsOf(1, 3), SequentialIds(3)).ok());
   coordinator_->RunConsistencyCheck();
-  REQUIRE_NE(replica.GetSegment(segment_id), nullptr);
-  REQUIRE_EQ(ValuesOf(*replica.GetSegment(segment_id)), ValuesOf(*segment));
+  REQUIRE(replica.GetSegment(segment_id).ok());
+  REQUIRE_EQ(ValuesOf(*replica.GetSegment(segment_id).value()), ValuesOf(*segment));
 
   SUBCASE("after new vectors") {
     REQUIRE(segment->AddVectors(VectorsOf(2, 4), SequentialIds(4, 4)).ok());
@@ -360,9 +360,9 @@ TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "The repair makes a replica equal t
   CHECK_EQ(replica.GetShardSegments(*collection_id, 0).size(), expected.size());
   for (const auto id : expected) {
     CAPTURE(core::ToUInt32(id));
-    const auto copy = replica.GetSegment(id);
+    const auto copy = replica.GetSegment(id).value_or(nullptr);
     REQUIRE_NE(copy, nullptr);
-    CHECK_EQ(ValuesOf(*copy), ValuesOf(*primary.GetSegment(id)));
+    CHECK_EQ(ValuesOf(*copy), ValuesOf(*primary.GetSegment(id).value()));
   }
 }
 
@@ -382,12 +382,13 @@ TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "A drain gives every write to the n
   REQUIRE(old_primary.ok());
   auto [source, target] = StoresOf("replicated", 0);
 
-  const auto replicated_segment = source.GetSegment(core::ShardSegmentId(*replicated, 0));
+  const auto replicated_segment =
+      source.GetSegment(core::ShardSegmentId(*replicated, 0)).value_or(nullptr);
   REQUIRE_NE(replicated_segment, nullptr);
   REQUIRE(replicated_segment->AddVectors(VectorsOf(1, 3), SequentialIds(3)).ok());
   coordinator_->RunConsistencyCheck();
   REQUIRE(replicated_segment->AddVectors(VectorsOf(2, 4), SequentialIds(4, 4)).ok());
-  const auto single_segment = source.GetSegment(core::ShardSegmentId(*single, 0));
+  const auto single_segment = source.GetSegment(core::ShardSegmentId(*single, 0)).value_or(nullptr);
   REQUIRE_NE(single_segment, nullptr);
   REQUIRE(single_segment->AddVectors(VectorsOf(3, 5), SequentialIds(5)).ok());
 
@@ -396,7 +397,7 @@ TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "A drain gives every write to the n
   REQUIRE_NE(shard_manager_->GetPrimaryNode(shard).value(), *old_primary);
   for (const auto& segment : {replicated_segment, single_segment}) {
     CAPTURE(core::ToUInt32(segment->GetId()));
-    const auto copy = target.GetSegment(segment->GetId());
+    const auto copy = target.GetSegment(segment->GetId()).value_or(nullptr);
     REQUIRE_NE(copy, nullptr);
     CHECK_EQ(ValuesOf(*copy), ValuesOf(*segment));
   }
