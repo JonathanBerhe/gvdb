@@ -166,7 +166,9 @@ class Segment {
       const std::unordered_map<uint64_t, int64_t>& expiry_entries = {});
 
   // Seal the segment (transition from GROWING to SEALED)
-  // This builds the index and makes the segment immutable
+  // This builds the index and makes the segment immutable. The segment is
+  // SEALING during the build: it refuses changes, and each search scans the
+  // vectors. After an error the segment is GROWING again.
   [[nodiscard]] absl::Status Seal(std::unique_ptr<core::IVectorIndex> index);
 
   // Builds the index of a sealed segment that came without one, from another
@@ -225,8 +227,8 @@ class Segment {
   [[nodiscard]] core::Dimension GetDimension() const { return dimension_; }
   [[nodiscard]] core::MetricType GetMetric() const { return metric_; }
   [[nodiscard]] core::IndexType GetIndexType() const { return index_type_; }
-  // Does not take the lock of the segment, because Seal holds it for the
-  // whole index build and a heartbeat must not wait for that.
+  // Does not take the lock of the segment, so a heartbeat does not wait for a
+  // write.
   [[nodiscard]] size_t GetVectorCount() const { return vector_count_.load(); }
   // A random number that each change of the content replaces. A copy of the
   // segment has the same version, so two copies with the same version have
@@ -360,8 +362,9 @@ class Segment {
   void RemoveUnlocked(std::span<const core::VectorId> ids);
 
   // Builds `index` from the vectors and seals the segment. An error leaves
-  // the segment as it is. The caller holds unique_lock.
-  [[nodiscard]] absl::Status BuildIndexUnlocked(std::unique_ptr<core::IVectorIndex> index);
+  // the segment as it is. The segment is not GROWING, so no write changes the
+  // vectors, and the build reads them without the lock.
+  [[nodiscard]] absl::Status BuildIndex(std::unique_ptr<core::IVectorIndex> index);
 
   // The parts of the public functions that they share.
   [[nodiscard]] absl::Status Add(const std::vector<core::Vector>& vectors,

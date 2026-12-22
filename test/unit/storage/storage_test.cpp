@@ -11,6 +11,7 @@
 #include <latch>
 #include <memory>
 #include <numbers>
+#include <ranges>
 #include <set>
 #include <string>
 #include <thread>
@@ -177,19 +178,60 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentSearch") {
   CHECK_LE(search_result.value().entries.size(), 10);
 }
 
-TEST_CASE_FIXTURE(StorageTest, "The vector count does not wait for an index build") {
+TEST_CASE_FIXTURE(StorageTest, "Readers do not wait for an index build") {
   storage::Segment segment(core::MakeSegmentId(1), collection_id_, dimension_, metric_);
-  REQUIRE(segment.AddVectors(CreateTestVectors(10), test::SequentialIds(10)).ok());
+  const auto vectors = CreateTestVectors(10);
+  const auto ids = CreateTestVectorIds(10);
+  REQUIRE(segment.AddVectors(vectors, ids).ok());
+  const auto finds_each_vector = [&] {
+    return std::ranges::all_of(std::views::iota(size_t{0}, vectors.size()), [&](size_t i) {
+      const auto found = segment.Search(vectors[i], 1);
+      return found.ok() && found->entries.size() == 1 && found->entries[0].id == ids[i];
+    });
+  };
 
   auto owned = std::make_unique<WaitingIndex>(dimension_, metric_);
   auto* index = owned.get();
   std::thread seal([&] { CHECK(segment.Seal(std::move(owned)).ok()); });
   index->started.wait();
-  // With a lock here, the test hangs until its time limit.
+  // A reader that waits for the build hangs until the time limit of the test.
   CHECK_EQ(segment.GetVectorCount(), 10);
+  CHECK(finds_each_vector());
+  CHECK_FALSE(segment.HasIndex());
+  CHECK_EQ(segment.GetState(), core::SegmentState::SEALING);
+  // The build reads the vectors, so no write can change them.
+  CHECK_FALSE(segment.CanAcceptWrites());
+  CHECK(absl::IsFailedPrecondition(
+      segment.AddVectors(CreateTestVectors(1), CreateTestVectorIds(1, 11))));
+  CHECK(absl::IsFailedPrecondition(segment.DeleteVectors({ids[0]}).status()));
+  const auto bytes = segment.SerializeToBytes();
+  REQUIRE(bytes.ok());
+  const auto copy = storage::Segment::DeserializeFromBytes(*bytes);
+  REQUIRE(copy.ok());
+  CHECK_EQ((*copy)->GetVectorCount(), 10);
+  CHECK_EQ((*copy)->GetState(), core::SegmentState::SEALED);
+  // After a failed build the segment needs its log again, and a flush deletes
+  // the log.
+  CHECK(absl::IsFailedPrecondition(segment.Flush(test_dir_)));
+
   index->go_on.count_down();
   seal.join();
+  CHECK_EQ(segment.GetState(), core::SegmentState::SEALED);
+  CHECK(segment.HasIndex());
   CHECK_EQ(segment.GetVectorCount(), 10);
+  CHECK(finds_each_vector());
+}
+
+TEST_CASE_FIXTURE(StorageTest, "A segment accepts writes again after a failed index build") {
+  storage::Segment segment(core::MakeSegmentId(1), collection_id_, dimension_, metric_);
+  REQUIRE(segment.AddVectors(CreateTestVectors(10), CreateTestVectorIds(10)).ok());
+  core::IndexConfig config;
+  config.dimension = dimension_;
+  config.metric_type = metric_;
+  test::FailingIndexFactory failing(/*create=*/true);
+  CHECK_FALSE(segment.Seal(failing.CreateIndex(config).value()).ok());
+  CHECK_EQ(segment.GetState(), core::SegmentState::GROWING);
+  CHECK(segment.AddVectors(CreateTestVectors(1), CreateTestVectorIds(1, 11)).ok());
 }
 
 TEST_CASE_FIXTURE(StorageTest, "SegmentCannotAddAfterSeal") {
@@ -2472,6 +2514,31 @@ TEST_CASE_FIXTURE(RotationTest, "Two stores never give the same id to a new segm
     }
   }
   CHECK_EQ(ids.size(), 2 * kSegments);
+}
+
+// The single node builds the index in the write that finds the segment full.
+TEST_CASE_FIXTURE(RotationTest, "Only one write waits for the index build of a full segment") {
+  const auto full = *manager_->CreateSegment(collection_id_, dimension_, metric_);
+  REQUIRE(manager_->WriteVectors(full, MakeVectors(64), MakeIds(64)).ok());
+  auto owned = std::make_unique<WaitingIndex>(dimension_, metric_);
+  auto* index = owned.get();
+  int seals = 0;
+  manager_->SetSealCallback([&](core::SegmentId id, core::IndexType) {
+    ++seals;
+    CHECK(manager_->GetSegment(id).value()->Seal(std::move(owned)).ok());
+  });
+  std::shared_ptr<storage::Segment> of_first;
+  std::thread first([&] { of_first = manager_->GetWritableSegment(collection_id_, 0, 16); });
+  index->started.wait();
+
+  // A write that waits for the build hangs until the time limit of the test.
+  const auto next = manager_->GetWritableSegment(collection_id_, 0, 16);
+  REQUIRE(next != nullptr);
+  CHECK(next->GetId() != full);
+  index->go_on.count_down();
+  first.join();
+  CHECK_EQ(of_first, next);
+  CHECK_EQ(seals, 1);
 }
 
 TEST_CASE_FIXTURE(RotationTest, "SetSealCallback_ThreadSafe") {

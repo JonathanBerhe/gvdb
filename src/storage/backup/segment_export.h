@@ -20,15 +20,15 @@ namespace gvdb::storage {
 // ============================================================================
 //
 // Backup direction (`Export`):
-//   - SEALED segments are already on disk under <flushed_root>/segment_<id>/
+//   - Flushed segments are already on disk under <flushed_root>/segment_<id>/
 //     with files {metadata.txt, vectors.bin, index.faiss}. Export returns
 //     paths pointing into that directory without any copy. The caller
 //     uploads them and does not need to clean anything up.
-//   - GROWING segments are not on disk. Export takes Segment::mutex_ via
-//     Segment::SerializeToBytes() (under the segment's shared_lock) and
-//     writes a `growing.bin` file plus a `metadata.txt` describing the
-//     segment to a fresh per-segment subdirectory under `tmp_root`. The
-//     caller deletes `tmp_dir` after upload.
+//   - GROWING segments, and sealed ones before their flush, are not on disk.
+//     Export takes Segment::mutex_ via Segment::SerializeToBytes() (under the
+//     segment's shared_lock) and writes a `growing.bin` file plus a
+//     `metadata.txt` describing the segment to a fresh per-segment
+//     subdirectory under `tmp_root`. The caller deletes `tmp_dir` after upload.
 //
 // Restore direction (`Import`):
 //   - Given a local directory containing the files produced by Export,

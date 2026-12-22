@@ -57,20 +57,13 @@ absl::StatusOr<SegmentExport> SegmentExporter::Export(
   out.vector_count = segment.GetVectorCount();
 
   const auto state = segment.GetState();
-  // FLUSHED is the post-Load shape: already a sealed-shape directory
-  // on disk, so we treat it identically to SEALED.
-  const bool is_sealed_on_disk =
-      state == core::SegmentState::SEALED || state == core::SegmentState::FLUSHED;
-
-  if (is_sealed_on_disk) {
+  const auto seg_dir = flushed_segments_root / absl::StrCat("segment_", out.segment_id);
+  std::error_code ec;
+  // A flush writes metadata.txt last, so the other files are complete when it
+  // is there.
+  if ((state == core::SegmentState::SEALED || state == core::SegmentState::FLUSHED) &&
+      std::filesystem::exists(seg_dir / kMetadataFile, ec)) {
     out.is_growing = false;
-    auto seg_dir = flushed_segments_root / absl::StrCat("segment_", out.segment_id);
-    std::error_code ec;
-    if (!std::filesystem::exists(seg_dir, ec)) {
-      return absl::FailedPreconditionError(
-          absl::StrCat("Sealed segment ", out.segment_id, " has no flushed directory at ",
-                       seg_dir.string(), ". Flush() must run before backup"));
-    }
     // metadata.txt and vectors.bin are mandatory; index.faiss is
     // expected for sealed segments but tolerated as missing if the
     // index hadn't been built (defensive).
@@ -88,14 +81,13 @@ absl::StatusOr<SegmentExport> SegmentExporter::Export(
     return out;
   }
 
-  // GROWING (or unsealed): snapshot via SerializeToBytes.
+  // The segment is not on the disk (yet): snapshot via SerializeToBytes.
   out.is_growing = true;
   auto bytes_or = segment.SerializeToBytes();
   if (!bytes_or.ok()) {
     return bytes_or.status();
   }
 
-  std::error_code ec;
   std::filesystem::create_directories(tmp_root, ec);
   // Use a per-segment subdir so concurrent exports on the same shard
   // can't collide.

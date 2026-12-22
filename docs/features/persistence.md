@@ -11,7 +11,7 @@ GROWING  →  SEALING  →  SEALED  →  FLUSHED
 | State | Description |
 |-------|-------------|
 | `GROWING` | Accepts writes. In memory, with a write-ahead log on disk. |
-| `SEALING` | No more inserts; index build is in progress. |
+| `SEALING` | No more changes. The index build runs, and searches scan the vectors. |
 | `SEALED` | Index built, in memory. Queryable. |
 | `FLUSHED` | Persisted to disk (and optionally [tiered storage](tiered-storage.md)). |
 

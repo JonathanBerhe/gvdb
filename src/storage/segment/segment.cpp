@@ -12,6 +12,7 @@
 #include <iterator>
 #include <mutex>
 #include <utility>
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/str_cat.h"
@@ -443,26 +444,33 @@ absl::StatusOr<core::Metadata> Segment::GetMetadata(core::VectorId id) const {
 // ========== State Management ==========
 
 absl::Status Segment::Seal(std::unique_ptr<core::IVectorIndex> index) {
-  std::unique_lock lock(mutex_);
-
-  // Validate state transition
-  if (state_ != core::SegmentState::GROWING) {
-    return absl::FailedPreconditionError(
-        absl::StrCat("Cannot seal segment in state: ", std::to_underlying(state_)));
+  {
+    std::unique_lock lock(mutex_);
+    if (state_ != core::SegmentState::GROWING) {
+      return absl::FailedPreconditionError(
+          absl::StrCat("Cannot seal segment in state: ", std::to_underlying(state_)));
+    }
+    state_ = core::SegmentState::SEALING;
   }
-  return BuildIndexUnlocked(std::move(index));
+  absl::Cleanup accept_writes_again = [this] {
+    std::unique_lock lock(mutex_);
+    state_ = core::SegmentState::GROWING;
+  };
+  RETURN_IF_ERROR(BuildIndex(std::move(index)));
+  std::move(accept_writes_again).Cancel();
+  return absl::OkStatus();
 }
 
 absl::Status Segment::BuildMissingIndex(std::unique_ptr<core::IVectorIndex> index) {
-  std::unique_lock lock(mutex_);
-  if (state_ == core::SegmentState::GROWING) {
+  const auto state = GetState();
+  if (state == core::SegmentState::GROWING || state == core::SegmentState::SEALING) {
     return absl::FailedPreconditionError(
-        absl::StrCat("Segment ", core::ToUInt64(id_), " is growing and has no index"));
+        absl::StrCat("Segment ", core::ToUInt64(id_), " is not sealed and has no index"));
   }
-  return BuildIndexUnlocked(std::move(index));
+  return BuildIndex(std::move(index));
 }
 
-absl::Status Segment::BuildIndexUnlocked(std::unique_ptr<core::IVectorIndex> index) {
+absl::Status Segment::BuildIndex(std::unique_ptr<core::IVectorIndex> index) {
   if (vectors_.empty()) {
     return absl::FailedPreconditionError(
         absl::StrCat("Cannot seal empty segment ", core::ToUInt64(id_)));
@@ -472,23 +480,15 @@ absl::Status Segment::BuildIndexUnlocked(std::unique_ptr<core::IVectorIndex> ind
     return absl::InvalidArgumentError("Index pointer is null");
   }
 
-  // Build the index
   RETURN_IF_ERROR(index->Build(vectors_, vector_ids_));
-
-  index_ = std::move(index);
 
   // COMPACTION STRATEGY: Keep vectors in memory for fast compaction
   // Memory overhead: 2x (vectors + index both in RAM)
   // Trade-off: Optimized for 4GB pods with fast compaction requirements
 
-  // Build scalar indexes from all metadata (ensures full coverage after seal)
-  if (!metadata_map_.empty()) {
-    scalar_indexes_.BuildFromMetadata(metadata_map_);
-  }
-
-  // Update state
+  std::unique_lock lock(mutex_);
+  index_ = std::move(index);
   state_ = core::SegmentState::SEALED;
-
   return absl::OkStatus();
 }
 
