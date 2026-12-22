@@ -3,19 +3,21 @@
 
 #pragma once
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "common/thread_pool.h"
 #include "core/status.h"
 #include "core/types.h"
 #include "storage/objstore/object_store.h"
+#include "storage/segment/segment.h"
 #include "storage/segment/segment_store.h"
 
 namespace gvdb::storage {
@@ -31,6 +33,13 @@ enum class ImportState {
   CANCELLED = 4,
 };
 
+// Gives the segments of an import to the collection with a call of `add`. The
+// function can wait before the call, or return an error without the call: the
+// collection then stays as it is. While it waits it looks at `cancelled`, and
+// returns CancelledError when that is true.
+using ImportCommit = std::function<absl::Status(absl::FunctionRef<absl::Status()> add,
+                                                const std::atomic<bool>& cancelled)>;
+
 // ============================================================================
 // ImportJob - Tracks the lifecycle of a single bulk import operation
 // ============================================================================
@@ -42,6 +51,8 @@ struct ImportJob {
 
   std::atomic<ImportState> state{ImportState::PENDING};
   std::atomic<uint64_t> total_vectors{0};
+  // The collection gets the vectors and the segments when the job completes.
+  // A job that fails or is cancelled sets both counts back to 0.
   std::atomic<uint64_t> imported_vectors{0};
   std::atomic<uint32_t> segments_created{0};
 
@@ -50,11 +61,9 @@ struct ImportJob {
 
   std::atomic<bool> cancelled{false};
 
-  std::chrono::steady_clock::time_point start_time;
+  ImportCommit commit;
 
-  // Track created segments for cleanup on failure
-  std::mutex segments_mutex;
-  std::vector<core::SegmentId> created_segment_ids;
+  std::chrono::steady_clock::time_point start_time;
 
   void SetError(const std::string& msg) {
     std::scoped_lock lock(error_mutex);
@@ -64,14 +73,6 @@ struct ImportJob {
   std::string GetError() const {
     std::scoped_lock lock(error_mutex);
     return error_message;
-  }
-
-  void AddSegment(core::SegmentId id) {
-    std::scoped_lock lock(segments_mutex);
-    if (std::ranges::find(created_segment_ids, id) == created_segment_ids.end()) {
-      created_segment_ids.push_back(id);
-      segments_created.fetch_add(1);
-    }
   }
 };
 
@@ -94,9 +95,9 @@ struct ImportJobStatus {
 // BulkImporter - Async engine for server-side bulk import from object storage
 // ============================================================================
 // Downloads a float32 NumPy file (.npy) from S3/MinIO and writes its rows
-// into the segments of a collection through ISegmentStore. Row r gets the
-// id r + 1. Jobs run asynchronously on a thread pool
-// with cancellation support and failure cleanup.
+// into new segments. The collection gets these segments after the last row,
+// so a job that fails or is cancelled changes nothing. Row r gets the id
+// r + 1. Jobs run asynchronously on a thread pool.
 //
 // Thread-safety: All public methods are thread-safe.
 class BulkImporter {
@@ -109,11 +110,14 @@ class BulkImporter {
   ~BulkImporter() = default;
 
   // Start an async import job. Returns job_id immediately.
-  // The collection must already exist. The caller resolves metadata.
+  // The collection must already exist. The caller resolves metadata. Without a
+  // `commit`, the job adds the segments at once.
   [[nodiscard]] absl::StatusOr<std::string> StartImport(const std::string& collection_name,
                                                         core::CollectionId collection_id,
                                                         core::Dimension dimension,
-                                                        const std::string& source_uri);
+                                                        uint32_t num_shards,
+                                                        const std::string& source_uri,
+                                                        ImportCommit commit = {});
 
   // Get current job status snapshot.
   [[nodiscard]] absl::StatusOr<ImportJobStatus> GetStatus(const std::string& import_id) const;
@@ -125,19 +129,33 @@ class BulkImporter {
   static constexpr size_t kImportBatchSize = 10000;
 
  private:
+  // Segments that the store does not have yet, by shard.
+  using ShardSegments = std::vector<std::vector<std::unique_ptr<Segment>>>;
+
   // Execute the import (runs on thread pool)
   void ExecuteImport(const std::shared_ptr<ImportJob>& job, core::CollectionId collection_id,
-                     core::Dimension dimension);
+                     core::Dimension dimension, uint32_t num_shards);
+
+  // Downloads and imports the file. CancelledError when a client cancelled
+  // the job.
+  absl::Status DownloadAndImport(const std::shared_ptr<ImportJob>& job,
+                                 core::CollectionId collection_id, core::Dimension dimension,
+                                 uint32_t num_shards);
 
   // Import a NumPy .npy file
   absl::Status ImportNpy(const std::shared_ptr<ImportJob>& job, const std::string& local_path,
-                         core::CollectionId collection_id, core::Dimension expected_dim);
+                         core::CollectionId collection_id, core::Dimension expected_dim,
+                         uint32_t num_shards);
+
+  // Writes the vectors of one shard to the last segment in `segments`, and
+  // makes a new one when it is full.
+  absl::Status WriteShard(const std::shared_ptr<ImportJob>& job, core::CollectionId collection_id,
+                          uint32_t shard_index, const std::vector<core::Vector>& vectors,
+                          const std::vector<core::VectorId>& ids,
+                          std::vector<std::unique_ptr<Segment>>& segments);
 
   // Parse s3://bucket/key URI into object store key
   static absl::StatusOr<std::string> ParseS3Uri(const std::string& uri);
-
-  // Download file from object store to local temp path
-  absl::StatusOr<std::string> DownloadToTemp(const std::string& s3_key, const std::string& job_id);
 
   // A unique import id of the form of FormatImportId (storage/import/import_id.h).
   static std::string GenerateImportId(const std::string& collection_name);
@@ -145,9 +163,6 @@ class BulkImporter {
   // Compute fingerprint for idempotency
   static std::string ComputeFingerprint(const std::string& source_uri,
                                         const std::string& collection_name);
-
-  // Cleanup partially-created segments and temp file on failure
-  void CleanupOnFailure(const std::shared_ptr<ImportJob>& job, const std::string& temp_path);
 
   std::shared_ptr<ISegmentStore> segment_store_;
   IObjectStore* object_store_;

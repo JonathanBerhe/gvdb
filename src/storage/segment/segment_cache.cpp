@@ -50,6 +50,15 @@ absl::Status SegmentCache::RegisterSegment(core::SegmentId id, size_t size_bytes
   return absl::OkStatus();
 }
 
+void SegmentCache::Remove(core::SegmentId id) {
+  std::unique_lock lock(mutex_);
+  const auto it = entries_.find(core::ToUInt32(id));
+  if (it == entries_.end()) return;
+  current_size_ -= it->second.size_bytes;
+  lru_list_.erase(it->second.lru_it);
+  entries_.erase(it);
+}
+
 void SegmentCache::Touch(core::SegmentId id) {
   std::unique_lock lock(mutex_);
   TouchLocked(id);

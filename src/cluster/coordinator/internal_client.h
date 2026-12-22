@@ -6,11 +6,21 @@
 #include <grpcpp/grpcpp.h>
 #include <memory>
 #include <string>
+#include "absl/status/status.h"
 #include "core/types.h"
 #include "internal.grpc.pb.h"
 #include "rpc/internal_tls.h"
+#include "rpc/proto_conversions.h"
 
 namespace gvdb::cluster {
+
+// The error of an RPC whose response also reports success.
+template <typename Response>
+absl::Status RpcResult(const grpc::Status& status, const Response& response) {
+  if (!status.ok()) return rpc::FromGrpcStatus(status);
+  if (!response.success()) return absl::InternalError(response.message());
+  return absl::OkStatus();
+}
 
 // Abstract interface for calling InternalService RPCs
 // This enables mocking in tests and dependency injection
@@ -27,23 +37,22 @@ class IInternalServiceClient {
                                      const proto::internal::DeleteSegmentRequest& request,
                                      proto::internal::DeleteSegmentResponse* response) = 0;
 
-  virtual grpc::Status ReplicateSegment(grpc::ClientContext* context,
-                                        const proto::internal::ReplicateSegmentRequest& request,
-                                        proto::internal::ReplicateSegmentResponse* response) = 0;
+  // Writes the parts of a segment. The response is set after Finish.
+  virtual std::unique_ptr<grpc::ClientWriterInterface<proto::internal::SegmentPart>>
+  ReplicateSegment(grpc::ClientContext* context,
+                   proto::internal::ReplicateSegmentResponse* response) = 0;
 
-  virtual grpc::Status GetSegment(grpc::ClientContext* context,
-                                  const proto::internal::GetSegmentRequest& request,
-                                  proto::internal::GetSegmentResponse* response) = 0;
+  // Reads the parts of a segment.
+  virtual std::unique_ptr<grpc::ClientReaderInterface<proto::internal::SegmentPart>> GetSegment(
+      grpc::ClientContext* context, const proto::internal::GetSegmentRequest& request) = 0;
 
   virtual grpc::Status ListSegments(grpc::ClientContext* context,
                                     const proto::internal::ListSegmentsRequest& request,
                                     proto::internal::ListSegmentsResponse* response) = 0;
 
-  // Two-phase primary swap RPCs. Called by the coordinator's
-  // TransferPrimary orchestrator: PausePrimary on the outgoing primary
-  // first, then PreparePromote on the incoming primary, then commit
-  // via ShardManager. Both are idempotent on the data-node side so a
-  // retried call after a transient failure is safe.
+  // The RPCs of a primary swap (Coordinator::TransferPrimary): PausePrimary
+  // on the old primary and PreparePromote on the new one. A repeated call
+  // changes nothing on the data node, so a retry is safe.
   virtual grpc::Status PausePrimary(grpc::ClientContext* context,
                                     const proto::internal::PausePrimaryRequest& request,
                                     proto::internal::PausePrimaryResponse* response) = 0;
@@ -98,13 +107,11 @@ class GrpcInternalServiceClient : public IInternalServiceClient {
                              const proto::internal::DeleteSegmentRequest& request,
                              proto::internal::DeleteSegmentResponse* response) override;
 
-  grpc::Status ReplicateSegment(grpc::ClientContext* context,
-                                const proto::internal::ReplicateSegmentRequest& request,
-                                proto::internal::ReplicateSegmentResponse* response) override;
+  std::unique_ptr<grpc::ClientWriterInterface<proto::internal::SegmentPart>> ReplicateSegment(
+      grpc::ClientContext* context, proto::internal::ReplicateSegmentResponse* response) override;
 
-  grpc::Status GetSegment(grpc::ClientContext* context,
-                          const proto::internal::GetSegmentRequest& request,
-                          proto::internal::GetSegmentResponse* response) override;
+  std::unique_ptr<grpc::ClientReaderInterface<proto::internal::SegmentPart>> GetSegment(
+      grpc::ClientContext* context, const proto::internal::GetSegmentRequest& request) override;
 
   grpc::Status ListSegments(grpc::ClientContext* context,
                             const proto::internal::ListSegmentsRequest& request,

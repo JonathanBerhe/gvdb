@@ -7,6 +7,7 @@
 
 #include <memory>
 
+#include "compute/query_executor.h"
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/request_guard.h"
 #include "storage/segment/segment_store.h"
@@ -25,17 +26,18 @@ namespace service {
 
 // Backup and restore: start, status, list and cancel. With a coordinator
 // (CoordinatorService), each backup and restore fans out to the shards.
-// Without one (VectorDBService), the local managers run the single-shard
-// path against the segment store; a null manager makes its RPCs return
-// UNIMPLEMENTED. The handlers check the permission of BackupCollection and
-// RestoreCollection first. GetBackupStatus, GetRestoreStatus and CancelBackup
-// check it here, after the job lookup gives the collection.
+// Without one (VectorDBService), the local managers work on the segment store
+// of this process; a null manager makes its RPCs return UNIMPLEMENTED. The
+// handlers check the permission of BackupCollection and RestoreCollection
+// first. GetBackupStatus, GetRestoreStatus and CancelBackup check it here,
+// after the job lookup gives the collection.
 //
 // The resolver and the guard must outlive the backup ops.
 class BackupOps {
  public:
   BackupOps(ICollectionResolver& resolver, std::shared_ptr<storage::ISegmentStore> segment_store,
-            const RequestGuard& guard, std::shared_ptr<storage::BackupManager> backup_manager,
+            std::shared_ptr<compute::QueryExecutor> query_executor, const RequestGuard& guard,
+            std::shared_ptr<storage::BackupManager> backup_manager,
             std::shared_ptr<storage::RestoreManager> restore_manager,
             std::shared_ptr<cluster::Coordinator> coordinator);
 
@@ -58,6 +60,7 @@ class BackupOps {
  private:
   ICollectionResolver& resolver_;
   std::shared_ptr<storage::ISegmentStore> segment_store_;
+  std::shared_ptr<compute::QueryExecutor> query_executor_;
   const RequestGuard& guard_;
   std::shared_ptr<storage::BackupManager> backup_manager_;
   std::shared_ptr<storage::RestoreManager> restore_manager_;

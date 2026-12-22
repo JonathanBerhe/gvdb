@@ -2,8 +2,8 @@
 // Licensed under the Apache License, Version 2.0
 //
 // Starts the five server programs as real processes. The tests cover the
-// command line, the startup wiring of each program, a collection round trip
-// and a clean exit on SIGTERM. The other tests build the services in
+// command line, the startup wiring of each program, a collection round trip,
+// a restart and a clean exit on SIGTERM. The other tests build the services in
 // process, so only this test runs the code in src/main. The cluster programs
 // run with the mutual TLS of the test cluster (support/cluster_tls.h).
 
@@ -116,6 +116,13 @@ class Program {
     return Wait(timeout);
   }
 
+  // Ends the program with SIGKILL, so that it can do nothing before its end.
+  void Kill() {
+    ::kill(pid_, SIGKILL);
+    ::waitpid(pid_, nullptr, 0);
+    pid_ = -1;
+  }
+
   std::string Log() const {
     std::ifstream file(log_file_);
     std::stringstream text;
@@ -213,6 +220,26 @@ grpc::Status CreateCollection(proto::VectorDBService::Stub& client, const std::s
   return client.CreateCollection(NewContext(api_key).get(), req, &resp);
 }
 
+// The ids of a search for the ten nearest vectors to (1, 0, 0, 0). Empty when
+// the search fails.
+std::vector<uint64_t> Search(proto::VectorDBService::Stub& client, const std::string& name,
+                             const std::string& api_key = "") {
+  proto::SearchRequest req;
+  req.set_collection_name(name);
+  req.set_top_k(10);
+  auto* query = req.mutable_query_vector();
+  query->set_dimension(4);
+  for (float value : {1.0f, 0.0f, 0.0f, 0.0f}) query->add_values(value);
+  proto::SearchResponse resp;
+  auto status = client.Search(NewContext(api_key).get(), req, &resp);
+  INFO("Search: " << status.error_message());
+  CHECK(status.ok());
+  std::vector<uint64_t> ids;
+  ids.reserve(resp.results_size());
+  for (const auto& result : resp.results()) ids.push_back(result.id());
+  return ids;
+}
+
 // Inserts the vectors (i, 0, 0, 0) with id i for i in 1..5, then checks
 // that a search for (1, 0, 0, 0) finds id 1 first.
 void InsertAndSearch(proto::VectorDBService::Stub& client, const std::string& name,
@@ -233,20 +260,21 @@ void InsertAndSearch(proto::VectorDBService::Stub& client, const std::string& na
     REQUIRE(status.ok());
     CHECK_EQ(resp.inserted_count(), 5);
   }
-  {
-    proto::SearchRequest req;
-    req.set_collection_name(name);
-    req.set_top_k(3);
-    auto* query = req.mutable_query_vector();
-    query->set_dimension(4);
-    for (float value : {1.0f, 0.0f, 0.0f, 0.0f}) query->add_values(value);
-    proto::SearchResponse resp;
-    auto status = client.Search(NewContext(api_key).get(), req, &resp);
-    INFO("Search: " << status.error_message());
-    REQUIRE(status.ok());
-    REQUIRE_GT(resp.results_size(), 0);
-    CHECK_EQ(resp.results(0).id(), 1);
+  CHECK_EQ(Search(client, name, api_key), std::vector<uint64_t>{1, 2, 3, 4, 5});
+}
+
+// The vector count of the collection `name` in ListCollections, or -1
+// without an answer for it.
+int64_t VectorCount(proto::VectorDBService::Stub& client, const std::string& name,
+                    const std::string& api_key = "") {
+  proto::ListCollectionsResponse resp;
+  if (!client.ListCollections(NewContext(api_key).get(), {}, &resp).ok()) return -1;
+  for (const auto& collection : resp.collections()) {
+    if (collection.collection_name() == name) {
+      return static_cast<int64_t>(collection.vector_count());
+    }
   }
+  return -1;
 }
 
 // Stops the program and checks that it exits with 0 after its last
@@ -378,7 +406,9 @@ TEST_CASE("Every cluster program exits with 1 without a complete cluster certifi
   }
 }
 
-TEST_CASE("The single node serves a collection with tiered storage and exits on SIGTERM") {
+// No segment of these tests is full, so the vectors are only in the log of a
+// growing segment when a program ends.
+TEST_CASE("The single node with tiered storage keeps its vectors over a SIGTERM and a SIGKILL") {
   ScopedTempDir dir("gvdb_single_node");
   const auto config_file = dir / "gvdb.yaml";
   std::ofstream(config_file) << "storage:\n"
@@ -388,22 +418,45 @@ TEST_CASE("The single node serves a collection with tiered storage and exits on 
   std::filesystem::create_directories(dir / "objects");
   const int port = FreePort();
 
-  Program single_node(GVDB_SINGLE_NODE_BIN,
-                      {"--config", config_file.string(), "--port", std::to_string(port),
-                       "--data-dir", (dir / "data").string(), "--node-id", "1"},
-                      dir / "single_node.log");
+  const std::vector<std::string> args = {
+      "--config",   config_file.string(),    "--port",    std::to_string(port),
+      "--data-dir", (dir / "data").string(), "--node-id", "1"};
+
   {
+    Program single_node(GVDB_SINGLE_NODE_BIN, args, dir / "first_start.log");
     INFO("single node log:\n" << single_node.Log());
     REQUIRE(Serves(LocalAddress(port)));
-    auto client = Client(LocalAddress(port));
-    auto status = CreateCollection(*client, "smoke");
-    INFO("CreateCollection: " << status.error_message());
-    REQUIRE(status.ok());
-    InsertAndSearch(*client, "smoke");
+    {
+      auto client = Client(LocalAddress(port));
+      auto status = CreateCollection(*client, "smoke");
+      INFO("CreateCollection: " << status.error_message());
+      REQUIRE(status.ok());
+      InsertAndSearch(*client, "smoke");
+      CHECK_EQ(VectorCount(*client, "smoke"), 5);
+    }
+    // The client channel is closed here. A server shutdown waits for every
+    // open channel to answer its GOAWAY, which an idle channel can delay.
+    StopCleanly(single_node, "single node");
   }
-  // The client channel is closed here. A server shutdown waits for every
-  // open channel to answer its GOAWAY, which an idle channel can delay.
-  StopCleanly(single_node, "single node");
+  {
+    Program single_node(GVDB_SINGLE_NODE_BIN, args, dir / "after_sigterm.log");
+    REQUIRE(Serves(LocalAddress(port)));
+    auto client = Client(LocalAddress(port));
+    INFO("single node log:\n" << single_node.Log());
+    CHECK_EQ(Search(*client, "smoke"), std::vector<uint64_t>{1, 2, 3, 4, 5});
+
+    proto::DeleteRequest req;
+    req.set_collection_name("smoke");
+    req.add_ids(2);
+    proto::DeleteResponse resp;
+    REQUIRE(client->Delete(NewContext("").get(), req, &resp).ok());
+    single_node.Kill();
+  }
+  Program single_node(GVDB_SINGLE_NODE_BIN, args, dir / "after_sigkill.log");
+  REQUIRE(Serves(LocalAddress(port)));
+  auto client = Client(LocalAddress(port));
+  INFO("single node log:\n" << single_node.Log());
+  CHECK_EQ(Search(*client, "smoke"), std::vector<uint64_t>{1, 3, 4, 5});
 }
 
 // The proxy sends writes to the data nodes and reads to the query nodes,
@@ -424,11 +477,20 @@ TEST_CASE("A coordinator, a data node, a query node and a proxy serve a collecti
                        (dir / "coordinator").string(), "--config", config},
                       dir / "coordinator.log");
   REQUIRE(ServesCluster(coordinator_address));
-  Program data_node(GVDB_DATA_NODE_BIN,
-                    {"--node-id", "101", "--bind-address", data_node_address, "--coordinator",
-                     coordinator_address, "--data-dir", (dir / "data_node").string(),
-                     "--drain-wait-seconds", "1", "--config", config},
-                    dir / "data_node.log");
+  const std::vector<std::string> data_node_args = {"--node-id",
+                                                   "101",
+                                                   "--bind-address",
+                                                   data_node_address,
+                                                   "--coordinator",
+                                                   coordinator_address,
+                                                   "--data-dir",
+                                                   (dir / "data_node").string(),
+                                                   "--drain-wait-seconds",
+                                                   "1",
+                                                   "--config",
+                                                   config};
+  auto data_node =
+      std::make_unique<Program>(GVDB_DATA_NODE_BIN, data_node_args, dir / "data_node.log");
   Program query_node(
       GVDB_QUERY_NODE_BIN,
       {"--node-id", "201", "--bind-address", query_node_address, "--coordinator",
@@ -457,7 +519,7 @@ TEST_CASE("A coordinator, a data node, a query node and a proxy serve a collecti
   }
 
   {
-    INFO("coordinator log:\n" << coordinator.Log() << "\ndata node log:\n" << data_node.Log());
+    INFO("coordinator log:\n" << coordinator.Log() << "\ndata node log:\n" << data_node->Log());
     auto client = Client(proxy_address);
     // The coordinator places shards only on data nodes that sent a
     // heartbeat, so the first calls can fail.
@@ -467,17 +529,40 @@ TEST_CASE("A coordinator, a data node, a query node and a proxy serve a collecti
     INFO("CreateCollection: " << status.error_message());
     REQUIRE(status.ok());
     InsertAndSearch(*client, "smoke", kAdminKey);
+    // The coordinator gets the count with the next heartbeat of the data
+    // node, which sends one every 10 s.
+    CHECK(WaitFor([&] { return VectorCount(*client, "smoke", kAdminKey) == 5; }, seconds(30),
+                  std::chrono::milliseconds(200)));
 
     // The proxy refuses a client without a key.
     CHECK_EQ(CreateCollection(*client, "no_key").error_code(), grpc::StatusCode::UNAUTHENTICATED);
     CHECK_NE(coordinator.Log().find("server.auth is ignored"), std::string::npos);
+
+    // The data node ends without a warning and starts again.
+    data_node->Kill();
+    data_node =
+        std::make_unique<Program>(GVDB_DATA_NODE_BIN, data_node_args, dir / "data_node_2.log");
+    REQUIRE(ServesCluster(data_node_address));
+    INFO("data node log after the kill:\n" << data_node->Log());
+    std::vector<uint64_t> ids;
+    CHECK(WaitFor(
+        [&] {
+          // The other programs can need a moment to connect again.
+          proto::GetRequest req;
+          req.set_collection_name("smoke");
+          req.add_ids(1);
+          proto::GetResponse resp;
+          return client->Get(NewContext(kAdminKey).get(), req, &resp).ok();
+        },
+        seconds(30), std::chrono::milliseconds(200)));
+    CHECK_EQ(Search(*client, "smoke", kAdminKey), std::vector<uint64_t>{1, 2, 3, 4, 5});
   }
 
   // Clients first: a program waits for the open channels of its clients
   // when it shuts down.
   StopCleanly(proxy, "proxy");
   StopCleanly(query_node, "query node");
-  StopCleanly(data_node, "data node");
+  StopCleanly(*data_node, "data node");
   StopCleanly(coordinator, "coordinator");
 }
 

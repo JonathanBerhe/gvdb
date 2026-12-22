@@ -5,13 +5,18 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "cluster/datanode/primary_term_tracker.h"
+#include "cluster/datanode/shard_write_gate.h"
+#include "compute/query_cache.h"
 #include "compute/query_executor.h"
 #include "index/index_factory.h"
 #include "service/vectordb/collection_resolver.h"
@@ -108,29 +113,34 @@ class GatedObjectStore : public storage::IObjectStore {
 // service gets a BulkImporter that reads from a GatedObjectStore.
 class ImportServiceFixtureBase {
  public:
-  explicit ImportServiceFixtureBase(bool with_importer) {
+  explicit ImportServiceFixtureBase(bool with_importer,
+                                    cluster::PrimaryTermTracker* tracker = nullptr,
+                                    cluster::ShardWriteGate* write_gate = nullptr) {
     index_factory_ = std::make_unique<index::IndexFactory>();
     segment_store_ = std::make_shared<storage::SegmentManager>((test_dir_ / "data").string(),
                                                                index_factory_.get());
-    query_executor_ = std::make_shared<compute::QueryExecutor>(*segment_store_);
+    query_executor_ = std::make_shared<compute::QueryExecutor>(
+        *segment_store_, nullptr, std::make_shared<compute::QueryCache>());
 
     object_store_ = std::make_unique<GatedObjectStore>();
+    std::shared_ptr<storage::BulkImporter> importer;
     if (with_importer) {
-      importer_ = std::make_shared<storage::BulkImporter>(segment_store_, object_store_.get(),
-                                                          (test_dir_ / "import_tmp").string(), 2);
+      importer = std::make_shared<storage::BulkImporter>(segment_store_, object_store_.get(),
+                                                         (test_dir_ / "import_tmp").string(), 2);
     }
 
     auto resolver = service::MakeLocalResolver(segment_store_);
     service_ = std::make_unique<service::VectorDBService>(
         segment_store_, query_executor_, std::move(resolver),
-        service::VectorDBServiceOptions{.bulk_importer = importer_});
+        service::VectorDBServiceOptions{.bulk_importer = std::move(importer),
+                                        .primary_term_tracker = tracker,
+                                        .shard_write_gate = write_gate});
   }
 
   ~ImportServiceFixtureBase() {
     // Unblock any held download so the import thread pool can join.
     object_store_->Release();
     service_.reset();
-    importer_.reset();
     object_store_.reset();
     query_executor_.reset();
     segment_store_.reset();
@@ -248,7 +258,6 @@ class ImportServiceFixtureBase {
   std::shared_ptr<storage::ISegmentStore> segment_store_;
   std::shared_ptr<compute::QueryExecutor> query_executor_;
   std::unique_ptr<GatedObjectStore> object_store_;
-  std::shared_ptr<storage::BulkImporter> importer_;
   std::unique_ptr<service::VectorDBService> service_;
 };
 
@@ -424,6 +433,20 @@ TEST_CASE_FIXTURE(ImportServiceTest, "NpyImportCompletesAndVectorsAreSearchable"
   CHECK_EQ(past_end.not_found_ids(0), kNumVectors + 1);
 }
 
+TEST_CASE_FIXTURE(ImportServiceTest, "A search after an import finds its vectors") {
+  CreateCollection("coll", kDim);
+  PutNpy("data/vectors.npy", 20, kDim);
+  // The cache keeps this empty result.
+  CHECK_EQ(Search("coll", Row(7, kDim), 1).results_size(), 0);
+
+  proto::BulkImportResponse start;
+  REQUIRE(StartImport("coll", "s3://bucket/data/vectors.npy", &start).ok());
+  REQUIRE_EQ(WaitForTerminal(start.import_id()).state(), proto::IMPORT_COMPLETED);
+  const auto found = Search("coll", Row(7, kDim), 1);
+  REQUIRE_EQ(found.results_size(), 1);
+  CHECK_EQ(found.results(0).id(), 8);
+}
+
 TEST_CASE_FIXTURE(ImportServiceTest, "BulkImportSameSourceReturnsExistingJob") {
   CreateCollection("coll", kDim);
   PutNpy("data/vectors.npy", 20, kDim);
@@ -459,6 +482,24 @@ TEST_CASE_FIXTURE(ImportServiceTest, "NpyImportWithWrongDimensionFails") {
   CHECK_EQ(CollectionVectorCount("coll"), 0u);
 }
 
+TEST_CASE_FIXTURE(ImportServiceTest, "An import into a dropped collection fails") {
+  CreateCollection("coll", kDim);
+  PutNpy("data/vectors.npy", 20, kDim);
+  object_store_->Hold();
+  proto::BulkImportResponse start;
+  REQUIRE(StartImport("coll", "s3://bucket/data/vectors.npy", &start).ok());
+
+  grpc::ServerContext context;
+  proto::DropCollectionRequest request;
+  request.set_collection_name("coll");
+  proto::DropCollectionResponse response;
+  REQUIRE(service_->DropCollection(&context, &request, &response).ok());
+  object_store_->Release();
+
+  CHECK_EQ(WaitForTerminal(start.import_id()).state(), proto::IMPORT_FAILED);
+  CHECK_EQ(segment_store_->GetSegmentCount(), 0);
+}
+
 TEST_CASE_FIXTURE(ImportServiceTest, "ImportOfMissingObjectFails") {
   CreateCollection("coll", kDim);
 
@@ -471,9 +512,119 @@ TEST_CASE_FIXTURE(ImportServiceTest, "ImportOfMissingObjectFails") {
   CHECK_EQ(final_status.imported_vectors(), 0u);
 }
 
+TEST_CASE_FIXTURE(ImportServiceTest, "An import that does not finish changes nothing") {
+  CreateCollection("coll", kDim);
+  const auto insert = [&](uint64_t id) {
+    grpc::ServerContext context;
+    proto::InsertRequest request;
+    request.set_collection_name("coll");
+    auto* vector = request.add_vectors();
+    vector->set_id(id);
+    vector->mutable_vector()->set_dimension(kDim);
+    for (const float v : Row(id, kDim)) vector->mutable_vector()->add_values(v);
+    proto::InsertResponse response;
+    return service_->Insert(&context, &request, &response);
+  };
+  constexpr uint64_t kOld = 900001;
+  REQUIRE(insert(kOld).ok());
+
+  // The import reads the rows in batches, so the first ones are good.
+  constexpr size_t kRows = 100000;
+  auto file = test::BuildNpy(kRows, kDim, RowValue);
+  auto expected = proto::IMPORT_FAILED;
+  SUBCASE("the file is too short") { file.resize(file.size() / 2); }
+  SUBCASE("a client cancels it") { expected = proto::IMPORT_CANCELLED; }
+  REQUIRE(object_store_->PutObject("data/vectors.npy", file).ok());
+
+  proto::BulkImportResponse start;
+  REQUIRE(StartImport("coll", "s3://bucket/data/vectors.npy", &start).ok());
+  if (expected == proto::IMPORT_CANCELLED) {
+    PollStatus(start.import_id(), [](const auto& r) { return r.imported_vectors() > 0; });
+    proto::CancelImportResponse cancel;
+    REQUIRE(CancelImport(start.import_id(), &cancel).ok());
+  }
+  const auto done = WaitForTerminal(start.import_id());
+  // The cancel can come too late.
+  if (done.state() == proto::IMPORT_COMPLETED) return;
+  REQUIRE_EQ(done.state(), expected);
+  CHECK_EQ(done.imported_vectors(), 0);
+  CHECK_EQ(done.segments_created(), 0);
+
+  CHECK_EQ(CollectionVectorCount("coll"), 1);
+  CHECK_EQ(Get("coll", {kOld}).vectors_size(), 1);
+  CHECK_EQ(Get("coll", {1}).vectors_size(), 0);
+  CHECK(insert(kOld + 1).ok());
+  CHECK_EQ(CollectionVectorCount("coll"), 2);
+}
+
 // ============================================================================
 // CancelImport
 // ============================================================================
+
+// A data node of a cluster, with the primary of shard 0 at term 5.
+struct ClusterState {
+  cluster::PrimaryTermTracker tracker;
+  cluster::ShardWriteGate write_gate;
+};
+class ClusterImportTest : public ClusterState, public ImportServiceFixtureBase {
+ public:
+  ClusterImportTest() : ImportServiceFixtureBase(/*with_importer=*/true, &tracker, &write_gate) {
+    REQUIRE(tracker.RecordPrimary(0, 5));
+    CreateCollection("coll", kDim);
+    PutNpy("data/vectors.npy", 20, kDim);
+  }
+};
+
+TEST_CASE_FIXTURE(ClusterImportTest, "Only the primary starts an import") {
+  REQUIRE(tracker.RecordNotPrimary(0, 5));
+  proto::BulkImportResponse start;
+  CHECK_EQ(StartImport("coll", "s3://bucket/data/vectors.npy", &start).error_code(),
+           grpc::StatusCode::ABORTED);
+  CHECK(start.import_id().empty());
+}
+
+// The new primary got its copy of the shard, so vectors that come later on
+// this node would be lost.
+TEST_CASE_FIXTURE(ClusterImportTest, "An import fails when the primary changes before its end") {
+  object_store_->Hold();
+  proto::BulkImportResponse start;
+  REQUIRE(StartImport("coll", "s3://bucket/data/vectors.npy", &start).ok());
+  REQUIRE(tracker.RecordNotPrimary(0, 5));
+  // The swap does not wait for an import that has no vectors to add yet.
+  CHECK(tracker.WaitForWrites(0, std::chrono::milliseconds(0)));
+  object_store_->Release();
+
+  const auto failed = WaitForTerminal(start.import_id());
+  CHECK_EQ(failed.state(), proto::IMPORT_FAILED);
+  CHECK(failed.error_message().contains("moved to another data node"));
+  CHECK_EQ(CollectionVectorCount("coll"), 0u);
+}
+
+TEST_CASE_FIXTURE(ClusterImportTest, "An import waits for the end of a backup") {
+  object_store_->Hold();
+  proto::BulkImportResponse start;
+  REQUIRE(StartImport("coll", "s3://bucket/data/vectors.npy", &start).ok());
+  REQUIRE(write_gate.Freeze(core::MakeShardId(0), "backup", /*lease_ms=*/600'000));
+  object_store_->Release();
+
+  // The import read all its vectors, and the collection does not have them.
+  const auto waiting =
+      PollStatus(start.import_id(), [](const auto& r) { return r.imported_vectors() == 20; });
+  CHECK_EQ(waiting.state(), proto::IMPORT_RUNNING);
+  CHECK_EQ(CollectionVectorCount("coll"), 0u);
+
+  SUBCASE("and then adds its vectors") {
+    REQUIRE(write_gate.Unfreeze(core::MakeShardId(0), "backup"));
+    CHECK_EQ(WaitForTerminal(start.import_id()).state(), proto::IMPORT_COMPLETED);
+    CHECK_EQ(CollectionVectorCount("coll"), 20u);
+  }
+  SUBCASE("unless someone cancels it") {
+    proto::CancelImportResponse cancel;
+    REQUIRE(CancelImport(start.import_id(), &cancel).ok());
+    CHECK_EQ(WaitForTerminal(start.import_id()).state(), proto::IMPORT_CANCELLED);
+    CHECK_EQ(CollectionVectorCount("coll"), 0u);
+  }
+}
 
 TEST_CASE_FIXTURE(ImportServiceTest, "CancelImportOnFinishedJobKeepsItCompleted") {
   CreateCollection("coll", kDim);

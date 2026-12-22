@@ -5,7 +5,6 @@
 #   datanode/     the index build queue, the heartbeat, the primary-term
 #                 tracker and the backup write fence of a data node
 #   shard_manager the shard map that both roles use
-#   query_node    segment loading for a query node
 gvdb_add_library(cluster
   SOURCES
     coordinator/coordinator.cpp
@@ -24,12 +23,11 @@ gvdb_add_library(cluster
     datanode/heartbeat_sender.cpp
     datanode/primary_term_tracker.cpp
     datanode/shard_write_gate.cpp
+    datanode/vector_counts.cpp
     shard_manager.cpp
-    query_node.cpp
   PUBLIC_DEPS
     gvdb::core
     gvdb::consensus
-    gvdb::index
     gvdb::storage
     gvdb::compute
     gvdb::meta

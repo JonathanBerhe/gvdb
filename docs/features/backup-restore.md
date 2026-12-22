@@ -28,6 +28,16 @@ restore is the inverse: read the top manifest, drop-and-recreate the
 target collection from the recorded metadata, then dispatch
 `RestoreShard` to each primary.
 
+Each segment holds the vectors of one shard, so the backup of a shard
+contains only the segments of that shard. The shards can thus go to
+other nodes than before, and a single node can restore the backup of a
+cluster.
+
+A restored segment is a write to its shard, so only the primary of the
+shard takes it. If the primary of a shard moves to another node during the
+restore, the restore fails and the target collection holds only a part of
+the vectors. Start the restore again in overwrite mode.
+
 The top-level manifest is written **last**. A backup that crashes
 mid-flight leaves orphan segment objects but no manifest, so a restore
 that can't find the top manifest treats the backup as nonexistent.
@@ -165,7 +175,7 @@ collection.
 | Sparse vectors | yes |
 | TTL expiry timestamps | yes |
 | Collection metadata (dimension, metric, index type, shard count, replication factor) | yes |
-| Indexes (`index.faiss`) | yes, copied as-is for sealed segments |
+| Indexes (`index.faiss`) | yes, copied as-is for sealed segments. A restore builds the index again from the vectors. |
 | GROWING segment state | yes, snapshotted via `Segment::SerializeToBytes` under a shared lock |
 | Coordinator metadata for collections **other** than the one being backed up | no |
 | Raft state / cluster topology | no |
@@ -189,9 +199,9 @@ collection.
 
 ## Non-goals (today)
 
-- **Incremental backups.** The proto and manifest carry
-  `incremental_from` / `parent_segment_ids` placeholders, but full
-  backups are always taken.
+- **Incremental backups.** Each backup is a full backup.
+- **Retention.** GVDB and the operator do not delete old backups. To
+  delete them, use a lifecycle rule of the bucket.
 - **WAL-based PITR.** Backups are point-in-time snapshots, not
   log-based PITR.
 - **Client-side encryption.** Rely on S3 SSE / MinIO encrypt-at-rest.

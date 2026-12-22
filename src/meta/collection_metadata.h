@@ -30,7 +30,7 @@ struct CollectionMetadata {
   size_t replication_factor;
 
   // Stats
-  uint64_t total_vectors;
+  uint64_t total_vectors;  // set only by Coordinator::ListCollections
   uint64_t total_size_bytes;
   core::Timestamp created_at;
   core::Timestamp updated_at;

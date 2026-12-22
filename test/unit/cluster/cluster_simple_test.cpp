@@ -3,6 +3,7 @@
 
 #include <doctest/doctest.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -16,6 +17,7 @@
 #include "cluster/shard_manager.h"
 #include "core/types.h"
 #include "internal.grpc.pb.h"
+#include "support/fake_streams.h"
 #include "support/temp_dir.h"
 #include "support/wait.h"
 
@@ -199,6 +201,33 @@ TEST_CASE_FIXTURE(CoordinatorTest, "ListCollections") {
 
   auto collections = coordinator_->ListCollections();
   CHECK_EQ(collections.size(), 3);
+}
+
+TEST_CASE_FIXTURE(CoordinatorTest, "ListCollections adds the vector counts of the data nodes") {
+  const auto heartbeat = [&](uint32_t node_id, const std::map<uint32_t, uint64_t>& counts) {
+    proto::internal::NodeInfo node;
+    node.set_node_id(node_id);
+    node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+    node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
+    node.set_grpc_address("localhost:50051");
+    node.mutable_vector_counts()->mutable_by_collection()->insert(counts.begin(), counts.end());
+    node_registry_->UpdateNode(node);
+  };
+  heartbeat(1, {});
+  const auto docs =
+      coordinator_->CreateCollection("docs", 64, core::MetricType::L2, core::IndexType::FLAT, 1);
+  const auto images =
+      coordinator_->CreateCollection("images", 64, core::MetricType::L2, core::IndexType::FLAT, 1);
+  REQUIRE(docs.ok());
+  REQUIRE(images.ok());
+
+  heartbeat(1, {{core::ToUInt32(*docs), 10}, {core::ToUInt32(*images), 5}});
+  heartbeat(2, {{core::ToUInt32(*docs), 20}});
+  std::map<std::string, uint64_t> totals;
+  for (const auto& collection : coordinator_->ListCollections()) {
+    totals[collection.collection_name] = collection.total_vectors;
+  }
+  CHECK_EQ(totals, std::map<std::string, uint64_t>{{"docs", 30}, {"images", 5}});
 }
 
 TEST_CASE_FIXTURE(CoordinatorTest, "DropCollection") {
@@ -642,6 +671,26 @@ TEST_CASE_FIXTURE(CoordinatorTest, "DetectNewDataNodesSpawnsWorkerWhenClientFact
   CHECK_EQ(last->moves, 0u);
 }
 
+TEST_CASE_FIXTURE(CoordinatorTest, "A coordinator stops while a rebalance runs") {
+  proto::internal::NodeInfo node;
+  node.set_node_id(101);
+  node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+  node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
+  node.set_grpc_address("localhost:50060");
+  // The worker records its result while the coordinator waits for its end. The
+  // two race, so the test does this more than once.
+  for (int i = 0; i < 20; ++i) {
+    auto node_registry = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
+    node_registry->UpdateNode(node);
+    Coordinator coordinator(
+        std::make_shared<ShardManager>(16, ShardingStrategy::HASH), node_registry,
+        CoordinatorOptions{.client_factory = std::make_shared<NullInternalServiceClientFactory>()});
+    coordinator.DetectNewDataNodes();
+    CHECK(coordinator.Shutdown().ok());
+    CHECK(coordinator.GetLastAutoRebalance().has_value());
+  }
+}
+
 // Debounce: with the debounce window set to a large value, a second call
 // immediately after the first is suppressed, no new worker spawns.
 TEST_CASE_FIXTURE(CoordinatorTest, "DetectNewDataNodesDebouncesSecondCall") {
@@ -879,68 +928,119 @@ TEST_CASE_FIXTURE(CoordinatorTest, "RegistryPersistsAcrossRestart") {
 
 class MockClient : public IInternalServiceClient {
  public:
-  uint64_t vector_count = 100;
+  // The version of the only segment.
+  uint64_t version = 1;
   bool list_fails = false;
   bool segment_missing = false;
-  int get_segment_calls = 0;
-  int replicate_segment_calls = 0;
+  // GetSegment sends this many of its three parts, then the status.
+  size_t sent_parts = 3;
+  grpc::Status get_status;
+  // ReplicateSegment accepts this many parts and answers with the status.
+  size_t accepted_parts = 3;
+  // What a call of ReplicateSegment got: the bytes, and whether the sender
+  // ended the stream after its last part.
+  struct Copy {
+    std::string data;
+    bool complete = false;
+  };
   // The factory hands out copies of a mock, and the coordinator keeps the
-  // copy that it got first. The counter and the hook are shared, so they
-  // reach the test through every copy. The hook runs inside
-  // ReplicateSegment, as a change that happens during a shard move.
+  // copy that it got first. The members below are shared, so they reach the
+  // test through every copy. The hooks run inside ReplicateSegment and
+  // PausePrimary, as a change that happens during a shard move.
+  std::shared_ptr<std::vector<Copy>> copies = std::make_shared<std::vector<Copy>>();
+  // The IDs that GetSegment got.
+  std::shared_ptr<std::vector<uint64_t>> sent = std::make_shared<std::vector<uint64_t>>();
   std::shared_ptr<std::atomic<int>> delete_segment_calls = std::make_shared<std::atomic<int>>(0);
   std::shared_ptr<std::function<void()>> on_replicate = std::make_shared<std::function<void()>>();
+  std::shared_ptr<std::function<void()>> on_pause = std::make_shared<std::function<void()>>();
+  std::shared_ptr<grpc::Status> replicate_status = std::make_shared<grpc::Status>();
+  std::shared_ptr<grpc::Status> pause_status = std::make_shared<grpc::Status>();
+  std::shared_ptr<grpc::Status> promote_status = std::make_shared<grpc::Status>();
+  // The terms that PreparePromote got.
+  std::shared_ptr<std::vector<uint64_t>> promoted_terms = std::make_shared<std::vector<uint64_t>>();
 
-  grpc::Status CreateSegment(grpc::ClientContext*, const proto::internal::CreateSegmentRequest&,
+  // The segments of the node by id, with their collection. ListSegments
+  // reports them when `list_stored` is set. A create or a delete fails with
+  // the status in the shared `create_status` and `delete_status`.
+  bool list_stored = false;
+  std::shared_ptr<std::map<uint64_t, uint32_t>> stored =
+      std::make_shared<std::map<uint64_t, uint32_t>>();
+  std::shared_ptr<grpc::Status> create_status = std::make_shared<grpc::Status>();
+  std::shared_ptr<grpc::Status> delete_status = std::make_shared<grpc::Status>();
+
+  grpc::Status CreateSegment(grpc::ClientContext*, const proto::internal::CreateSegmentRequest& req,
                              proto::internal::CreateSegmentResponse* resp) override {
+    if (!create_status->ok()) return *create_status;
+    (*stored)[req.segment_id()] = req.collection_id();
     resp->set_success(true);
     return grpc::Status::OK;
   }
-  grpc::Status DeleteSegment(grpc::ClientContext*, const proto::internal::DeleteSegmentRequest&,
+  grpc::Status DeleteSegment(grpc::ClientContext*, const proto::internal::DeleteSegmentRequest& req,
                              proto::internal::DeleteSegmentResponse* resp) override {
     ++*delete_segment_calls;
+    if (!delete_status->ok()) return *delete_status;
+    stored->erase(req.segment_id());
     resp->set_success(true);
     return grpc::Status::OK;
   }
-  grpc::Status ReplicateSegment(grpc::ClientContext*,
-                                const proto::internal::ReplicateSegmentRequest&,
-                                proto::internal::ReplicateSegmentResponse* resp) override {
-    replicate_segment_calls++;
-    if (*on_replicate) (*on_replicate)();
-    resp->set_success(true);
-    return grpc::Status::OK;
+  std::unique_ptr<grpc::ClientWriterInterface<proto::internal::SegmentPart>> ReplicateSegment(
+      grpc::ClientContext*, proto::internal::ReplicateSegmentResponse* resp) override {
+    return std::make_unique<test::FakeClientWriter<proto::internal::SegmentPart>>(
+        [this, resp](const std::vector<proto::internal::SegmentPart>& parts, bool complete) {
+          std::string data;
+          for (const auto& part : parts) data += part.data();
+          copies->push_back({.data = data, .complete = complete});
+          if (*on_replicate) (*on_replicate)();
+          resp->set_success(true);
+          return *replicate_status;
+        },
+        accepted_parts);
   }
-  grpc::Status GetSegment(grpc::ClientContext*, const proto::internal::GetSegmentRequest&,
-                          proto::internal::GetSegmentResponse* resp) override {
-    get_segment_calls++;
-    resp->set_segment_data("fake_data");
-    return grpc::Status::OK;
+  std::unique_ptr<grpc::ClientReaderInterface<proto::internal::SegmentPart>> GetSegment(
+      grpc::ClientContext*, const proto::internal::GetSegmentRequest& request) override {
+    sent->push_back(request.segment_id());
+    std::vector<proto::internal::SegmentPart> parts;
+    for (const auto* data : {"one ", "two ", "three"}) {
+      if (parts.size() == sent_parts) break;
+      parts.emplace_back().set_data(data);
+    }
+    return std::make_unique<test::FakeClientReader<proto::internal::SegmentPart>>(std::move(parts),
+                                                                                  get_status);
   }
   grpc::Status ListSegments(grpc::ClientContext*, const proto::internal::ListSegmentsRequest& req,
                             proto::internal::ListSegmentsResponse* resp) override {
     if (list_fails) {
       return grpc::Status(grpc::StatusCode::UNAVAILABLE, "down");
     }
+    if (list_stored) {
+      for (const auto& [segment_id, collection_id] : *stored) {
+        if (collection_id != req.collection_id()) continue;
+        auto* info = resp->add_segments();
+        info->set_segment_id(segment_id);
+        info->set_collection_id(collection_id);
+      }
+      return grpc::Status::OK;
+    }
     if (!segment_missing) {
       auto* info = resp->add_segments();
       info->set_segment_id(uint64_t{req.collection_id()} * 65536);
       info->set_collection_id(req.collection_id());
-      info->set_vector_count(vector_count);
+      info->set_version(version);
     }
     return grpc::Status::OK;
   }
-  // Read-repair tests don't drive a primary swap; default the two-phase
-  // RPCs to OK so the abstract base contract is satisfied. A dedicated
-  // primary-swap test harness exercises them with assertions.
   grpc::Status PausePrimary(grpc::ClientContext*, const proto::internal::PausePrimaryRequest&,
                             proto::internal::PausePrimaryResponse* resp) override {
+    if (*on_pause) (*on_pause)();
     resp->set_success(true);
-    return grpc::Status::OK;
+    return *pause_status;
   }
-  grpc::Status PreparePromote(grpc::ClientContext*, const proto::internal::PreparePromoteRequest&,
+  grpc::Status PreparePromote(grpc::ClientContext*,
+                              const proto::internal::PreparePromoteRequest& request,
                               proto::internal::PreparePromoteResponse* resp) override {
+    promoted_terms->push_back(request.new_term());
     resp->set_success(true);
-    return grpc::Status::OK;
+    return *promote_status;
   }
   // Read-repair tests don't drive a backup; default the backup-orchestration
   // RPCs to OK so the abstract base contract is satisfied. A dedicated
@@ -983,7 +1083,7 @@ class MockClientFactory : public IInternalServiceClientFactory {
 class ReadRepairTest {
  public:
   ReadRepairTest() {
-    auto shard_manager = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
+    shard_manager_ = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
     node_registry_ = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
     factory_ = std::make_shared<MockClientFactory>();
 
@@ -1005,16 +1105,29 @@ class ReadRepairTest {
     factory_->client_map["node1:50051"] = &primary_mock_;
     factory_->client_map["node2:50051"] = &replica_mock_;
 
-    coordinator_ = std::make_unique<Coordinator>(shard_manager, node_registry_,
+    coordinator_ = std::make_unique<Coordinator>(shard_manager_, node_registry_,
                                                  CoordinatorOptions{.client_factory = factory_});
   }
 
+  // A collection of one shard. Node 1 is the primary, and node 2 the replica.
   core::CollectionId CreateReplicatedCollection(const std::string& name) {
-    auto result =
-        coordinator_->CreateCollection(name, 128, core::MetricType::L2, core::IndexType::FLAT, 2);
-    return result.ok() ? *result : core::kInvalidCollectionId;
+    REQUIRE(
+        coordinator_->CreateCollection(name, 128, core::MetricType::L2, core::IndexType::FLAT, 2)
+            .ok());
+    const auto metadata = coordinator_->GetCollectionMetadata(name);
+    REQUIRE(metadata.ok());
+    REQUIRE_EQ(metadata->shard_ids.size(), 1);
+    const auto shard = metadata->shard_ids[0];
+    const auto replicas = shard_manager_->GetReplicaNodes(shard);
+    REQUIRE(replicas.ok());
+    for (const auto& replica : *replicas)
+      REQUIRE(shard_manager_->RemoveReplica(shard, replica).ok());
+    REQUIRE(shard_manager_->SetPrimaryNode(shard, core::MakeNodeId(1)).ok());
+    REQUIRE(shard_manager_->AddReplica(shard, core::MakeNodeId(2)).ok());
+    return metadata->collection_id;
   }
 
+  std::shared_ptr<ShardManager> shard_manager_;
   std::shared_ptr<NodeRegistry> node_registry_;
   std::shared_ptr<MockClientFactory> factory_;
   std::unique_ptr<Coordinator> coordinator_;
@@ -1022,57 +1135,484 @@ class ReadRepairTest {
   MockClient replica_mock_;
 };
 
-TEST_CASE_FIXTURE(ReadRepairTest, "ReadRepair_DetectsDivergence") {
-  auto coll_id = CreateReplicatedCollection("repair_divergence");
-  REQUIRE(coll_id != core::kInvalidCollectionId);
+TEST_CASE_FIXTURE(ReadRepairTest, "The repair copies a segment that the replica needs") {
+  size_t expected_copies = 0;
+  primary_mock_.version = 7;
+  SUBCASE("the replica has another version") {
+    replica_mock_.version = 6;
+    expected_copies = 1;
+  }
+  SUBCASE("the replica does not have the segment") {
+    replica_mock_.segment_missing = true;
+    expected_copies = 1;
+  }
+  SUBCASE("the replica has the same version") { replica_mock_.version = 7; }
+  SUBCASE("the primary has a new, empty segment") {
+    // It lost its data, and the replica has the only copy.
+    primary_mock_.version = 0;
+    replica_mock_.version = 6;
+  }
+  SUBCASE("the primary has no segment") { primary_mock_.segment_missing = true; }
+  SUBCASE("the replica does not answer") { replica_mock_.list_fails = true; }
 
-  primary_mock_.vector_count = 100;
-  replica_mock_.vector_count = 50;
-
+  CreateReplicatedCollection("docs");
   coordinator_->RunConsistencyCheck();
-  CHECK_EQ(coordinator_->GetRepairQueueSize(), 0);
+  CHECK_EQ(replica_mock_.copies->size(), expected_copies);
+  CHECK(primary_mock_.copies->empty());
 }
 
-TEST_CASE_FIXTURE(ReadRepairTest, "ReadRepair_NoActionWhenConsistent") {
-  auto coll_id = CreateReplicatedCollection("repair_consistent");
-  REQUIRE(coll_id != core::kInvalidCollectionId);
+TEST_CASE_FIXTURE(ReadRepairTest, "A check that has no time left goes on at the next check") {
+  // The copies never become equal, as with a primary that gets writes all the
+  // time.
+  primary_mock_.version = 7;
+  replica_mock_.version = 6;
+  coordinator_ = std::make_unique<Coordinator>(
+      shard_manager_, node_registry_,
+      CoordinatorOptions{.client_factory = factory_, .repair_time = std::chrono::milliseconds(0)});
+  std::vector<uint64_t> shard_segments;
+  for (const char* name : {"first", "second", "third"}) {
+    shard_segments.push_back(core::ToUInt32(CreateReplicatedCollection(name)) * uint64_t{65536});
+  }
 
-  primary_mock_.vector_count = 100;
-  replica_mock_.vector_count = 100;
-
-  coordinator_->RunConsistencyCheck();
-  CHECK_EQ(coordinator_->GetRepairQueueSize(), 0);
+  std::vector<uint64_t> expected;
+  for (int round = 0; round < 2; ++round) {
+    for (const auto segment : shard_segments) {
+      coordinator_->RunConsistencyCheck();
+      expected.push_back(segment);
+      CHECK_EQ(*primary_mock_.sent, expected);
+    }
+  }
 }
 
-TEST_CASE_FIXTURE(ReadRepairTest, "ReadRepair_SkipsSingleReplicaCollections") {
-  auto result = coordinator_->CreateCollection("single_replica", 128, core::MetricType::L2,
-                                               core::IndexType::FLAT, 1);
-  REQUIRE(result.ok());
-
-  coordinator_->RunConsistencyCheck();
-  CHECK_EQ(coordinator_->GetRepairQueueSize(), 0);
+// A copy of a segment goes from node 1 to node 2 through the coordinator.
+TEST_CASE_FIXTURE(ReadRepairTest, "The coordinator passes on every part of a segment") {
+  const auto status = coordinator_->ReplicateSegmentData(core::MakeSegmentId(5),
+                                                         core::MakeNodeId(1), core::MakeNodeId(2));
+  INFO(status.message());
+  CHECK(status.ok());
+  REQUIRE_EQ(replica_mock_.copies->size(), 1);
+  CHECK_EQ(replica_mock_.copies->front().data, "one two three");
+  CHECK(replica_mock_.copies->front().complete);
 }
 
-TEST_CASE_FIXTURE(ReadRepairTest, "ReadRepair_HandlesMissingSegment") {
-  auto coll_id = CreateReplicatedCollection("repair_missing");
-  REQUIRE(coll_id != core::kInvalidCollectionId);
+TEST_CASE_FIXTURE(ReadRepairTest, "A copy of a segment reports the node that failed") {
+  std::string expected;
+  size_t calls_to_target = 1;
+  SUBCASE("The source has no such segment") {
+    primary_mock_.sent_parts = 0;
+    primary_mock_.get_status = {grpc::StatusCode::NOT_FOUND, "Segment 5 not found"};
+    expected = "GetSegment from node 1 failed: Segment 5 not found";
+    calls_to_target = 0;
+  }
+  SUBCASE("The source fails between two parts") {
+    primary_mock_.sent_parts = 1;
+    primary_mock_.get_status = {grpc::StatusCode::UNAVAILABLE, "Connection reset"};
+    expected = "GetSegment from node 1 failed: Connection reset";
+  }
+  SUBCASE("The target ends the call between two parts") {
+    replica_mock_.accepted_parts = 1;
+    *replica_mock_.replicate_status = {grpc::StatusCode::INTERNAL, "No memory"};
+    expected = "ReplicateSegment to node 2 failed: No memory";
+  }
 
-  primary_mock_.vector_count = 100;
-  replica_mock_.segment_missing = true;
-
-  coordinator_->RunConsistencyCheck();
-  CHECK_EQ(coordinator_->GetRepairQueueSize(), 0);
+  const auto status = coordinator_->ReplicateSegmentData(core::MakeSegmentId(5),
+                                                         core::MakeNodeId(1), core::MakeNodeId(2));
+  CHECK_EQ(status.message(), expected);
+  REQUIRE_EQ(replica_mock_.copies->size(), calls_to_target);
+  // The target must not take the first part for the whole segment.
+  if (calls_to_target > 0) CHECK_FALSE(replica_mock_.copies->front().complete);
 }
 
-TEST_CASE_FIXTURE(ReadRepairTest, "ReadRepair_HandlesListSegmentsFailure") {
-  auto coll_id = CreateReplicatedCollection("repair_failure");
-  REQUIRE(coll_id != core::kInvalidCollectionId);
+// ============================================================================
+// Create and drop on the data nodes
+// ============================================================================
 
-  primary_mock_.vector_count = 100;
-  replica_mock_.list_fails = true;
+// Two data nodes that keep the segments that the coordinator creates.
+class CollectionSegmentsTest {
+ public:
+  CollectionSegmentsTest() {
+    shard_manager_ = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
+    node_registry_ = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
+    factory_ = std::make_shared<MockClientFactory>();
+    coordinator_ = std::make_unique<Coordinator>(shard_manager_, node_registry_,
+                                                 CoordinatorOptions{.client_factory = factory_});
+    for (uint32_t id = 1; id <= 2; ++id) {
+      meta::NodeInfo info;
+      info.node_id = core::MakeNodeId(id);
+      info.type = meta::NodeType::DATA_NODE;
+      info.status = meta::NodeStatus::HEALTHY;
+      info.address = "node" + std::to_string(id) + ":50051";
+      nodes_[id - 1].list_stored = true;
+      factory_->client_map[info.address] = &nodes_[id - 1];
+      REQUIRE(coordinator_->RegisterNode(info).ok());
+    }
+  }
 
-  coordinator_->RunConsistencyCheck();
-  CHECK_EQ(coordinator_->GetRepairQueueSize(), 0);
+  absl::Status Create(const std::string& name, size_t replication_factor = 1,
+                      size_t num_shards = 1) {
+    return coordinator_
+        ->CreateCollection(name, 4, core::MetricType::L2, core::IndexType::FLAT, replication_factor,
+                           num_shards)
+        .status();
+  }
+
+  // The segment ids on both nodes together.
+  size_t StoredSegments() const { return nodes_[0].stored->size() + nodes_[1].stored->size(); }
+
+  // The invalid node id when the shard has no primary.
+  core::NodeId PrimaryOf(uint16_t shard) const {
+    return shard_manager_->GetPrimaryNode(core::MakeShardId(shard)).value_or(core::kInvalidNodeId);
+  }
+
+  const grpc::Status down_{grpc::StatusCode::UNAVAILABLE, "node down"};
+  std::shared_ptr<ShardManager> shard_manager_;
+  std::shared_ptr<NodeRegistry> node_registry_;
+  std::shared_ptr<MockClientFactory> factory_;
+  std::array<MockClient, 2> nodes_;
+  std::unique_ptr<Coordinator> coordinator_;
+};
+
+TEST_CASE_FIXTURE(CollectionSegmentsTest,
+                  "A create fails when a data node cannot create a segment") {
+  *nodes_[1].create_status = down_;
+  auto status = Create("half", 1, 2);
+  CHECK_EQ(status.code(), absl::StatusCode::kUnavailable);
+
+  // Nothing of the collection stays, so a second try can succeed.
+  CHECK_FALSE(coordinator_->GetCollectionMetadata("half").ok());
+  CHECK_EQ(StoredSegments(), 0);
+  *nodes_[1].create_status = grpc::Status::OK;
+  status = Create("half", 1, 2);
+  INFO(status.message());
+  CHECK(status.ok());
+  CHECK_EQ(StoredSegments(), 2);
+}
+
+TEST_CASE_FIXTURE(CollectionSegmentsTest, "A drop fails when a data node cannot delete a segment") {
+  REQUIRE(Create("stuck", 1, 2).ok());
+  REQUIRE_EQ(StoredSegments(), 2);
+
+  *nodes_[1].delete_status = down_;
+  CHECK_EQ(coordinator_->DropCollection("stuck").code(), absl::StatusCode::kUnavailable);
+  CHECK(coordinator_->GetCollectionMetadata("stuck").ok());
+
+  // The next drop deletes what is left.
+  *nodes_[1].delete_status = grpc::Status::OK;
+  auto status = coordinator_->DropCollection("stuck");
+  INFO(status.message());
+  CHECK(status.ok());
+  CHECK_FALSE(coordinator_->GetCollectionMetadata("stuck").ok());
+  CHECK_EQ(StoredSegments(), 0);
+}
+
+TEST_CASE_FIXTURE(CollectionSegmentsTest, "A drop deletes rotated segments and replicas") {
+  REQUIRE(Create("other").ok());
+  REQUIRE(Create("dropped", 2).ok());
+  auto metadata = coordinator_->GetCollectionMetadata("dropped");
+  REQUIRE(metadata.ok());
+  const uint32_t id = core::ToUInt32(metadata->collection_id);
+  // A rotated segment on the primary, and a copy of it on the replica.
+  (*nodes_[0].stored)[900] = id;
+  (*nodes_[1].stored)[900] = id;
+
+  auto status = coordinator_->DropCollection("dropped");
+  INFO(status.message());
+  CHECK(status.ok());
+  CHECK_EQ(StoredSegments(), 1);  // the segment of the other collection
+}
+
+TEST_CASE_FIXTURE(CollectionSegmentsTest, "Two collections can have replicas") {
+  REQUIRE(Create("first", 2).ok());
+  auto status = Create("second", 2);
+  INFO(status.message());
+  CHECK(status.ok());
+}
+
+TEST_CASE_FIXTURE(CollectionSegmentsTest, "Collections share the shards of the cluster") {
+  // Shard 0 of each collection is shard 0 of the cluster.
+  REQUIRE(Create("first", 2).ok());
+  // A failover swaps the primary and the replica of shard 0.
+  const auto shard = core::MakeShardId(0);
+  const auto old_primary = PrimaryOf(0);
+  const auto primary =
+      old_primary == core::MakeNodeId(1) ? core::MakeNodeId(2) : core::MakeNodeId(1);
+  REQUIRE(shard_manager_->RemoveReplica(shard, primary).ok());
+  REQUIRE(shard_manager_->SetPrimaryNode(shard, primary).ok());
+  REQUIRE(shard_manager_->AddReplica(shard, old_primary).ok());
+
+  SUBCASE("a second collection keeps the primary and the replicas") {
+    auto status = Create("second", 2);
+    INFO(status.message());
+    REQUIRE(status.ok());
+    CHECK_EQ(PrimaryOf(0), primary);
+    CHECK_EQ(shard_manager_->GetReplicaNodes(shard)->size(), 1);
+    // The segment of the second collection is on the primary.
+    CHECK_EQ(nodes_[core::ToUInt32(primary) - 1].stored->size(), 1);
+  }
+  SUBCASE("a drop keeps the primary for the other collection") {
+    REQUIRE(Create("second").ok());
+    REQUIRE(coordinator_->DropCollection("second").ok());
+    CHECK_EQ(PrimaryOf(0), primary);
+    CHECK_EQ(shard_manager_->GetReplicaNodes(shard)->size(), 1);
+    // The drop of the last collection of the shard frees it.
+    REQUIRE(coordinator_->DropCollection("first").ok());
+    CHECK_EQ(PrimaryOf(0), core::kInvalidNodeId);
+    CHECK_EQ(shard_manager_->GetReplicaNodes(shard)->size(), 0);
+  }
+  SUBCASE("a failed create keeps the primary for the other collection") {
+    for (auto& node : nodes_) *node.create_status = down_;
+    CHECK_FALSE(Create("second").ok());
+    CHECK_EQ(PrimaryOf(0), primary);
+  }
+}
+
+// A drain gives the shard of a collection with two copies to the other node.
+class PrimarySwapTest : public CollectionSegmentsTest {
+ public:
+  PrimarySwapTest() {
+    REQUIRE(Create("docs", 2).ok());
+    old_id_ = PrimaryOf(0);
+    old_ = &nodes_[core::ToUInt32(old_id_) - 1];
+    new_ = &nodes_[2 - core::ToUInt32(old_id_)];
+    // The new primary needs a copy of the segment.
+    new_->stored->clear();
+    old_->promoted_terms->clear();
+    REQUIRE_FALSE(old_->stored->empty());
+  }
+
+  uint64_t Term() const {
+    return shard_manager_->GetPrimaryNodeAndTerm(core::MakeShardId(0)).value().term;
+  }
+
+  core::NodeId old_id_{};
+  MockClient* old_ = nullptr;
+  MockClient* new_ = nullptr;
+};
+
+TEST_CASE_FIXTURE(PrimarySwapTest, "A swap copies the shard before and after the pause") {
+  const uint64_t term = Term();
+  size_t copies_at_pause = 0;
+  *old_->on_pause = [&] { copies_at_pause = new_->copies->size(); };
+
+  coordinator_->HandleDrainingNode(old_id_);
+  CHECK_NE(PrimaryOf(0), old_id_);
+  CHECK_EQ(Term(), term + 1);
+  CHECK_EQ(copies_at_pause, 1);
+  CHECK_EQ(new_->copies->size(), 2);
+  CHECK_EQ(*new_->promoted_terms, std::vector<uint64_t>{term + 1});
+  CHECK(old_->promoted_terms->empty());
+}
+
+TEST_CASE_FIXTURE(PrimarySwapTest, "A swap takes a collection that comes during the pause") {
+  *old_->on_pause = [&] { REQUIRE(Create("late").ok()); };
+  coordinator_->HandleDrainingNode(old_id_);
+  CHECK_NE(PrimaryOf(0), old_id_);
+
+  const auto metadata = coordinator_->GetCollectionMetadata("late");
+  REQUIRE(metadata.ok());
+  CHECK(std::ranges::contains(*old_->sent,
+                              core::ToUInt32(core::ShardSegmentId(metadata->collection_id, 0))));
+}
+
+TEST_CASE_FIXTURE(PrimarySwapTest, "A swap that fails leaves the shard on its primary") {
+  const uint64_t term = Term();
+  SUBCASE("before the pause") {
+    *new_->replicate_status = down_;
+    bool paused = false;
+    *old_->on_pause = [&] { paused = true; };
+    coordinator_->HandleDrainingNode(old_id_);
+    CHECK_EQ(PrimaryOf(0), old_id_);
+    CHECK_EQ(Term(), term);
+    CHECK_FALSE(paused);
+  }
+  SUBCASE("after the pause") {
+    SUBCASE("the old primary cannot stop its writes") { *old_->pause_status = down_; }
+    SUBCASE("the last copy fails") {
+      *old_->on_pause = [&] { *new_->replicate_status = down_; };
+    }
+    SUBCASE("the new primary refuses the promotion") { *new_->promote_status = down_; }
+    coordinator_->HandleDrainingNode(old_id_);
+    CHECK_EQ(PrimaryOf(0), old_id_);
+    // The old primary refuses the term that it had before the pause.
+    CHECK_EQ(Term(), term + 1);
+    CHECK_EQ(*old_->promoted_terms, std::vector<uint64_t>{term + 1});
+  }
+
+  // The next check tries again.
+  *old_->on_pause = nullptr;
+  for (auto* status :
+       {old_->pause_status.get(), new_->replicate_status.get(), new_->promote_status.get()}) {
+    *status = grpc::Status::OK;
+  }
+  coordinator_->HandleDrainingNode(old_id_);
+  CHECK_NE(PrimaryOf(0), old_id_);
+  CHECK_EQ(Term(), new_->promoted_terms->back());
+}
+
+// Three data nodes and a collection of one shard with two copies. Each node
+// sends a heartbeat until the test stops it.
+class LostNodeTest {
+ public:
+  LostNodeTest() {
+    factory_ = std::make_shared<MockClientFactory>();
+    for (uint32_t id = 1; id <= 3; ++id) {
+      nodes_[id - 1].list_stored = true;
+      factory_->client_map[Address(id)] = &nodes_[id - 1];
+    }
+    StartCoordinator();
+    Pass();
+    REQUIRE(coordinator_
+                ->CreateCollection("docs", 4, core::MetricType::L2, core::IndexType::FLAT,
+                                   /*replication_factor=*/2)
+                .ok());
+    primary_ = Primary();
+    REQUIRE_EQ(Replicas().size(), 1);
+    replica_ = Replicas()[0];
+    third_ = 6 - primary_ - replica_;
+    // The replica has a copy of each segment.
+    *nodes_[replica_ - 1].stored = *nodes_[primary_ - 1].stored;
+  }
+
+  // A second call is a restart: only the saved registry stays.
+  void StartCoordinator() {
+    coordinator_.reset();
+    shard_manager_ = std::make_shared<ShardManager>(1, ShardingStrategy::HASH);
+    node_registry_ =
+        std::make_shared<NodeRegistry>(std::chrono::seconds(30), [this] { return now_; });
+    coordinator_ = std::make_unique<Coordinator>(
+        shard_manager_, node_registry_,
+        CoordinatorOptions{.client_factory = factory_, .registry_dir = dir_.str()});
+    REQUIRE(coordinator_->LoadRegistry().ok());
+  }
+
+  static std::string Address(uint32_t id) { return "node" + std::to_string(id) + ":50051"; }
+
+  // One health check, a minute after the one before.
+  void Pass() {
+    now_ += std::chrono::minutes(1);
+    for (uint32_t id = 1; id <= 3; ++id) {
+      if (down_.contains(id)) continue;
+      proto::internal::NodeInfo info;
+      info.set_node_id(id);
+      info.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+      info.set_status(draining_.contains(id) ? proto::internal::NodeStatus::NODE_STATUS_DRAINING
+                                             : proto::internal::NodeStatus::NODE_STATUS_READY);
+      info.set_grpc_address(Address(id));
+      node_registry_->UpdateNode(info);
+    }
+    coordinator_->RunHealthCheckCycle();
+  }
+
+  uint32_t Primary() const {
+    return core::ToUInt32(shard_manager_->GetPrimaryNode(core::MakeShardId(0)).value());
+  }
+  std::vector<uint32_t> Replicas() const {
+    const auto nodes = shard_manager_->GetReplicaNodes(core::MakeShardId(0)).value();
+    std::vector<uint32_t> ids;
+    ids.reserve(nodes.size());
+    for (const auto node : nodes) {
+      ids.push_back(core::ToUInt32(node));
+    }
+    return ids;
+  }
+
+  test::ScopedTempDir dir_{"gvdb_lost_node_test"};
+  std::chrono::steady_clock::time_point now_{std::chrono::hours(1)};
+  std::set<uint32_t> down_;
+  std::set<uint32_t> draining_;
+  std::shared_ptr<ShardManager> shard_manager_;
+  std::shared_ptr<NodeRegistry> node_registry_;
+  std::shared_ptr<MockClientFactory> factory_;
+  std::array<MockClient, 3> nodes_;
+  std::unique_ptr<Coordinator> coordinator_;
+  uint32_t primary_ = 0;
+  uint32_t replica_ = 0;
+  uint32_t third_ = 0;
+};
+
+TEST_CASE_FIXTURE(LostNodeTest, "A shard gets a new replica when a node leaves") {
+  uint32_t expected_primary = replica_;
+  SUBCASE("the primary fails") { down_ = {primary_}; }
+  SUBCASE("the primary drains") { draining_ = {primary_}; }
+  SUBCASE("the replica fails") {
+    down_ = {replica_};
+    expected_primary = primary_;
+  }
+  for (int i = 0; i < 2; ++i) {
+    Pass();
+    CHECK_EQ(Primary(), expected_primary);
+    CHECK_EQ(Replicas(), std::vector<uint32_t>{third_});
+  }
+}
+
+TEST_CASE_FIXTURE(LostNodeTest, "A failover that fails is tried again") {
+  auto& promote_status = *nodes_[replica_ - 1].promote_status;
+  promote_status = {grpc::StatusCode::UNAVAILABLE, "node busy"};
+  down_ = {primary_};
+  Pass();
+  CHECK_EQ(Primary(), primary_);
+  promote_status = grpc::Status::OK;
+  Pass();
+  CHECK_EQ(Primary(), replica_);
+}
+
+TEST_CASE_FIXTURE(LostNodeTest, "A failover waits for a replica that is down too") {
+  down_ = {primary_, replica_};
+  Pass();
+  // The replica has the only other copy, so the shard map must not forget it.
+  CHECK_EQ(Primary(), primary_);
+  CHECK_EQ(Replicas(), std::vector<uint32_t>{replica_});
+  CHECK(nodes_[third_ - 1].copies->empty());
+
+  down_ = {primary_};
+  Pass();
+  CHECK_EQ(Primary(), replica_);
+}
+
+TEST_CASE_FIXTURE(LostNodeTest, "A shard gets no new replica while its primary is down") {
+  down_ = {replica_, third_};
+  Pass();
+  CHECK(Replicas().empty());
+
+  down_ = {primary_};
+  Pass();
+  CHECK_EQ(Primary(), primary_);
+  CHECK(Replicas().empty());
+
+  down_.clear();
+  Pass();
+  CHECK_EQ(Primary(), primary_);
+  CHECK_EQ(Replicas().size(), 1);
+}
+
+TEST_CASE_FIXTURE(LostNodeTest, "A restarted coordinator replaces a node that stays away") {
+  uint32_t expected_primary = replica_;
+  SUBCASE("the primary") { down_ = {primary_}; }
+  SUBCASE("the replica") {
+    down_ = {replica_};
+    expected_primary = primary_;
+  }
+  StartCoordinator();
+  // The whole cluster can start at the same time, so the node gets 5 minutes.
+  for (int minute = 1; minute < 5; ++minute) {
+    Pass();
+    CHECK_EQ(Primary(), primary_);
+    CHECK_EQ(Replicas(), std::vector<uint32_t>{replica_});
+  }
+  Pass();
+  CHECK_EQ(Primary(), expected_primary);
+  CHECK_EQ(Replicas(), std::vector<uint32_t>{third_});
+}
+
+TEST_CASE_FIXTURE(LostNodeTest, "A node that comes back after a restart keeps its shards") {
+  down_ = {primary_, replica_};
+  StartCoordinator();
+  for (int minute = 1; minute < 10; ++minute) {
+    if (minute == 4) down_.clear();
+    Pass();
+    CHECK_EQ(Primary(), primary_);
+    CHECK_EQ(Replicas(), std::vector<uint32_t>{replica_});
+  }
 }
 
 // ============================================================================
@@ -1082,7 +1622,8 @@ TEST_CASE_FIXTURE(ReadRepairTest, "ReadRepair_HandlesListSegmentsFailure") {
 // Three data nodes and a collection of one shard S. S has its primary on
 // node 2 and a replica on node 1. Node 1 also holds shards A and B, so it
 // carries 800 of the load of 1200 and node 3 carries none. The rebalance
-// plan then has one move: the replica of S from node 1 to node 3.
+// plan then has one move: the replica of S from node 1 to node 3. Node 1 has
+// two segments of S, because the first one was full.
 class RebalanceMoveTest {
  public:
   RebalanceMoveTest() {
@@ -1098,6 +1639,7 @@ class RebalanceMoveTest {
       info.type = meta::NodeType::DATA_NODE;
       info.status = meta::NodeStatus::HEALTHY;
       info.address = "node" + std::to_string(id) + ":50051";
+      mocks_[id - 1].list_stored = true;
       factory_->client_map[info.address] = &mocks_[id - 1];
       REQUIRE(coordinator_->RegisterNode(info).ok());
     }
@@ -1108,6 +1650,11 @@ class RebalanceMoveTest {
     REQUIRE(metadata.ok());
     REQUIRE_EQ(metadata->shard_ids.size(), 1);
     shard_ = metadata->shard_ids[0];
+    const uint32_t collection = core::ToUInt32(metadata->collection_id);
+    for (auto& mock : mocks_) mock.stored->clear();
+    *mocks_[0].stored = {
+        {core::ToUInt32(core::ShardSegmentId(metadata->collection_id, 0)), collection},
+        {900, collection}};
 
     REQUIRE(shard_manager_->SetPrimaryNode(shard_, node2_).ok());
     auto replicas = shard_manager_->GetReplicaNodes(shard_);
@@ -1155,7 +1702,8 @@ TEST_CASE_FIXTURE(RebalanceMoveTest,
   CHECK_EQ(*moves, 1);
   CHECK(HasReplica(node3_));
   CHECK_FALSE(HasReplica(node1_));
-  CHECK_EQ(mocks_[0].delete_segment_calls->load(), 1);
+  CHECK_EQ(mocks_[2].copies->size(), 2);
+  CHECK(mocks_[0].stored->empty());
   CHECK_EQ(shard_manager_->GetShardState(shard_).value(), ShardState::ACTIVE);
 }
 
@@ -1163,11 +1711,13 @@ TEST_CASE_FIXTURE(RebalanceMoveTest,
 // the step of the move. The move stops, and node 1 keeps its segment.
 TEST_CASE_FIXTURE(RebalanceMoveTest, "A rebalance move stops when the shard map refuses a step") {
   SUBCASE("Node 3 is already a replica") {
-    *mocks_[2].on_replicate = [this] { REQUIRE(shard_manager_->AddReplica(shard_, node3_).ok()); };
+    *mocks_[2].on_replicate = [this] {
+      if (!HasReplica(node3_)) REQUIRE(shard_manager_->AddReplica(shard_, node3_).ok());
+    };
   }
   SUBCASE("Node 1 is no longer a replica") {
     *mocks_[2].on_replicate = [this] {
-      REQUIRE(shard_manager_->RemoveReplica(shard_, node1_).ok());
+      if (HasReplica(node1_)) REQUIRE(shard_manager_->RemoveReplica(shard_, node1_).ok());
     };
   }
 
@@ -1287,6 +1837,19 @@ TEST_CASE_FIXTURE(ShardManagerTest, "SetShardState_Transitions") {
   auto active = shard_manager_->GetShardState(sid);
   REQUIRE(active.ok());
   CHECK_EQ(*active, ShardState::ACTIVE);
+}
+
+TEST_CASE_FIXTURE(ShardManagerTest, "The primary of a shard is not one of its replicas") {
+  const auto shard = core::MakeShardId(0);
+  const auto node1 = core::MakeNodeId(1);
+  const auto node2 = core::MakeNodeId(2);
+  REQUIRE(shard_manager_->SetPrimaryNode(shard, node1).ok());
+  CHECK_FALSE(shard_manager_->AddReplica(shard, node1).ok());
+  REQUIRE(shard_manager_->AddReplica(shard, node2).ok());
+
+  SUBCASE("at the next term") { REQUIRE(shard_manager_->SetPrimaryNode(shard, node2).ok()); }
+  SUBCASE("at a given term") { REQUIRE(shard_manager_->SetPrimaryNode(shard, node2, 9).ok()); }
+  CHECK(shard_manager_->GetReplicaNodes(shard).value().empty());
 }
 
 TEST_CASE_FIXTURE(ShardManagerTest, "SetShardState_NotFound") {

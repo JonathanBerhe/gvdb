@@ -151,7 +151,6 @@ std::string BackupManifest::SerializeTop(const BackupManifestV1& m) {
     ss << ShardRefToJson(m.shards[i]);
   }
   ss << "]"
-     << ",\"incremental_from\":\"" << EscapeJson(m.incremental_from) << "\""
      << ",\"gvdb_version\":\"" << EscapeJson(m.gvdb_version) << "\""
      << "}";
   return ss.str();
@@ -230,8 +229,7 @@ absl::StatusOr<BackupManifestV1> BackupManifest::DeserializeTop(const std::strin
     if (!s.ok()) return s.status();
     m.shards.push_back(std::move(*s));
   }
-  ParseString(json, "incremental_from", m.incremental_from);  // optional
-  ParseString(json, "gvdb_version", m.gvdb_version);          // optional
+  ParseString(json, "gvdb_version", m.gvdb_version);  // optional
   return m;
 }
 

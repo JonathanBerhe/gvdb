@@ -3,8 +3,11 @@
 //
 // Server-side bulk import: start, status and cancel.
 
+#include <chrono>
+#include <thread>
 #include <utility>
 
+#include "absl/strings/str_cat.h"
 #include "core/status.h"
 #include "rpc/proto_conversions.h"
 #include "service/vectordb/collection_resolver.h"
@@ -12,11 +15,25 @@
 
 namespace gvdb::service {
 
-ImportOps::ImportOps(ICollectionResolver& resolver, const RequestGuard& guard,
-                     std::shared_ptr<storage::BulkImporter> bulk_importer)
-    : resolver_(resolver), guard_(guard), bulk_importer_(std::move(bulk_importer)) {}
+namespace {
 
-grpc::Status ImportOps::BulkImport(const proto::BulkImportRequest& request,
+// The time between two looks at a shard that a backup freezes.
+constexpr std::chrono::milliseconds kFrozenShardPoll{100};
+
+}  // namespace
+
+ImportOps::ImportOps(ICollectionResolver& resolver, const RequestGuard& guard,
+                     const WritePath& write_path,
+                     std::shared_ptr<compute::QueryExecutor> query_executor,
+                     std::shared_ptr<storage::BulkImporter> bulk_importer)
+    : resolver_(resolver),
+      guard_(guard),
+      write_path_(write_path),
+      query_executor_(std::move(query_executor)),
+      bulk_importer_(std::move(bulk_importer)) {}
+
+grpc::Status ImportOps::BulkImport(const rpc::PrimaryTermFromHeader& header,
+                                   const proto::BulkImportRequest& request,
                                    proto::BulkImportResponse* response) {
   if (request.collection_name().empty()) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "collection_name is required");
@@ -42,8 +59,25 @@ grpc::Status ImportOps::BulkImport(const proto::BulkImportRequest& request,
     return rpc::ToGrpcStatus(space.status());
   }
 
-  auto result = bulk_importer_->StartImport(request.collection_name(), *collection_id,
-                                            space->dimension, request.source_uri());
+  auto shard_segments = resolver_.GetSegmentIds(request.collection_name());
+  if (!shard_segments.ok()) {
+    return rpc::ToGrpcStatus(shard_segments.status());
+  }
+
+  const auto num_shards = static_cast<uint32_t>(shard_segments->size());
+  {
+    // The import itself is no running write: it can take hours, and a primary
+    // swap must not wait for it.
+    WritePath::RunningWrites running;
+    RETURN_IF_ERROR(write_path_.BeginWriteToAll(header, num_shards, &running));
+  }
+
+  auto result = bulk_importer_->StartImport(
+      request.collection_name(), *collection_id, space->dimension, num_shards, request.source_uri(),
+      [this, id = *collection_id, num_shards](absl::FunctionRef<absl::Status()> add,
+                                              const std::atomic<bool>& cancelled) {
+        return Commit(id, num_shards, add, cancelled);
+      });
 
   if (!result.ok()) {
     return rpc::ToGrpcStatus(result.status());
@@ -52,6 +86,32 @@ grpc::Status ImportOps::BulkImport(const proto::BulkImportRequest& request,
   response->set_import_id(*result);
   response->set_message("Import job started");
   return grpc::Status::OK;
+}
+
+absl::Status ImportOps::Commit(core::CollectionId collection_id, uint32_t num_shards,
+                               absl::FunctionRef<absl::Status()> add,
+                               const std::atomic<bool>& cancelled) const {
+  WritePath::RunningWrites running;
+  auto gate = write_path_.BeginWriteToAll({}, num_shards, &running);
+  while (gate.error_code() == grpc::StatusCode::RESOURCE_EXHAUSTED) {
+    // A backup ends soon, and the import has all its vectors ready.
+    running.clear();
+    if (cancelled.load()) return absl::CancelledError("Import cancelled by user");
+    std::this_thread::sleep_for(kFrozenShardPoll);
+    gate = write_path_.BeginWriteToAll({}, num_shards, &running);
+  }
+  if (!gate.ok()) {
+    return absl::AbortedError(
+        absl::StrCat("The collection moved to another data node during the import, so it did not "
+                     "get the vectors. Start the import again (",
+                     gate.error_message(), ")"));
+  }
+  RETURN_IF_ERROR(add());
+  // A search before the end of the import must not hide its vectors.
+  if (auto* cache = query_executor_->GetCache()) {
+    cache->InvalidateCollection(core::ToUInt32(collection_id));
+  }
+  return absl::OkStatus();
 }
 
 grpc::Status ImportOps::GetImportStatus(const proto::GetImportStatusRequest& request,

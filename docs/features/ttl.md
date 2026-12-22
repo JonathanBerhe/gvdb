@@ -8,9 +8,9 @@ Attach a time-to-live to individual vectors. Expired vectors are skipped at quer
 - **Regulatory retention** windows
 - **A/B embeddings** that age out after an experiment
 
-## Insert with TTL
+## Write with TTL
 
-Pass a per-vector `ttl_seconds` list to `insert`. The TTL is a **relative duration** (seconds from now) — a value of `0` means "no expiration":
+Pass a per-vector `ttl_seconds` list to `insert`, `upsert` or `stream_insert`. An upsert replaces the whole record, so an upsert without a TTL removes the old one. The TTL is a **relative duration** (seconds from now) — a value of `0` means "no expiration":
 
 ```python
 from gvdb import GVDBClient
@@ -41,8 +41,8 @@ A background thread in each `gvdb-single-node` and `gvdb-data-node` process scan
 
 ## Guarantees
 
-- **Atomic insert + TTL**: expiry is part of the same WAL entry as the vector.
-- **Serialization-safe**: expired vectors survive flush/reload and are filtered consistently.
+- **Atomic insert + TTL**: the expiry time is in the same record of the [write-ahead log](persistence.md#write-ahead-log) as the vector.
+- **Restart-safe**: expiry times survive a flush and a restart.
 - **No double-delete**: the sweep is idempotent.
 
 ## See also

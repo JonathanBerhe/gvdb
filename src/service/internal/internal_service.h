@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <memory>
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/shard_manager.h"
@@ -54,6 +55,9 @@ struct InternalServiceOptions {
   // PreparePromote change. Null makes these RPCs return
   // FAILED_PRECONDITION (coordinator, query node).
   cluster::PrimaryTermTracker* primary_term_tracker = nullptr;
+  // PausePrimary waits this long for the running writes of the shard. The
+  // coordinator waits 30 seconds for its answer.
+  std::chrono::milliseconds running_write_limit{20'000};
   // The backup write fence of FreezeWrites and UnfreezeWrites. Null makes
   // these RPCs return UNIMPLEMENTED.
   cluster::ShardWriteGate* shard_write_gate = nullptr;
@@ -82,16 +86,16 @@ class InternalService final : public proto::internal::InternalService::Service {
                                proto::internal::RebalanceShardsResponse* response) override;
 
   // =========================================================================
-  // Segment Replication (Data Node → Data Node)
+  // Segment Replication (Coordinator → Data Nodes)
   // =========================================================================
 
   grpc::Status ReplicateSegment(grpc::ServerContext* context,
-                                const proto::internal::ReplicateSegmentRequest* request,
+                                grpc::ServerReader<proto::internal::SegmentPart>* reader,
                                 proto::internal::ReplicateSegmentResponse* response) override;
 
   grpc::Status GetSegment(grpc::ServerContext* context,
                           const proto::internal::GetSegmentRequest* request,
-                          proto::internal::GetSegmentResponse* response) override;
+                          grpc::ServerWriter<proto::internal::SegmentPart>* writer) override;
 
   grpc::Status ListSegments(grpc::ServerContext* context,
                             const proto::internal::ListSegmentsRequest* request,
@@ -124,6 +128,10 @@ class InternalService final : public proto::internal::InternalService::Service {
   grpc::Status ExecuteShardQuery(grpc::ServerContext* context,
                                  const proto::internal::ExecuteShardQueryRequest* request,
                                  proto::internal::ExecuteShardQueryResponse* response) override;
+
+  grpc::Status ExecuteHybridShardQuery(
+      grpc::ServerContext* context, const proto::internal::ExecuteHybridShardQueryRequest* request,
+      proto::internal::ExecuteHybridShardQueryResponse* response) override;
 
   // =========================================================================
   // Health Monitoring (All Nodes → Coordinator)
@@ -198,6 +206,10 @@ class InternalService final : public proto::internal::InternalService::Service {
                               proto::internal::UnfreezeWritesResponse* response) override;
 
  private:
+  // Puts a copy of a segment into the store, and on the disk. Refuses it when
+  // this node is the primary of the shard.
+  absl::Status InstallCopy(std::unique_ptr<storage::Segment> segment);
+
   std::shared_ptr<cluster::ShardManager> shard_manager_;
   std::shared_ptr<storage::ISegmentStore> segment_store_;
   std::shared_ptr<compute::QueryExecutor> query_executor_;
@@ -208,6 +220,7 @@ class InternalService final : public proto::internal::InternalService::Service {
   std::shared_ptr<storage::BackupManager> backup_manager_;
   std::shared_ptr<storage::RestoreManager> restore_manager_;
   cluster::PrimaryTermTracker* primary_term_tracker_;
+  std::chrono::milliseconds running_write_limit_;
   cluster::ShardWriteGate* shard_write_gate_;
 };
 

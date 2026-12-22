@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 
+#include "common/collection_gauges.h"
 #include "prometheus/counter.h"
 #include "prometheus/exposer.h"
 #include "prometheus/gauge.h"
@@ -115,17 +116,10 @@ class MetricsRegistry {
   // ============================================================================
 
   /**
-   * @brief Update total vector count gauge
-   * @param collection_name Collection name
-   * @param count Current vector count
+   * @brief The gauges of the collections and their vectors. They are empty
+   *        until a program sets their source.
    */
-  void SetVectorCount(const std::string& collection_name, uint64_t count);
-
-  /**
-   * @brief Update collection count gauge
-   * @param count Current collection count
-   */
-  void SetCollectionCount(uint64_t count);
+  CollectionGauges& Collections() { return *collection_gauges_; }
 
   /**
    * @brief Update the gauge of tiered-storage uploads that have failed and are
@@ -208,6 +202,7 @@ class MetricsRegistry {
   ~MetricsRegistry();
 
   std::shared_ptr<prometheus::Registry> registry_;
+  std::shared_ptr<CollectionGauges> collection_gauges_ = std::make_shared<CollectionGauges>();
   std::unique_ptr<prometheus::Exposer> exposer_;
 
   // Request counters
@@ -229,8 +224,6 @@ class MetricsRegistry {
   prometheus::Family<prometheus::Histogram>* insert_batch_size_;
 
   // System gauges
-  prometheus::Family<prometheus::Gauge>* vector_count_;
-  prometheus::Family<prometheus::Gauge>* collection_count_;
   prometheus::Family<prometheus::Gauge>* tiered_upload_failed_pending_;
 
   // Auto-rebalance counters

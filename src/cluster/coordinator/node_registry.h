@@ -66,6 +66,11 @@ class NodeRegistry {
   // Register or update a node from heartbeat
   void UpdateNode(const proto::internal::NodeInfo& node_info);
 
+  // Makes DetectFailedNodes report the node if it sends no heartbeat within
+  // `time`. Nothing else in the registry shows the node before its first
+  // heartbeat. No effect on a node that is registered.
+  void ExpectNode(uint32_t node_id, std::chrono::milliseconds time);
+
   // Get information about a specific node
   bool GetNode(uint32_t node_id, RegisteredNode* node) const;
 
@@ -81,6 +86,10 @@ class NodeRegistry {
   // Get only nodes that are healthy AND not draining. Prefer this when
   // selecting targets for new work (insert, query routing, replica placement).
   std::vector<RegisteredNode> GetRoutableNodesByType(proto::internal::NodeType type) const;
+
+  // Whether the node sent a heartbeat within the timeout. A node that drains
+  // is healthy too.
+  bool IsNodeHealthy(uint32_t node_id) const;
 
   // Convenience: "is this specific node routable right now?" using the
   // registry's configured heartbeat timeout. Callers that only have a node_id
@@ -109,12 +118,23 @@ class NodeRegistry {
   };
   ClusterStats GetClusterStats() const;
 
-  // Check for failed nodes and return their IDs
-  std::vector<uint32_t> DetectFailedNodes();
+  struct FailedNode {
+    uint32_t node_id = 0;
+    // The calls of DetectFailedNodes in a row that found the node down.
+    uint64_t passes = 0;
+  };
+  // Returns the nodes without a heartbeat in time.
+  std::vector<FailedNode> DetectFailedNodes();
 
  private:
   mutable std::shared_mutex mutex_;
   std::unordered_map<uint32_t, RegisteredNode> nodes_;
+  // The nodes of ExpectNode that sent no heartbeat yet.
+  struct ExpectedNode {
+    std::chrono::steady_clock::time_point due;
+    uint64_t missed_passes = 0;
+  };
+  std::unordered_map<uint32_t, ExpectedNode> expected_;
   std::chrono::milliseconds heartbeat_timeout_;
   Clock clock_;
 };

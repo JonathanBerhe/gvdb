@@ -8,6 +8,7 @@
 #include "storage/segment/tiered_segment_manager.h"
 #include "index/index_factory.h"
 #include "storage/objstore/object_store.h"
+#include "support/hooked_object_store.h"
 #include "support/temp_dir.h"
 #include "support/vectors.h"
 #include "support/wait.h"
@@ -20,9 +21,12 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace gvdb::storage {
@@ -132,6 +136,61 @@ class BlockingObjectStore : public InMemoryObjectStore {
   bool released_ = false;
 };
 
+void CopyObjects(InMemoryObjectStore& source, InMemoryObjectStore& target) {
+  const auto keys = source.ListObjects("");
+  REQUIRE(keys.ok());
+  for (const auto& key : *keys) {
+    const auto data = source.GetObject(key);
+    REQUIRE(data.ok());
+    REQUIRE(target.PutObject(key, *data).ok());
+  }
+}
+
+// The objects of another store, and a count of the file uploads. The caller
+// shares the count, so it can read it after the manager and the store are gone.
+class CountingObjectStore : public InMemoryObjectStore {
+ public:
+  CountingObjectStore(InMemoryObjectStore& source, std::shared_ptr<std::atomic<int>> file_uploads)
+      : file_uploads_(std::move(file_uploads)) {
+    CopyObjects(source, *this);
+  }
+
+  absl::Status PutObjectFromFile(const std::string& key,
+                                 const std::string& local_file_path) override {
+    file_uploads_->fetch_add(1);
+    return InMemoryObjectStore::PutObjectFromFile(key, local_file_path);
+  }
+
+ private:
+  std::shared_ptr<std::atomic<int>> file_uploads_;
+};
+
+// Object store that can refuse the reads and the writes of the manifest. The
+// other objects are not affected.
+class ManifestOutageObjectStore : public InMemoryObjectStore {
+ public:
+  void RefuseReads(bool refuse) { refuse_reads_.store(refuse); }
+  void RefuseNextWrite() { refuse_next_write_.store(true); }
+
+  absl::StatusOr<std::string> GetObject(const std::string& key) override {
+    if (key == kManifestKey && refuse_reads_.load()) {
+      return absl::UnavailableError("injected manifest read failure");
+    }
+    return InMemoryObjectStore::GetObject(key);
+  }
+
+  absl::Status PutObject(const std::string& key, const std::string& data) override {
+    if (key == kManifestKey && refuse_next_write_.exchange(false)) {
+      return absl::UnavailableError("injected manifest write failure");
+    }
+    return InMemoryObjectStore::PutObject(key, data);
+  }
+
+ private:
+  std::atomic<bool> refuse_reads_{false};
+  std::atomic<bool> refuse_next_write_{false};
+};
+
 struct TieredTest {
   // Holds the local and the cache folder, and removes both at the end.
   test::ScopedTempDir temp_dir_{"gvdb_tiered_test"};
@@ -158,10 +217,11 @@ struct TieredTest {
 
   template <typename Store>
   TieredWith<Store> MakeTieredOver(std::unique_ptr<Store> object_store, int upload_threads,
-                                   std::chrono::milliseconds retry_delay) {
+                                   std::chrono::milliseconds retry_delay,
+                                   size_t cache_bytes = size_t{256} * 1024 * 1024) {
     auto* store_ptr = object_store.get();
     auto local = std::make_unique<SegmentManager>(test_dir_, index_factory_.get());
-    auto cache = std::make_unique<SegmentCache>(cache_dir_, 256 * 1024 * 1024);
+    auto cache = std::make_unique<SegmentCache>(cache_dir_, cache_bytes);
     auto tiered = std::make_unique<TieredSegmentManager>(std::move(local), std::move(object_store),
                                                          std::move(cache), kPrefix, upload_threads,
                                                          retry_delay);
@@ -181,6 +241,41 @@ struct TieredTest {
                                                std::chrono::milliseconds retry_delay) {
     return MakeTieredOver(std::make_unique<FlakyObjectStore>(put_failures),
                           /*upload_threads=*/1, retry_delay);
+  }
+
+  // The room that `segments` segments of MakeRemoteOnly need in the cache.
+  size_t CacheBytesFor(size_t segments) const {
+    return segments * 10 * static_cast<size_t>(dimension_) * sizeof(float);
+  }
+
+  // A manager after a restart on a new local disk: `segments` segments of 10
+  // vectors each are only in its object store.
+  TieredWith<test::HookedObjectStore> MakeRemoteOnly(size_t segments,
+                                                     size_t cache_bytes = size_t{256} * 1024 *
+                                                                          1024) {
+    auto objects = std::make_unique<test::HookedObjectStore>();
+    {
+      auto [tiered, store] = MakeTieredWithStore();
+      for (size_t i = 0; i < segments; ++i) {
+        const auto id = SealOneSegment(*tiered, 10, /*first_id=*/(i * 10) + 1);
+        REQUIRE(tiered->FlushSegment(id).ok());
+      }
+      REQUIRE_EQ(WaitForManifestEntries(*store, segments).size(), segments);
+      CopyObjects(*store, *objects);
+    }
+    std::filesystem::remove_all(test_dir_);
+    std::filesystem::create_directories(test_dir_);
+    auto remote_only = MakeTieredOver(std::move(objects), /*upload_threads=*/1,
+                                      std::chrono::seconds(3), cache_bytes);
+    REQUIRE(remote_only.tiered->LoadAllSegments().ok());
+    REQUIRE_EQ(remote_only.tiered->GetCollectionSegments(collection_id_).size(), segments);
+    return remote_only;
+  }
+
+  absl::StatusOr<size_t> CountFound(TieredSegmentManager& tiered) {
+    const auto found = tiered.SearchCollection(collection_id_, MakeVectors(1)[0], /*k=*/1000);
+    if (!found.ok()) return found.status();
+    return found->entries.size();
   }
 
   core::IndexConfig FlatIndexConfig() const {
@@ -263,6 +358,265 @@ TEST_CASE_FIXTURE(TieredTest, "ManifestDiscovery") {
   auto entries = WaitForManifestEntries(*store1, 1);
   REQUIRE_EQ(entries.size(), 1);
   CHECK_EQ(entries[0].vector_count, 50);
+}
+
+TEST_CASE_FIXTURE(TieredTest,
+                  "An upload keeps the entries of a manifest that startup did not read") {
+  ManifestEntry uploaded;
+  uploaded.segment_id = 7;
+  uploaded.collection_id = 9;
+  uploaded.dimension = dimension_;
+  uploaded.vector_count = 50;
+  auto [tiered, store] = MakeTieredOver(std::make_unique<ManifestOutageObjectStore>(),
+                                        /*upload_threads=*/1, std::chrono::milliseconds(10));
+  REQUIRE(store->PutObject(kManifestKey, SegmentManifest::Serialize({uploaded})).ok());
+
+  // The object store does not answer at startup, nor for the first upload.
+  store->RefuseReads(true);
+  REQUIRE(tiered->LoadAllSegments().ok());
+  const auto flushed = FlushOneSegment(*tiered, 20);
+  REQUIRE(test::WaitFor([&, &tiered = tiered] { return !tiered->GetFailedUploads().empty(); }));
+
+  store->RefuseReads(false);
+  const auto entries = WaitForManifestEntries(*store, 2);
+  REQUIRE_EQ(entries.size(), 2);
+  CHECK_EQ(entries[0].segment_id, 7);
+  CHECK_EQ(entries[1].segment_id, core::ToUInt32(flushed));
+  // The late read also finds the segment that is only in the object store.
+  CHECK_EQ(tiered->GetCollectionSegments(core::MakeCollectionId(9)).size(), 1);
+}
+
+TEST_CASE_FIXTURE(TieredTest, "An upload whose manifest entry is not written runs again") {
+  auto [tiered, store] = MakeTieredOver(std::make_unique<ManifestOutageObjectStore>(),
+                                        /*upload_threads=*/1, std::chrono::milliseconds(10));
+  store->RefuseNextWrite();
+  const auto flushed = FlushOneSegment(*tiered, 20);
+
+  const auto entries = WaitForManifestEntries(*store, 1);
+  REQUIRE_EQ(entries.size(), 1);
+  CHECK_EQ(entries[0].segment_id, core::ToUInt32(flushed));
+}
+
+TEST_CASE_FIXTURE(TieredTest, "A new segment does not take the id of an uploaded one") {
+  // The manifest lists a segment that is not on the local disk, for example
+  // because the disk is new.
+  ManifestEntry uploaded;
+  uploaded.segment_id = core::kFirstStoreSegmentId + 1'000'000'005;
+  uploaded.collection_id = core::ToUInt32(collection_id_);
+  uploaded.dimension = dimension_;
+  uploaded.vector_count = 50;
+  auto object_store = std::make_unique<InMemoryObjectStore>();
+  REQUIRE(object_store->PutObject(kManifestKey, SegmentManifest::Serialize({uploaded})).ok());
+
+  auto tiered =
+      MakeTieredOver(std::move(object_store), /*upload_threads=*/1, std::chrono::seconds(3)).tiered;
+  REQUIRE(tiered->LoadAllSegments().ok());
+  const auto created = tiered->CreateSegment(collection_id_, dimension_, metric_);
+  REQUIRE(created.ok());
+  CHECK_EQ(core::ToUInt32(*created), uploaded.segment_id + 1);
+}
+
+TEST_CASE_FIXTURE(TieredTest, "ListSegments does not load a segment that is only remote") {
+  ManifestEntry uploaded;
+  uploaded.segment_id = 7;
+  uploaded.collection_id = core::ToUInt32(collection_id_);
+  uploaded.dimension = dimension_;
+  uploaded.vector_count = 50;
+  // The manifest is the only object, so a load of the segment would fail.
+  auto object_store = std::make_unique<InMemoryObjectStore>();
+  REQUIRE(object_store->PutObject(kManifestKey, SegmentManifest::Serialize({uploaded})).ok());
+  auto tiered =
+      MakeTieredOver(std::move(object_store), /*upload_threads=*/1, std::chrono::seconds(3)).tiered;
+  REQUIRE(tiered->LoadAllSegments().ok());
+
+  const auto counts = tiered->ListSegments();
+  REQUIRE_EQ(counts.size(), 1);
+  CHECK_EQ(counts[0].segment_id, core::MakeSegmentId(7));
+  CHECK_EQ(counts[0].collection_id, collection_id_);
+  CHECK_EQ(counts[0].vectors, 50);
+}
+
+TEST_CASE_FIXTURE(TieredTest, "A collection that is only remote takes the segments of an import") {
+  auto tiered = MakeRemoteOnly(1).tiered;
+
+  auto segment = tiered->MakeSegment(collection_id_, 0);
+  REQUIRE(segment.ok());
+  CHECK_EQ((*segment)->GetDimension(), dimension_);
+  REQUIRE((*segment)->AddVectors(MakeVectors(5), MakeIds(5, 101)).ok());
+  std::vector<std::unique_ptr<Segment>> segments;
+  segments.push_back(std::move(*segment));
+  REQUIRE(tiered->AddSegments(std::move(segments)).ok());
+  CHECK_EQ(tiered->GetCollectionSegments(collection_id_).size(), 2);
+}
+
+TEST_CASE_FIXTURE(TieredTest, "An import does not take a segment that does not load for none") {
+  auto [tiered, store] = MakeRemoteOnly(1);
+  store->on_download = [](const std::string& /*key*/) {
+    return absl::InternalError("injected download failure");
+  };
+  CHECK(absl::IsUnavailable(tiered->MakeSegment(collection_id_, 0).status()));
+}
+
+TEST_CASE_FIXTURE(TieredTest, "A search does not skip a segment that does not load") {
+  auto [tiered, store] = MakeRemoteOnly(2);
+  const auto ids = tiered->GetCollectionSegments(collection_id_);
+  store->on_download = [&](const std::string& key) -> absl::Status {
+    if (!key.starts_with(SegmentKeyPrefix(ids[1]))) return absl::OkStatus();
+    return absl::InternalError("injected download failure");
+  };
+  const auto during_outage = CountFound(*tiered);
+  CHECK(absl::IsUnavailable(during_outage.status()));
+  CHECK(during_outage.status().message().contains("injected download failure"));
+
+  store->on_download = nullptr;
+  const auto after_outage = CountFound(*tiered);
+  REQUIRE(after_outage.ok());
+  CHECK_EQ(*after_outage, 20);
+}
+
+TEST_CASE_FIXTURE(TieredTest, "A segment whose files are gone is not an empty one") {
+  auto [tiered, store] = MakeRemoteOnly(1);
+  const auto id = tiered->GetCollectionSegments(collection_id_)[0];
+  REQUIRE(store->DeleteObject(SegmentKeyPrefix(id) + "vectors.bin").ok());
+  CHECK(absl::IsUnavailable(CountFound(*tiered).status()));
+}
+
+TEST_CASE_FIXTURE(TieredTest, "A restart does not use the files of a download that stopped") {
+  auto objects = std::make_unique<InMemoryObjectStore>();
+  {
+    auto [tiered, store] = MakeRemoteOnly(1);
+    store->on_download = [](const std::string& key) -> absl::Status {
+      if (key.ends_with("/metadata.txt")) return absl::OkStatus();
+      return absl::InternalError("injected download failure");
+    };
+    CHECK_FALSE(CountFound(*tiered).ok());
+    CopyObjects(*store, *objects);
+  }
+  auto tiered =
+      MakeTieredOver(std::move(objects), /*upload_threads=*/1, std::chrono::seconds(3)).tiered;
+  REQUIRE(tiered->LoadAllSegments().ok());
+  const auto segments = tiered->ListSegments();
+  REQUIRE_EQ(segments.size(), 1);
+  CHECK_EQ(segments[0].vectors, 10);
+  const auto found = CountFound(*tiered);
+  REQUIRE(found.ok());
+  CHECK_EQ(*found, 10);
+}
+
+TEST_CASE_FIXTURE(TieredTest, "Readers that load a segment at the same time all get it") {
+  auto [tiered, store] = MakeRemoteOnly(1);
+  const auto id = tiered->GetCollectionSegments(collection_id_)[0];
+  std::atomic<int> downloads{0};
+  store->on_download = [&](const std::string& /*key*/) {
+    downloads.fetch_add(1);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    return absl::OkStatus();
+  };
+  std::atomic<int> loaded{0};
+  {
+    std::vector<std::thread> readers;
+    readers.reserve(8);
+    for (int i = 0; i < 8; ++i) {
+      readers.emplace_back([&] {
+        if (tiered->GetSegment(id).ok()) loaded.fetch_add(1);
+      });
+    }
+    for (auto& reader : readers) reader.join();
+  }
+  CHECK_EQ(loaded.load(), 8);
+  CHECK_EQ(downloads.load(), 3);  // one for each file
+}
+
+TEST_CASE_FIXTURE(TieredTest, "A search covers more segments than the cache can hold") {
+  auto tiered = MakeRemoteOnly(3, CacheBytesFor(1)).tiered;
+  const auto found = CountFound(*tiered);
+  REQUIRE(found.ok());
+  CHECK_EQ(*found, 30);
+}
+
+TEST_CASE_FIXTURE(TieredTest,
+                  "The cache drops the segment that was not read for the longest time") {
+  auto [tiered, store] = MakeRemoteOnly(3, CacheBytesFor(2));
+  const auto ids = tiered->GetCollectionSegments(collection_id_);
+  std::set<std::string> downloaded;
+  store->on_download = [&](const std::string& key) {
+    downloaded.insert(key.substr(0, key.rfind('/') + 1));
+    return absl::OkStatus();
+  };
+  // The third load needs room, and the first segment was read again.
+  for (const auto i : {0, 1, 0, 2}) REQUIRE(tiered->GetSegment(ids[i]).ok());
+  REQUIRE_EQ(downloaded.size(), 3);
+
+  downloaded.clear();
+  REQUIRE(tiered->GetSegment(ids[0]).ok());
+  CHECK(downloaded.empty());
+  REQUIRE(tiered->GetSegment(ids[1]).ok());
+  CHECK_EQ(downloaded, std::set{SegmentKeyPrefix(ids[1])});
+}
+
+TEST_CASE_FIXTURE(TieredTest, "A drop waits for the load of its segment") {
+  auto [tiered, store] = MakeRemoteOnly(1);
+  const auto id = tiered->GetCollectionSegments(collection_id_)[0];
+  std::thread dropper;
+  store->on_download = [&, &manager = *tiered](const std::string& /*key*/) {
+    if (dropper.joinable()) return absl::OkStatus();
+    dropper = std::thread([&] { (void)manager.DropSegment(id, /*delete_files=*/true); });
+    // Time for the drop to delete the objects, when it does not wait.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    return absl::OkStatus();
+  };
+  CHECK(tiered->GetSegment(id).ok());
+  REQUIRE(dropper.joinable());
+  dropper.join();
+  CHECK(tiered->GetCollectionSegments(collection_id_).empty());
+}
+
+TEST_CASE_FIXTURE(TieredTest, "A new copy of a segment replaces the uploaded one") {
+  auto [tiered, store] = MakeTieredWithStore();
+  const auto seg_id = FlushOneSegment(*tiered, 10);
+  REQUIRE_EQ(WaitForManifestEntries(*store, 1).size(), 1);
+
+  Segment source(seg_id, collection_id_, dimension_, metric_);
+  REQUIRE(source.AddVectors(MakeVectors(20), MakeIds(20)).ok());
+  auto copy = Segment::DeserializeFromBytes(*source.SerializeToBytes());
+  REQUIRE(copy.ok());
+  REQUIRE(tiered->ReplaceSegment(std::move(*copy), [] { return absl::OkStatus(); }).ok());
+
+  // The object store does not keep the old one.
+  CHECK(WaitForManifestEntries(*store, 0).empty());
+  CHECK(store->ListObjects(SegmentKeyPrefix(seg_id))->empty());
+
+  // The new one gets its own upload after its flush.
+  REQUIRE(tiered->SealSegment(seg_id, FlatIndexConfig()).ok());
+  REQUIRE(tiered->FlushSegment(seg_id).ok());
+  const auto entries = WaitForManifestEntries(*store, 1);
+  REQUIRE_EQ(entries.size(), 1);
+  CHECK_EQ(entries[0].vector_count, 20);
+  CHECK_EQ(entries[0].version, source.GetVersion());
+}
+
+TEST_CASE_FIXTURE(TieredTest, "A refused copy does not stop the upload of a segment") {
+  auto parts = MakeTieredOver(std::make_unique<BlockingObjectStore>(), /*upload_threads=*/1,
+                              std::chrono::minutes(5));
+  const auto seg_id = FlushOneSegment(*parts.tiered, 10);
+  REQUIRE(test::WaitFor([&] { return parts.store->Blocked(); }));
+
+  Segment source(seg_id, collection_id_, dimension_, metric_);
+  REQUIRE(source.AddVectors(MakeVectors(20), MakeIds(20)).ok());
+  auto copy = Segment::DeserializeFromBytes(*source.SerializeToBytes());
+  REQUIRE(copy.ok());
+  std::thread release([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    parts.store->Release();
+  });
+  const auto status = parts.tiered->ReplaceSegment(
+      std::move(*copy), [] { return absl::FailedPreconditionError("not now"); });
+  release.join();
+  CHECK_EQ(status.message(), "not now");
+
+  const auto entries = WaitForManifestEntries(*parts.store, 1);
+  REQUIRE_EQ(entries.size(), 1);
+  CHECK_EQ(entries[0].vector_count, 10);
 }
 
 TEST_CASE_FIXTURE(TieredTest, "DropUploadedSegmentRemovesRemoteCopy") {
@@ -513,6 +867,45 @@ TEST_CASE_FIXTURE(TieredTest, "StartupRedrivesUnuploadedSegments") {
   CHECK(uploaded);
   CHECK(store2->ObjectCount() > 0);
   CHECK(tiered2->GetFailedUploads().empty());
+}
+
+TEST_CASE_FIXTURE(TieredTest, "RestartUploadsOnlyWhatTheManifestDoesNotDescribe") {
+  auto [first, first_store] = MakeTieredWithStore();
+  const auto seg_id = FlushOneSegment(*first, 20);
+  auto entries = WaitForManifestEntries(*first_store, 1);
+  REQUIRE_EQ(entries.size(), 1);
+
+  auto uploads = std::make_shared<std::atomic<int>>(0);
+  const auto restart = [&] {
+    return MakeTieredOver(std::make_unique<CountingObjectStore>(*first_store, uploads),
+                          /*upload_threads=*/1, std::chrono::seconds(3));
+  };
+
+  SUBCASE("an uploaded segment is not uploaded again") {
+    auto parts = restart();
+    REQUIRE(parts.tiered->LoadAllSegments().ok());
+    CHECK_EQ(parts.tiered->GetSegmentCount(), 1);
+    CHECK_EQ(parts.tiered->GetCollectionSegments(collection_id_).size(), 1);
+    // The destructor waits for the uploads in the pool.
+    parts.tiered.reset();
+    CHECK_EQ(uploads->load(), 0);
+  }
+  SUBCASE("a drop removes the uploaded segment from the bucket") {
+    auto parts = restart();
+    REQUIRE(parts.tiered->LoadAllSegments().ok());
+    REQUIRE(parts.tiered->DropSegment(seg_id, /*delete_files=*/true).ok());
+    CHECK_EQ(parts.tiered->GetSegmentCount(), 0);
+    CHECK(WaitForManifestEntries(*parts.store, 0).empty());
+    CHECK(parts.store->ListObjects(SegmentKeyPrefix(seg_id))->empty());
+  }
+  SUBCASE("a segment that differs from its entry is uploaded") {
+    entries[0].version += 1;
+    REQUIRE(first_store->PutObject(kManifestKey, SegmentManifest::Serialize(entries)).ok());
+    auto parts = restart();
+    REQUIRE(parts.tiered->LoadAllSegments().ok());
+    parts.tiered.reset();
+    CHECK_GT(uploads->load(), 0);
+  }
 }
 
 }  // namespace

@@ -8,8 +8,10 @@ gvdb_add_library(service
   SOURCES
     vectordb/vectordb_service.cpp
     vectordb/request_guard.cpp
+    vectordb/request_checks.cpp
     vectordb/segment_locator.cpp
     vectordb/write_path.cpp
+    vectordb/hybrid_search.cpp
     vectordb/read_path.cpp
     vectordb/collection_admin.cpp
     vectordb/backup_ops.cpp
@@ -27,6 +29,7 @@ gvdb_add_library(service
     internal/coordinator_handlers.cpp
     internal/data_node_handlers.cpp
     proxy/proxy_service.cpp
+    proxy/shard_parts.cpp
   PUBLIC_DEPS
     gvdb::core
     gvdb::auth

@@ -80,10 +80,19 @@ helm upgrade gvdb oci://ghcr.io/jonathanberhe/charts/gvdb \
 
 Collections are distributed across data nodes using consistent hashing (150 virtual nodes). No manual shard configuration — the coordinator assigns shards on collection creation and rebalances when nodes join or leave.
 
+A collection has one shard by default. To spread its vectors over several data nodes, set `num_shards` when you create it. The proxy then splits each get, list and write by shard and merges the answers. A query node does the same for each search.
+
+- A get, a list, a search, a range search or a hybrid search needs an answer from each shard that it reads. If the primary data node of a shard does not answer within 2 seconds, the request goes to a replica. If no data node of a shard answers, the request fails, because a result without that shard looks complete. The time limit for each shard is 5 seconds for a get or a list and 10 seconds for a search.
+- A write to several shards is not atomic. If some shards fail, the other shards keep their part, and the error message says how many shards failed. You can send the same `upsert` or `delete` again. An `insert` fails with `INTERNAL` in this case, because a second `insert` adds the written vectors twice.
+- The limits of a request (50,000 vectors in an `insert`, 10,000 IDs in a `get` or a `delete`) count the whole request, not the part of one shard.
+
 ## Replication and fault tolerance
 
 - Data nodes replicate segments for durability; replica count is configurable per collection.
-- The coordinator auto-detects node failures via heartbeat and promotes replicas.
+- If a data node sends no heartbeat for 30 seconds, the coordinator gives each of its primary shards to a healthy replica. If that fails, or if no replica is healthy, the coordinator tries again at each health check (every 5 seconds). The shard takes no writes until then.
+- After a restart, the coordinator waits 5 minutes for the first heartbeat of each data node that has shards, because the data nodes can restart at the same time. Then it replaces the nodes that did not come back.
+- If a shard has fewer replicas than its collection asks for, the coordinator copies the shard to another healthy data node.
+- When a data node shuts down, the coordinator first gives each of its primary shards to a replica. The shard takes no writes while the replica gets the last changes. The proxy tries a write again for a short time, and then it returns an error, so your client must be able to repeat a write.
 
 ## Persistence and tiered storage
 

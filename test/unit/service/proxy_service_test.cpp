@@ -3,7 +3,9 @@
 
 #include <doctest/doctest.h>
 #include <grpcpp/grpcpp.h>
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -15,6 +17,8 @@
 #include "auth/rbac.h"
 #include "internal.grpc.pb.h"
 #include "service/proxy/proxy_service.h"
+#include "service/proxy/shard_parts.h"
+#include "service/vectordb/request_checks.h"
 #include "storage/import/import_id.h"
 #include "support/grpc_server.h"
 #include "vectordb.grpc.pb.h"
@@ -163,10 +167,13 @@ class MockDataNodeService : public proto::VectorDBService::Service {
   std::atomic<int> get_calls{0};
   std::atomic<int> delete_calls{0};
   std::atomic<int> update_metadata_calls{0};
+  // Writes of an id below this value fail with UNAVAILABLE.
+  std::atomic<uint64_t> first_writable_id{0};
 
   grpc::Status Insert(grpc::ServerContext* /*context*/, const proto::InsertRequest* request,
                       proto::InsertResponse* response) override {
     insert_calls++;
+    if (request->vectors(0).id() < first_writable_id) return Unavailable();
     response->set_inserted_count(request->vectors_size());
     return grpc::Status::OK;
   }
@@ -183,8 +190,13 @@ class MockDataNodeService : public proto::VectorDBService::Service {
   grpc::Status Delete(grpc::ServerContext* /*context*/, const proto::DeleteRequest* request,
                       proto::DeleteResponse* response) override {
     delete_calls++;
+    if (request->ids(0) < first_writable_id) return Unavailable();
     response->set_deleted_count(request->ids_size());
     return grpc::Status::OK;
+  }
+
+  static grpc::Status Unavailable() {
+    return grpc::Status(grpc::StatusCode::UNAVAILABLE, "the disk is full");
   }
 
   grpc::Status UpdateMetadata(grpc::ServerContext* /*context*/,
@@ -536,6 +548,101 @@ TEST_CASE_FIXTURE(ProxyServiceTest,
   auto status = proxy_service_->BulkImport(&context, &request, &response);
   CHECK_EQ(status.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
   CHECK_EQ(mock_data_node_->import_calls.load(), 0);
+}
+
+// ============================================================================
+// Requests for several shards
+// ============================================================================
+
+struct ShardedProxyServiceTest : ProxyServiceTest {
+  ShardedProxyServiceTest() { mock_coordinator_internal_->num_shards = 4; }
+
+  // One vector or id in each of the four shards.
+  grpc::Status Insert() {
+    grpc::ServerContext context;
+    proto::InsertRequest request;
+    request.set_collection_name("test_collection");
+    for (uint64_t id = 4; id < 8; ++id) request.add_vectors()->set_id(id);
+    proto::InsertResponse response;
+    return proxy_service_->Insert(&context, &request, &response);
+  }
+  grpc::Status Delete() {
+    grpc::ServerContext context;
+    proto::DeleteRequest request;
+    request.set_collection_name("test_collection");
+    for (uint64_t id = 4; id < 8; ++id) request.add_ids(id);
+    proto::DeleteResponse response;
+    return proxy_service_->Delete(&context, &request, &response);
+  }
+};
+
+TEST_CASE_FIXTURE(ShardedProxyServiceTest, "The error of a write says that some shards wrote") {
+  CHECK(Insert().ok());
+  CHECK(Delete().ok());
+
+  // Shards 0 and 1 fail. A client can send the same delete again, but not the
+  // same insert, so an insert gets an error that no client retries.
+  mock_data_node_->first_writable_id = 6;
+  auto status = Insert();
+  CHECK_EQ(status.error_code(), grpc::StatusCode::INTERNAL);
+  CHECK_EQ(status.error_message(),
+           "The insert failed on 2 of 4 shards, and the other shards wrote their part. The error "
+           "of shard 0: the disk is full");
+  status = Delete();
+  CHECK_EQ(status.error_code(), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(status.error_message(),
+           "The delete failed on 2 of 4 shards, and the other shards wrote their part. The error "
+           "of shard 0: the disk is full");
+
+  // Nothing is written, so the error is the one of the data node.
+  mock_data_node_->first_writable_id = 100;
+  for (const auto& all_failed : {Insert(), Delete()}) {
+    CHECK_EQ(all_failed.error_code(), grpc::StatusCode::UNAVAILABLE);
+    CHECK_EQ(all_failed.error_message(), "the disk is full");
+  }
+}
+
+// The limit counts the whole request. Each part is under the limit, or only
+// some of the parts are over it.
+TEST_CASE_FIXTURE(ShardedProxyServiceTest, "A request over the limit reaches no shard") {
+  using Code = grpc::StatusCode;
+  grpc::ServerContext context;
+  {
+    proto::InsertRequest request;
+    request.set_collection_name("test_collection");
+    for (uint64_t id = 0; id <= service::kMaxInsertBatch; ++id) request.add_vectors()->set_id(id);
+    proto::InsertResponse response;
+    CHECK_EQ(proxy_service_->Insert(&context, &request, &response).error_code(),
+             Code::INVALID_ARGUMENT);
+  }
+  {
+    proto::DeleteRequest request;
+    request.set_collection_name("test_collection");
+    for (uint64_t id = 0; id <= service::kMaxIdsPerRequest; ++id) request.add_ids(id);
+    proto::DeleteResponse response;
+    CHECK_EQ(proxy_service_->Delete(&context, &request, &response).error_code(),
+             Code::INVALID_ARGUMENT);
+  }
+  {
+    proto::GetRequest request;
+    request.set_collection_name("test_collection");
+    for (uint64_t id = 0; id <= service::kMaxIdsPerRequest; ++id) request.add_ids(id);
+    proto::GetResponse response;
+    CHECK_EQ(proxy_service_->Get(&context, &request, &response).error_code(),
+             Code::INVALID_ARGUMENT);
+  }
+  CHECK_EQ(mock_data_node_->insert_calls, 0);
+  CHECK_EQ(mock_data_node_->delete_calls, 0);
+  CHECK_EQ(mock_data_node_->get_calls, 0);
+}
+
+TEST_CASE("InParallel calls each index once") {
+  for (const size_t count : {0, 1, 5, 200}) {
+    CAPTURE(count);
+    std::vector<std::atomic<int>> calls(count);
+    service::InParallel(count, [&](size_t index) { calls[index]++; });
+    CHECK(std::ranges::all_of(calls, [](const auto& c) { return c == 1; }));
+  }
 }
 
 // ============================================================================

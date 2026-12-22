@@ -4,17 +4,19 @@
 #include "service/proxy/proxy_service.h"
 
 #include <algorithm>
-#include <thread>
+#include <chrono>
+#include <functional>
+#include <unordered_set>
 #include <utility>
 
 #include "absl/strings/str_cat.h"
 #include "common/logger.h"
 #include "core/status.h"
 #include "core/types.h"
-#include "rpc/collection_id_header.h"
 #include "rpc/dns_channel_args.h"
-#include "rpc/primary_term_header.h"
 #include "rpc/replica_fallback.h"
+#include "service/proxy/shard_parts.h"
+#include "service/vectordb/request_checks.h"
 #include "storage/import/import_id.h"
 
 namespace gvdb::service {
@@ -24,9 +26,13 @@ namespace {
 constexpr char kNoCoordinator[] = "No coordinator available";
 constexpr char kNoQueryNode[] = "No query node or data node available";
 
-template <typename Request, typename Response>
-using StubMethod = grpc::Status (proto::VectorDBService::Stub::*)(grpc::ClientContext*,
-                                                                  const Request&, Response*);
+// The deadline of a write of a batch of vectors to one shard, and of a small
+// write.
+constexpr std::chrono::milliseconds kBatchWriteDeadline{30'000};
+constexpr std::chrono::milliseconds kSmallWriteDeadline{5000};
+
+// The time that ReadFromShard shares out between the data nodes of a shard.
+constexpr std::chrono::milliseconds kReadBudget{5000};
 
 // Sends the request unchanged through `client` with a new client context.
 // Returns UNAVAILABLE with `unavailable` as the message when `client` is
@@ -117,42 +123,6 @@ proto::internal::InternalService::Stub* ProxyService::GetCoordinatorInternalClie
   return coordinator_internal_client_.get();
 }
 
-void ProxyService::WriteRoute::Stamp(grpc::ClientContext* context) const {
-  if (primary_term > 0) rpc::StampPrimaryTermHeader(context, primary_term);
-  rpc::StampCollectionIdHeader(context, collection_id);
-}
-
-ProxyService::WriteRoute ProxyService::RouteWriteToDataNode(const std::string& collection_name) {
-  // Ask the coordinator which data node owns this collection's shard
-  auto* internal_client = GetCoordinatorInternalClient();
-  if (!internal_client) {
-    return {};
-  }
-
-  // RouteQuery returns shard→node mappings. Writes always go to the primary.
-  proto::internal::RouteQueryRequest route_req;
-  route_req.set_collection_name(collection_name);
-  route_req.set_prefer_routable_replica(false);
-
-  proto::internal::RouteQueryResponse route_resp;
-  grpc::ClientContext ctx;
-  auto status = internal_client->RouteQuery(&ctx, route_req, &route_resp);
-
-  if (!status.ok() || route_resp.target_node_addresses_size() == 0) {
-    return {};
-  }
-
-  WriteRoute route;
-  route.client = GetOrCreateDataClient(route_resp.target_node_addresses(0));
-  route.collection_id = core::MakeCollectionId(route_resp.collection_id());
-  route.num_shards = route_resp.target_node_addresses_size();
-  if (route_resp.per_shard_options_size() > 0 &&
-      route_resp.per_shard_options(0).options_size() > 0) {
-    route.primary_term = route_resp.per_shard_options(0).options(0).primary_term();
-  }
-  return route;
-}
-
 proto::VectorDBService::Stub* ProxyService::GetOrCreateDataClient(const std::string& address) {
   std::scoped_lock lock(clients_mutex_);
   auto it = data_client_by_addr_.find(address);
@@ -208,226 +178,101 @@ grpc::Status ProxyService::ListCollections(grpc::ServerContext* /*context*/,
   return grpc::Status::OK;
 }
 
+grpc::Status ProxyService::InsertIntoShards(const proto::InsertRequest& request,
+                                            std::vector<rpc::PrimaryRoute>* routes,
+                                            uint64_t* inserted) {
+  auto parts = SplitByShard<proto::InsertResponse>(request, static_cast<uint32_t>(routes->size()));
+  const WriteTarget target{.internal_client = GetCoordinatorInternalClient(),
+                           .collection_name = request.collection_name(),
+                           .routes = routes};
+  RETURN_IF_ERROR(WriteParts(target, "insert", kBatchWriteDeadline, /*repeatable=*/false, Dialer(),
+                             &proto::VectorDBService::Stub::Insert, &parts));
+  *inserted = 0;
+  for (const auto& part : parts) *inserted += part.response.inserted_count();
+  return grpc::Status::OK;
+}
+
 grpc::Status ProxyService::Insert(grpc::ServerContext* /*context*/,
                                   const proto::InsertRequest* request,
                                   proto::InsertResponse* response) {
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::INSERT, request->collection_name(),
                                    request->vectors().size()));
+  RETURN_IF_ERROR(CheckRequest(*request));
 
-  // Get shard->node mapping from coordinator
-  auto* internal_client = GetCoordinatorInternalClient();
-  if (!internal_client) {
-    return grpc::Status(grpc::StatusCode::UNAVAILABLE, "No coordinator available");
-  }
-
-  proto::internal::RouteQueryRequest route_req;
-  route_req.set_collection_name(request->collection_name());
-  proto::internal::RouteQueryResponse route_resp;
-  grpc::ClientContext route_ctx;
-  auto route_status = internal_client->RouteQuery(&route_ctx, route_req, &route_resp);
-
-  if (!route_status.ok() || route_resp.target_node_addresses_size() == 0) {
-    // Fallback: ask RouteQuery per-collection (different code path, the
-    // coordinator may answer for single-shard collections even when the
-    // general RouteQuery call above failed). If still no route, the proxy
-    // returns UNAVAILABLE; there is no "random data-node" fan-out because
-    // the --data-nodes static list was removed when the proxy switched to
-    // DNS-based discovery.
-    const auto route = RouteWriteToDataNode(request->collection_name());
-    if (!route.client) {
-      return grpc::Status(grpc::StatusCode::UNAVAILABLE, "No data node available");
-    }
-    grpc::ClientContext client_ctx;
-    route.Stamp(&client_ctx);
-    return route.client->Insert(&client_ctx, *request, response);
-  }
-
-  // Helper: pull the term for shard `shard_idx` from per_shard_options.
-  // Falls back to 0 ("don't stamp the header") when the coordinator
-  // didn't emit per_shard_options (older binary, mixed-version cluster).
-  auto shard_term_at = [&route_resp](int shard_idx) -> uint64_t {
-    if (shard_idx < route_resp.per_shard_options_size()) {
-      const auto& opts = route_resp.per_shard_options(shard_idx);
-      if (opts.options_size() > 0) {
-        return opts.options(0).primary_term();
-      }
-    }
-    return 0;
-  };
-
-  int num_shards = route_resp.target_node_addresses_size();
-
-  if (num_shards == 1) {
-    // Single shard: use the write-side fallback helper which handles
-    // re-routing on ABORTED (term-mismatch during a primary swap).
-    proto::InsertRequest internal_req = *request;
-    return rpc::RouteWriteAndCallWithFallback(
-        GetCoordinatorInternalClient(), request->collection_name(), "insert",
-        std::chrono::milliseconds(5000),
-        [this](const std::string& addr) { return GetOrCreateDataClient(addr); },
-        [&](grpc::ClientContext* ctx, proto::VectorDBService::Stub* stub) {
-          return stub->Insert(ctx, internal_req, response);
-        });
-  }
-
-  // Multi-shard: split vectors by shard and route each batch to correct node.
-  // Per-shard ABORTED retries are inline (one re-route hop per shard) because
-  // the helper assumes a single primary; multi-shard fan-out is bespoke to
-  // the proxy-side hash-by-vector-id split.
-  std::vector<proto::InsertRequest> shard_reqs(num_shards);
-  for (int i = 0; i < num_shards; ++i) {
-    shard_reqs[i].set_collection_name(request->collection_name());
-  }
-
-  for (const auto& vec : request->vectors()) {
-    uint32_t shard_idx = core::ShardIndexForVector(vec.id(), static_cast<uint32_t>(num_shards));
-    *shard_reqs[shard_idx].add_vectors() = vec;
-  }
-
-  uint64_t total_inserted = 0;
-  std::string first_error;
-  int failed_shards = 0;
-
-  for (int i = 0; i < num_shards; ++i) {
-    if (shard_reqs[i].vectors_size() == 0) continue;
-
-    // Send to the routed primary; on ABORTED (primary swap raced our
-    // route lookup), re-issue RouteQuery, pick the fresh primary for
-    // shard `i`, and try once more before declaring this shard failed.
-    std::string addr = route_resp.target_node_addresses(i);
-    uint64_t shard_term = shard_term_at(i);
-    auto collection_id = core::MakeCollectionId(route_resp.collection_id());
-
-    grpc::Status status;
-    proto::InsertResponse shard_resp;
-    auto attempt_call = [&](const std::string& a, uint64_t t) -> grpc::Status {
-      auto* client = GetOrCreateDataClient(a);
-      if (!client) {
-        return grpc::Status(grpc::StatusCode::UNAVAILABLE, "Data node unavailable");
-      }
-      grpc::ClientContext ctx;
-      if (t > 0) rpc::StampPrimaryTermHeader(&ctx, t);
-      rpc::StampCollectionIdHeader(&ctx, collection_id);
-      shard_resp.Clear();
-      return client->Insert(&ctx, shard_reqs[i], &shard_resp);
-    };
-
-    status = attempt_call(addr, shard_term);
-
-    if (!status.ok() && (status.error_code() == grpc::StatusCode::ABORTED ||
-                         status.error_code() == grpc::StatusCode::FAILED_PRECONDITION)) {
-      // Re-route once. ABORTED: a concurrent primary swap moved this
-      // shard's primary and the data-node bounced our stale-term write.
-      // FAILED_PRECONDITION: the node has no primary record for the
-      // shard yet (fresh creation racing the coordinator's record
-      // push); the routing is usually already right, so give the record
-      // a short beat to land before the retry.
-      if (status.error_code() == grpc::StatusCode::FAILED_PRECONDITION) {
-        std::this_thread::sleep_for(rpc::kWriteUnknownShardBackoff);
-      }
-      common::Logger::Instance().Info(
-          "Insert: shard {} got {} (term={}, msg=\"{}\"); re-routing", i,
-          status.error_code() == grpc::StatusCode::ABORTED ? "ABORTED" : "FAILED_PRECONDITION",
-          shard_term, status.error_message());
-      proto::internal::RouteQueryRequest reroute_req;
-      reroute_req.set_collection_name(request->collection_name());
-      proto::internal::RouteQueryResponse reroute_resp;
-      grpc::ClientContext reroute_ctx;
-      auto reroute_status = internal_client->RouteQuery(&reroute_ctx, reroute_req, &reroute_resp);
-      if (reroute_status.ok() && i < reroute_resp.target_node_addresses_size()) {
-        addr = reroute_resp.target_node_addresses(i);
-        collection_id = core::MakeCollectionId(reroute_resp.collection_id());
-        if (i < reroute_resp.per_shard_options_size() &&
-            reroute_resp.per_shard_options(i).options_size() > 0) {
-          shard_term = reroute_resp.per_shard_options(i).options(0).primary_term();
-        }
-        status = attempt_call(addr, shard_term);
-      }
-    }
-
-    if (status.ok()) {
-      total_inserted += shard_resp.inserted_count();
-    } else {
-      common::Logger::Instance().Warn("Insert: shard {} failed on {}: {}", i, addr,
-                                      status.error_message());
-      if (first_error.empty()) {
-        first_error = status.error_message();
-      }
-      ++failed_shards;
-    }
-  }
-
-  if (failed_shards > 0) {
-    std::string msg = "Insert partially failed: " + std::to_string(failed_shards) +
-                      " shard(s) failed, " + std::to_string(total_inserted) +
-                      " vectors inserted: " + first_error;
-    return grpc::Status(grpc::StatusCode::INTERNAL, msg);
-  }
-
-  response->set_inserted_count(total_inserted);
-  response->set_message("Inserted across " + std::to_string(num_shards) + " shards");
+  std::vector<rpc::PrimaryRoute> routes;
+  RETURN_IF_ERROR(
+      rpc::QueryPrimaryRoutes(GetCoordinatorInternalClient(), request->collection_name(), &routes));
+  uint64_t inserted = 0;
+  RETURN_IF_ERROR(InsertIntoShards(*request, &routes, &inserted));
+  response->set_inserted_count(inserted);
+  response->set_message("Vectors inserted successfully");
   return grpc::Status::OK;
 }
 
 grpc::Status ProxyService::StreamInsert(grpc::ServerContext* /*context*/,
                                         grpc::ServerReader<proto::InsertRequest>* reader,
                                         proto::InsertResponse* response) {
-  // The collection is known only from the first chunk, so the permission is
-  // checked before the stream is read, and the collection after.
+  // The collection is known only from the first message, so the permission is
+  // checked before the stream is read, and the collection after. The routes
+  // stay for the whole stream: a write that a primary swap refuses gets a new
+  // one.
   RETURN_IF_ERROR(guard_.Check(auth::Permission::STREAM_INSERT, ""));
-  proto::InsertRequest first_chunk;
-  if (!reader->Read(&first_chunk)) {
-    response->set_inserted_count(0);
-    response->set_message("Empty stream");
-    return grpc::Status::OK;
-  }
-  RETURN_IF_ERROR(guard_.Authorize(auth::Permission::STREAM_INSERT, first_chunk.collection_name()));
-
-  const auto route = RouteWriteToDataNode(first_chunk.collection_name());
-  if (!route.client) {
-    return grpc::Status(grpc::StatusCode::UNAVAILABLE, "No data node available");
-  }
-
-  // Open client-side stream to data node
-  grpc::ClientContext client_ctx;
-  route.Stamp(&client_ctx);
-  auto writer = route.client->StreamInsert(&client_ctx, response);
-
-  // Forward first chunk
-  if (!writer->Write(first_chunk)) {
-    writer->WritesDone();
-    return writer->Finish();
-  }
-
-  // Forward remaining chunks
-  proto::InsertRequest chunk;
-  while (reader->Read(&chunk)) {
-    if (!writer->Write(chunk)) {
-      writer->WritesDone();
-      return writer->Finish();
+  uint64_t total_inserted = 0;
+  std::string collection_name;
+  std::vector<rpc::PrimaryRoute> routes;
+  proto::InsertRequest message;
+  while (reader->Read(&message)) {
+    if (message.vectors().empty()) continue;
+    if (routes.empty()) {
+      collection_name = message.collection_name();
+      RETURN_IF_ERROR(guard_.Authorize(auth::Permission::STREAM_INSERT, collection_name));
+      RETURN_IF_ERROR(
+          rpc::QueryPrimaryRoutes(GetCoordinatorInternalClient(), collection_name, &routes));
     }
+    RETURN_IF_ERROR(CheckStreamCollection(collection_name, message));
+    RETURN_IF_ERROR(CheckRequest(message));
+    uint64_t inserted = 0;
+    RETURN_IF_ERROR(InsertIntoShards(message, &routes, &inserted));
+    total_inserted += inserted;
   }
-
-  writer->WritesDone();
-  return writer->Finish();
+  response->set_inserted_count(total_inserted);
+  response->set_message("Vectors inserted successfully");
+  return grpc::Status::OK;
 }
 
 grpc::Status ProxyService::Get(grpc::ServerContext* /*context*/, const proto::GetRequest* request,
                                proto::GetResponse* response) {
   RETURN_IF_ERROR(
       guard_.Authorize(auth::Permission::GET, request->collection_name(), request->ids().size()));
+  RETURN_IF_ERROR(CheckRequest(*request));
 
-  // Read with replica fallback: if the first candidate is unreachable
-  // (transient drain-window failure), try the next routable replica before
-  // surfacing UNAVAILABLE to the caller.
-  proto::GetRequest internal_req = *request;
-  return rpc::RouteReadAndCallWithFallback(
-      GetCoordinatorInternalClient(), request->collection_name(), "get",
-      std::chrono::milliseconds(5000),
-      [this](const std::string& addr) { return GetOrCreateDataClient(addr); },
-      [&](grpc::ClientContext* ctx, proto::VectorDBService::Stub* stub) {
-        return stub->Get(ctx, internal_req, response);
-      });
+  proto::internal::RouteQueryResponse routes;
+  RETURN_IF_ERROR(
+      rpc::QueryReadRoutes(GetCoordinatorInternalClient(), request->collection_name(), &routes));
+  const auto num_shards = static_cast<uint32_t>(routes.per_shard_options_size());
+  auto parts = SplitByShard<proto::GetResponse>(*request, num_shards);
+  RETURN_IF_ERROR(
+      ReadParts(routes, "get", kReadBudget, Dialer(), &proto::VectorDBService::Stub::Get, &parts));
+
+  // Each shard returns its vectors in the order of the request, so the next
+  // vector of the shard of an id is the vector of that id, or the id was not
+  // found.
+  struct ShardVectors {
+    google::protobuf::RepeatedPtrField<proto::VectorWithId>* vectors = nullptr;
+    int next = 0;
+  };
+  std::vector<ShardVectors> found(num_shards);
+  for (auto& part : parts) found[part.shard].vectors = part.response.mutable_vectors();
+  for (const uint64_t id : request->ids()) {
+    auto& [vectors, next] = found[core::ShardIndexForVector(id, num_shards)];
+    if (next < vectors->size() && vectors->at(next).id() == id) {
+      *response->add_vectors() = std::move(vectors->at(next));
+      ++next;
+    } else {
+      response->add_not_found_ids(id);
+    }
+  }
+  return grpc::Status::OK;
 }
 
 grpc::Status ProxyService::Delete(grpc::ServerContext* /*context*/,
@@ -435,18 +280,32 @@ grpc::Status ProxyService::Delete(grpc::ServerContext* /*context*/,
                                   proto::DeleteResponse* response) {
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::DELETE, request->collection_name(),
                                    request->ids().size()));
+  RETURN_IF_ERROR(CheckRequest(*request));
 
-  // Route via the write-side fallback helper: re-issues RouteQuery on
-  // ABORTED so a primary-swap race resolves with one extra RTT instead
-  // of bouncing the error to the user.
-  proto::DeleteRequest internal_req = *request;
-  return rpc::RouteWriteAndCallWithFallback(
-      GetCoordinatorInternalClient(), request->collection_name(), "delete",
-      std::chrono::milliseconds(5000),
-      [this](const std::string& addr) { return GetOrCreateDataClient(addr); },
-      [&](grpc::ClientContext* ctx, proto::VectorDBService::Stub* stub) {
-        return stub->Delete(ctx, internal_req, response);
-      });
+  std::vector<rpc::PrimaryRoute> routes;
+  RETURN_IF_ERROR(
+      rpc::QueryPrimaryRoutes(GetCoordinatorInternalClient(), request->collection_name(), &routes));
+  const auto num_shards = static_cast<uint32_t>(routes.size());
+  auto parts = SplitByShard<proto::DeleteResponse>(*request, num_shards);
+  const WriteTarget target{.internal_client = GetCoordinatorInternalClient(),
+                           .collection_name = request->collection_name(),
+                           .routes = &routes};
+  RETURN_IF_ERROR(WriteParts(target, "delete", kSmallWriteDeadline, /*repeatable=*/true, Dialer(),
+                             &proto::VectorDBService::Stub::Delete, &parts));
+
+  uint64_t deleted = 0;
+  std::unordered_set<uint64_t> not_found;
+  for (const auto& part : parts) {
+    deleted += part.response.deleted_count();
+    not_found.insert(part.response.not_found_ids().begin(), part.response.not_found_ids().end());
+  }
+  response->set_deleted_count(deleted);
+  for (const uint64_t id : request->ids()) {
+    if (not_found.contains(id)) response->add_not_found_ids(id);
+  }
+  response->set_message(absl::StrCat("Deleted ", deleted, " vector(s) from collection '",
+                                     request->collection_name(), "'"));
+  return grpc::Status::OK;
 }
 
 grpc::Status ProxyService::UpdateMetadata(grpc::ServerContext* /*context*/,
@@ -454,14 +313,16 @@ grpc::Status ProxyService::UpdateMetadata(grpc::ServerContext* /*context*/,
                                           proto::UpdateMetadataResponse* response) {
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::UPDATE_METADATA, request->collection_name()));
 
-  proto::UpdateMetadataRequest internal_req = *request;
-  return rpc::RouteWriteAndCallWithFallback(
-      GetCoordinatorInternalClient(), request->collection_name(), "update_metadata",
-      std::chrono::milliseconds(5000),
-      [this](const std::string& addr) { return GetOrCreateDataClient(addr); },
-      [&](grpc::ClientContext* ctx, proto::VectorDBService::Stub* stub) {
-        return stub->UpdateMetadata(ctx, internal_req, response);
-      });
+  std::vector<rpc::PrimaryRoute> routes;
+  RETURN_IF_ERROR(
+      rpc::QueryPrimaryRoutes(GetCoordinatorInternalClient(), request->collection_name(), &routes));
+  const uint32_t shard =
+      core::ShardIndexForVector(request->id(), static_cast<uint32_t>(routes.size()));
+  return rpc::WriteToShard(GetCoordinatorInternalClient(), request->collection_name(), shard,
+                           "update_metadata", kSmallWriteDeadline, &routes[shard], Dialer(),
+                           [&](grpc::ClientContext* context, proto::VectorDBService::Stub* stub) {
+                             return stub->UpdateMetadata(context, *request, response);
+                           });
 }
 
 grpc::Status ProxyService::Upsert(grpc::ServerContext* /*context*/,
@@ -469,46 +330,97 @@ grpc::Status ProxyService::Upsert(grpc::ServerContext* /*context*/,
                                   proto::UpsertResponse* response) {
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::UPSERT, request->collection_name(),
                                    request->vectors().size()));
+  RETURN_IF_ERROR(CheckRequest(*request));
 
-  proto::UpsertRequest internal_req = *request;
-  return rpc::RouteWriteAndCallWithFallback(
-      GetCoordinatorInternalClient(), request->collection_name(), "upsert",
-      std::chrono::milliseconds(5000),
-      [this](const std::string& addr) { return GetOrCreateDataClient(addr); },
-      [&](grpc::ClientContext* ctx, proto::VectorDBService::Stub* stub) {
-        return stub->Upsert(ctx, internal_req, response);
-      });
+  std::vector<rpc::PrimaryRoute> routes;
+  RETURN_IF_ERROR(
+      rpc::QueryPrimaryRoutes(GetCoordinatorInternalClient(), request->collection_name(), &routes));
+  auto parts = SplitByShard<proto::UpsertResponse>(*request, static_cast<uint32_t>(routes.size()));
+  const WriteTarget target{.internal_client = GetCoordinatorInternalClient(),
+                           .collection_name = request->collection_name(),
+                           .routes = &routes};
+  RETURN_IF_ERROR(WriteParts(target, "upsert", kBatchWriteDeadline, /*repeatable=*/true, Dialer(),
+                             &proto::VectorDBService::Stub::Upsert, &parts));
+
+  uint64_t inserted = 0;
+  uint64_t updated = 0;
+  for (const auto& part : parts) {
+    inserted += part.response.inserted_count();
+    updated += part.response.updated_count();
+  }
+  response->set_upserted_count(inserted + updated);
+  response->set_inserted_count(inserted);
+  response->set_updated_count(updated);
+  response->set_message("Upsert completed");
+  return grpc::Status::OK;
 }
 
 grpc::Status ProxyService::ListVectors(grpc::ServerContext* /*context*/,
                                        const proto::ListVectorsRequest* request,
                                        proto::ListVectorsResponse* response) {
   RETURN_IF_ERROR(guard_.Check(auth::Permission::LIST_VECTORS, request->collection_name()));
-  // Read with replica fallback (see ProxyService::Get for rationale).
-  proto::ListVectorsRequest internal_req = *request;
-  return rpc::RouteReadAndCallWithFallback(
-      GetCoordinatorInternalClient(), request->collection_name(), "list_vectors",
-      std::chrono::milliseconds(5000),
-      [this](const std::string& addr) { return GetOrCreateDataClient(addr); },
-      [&](grpc::ClientContext* ctx, proto::VectorDBService::Stub* stub) {
-        return stub->ListVectors(ctx, internal_req, response);
-      });
+
+  proto::internal::RouteQueryResponse routes;
+  RETURN_IF_ERROR(
+      rpc::QueryReadRoutes(GetCoordinatorInternalClient(), request->collection_name(), &routes));
+  const auto num_shards = static_cast<uint32_t>(routes.per_shard_options_size());
+  const auto read = [&](auto& parts) {
+    return ReadParts(routes, "list_vectors", kReadBudget, Dialer(),
+                     &proto::VectorDBService::Stub::ListVectors, &parts);
+  };
+  if (num_shards == 1) {
+    auto parts = WholeForEveryShard<proto::ListVectorsResponse>(*request, num_shards);
+    RETURN_IF_ERROR(read(parts));
+    *response = std::move(parts[0].response);
+    return grpc::Status::OK;
+  }
+
+  // The list has the vectors of the first shard, then the ones of the next
+  // shard, and so on. The counts of the shards tell which shards have a piece
+  // of the page. A request for one vector is the smallest that gets a count.
+  proto::ListVectorsRequest count_request;
+  count_request.set_collection_name(request->collection_name());
+  count_request.set_limit(1);
+  auto counts = WholeForEveryShard<proto::ListVectorsResponse>(count_request, num_shards);
+  RETURN_IF_ERROR(read(counts));
+
+  const uint64_t limit = request->limit() > 0 ? request->limit() : kDefaultListLimit;
+  uint64_t total = 0;
+  uint64_t to_skip = request->offset();
+  uint64_t to_take = limit;
+  ShardParts<proto::ListVectorsRequest, proto::ListVectorsResponse> pieces;
+  for (const auto& count : counts) {
+    const uint64_t in_shard = count.response.total_count();
+    total += in_shard;
+    const uint64_t skipped = std::min(to_skip, in_shard);
+    const uint64_t taken = std::min(to_take, in_shard - skipped);
+    if (taken > 0) {
+      auto& piece = pieces.emplace_back();
+      piece.shard = count.shard;
+      piece.own = *request;
+      piece.own.set_offset(skipped);
+      piece.own.set_limit(static_cast<uint32_t>(taken));
+    }
+    to_skip -= skipped;
+    to_take -= taken;
+  }
+  RETURN_IF_ERROR(read(pieces));
+  for (auto& piece : pieces) {
+    for (auto& vector : *piece.response.mutable_vectors()) {
+      *response->add_vectors() = std::move(vector);
+    }
+  }
+  response->set_total_count(total);
+  response->set_has_more(request->offset() < total && total - request->offset() > limit);
+  return grpc::Status::OK;
 }
 
 grpc::Status ProxyService::HybridSearch(grpc::ServerContext* /*context*/,
                                         const proto::HybridSearchRequest* request,
                                         proto::HybridSearchResponse* response) {
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::HYBRID_SEARCH, request->collection_name()));
-
-  // Read with replica fallback (see ProxyService::Get for rationale).
-  proto::HybridSearchRequest internal_req = *request;
-  return rpc::RouteReadAndCallWithFallback(
-      GetCoordinatorInternalClient(), request->collection_name(), "hybrid_search",
-      std::chrono::milliseconds(5000),
-      [this](const std::string& addr) { return GetOrCreateDataClient(addr); },
-      [&](grpc::ClientContext* ctx, proto::VectorDBService::Stub* stub) {
-        return stub->HybridSearch(ctx, internal_req, response);
-      });
+  return Forward(GetQueryNodeClient(), kNoQueryNode, &proto::VectorDBService::Stub::HybridSearch,
+                 *request, response);
 }
 
 grpc::Status ProxyService::Search(grpc::ServerContext* /*context*/,
@@ -603,48 +515,56 @@ grpc::Status ProxyService::CancelBackup(grpc::ServerContext* /*context*/,
 // Bulk import: forward to the data node of the collection
 // =============================================================================
 
+grpc::Status ProxyService::RouteImport(const std::string& collection_name, ImportTarget* target) {
+  std::vector<rpc::PrimaryRoute> routes;
+  RETURN_IF_ERROR(
+      rpc::QueryPrimaryRoutes(GetCoordinatorInternalClient(), collection_name, &routes));
+  target->client = GetOrCreateDataClient(routes[0].address);
+  target->route = routes[0];
+  target->num_shards = routes.size();
+  return grpc::Status::OK;
+}
+
 grpc::Status ProxyService::BulkImport(grpc::ServerContext* /*context*/,
                                       const proto::BulkImportRequest* request,
                                       proto::BulkImportResponse* response) {
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::INSERT, request->collection_name()));
-  const auto route = RouteWriteToDataNode(request->collection_name());
-  if (!route.client) {
-    return grpc::Status(grpc::StatusCode::UNAVAILABLE, "No data node available");
-  }
-  if (route.num_shards > 1) {
+  ImportTarget target;
+  RETURN_IF_ERROR(RouteImport(request->collection_name(), &target));
+  if (target.num_shards > 1) {
     return grpc::Status(
         grpc::StatusCode::FAILED_PRECONDITION,
         absl::StrCat("Server-side bulk import needs a collection with one shard. Collection '",
-                     request->collection_name(), "' has ", route.num_shards,
+                     request->collection_name(), "' has ", target.num_shards,
                      " shards: use a client-side import"));
   }
   grpc::ClientContext client_ctx;
-  route.Stamp(&client_ctx);
-  return route.client->BulkImport(&client_ctx, *request, response);
+  rpc::StampWriteHeaders(&client_ctx, target.route);
+  return target.client->BulkImport(&client_ctx, *request, response);
 }
 
 grpc::Status ProxyService::GetImportStatus(grpc::ServerContext* /*context*/,
                                            const proto::GetImportStatusRequest* request,
                                            proto::GetImportStatusResponse* response) {
-  WriteRoute route;
-  RETURN_IF_ERROR(RouteImportJob(request->import_id(), auth::Permission::SEARCH, &route));
+  ImportTarget target;
+  RETURN_IF_ERROR(RouteImportJob(request->import_id(), auth::Permission::SEARCH, &target));
   grpc::ClientContext client_ctx;
-  route.Stamp(&client_ctx);
-  return route.client->GetImportStatus(&client_ctx, *request, response);
+  rpc::StampWriteHeaders(&client_ctx, target.route);
+  return target.client->GetImportStatus(&client_ctx, *request, response);
 }
 
 grpc::Status ProxyService::CancelImport(grpc::ServerContext* /*context*/,
                                         const proto::CancelImportRequest* request,
                                         proto::CancelImportResponse* response) {
-  WriteRoute route;
-  RETURN_IF_ERROR(RouteImportJob(request->import_id(), auth::Permission::INSERT, &route));
+  ImportTarget target;
+  RETURN_IF_ERROR(RouteImportJob(request->import_id(), auth::Permission::INSERT, &target));
   grpc::ClientContext client_ctx;
-  route.Stamp(&client_ctx);
-  return route.client->CancelImport(&client_ctx, *request, response);
+  rpc::StampWriteHeaders(&client_ctx, target.route);
+  return target.client->CancelImport(&client_ctx, *request, response);
 }
 
 grpc::Status ProxyService::RouteImportJob(const std::string& import_id, auth::Permission permission,
-                                          WriteRoute* route) {
+                                          ImportTarget* target) {
   // The permissions are the ones of VectorDBService: SEARCH reads the status
   // of a job, and INSERT cancels it.
   RETURN_IF_ERROR(guard_.Check(permission, ""));
@@ -657,11 +577,7 @@ grpc::Status ProxyService::RouteImportJob(const std::string& import_id, auth::Pe
                         absl::StrCat("Import job not found: ", import_id));
   }
   RETURN_IF_ERROR(guard_.Authorize(permission, *collection));
-  *route = RouteWriteToDataNode(*collection);
-  if (!route->client) {
-    return grpc::Status(grpc::StatusCode::UNAVAILABLE, "No data node available");
-  }
-  return grpc::Status::OK;
+  return RouteImport(*collection, target);
 }
 
 }  // namespace gvdb::service

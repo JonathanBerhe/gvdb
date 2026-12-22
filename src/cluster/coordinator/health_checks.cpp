@@ -4,10 +4,12 @@
 // The health check loop: draining, new and failed data nodes, and the
 // replication check.
 
+#include <algorithm>
 #include <chrono>
 #include <mutex>
 #include <set>
 #include <thread>
+#include <vector>
 #include "cluster/coordinator/coordinator.h"
 #include "common/logger.h"
 #include "common/metrics.h"
@@ -19,6 +21,10 @@ namespace {
 // The loop sleeps in steps of this length, so Shutdown() waits at most one
 // step instead of a whole interval.
 constexpr std::chrono::milliseconds kSleepStep{100};
+
+// A shard can stay without a primary for a long time. The log says so when the
+// node fails, and then about once a minute.
+constexpr uint64_t kPassesPerReport = 12;
 
 }  // namespace
 
@@ -79,7 +85,7 @@ void Coordinator::RunHealthCheckCycle() {
   CheckReplication();
 
   health_check_cycle_count_++;
-  if (health_check_cycle_count_ % kRepairIntervalCycles == 0) {
+  if (health_check_cycle_count_ % kRepairIntervalCycles == 0 || next_repair_) {
     CheckConsistency();
   }
 }
@@ -325,132 +331,108 @@ void Coordinator::CheckReplication() {
   if (!client_factory_) return;
   bool assignments_changed = false;
 
-  std::shared_lock lock(collection_mutex_);
-  for (const auto& [coll_id, metadata] : collections_) {
-    if (metadata.replication_factor <= 1) continue;
+  for (const auto& shard : ReplicatedShards()) {
+    auto primary_result = shard_manager_->GetPrimaryNode(shard.shard_id);
+    if (!primary_result.ok() || *primary_result == core::kInvalidNodeId) continue;
+    const core::NodeId primary = *primary_result;
+    // Without its primary, the shard has no source for a copy.
+    if (!node_registry_->IsNodeHealthy(core::ToUInt32(primary))) continue;
+    const auto replicas =
+        shard_manager_->GetReplicaNodes(shard.shard_id).value_or(std::vector<core::NodeId>{});
+    // The primary counts too.
+    if (replicas.size() + 1 >= shard.replication_factor) continue;
 
-    for (uint32_t i = 0; i < metadata.shard_ids.size(); ++i) {
-      core::ShardId shard_id = metadata.shard_ids[i];
+    // Under-replicated: find a healthy node that does not have the shard.
+    const auto nodes = GetHealthyNodes(meta::NodeType::DATA_NODE);
+    const auto node = std::ranges::find_if(nodes, [&](const meta::NodeInfo& info) {
+      return info.node_id != primary && !std::ranges::contains(replicas, info.node_id);
+    });
+    if (node == nodes.end()) continue;
+    // The shard moves to another node. The next check looks at it again.
+    const std::unique_lock copy_lock(CopyMutex(shard.shard_id), std::try_to_lock);
+    if (!copy_lock) continue;
 
-      auto primary_result = shard_manager_->GetPrimaryNode(shard_id);
-      if (!primary_result.ok() || *primary_result == core::kInvalidNodeId) continue;
-
-      auto replicas_result = shard_manager_->GetReplicaNodes(shard_id);
-      size_t actual_replicas = 1;  // Primary counts as 1
-      if (replicas_result.ok()) {
-        actual_replicas += replicas_result->size();
-      }
-
-      if (actual_replicas < metadata.replication_factor) {
-        // Under-replicated: find a healthy node to replicate to
-        auto healthy_nodes = GetHealthyNodes(meta::NodeType::DATA_NODE);
-        for (const auto& node : healthy_nodes) {
-          if (node.node_id == *primary_result) continue;
-          bool already_replica = false;
-          if (replicas_result.ok()) {
-            for (const auto& r : *replicas_result) {
-              if (r == node.node_id) {
-                already_replica = true;
-                break;
-              }
-            }
-          }
-          if (already_replica) continue;
-
-          // Found a node that doesn't have this shard: replicate
-          core::SegmentId seg_id = core::ShardSegmentId(coll_id, i);
-          lock.unlock();  // Release lock during RPC
-          auto status = ReplicateSegmentData(seg_id, *primary_result, node.node_id);
-          lock.lock();  // Re-acquire (collections_ may have changed, but that's OK for a
-                        // best-effort check)
-
-          if (status.ok()) {
-            (void)shard_manager_->AddReplica(shard_id, node.node_id);
-            assignments_changed = true;
-            common::Logger::Instance().Info("Auto-replicated shard {} (segment {}) to node {}",
-                                            core::ToUInt16(shard_id), core::ToUInt32(seg_id),
-                                            core::ToUInt32(node.node_id));
-          }
-          break;  // One replication per check cycle per shard
-        }
-      }
+    // One new replica for each shard in one check.
+    const auto copied = CopyShard(shard.collection_id, shard.shard_index, primary, node->node_id);
+    if (!copied.ok()) {
+      common::Logger::Instance().Error("Cannot copy shard {} of collection {} to node {}: {}",
+                                       shard.shard_index, core::ToUInt32(shard.collection_id),
+                                       core::ToUInt32(node->node_id), copied.status().message());
+      continue;
     }
+    (void)shard_manager_->AddReplica(shard.shard_id, node->node_id);
+    assignments_changed = true;
+    common::Logger::Instance().Info("Auto-replicated shard {} of collection {} to node {}",
+                                    shard.shard_index, core::ToUInt32(shard.collection_id),
+                                    core::ToUInt32(node->node_id));
   }
   if (assignments_changed) PersistRegistry();
 }
 
 void Coordinator::DetectFailedNodes() {
-  auto failed_ids = node_registry_->DetectFailedNodes();
-
-  for (uint32_t node_id : failed_ids) {
-    // The registry reports a node on every pass while it stays down. Handle
-    // it on the first pass only: later passes find nothing more to move.
-    RegisteredNode node;
-    if (!node_registry_->GetNode(node_id, &node) || node.missed_heartbeats != 1) continue;
-    common::Logger::Instance().Warn("Node {} failed (heartbeat timeout)", node_id);
-    HandleFailedNode(core::MakeNodeId(node_id));
+  for (const auto& node : node_registry_->DetectFailedNodes()) {
+    if (node.passes == 1) {
+      common::Logger::Instance().Warn("Node {} failed (heartbeat timeout)", node.node_id);
+    }
+    // The registry reports a node on every pass while it stays down. A
+    // failover can fail, or wait for a replica. So each pass tries again as
+    // long as the shard map names the node.
+    const auto id = core::MakeNodeId(node.node_id);
+    if (node.passes == 1 || !shard_manager_->GetShardsForNode(id).empty()) {
+      HandleFailedNode(id, node.passes % kPassesPerReport == 1);
+    }
   }
 }
 
-void Coordinator::HandleFailedNode(core::NodeId failed_node_id) {
-  // Get all shards assigned to the failed node
-  auto shards = shard_manager_->GetShardsForNode(failed_node_id);
-
-  for (const auto& shard_info : shards) {
-    auto primary_result = shard_manager_->GetPrimaryNode(shard_info.shard_id);
-    if (!primary_result.ok()) continue;
-
-    if (*primary_result == failed_node_id) {
-      // This node was primary: try to promote a replica
-      auto replicas_result = shard_manager_->GetReplicaNodes(shard_info.shard_id);
-      if (!replicas_result.ok()) continue;
-      const auto& replicas = *replicas_result;
-
-      core::NodeId new_primary = core::kInvalidNodeId;
-      for (const auto& replica : replicas) {
-        if (replica != failed_node_id) {
-          // Check if replica is healthy
-          RegisteredNode node;
-          if (node_registry_->GetNode(core::ToUInt32(replica), &node) &&
-              node.info.status() == proto::internal::NodeStatus::NODE_STATUS_READY) {
-            new_primary = replica;
-            break;
-          }
-        }
+void Coordinator::HandleFailedNode(core::NodeId failed_node_id, bool report) {
+  size_t shards_without_primary = 0;
+  bool replicas_changed = false;
+  for (const auto& shard : shard_manager_->GetShardsForNode(failed_node_id)) {
+    if (shard.primary_node != failed_node_id) {
+      // The primary makes a new replica on another node (CheckReplication). If
+      // the primary is down too, this node can have the only other copy, and
+      // it becomes the primary when it comes back first.
+      if (node_registry_->IsNodeHealthy(core::ToUInt32(shard.primary_node)) &&
+          shard_manager_->RemoveReplica(shard.shard_id, failed_node_id).ok()) {
+        replicas_changed = true;
       }
-
-      if (new_primary != core::kInvalidNodeId) {
-        // Failed-node promotion: pass kInvalidNodeId for old_node so
-        // TransferPrimary skips PausePrimary on the dead node (calling
-        // it would block forever on UNAVAILABLE) and just bumps the
-        // term on the new primary before committing.
-        auto status = TransferPrimary(shard_info.shard_id, core::kInvalidNodeId, new_primary);
-        if (status.ok()) {
-          common::Logger::Instance().Info(
-              "Promoted node {} to primary for shard {} (was on failed node {})",
-              core::ToUInt32(new_primary), core::ToUInt16(shard_info.shard_id),
-              core::ToUInt32(failed_node_id));
-        } else {
-          common::Logger::Instance().Warn(
-              "Failed-node promotion: TransferPrimary failed for shard {} ({}); "
-              "will retry next health-check cycle",
-              core::ToUInt16(shard_info.shard_id), status.message());
-        }
-      } else {
-        common::Logger::Instance().Error(
-            "No healthy replica available for shard {} (primary node {} failed)",
-            core::ToUInt16(shard_info.shard_id), core::ToUInt32(failed_node_id));
-      }
+      continue;
     }
+
+    const auto new_primary = std::ranges::find_if(shard.replica_nodes, [&](core::NodeId replica) {
+      return node_registry_->IsNodeRoutable(core::ToUInt32(replica));
+    });
+    if (new_primary == shard.replica_nodes.end()) {
+      ++shards_without_primary;
+      continue;
+    }
+    // Without an old node, TransferPrimary makes no call to the failed one.
+    const auto status = TransferPrimary(shard.shard_id, core::kInvalidNodeId, *new_primary);
+    if (status.ok()) {
+      common::Logger::Instance().Info(
+          "Promoted node {} to primary for shard {} (was on failed node {})",
+          core::ToUInt32(*new_primary), core::ToUInt16(shard.shard_id),
+          core::ToUInt32(failed_node_id));
+    } else {
+      common::Logger::Instance().Warn(
+          "Failed-node promotion: TransferPrimary failed for shard {} ({}); "
+          "will retry next health-check cycle",
+          core::ToUInt16(shard.shard_id), status.message());
+    }
+  }
+  if (shards_without_primary > 0 && report) {
+    common::Logger::Instance().Error(
+        "Node {} failed, and no healthy node has a replica for {} of its shards. They take no "
+        "writes",
+        core::ToUInt32(failed_node_id), shards_without_primary);
   }
 
   // Remove failed node from shard manager. NOT_FOUND means that the shard
   // manager did not know the node, so there is nothing to remove.
-  if (auto status = shard_manager_->UnregisterNode(failed_node_id, false);
-      absl::IsNotFound(status)) {
-    common::Logger::Instance().Debug("Failed node {} was not in the shard manager",
-                                     core::ToUInt32(failed_node_id));
-  } else if (!status.ok()) {
+  if (auto status = shard_manager_->UnregisterNode(failed_node_id, false); status.ok()) {
+    common::Logger::Instance().Info("Removed failed node {} from shard manager",
+                                    core::ToUInt32(failed_node_id));
+  } else if (!absl::IsNotFound(status)) {
     common::Logger::Instance().Warn("Could not remove failed node {} from the shard manager: {}",
                                     core::ToUInt32(failed_node_id), status.message());
   }
@@ -460,9 +442,8 @@ void Coordinator::HandleFailedNode(core::NodeId failed_node_id) {
     std::scoped_lock lock(known_nodes_mutex_);
     known_data_nodes_.erase(failed_node_id);
   }
-  common::Logger::Instance().Info("Removed failed node {} from shard manager",
-                                  core::ToUInt32(failed_node_id));
-  PersistRegistry();
+  // TransferPrimary saves its own changes.
+  if (replicas_changed) PersistRegistry();
 }
 
 }  // namespace gvdb::cluster

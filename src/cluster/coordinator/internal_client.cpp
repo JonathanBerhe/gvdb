@@ -26,16 +26,16 @@ grpc::Status GrpcInternalServiceClient::DeleteSegment(
   return stub_->DeleteSegment(context, request, response);
 }
 
-grpc::Status GrpcInternalServiceClient::ReplicateSegment(
-    grpc::ClientContext* context, const proto::internal::ReplicateSegmentRequest& request,
-    proto::internal::ReplicateSegmentResponse* response) {
-  return stub_->ReplicateSegment(context, request, response);
+std::unique_ptr<grpc::ClientWriterInterface<proto::internal::SegmentPart>>
+GrpcInternalServiceClient::ReplicateSegment(grpc::ClientContext* context,
+                                            proto::internal::ReplicateSegmentResponse* response) {
+  return stub_->ReplicateSegment(context, response);
 }
 
-grpc::Status GrpcInternalServiceClient::GetSegment(
-    grpc::ClientContext* context, const proto::internal::GetSegmentRequest& request,
-    proto::internal::GetSegmentResponse* response) {
-  return stub_->GetSegment(context, request, response);
+std::unique_ptr<grpc::ClientReaderInterface<proto::internal::SegmentPart>>
+GrpcInternalServiceClient::GetSegment(grpc::ClientContext* context,
+                                      const proto::internal::GetSegmentRequest& request) {
+  return stub_->GetSegment(context, request);
 }
 
 grpc::Status GrpcInternalServiceClient::ListSegments(

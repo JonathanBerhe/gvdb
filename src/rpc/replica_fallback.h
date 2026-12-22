@@ -6,25 +6,25 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include <google/protobuf/repeated_ptr_field.h>
 #include <grpcpp/grpcpp.h>
 
 #include "absl/functional/function_ref.h"
+#include "core/types.h"
 #include "internal.grpc.pb.h"
 #include "internal.pb.h"
 #include "vectordb.grpc.pb.h"
 
 namespace gvdb::rpc {
 
-// Per-attempt deadline lower bound. A tight overall deadline divided by
-// many candidates can produce sub-millisecond budgets; clamp so every
-// attempt has enough headroom for a real round-trip on a healthy node.
+// Each try gets at least this time, so that a healthy node can answer when
+// many candidates share a small budget.
 inline constexpr std::chrono::milliseconds kReplicaFallbackMinPerAttempt{20};
 
-// Per-attempt deadline upper bound. A generous overall deadline divided
-// by few candidates can produce many-second budgets; cap so a single
-// dead node can't stall failover by more than a couple of seconds.
+// A try gets at most this time while another candidate waits, so that a node
+// that does not answer cannot hold up the next one for long.
 inline constexpr std::chrono::milliseconds kReplicaFallbackMaxPerAttempt{2000};
 
 // Outcome of a CallWithReplicaFallback invocation. final_status is OK iff
@@ -60,15 +60,9 @@ using StubCallFn = absl::FunctionRef<grpc::Status(grpc::ClientContext* context,
 // against each option in order. Returns on the first OK status, on the
 // first non-transient error, or after exhausting every option.
 //
-// `total_attempt_budget` is the input the helper divides by the number
-// of candidates to derive a per-attempt deadline (then clamped to
-// [kReplicaFallbackMinPerAttempt, kReplicaFallbackMaxPerAttempt]). It is
-// NOT a wall-clock total: a budget of 5s with 5 candidates yields five
-// 1-second attempts (=5s wall), but a budget of 5s with 2 candidates
-// yields two 2-second attempts (=4s wall), and 30s with 5 candidates
-// yields five 2-second attempts (=10s wall, capped). Budgets exist to
-// shape per-attempt deadlines, not to enforce a fixed wall-clock cap;
-// callers that need a wall-clock cap should bound their own deadline.
+// `budget` is the time for all tries together. The candidates that are left
+// share the time that is left, with the limits above. The last candidate gets
+// all of it: no other node can answer, so a slow answer is better than none.
 //
 // Observability: every call observes gvdb_read_attempts; the first
 // successful fallback (i > 0) bumps gvdb_read_replica_fallback_total with
@@ -79,36 +73,28 @@ using StubCallFn = absl::FunctionRef<grpc::Status(grpc::ClientContext* context,
 // identifies the read path (e.g. "get", "hybrid_search").
 ReplicaFallbackResult CallWithReplicaFallback(
     const google::protobuf::RepeatedPtrField<proto::internal::RouteQueryNodeOption>& options,
-    std::chrono::milliseconds total_attempt_budget, const std::string& operation_label,
-    ReplicaCallFn call_fn);
+    std::chrono::milliseconds budget, const std::string& operation_label, ReplicaCallFn call_fn);
 
-// Per-call deadline for the RouteQuery RPC fired inside
-// RouteReadAndCallWithFallback. RouteQuery is in-process metadata
-// lookup on the coordinator (sub-millisecond healthy); a generous-but-
-// bounded ceiling here protects the whole proxy path from a coordinator
-// pause / packet drop / GC stall, so reads fail fast instead of hanging
-// while the user keeps clicking.
+// The deadline of a RouteQuery RPC. RouteQuery is a metadata lookup in the
+// memory of the coordinator. The limit makes a request fail fast when the
+// coordinator does not answer.
 inline constexpr std::chrono::milliseconds kRouteQueryRpcDeadline{1000};
 
-// Convenience wrapper for read paths: pairs a RouteQuery RPC with
-// CallWithReplicaFallback, and stamps the routed collection id
-// (rpc/collection_id_header.h) on each call. Always sets
-// prefer_routable_replica=true on
-// the request: writes go through a different (primary-only) path and
-// must not use this helper. Iterates the FIRST shard's options because
-// today's proxy read paths assume one logical shard owns the request;
-// multi-shard fan-out is the query-node's job.
-//
-// `total_attempt_budget` has the same shape-per-attempt semantic as in
-// CallWithReplicaFallback (NOT a wall-clock cap); see its docstring.
-//
-// Returns OK iff at least one candidate succeeded; otherwise the final
-// (transient or non-transient) status from the helper.
-grpc::Status RouteReadAndCallWithFallback(proto::internal::InternalService::Stub* internal_client,
-                                          const std::string& collection_name,
-                                          const std::string& operation_label,
-                                          std::chrono::milliseconds total_attempt_budget,
-                                          DialFn dial_fn, StubCallFn call_fn);
+// Asks the coordinator for the data nodes that can answer a read, for every
+// shard of the collection. per_shard_options has one entry per shard, in the
+// order of the shard index: the primary, then the routable replicas. OK
+// means that the collection has at least one shard.
+grpc::Status QueryReadRoutes(proto::internal::InternalService::Stub* internal_client,
+                             const std::string& collection_name,
+                             proto::internal::RouteQueryResponse* routes);
+
+// Sends a read of one shard to a data node of `routes`, with
+// CallWithReplicaFallback. Each call carries the collection id
+// (rpc/collection_id_header.h) and the shard index
+// (rpc/shard_index_header.h), so the data node reads only that shard.
+grpc::Status ReadFromShard(const proto::internal::RouteQueryResponse& routes, uint32_t shard,
+                           const std::string& operation_label, std::chrono::milliseconds budget,
+                           DialFn dial_fn, StubCallFn call_fn);
 
 // Cap on RouteQuery re-issuances during a single write call. A primary
 // swap that lands during our first attempt costs one re-route; a second
@@ -117,54 +103,64 @@ grpc::Status RouteReadAndCallWithFallback(proto::internal::InternalService::Stub
 // times in two RTTs has bigger problems than a write succeeding.
 inline constexpr int kRouteWriteMaxReroutes = 2;
 
-// Backoff before a re-routed attempt when the data-node reported
-// FAILED_PRECONDITION (no primary record for the shard yet). Unlike an
-// ABORTED swap (where the fix is purely re-routing to the new primary),
-// the missing-record case needs a beat of wall-clock for the
-// coordinator's record push (or the next heartbeat) to land on the node,
-// which the routing already correctly targets. Scaled by attempt number:
-// 200ms, then 400ms; bounded by kRouteWriteMaxReroutes.
-inline constexpr std::chrono::milliseconds kWriteUnknownShardBackoff{200};
+// The unit of the wait before a re-routed attempt (see RerouteWrite). The
+// second re-route waits twice as long.
+inline constexpr std::chrono::milliseconds kRouteWriteBackoff{200};
 
-// Write-side analogue of RouteReadAndCallWithFallback. Differs in three
-// ways:
+// Where the writes to a shard go.
+struct PrimaryRoute {
+  std::string address;
+  uint64_t term = 0;
+  core::CollectionId collection_id{};
+
+  bool operator==(const PrimaryRoute&) const = default;
+};
+
+// Stamps the headers of a write on a client context: the collection id, and
+// the primary term when the coordinator sent one. A data node refuses a write
+// at another term than its own (rpc/primary_term_header.h).
+void StampWriteHeaders(grpc::ClientContext* context, const PrimaryRoute& route);
+
+// Asks the coordinator for the primary of every shard of the collection, in
+// the order of the shard index. OK means that the collection has at least one
+// shard.
+grpc::Status QueryPrimaryRoutes(proto::internal::InternalService::Stub* internal_client,
+                                const std::string& collection_name,
+                                std::vector<PrimaryRoute>* routes);
+
+// True for the errors of the write gate of a data node that a new route or
+// some time can cure:
+//   - ABORTED: the node is not the primary at the term of the write.
+//   - FAILED_PRECONDITION: the node has no record of the shard yet.
+bool IsWriteGateError(grpc::StatusCode code);
+
+// Gets the route for the next attempt of a write that failed with `error` on
+// `*route`. `attempt` is 1 for the first re-route.
 //
-//   1. RouteQuery is issued with `prefer_routable_replica=false`. Writes
-//      MUST go to the primary; a stale-but-routable replica would accept
-//      the write at a stale term and lose it on the next swap.
+// Some errors need time, and the function then waits:
+//   - After FAILED_PRECONDITION the route is usually right, and the node gets
+//     its record with a push of the coordinator or the next heartbeat.
+//   - After ABORTED the route can still be the old one. The old primary takes
+//     no writes while the new one gets its last data, and the coordinator
+//     names the new one only after that.
+grpc::Status RerouteWrite(proto::internal::InternalService::Stub* internal_client,
+                          const std::string& collection_name, uint32_t shard,
+                          const grpc::Status& error, int attempt, PrimaryRoute* route);
+
+// Sends a write of one shard to the primary at `*route`, with the headers of
+// StampWriteHeaders. After an error of the write gate (IsWriteGateError), it
+// gets a new route with RerouteWrite and sends the write again, at most
+// kRouteWriteMaxReroutes times. `*route` is then the last route, so that the
+// next write of the caller starts there.
 //
-//   2. The proxy stamps the routed shard's primary_term as the
-//      `gvdb-shard-term` gRPC metadata header on each call. The
-//      data-node's write gate compares this term against its locally
-//      recorded term and bounces a stale-routing write with ABORTED.
-//      Both helpers also stamp the routed collection id
-//      (rpc/collection_id_header.h).
+// `per_attempt_deadline` is the deadline of each call.
 //
-//   3. On ABORTED (term-mismatch, see vectordb_service.cpp's write
-//      gate), the helper re-issues RouteQuery rather than walking the
-//      original options list. The swap means the primary genuinely
-//      moved; the original options[0] still points at the demoted node
-//      and would loop forever. On FAILED_PRECONDITION (same gate: the
-//      node has no primary record for the shard yet, e.g. right after
-//      collection creation) the helper backs off briefly and re-routes;
-//      the routing is usually already correct and the record push
-//      just hasn't landed. Both are bounded by kRouteWriteMaxReroutes
-//      before surfacing the last status.
-//
-// `per_attempt_deadline` is applied to every dispatched call (and to
-// the RouteQuery RPCs). Unlike the read helper, this is NOT a budget
-// divided across candidates: there's only ever one candidate in play
-// at a time (the current primary). A fresh deadline is set on every
-// attempt's ClientContext.
-//
-// Returns OK iff a call eventually succeeded; otherwise the last
-// observed status. Non-OK returns other than ABORTED /
-// FAILED_PRECONDITION short-circuit immediately (a different primary
-// won't satisfy a NOT_FOUND or INVALID_ARGUMENT).
-grpc::Status RouteWriteAndCallWithFallback(proto::internal::InternalService::Stub* internal_client,
-                                           const std::string& collection_name,
-                                           const std::string& operation_label,
-                                           std::chrono::milliseconds per_attempt_deadline,
-                                           DialFn dial_fn, StubCallFn call_fn);
+// Returns OK when a call succeeded, and otherwise the last status. Another
+// primary cannot cure any other error, so such an error returns at once.
+grpc::Status WriteToShard(proto::internal::InternalService::Stub* internal_client,
+                          const std::string& collection_name, uint32_t shard,
+                          const std::string& operation_label,
+                          std::chrono::milliseconds per_attempt_deadline, PrimaryRoute* route,
+                          DialFn dial_fn, StubCallFn call_fn);
 
 }  // namespace gvdb::rpc

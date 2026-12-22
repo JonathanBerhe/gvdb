@@ -5,6 +5,7 @@
 
 #include <utility>
 
+#include "absl/strings/str_cat.h"
 #include "common/logger.h"
 #include "core/config.h"
 #include "rpc/interceptors/audit_interceptor.h"
@@ -25,7 +26,8 @@ absl::StatusOr<config::GVDBConfig> LoadConfig(const std::string& path) {
 
 absl::StatusOr<SegmentStoreParts> BuildSegmentStore(const config::StorageConfig& storage,
                                                     const std::string& data_dir,
-                                                    ObjectStoreFailure on_failure) {
+                                                    ObjectStoreFailure on_failure,
+                                                    const std::string& node_folder) {
   SegmentStoreParts parts;
   parts.index_factory = std::make_unique<index::IndexFactory>();
 
@@ -52,7 +54,8 @@ absl::StatusOr<SegmentStoreParts> BuildSegmentStore(const config::StorageConfig&
   if (object_store.ok() && *object_store) {
     auto cache_size = static_cast<size_t>(storage.object_store_cache_size_mb) * 1024 * 1024;
     auto cache = std::make_unique<storage::SegmentCache>(data_dir + "/cache", cache_size);
-    auto prefix = storage.object_store.prefix.empty() ? "gvdb" : storage.object_store.prefix;
+    std::string prefix = storage.object_store.prefix.empty() ? "gvdb" : storage.object_store.prefix;
+    if (!node_folder.empty()) absl::StrAppend(&prefix, "/", node_folder);
     parts.object_store = object_store->get();
     parts.segment_store = std::make_shared<storage::TieredSegmentManager>(
         std::move(local_manager), std::move(*object_store), std::move(cache), prefix,
@@ -68,16 +71,17 @@ absl::StatusOr<SegmentStoreParts> BuildSegmentStore(const config::StorageConfig&
   return parts;
 }
 
-void SealFullSegmentsInline(const std::shared_ptr<storage::ISegmentStore>& segment_store) {
-  segment_store->SetSealCallback([segment_store](core::SegmentId sid, core::IndexType idx_type) {
-    auto* seg = segment_store->GetSegment(sid);
-    if (!seg) return;
+void SealFullSegmentsInline(storage::ISegmentStore& segment_store) {
+  segment_store.SetSealCallback([&segment_store](core::SegmentId sid, core::IndexType idx_type) {
+    const auto found = segment_store.GetSegment(sid);
+    if (!found.ok()) return;
+    const auto& seg = *found;
     auto config = core::ResolveAutoIndexConfig(idx_type, seg->GetVectorCount(), seg->GetDimension(),
                                                seg->GetMetric());
     common::Logger::Instance().Info("Auto-sealing segment {} ({} vectors, index={})",
                                     core::ToUInt32(sid), seg->GetVectorCount(),
                                     std::to_underlying(config.index_type));
-    auto status = segment_store->SealSegment(sid, config);
+    auto status = segment_store.SealSegment(sid, config);
     if (!status.ok()) {
       common::Logger::Instance().Error("Auto-seal failed: {}", status.message());
       return;
@@ -85,7 +89,7 @@ void SealFullSegmentsInline(const std::shared_ptr<storage::ISegmentStore>& segme
     // Persist the sealed segment. The plain manager writes it to local
     // disk. The tiered manager also schedules the upload to object storage.
     // Without the flush, a sealed segment stays in memory only.
-    auto flush_status = segment_store->FlushSegment(sid);
+    auto flush_status = segment_store.FlushSegment(sid);
     if (!flush_status.ok()) {
       common::Logger::Instance().Error("Auto-flush failed for segment {}: {}", core::ToUInt32(sid),
                                        flush_status.message());

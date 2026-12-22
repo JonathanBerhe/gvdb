@@ -8,21 +8,40 @@
 #include "storage/segment/segment.h"
 #include <algorithm>
 #include <chrono>
+#include <functional>
+#include <iterator>
 #include <mutex>
+#include <random>
 #include <utility>
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/strings/str_cat.h"
 #include "common/logger.h"
 #include "core/status.h"
 
 namespace gvdb::storage {
 
+namespace {
+
+// Never 0, the version of a segment without changes.
+uint64_t NewVersion() {
+  thread_local std::mt19937_64 random = [] {
+    std::random_device device;
+    std::seed_seq seed{device(), device(), device(), device()};
+    return std::mt19937_64(seed);
+  }();
+  return std::uniform_int_distribution<uint64_t>(1)(random);
+}
+
+}  // namespace
+
 Segment::Segment(core::SegmentId id, core::CollectionId collection_id, core::Dimension dimension,
                  core::MetricType metric, size_t max_segment_size)
     : id_(id),
       collection_id_(collection_id),
+      shard_index_(core::ShardIndexOfSegment(collection_id, id)),
       dimension_(dimension),
       metric_(metric),
-
       max_segment_size_(max_segment_size) {}
 
 // ========== Data Operations ==========
@@ -36,6 +55,31 @@ int64_t Segment::NowEpochSeconds() {
 absl::Status Segment::AddVectors(const std::vector<core::Vector>& vectors,
                                  const std::vector<core::VectorId>& ids,
                                  const std::unordered_map<uint64_t, int64_t>& expiry_entries) {
+  return Add(vectors, ids, {}, nullptr, expiry_entries);
+}
+
+absl::Status Segment::AddVectorsWithMetadata(
+    const std::vector<core::Vector>& vectors, const std::vector<core::VectorId>& ids,
+    const std::vector<core::Metadata>& metadata,
+    const std::unordered_map<uint64_t, int64_t>& expiry_entries) {
+  return AddVectorsWithSparse(vectors, ids, metadata, {}, expiry_entries);
+}
+
+absl::Status Segment::AddVectorsWithSparse(
+    const std::vector<core::Vector>& vectors, const std::vector<core::VectorId>& ids,
+    const std::vector<core::Metadata>& metadata,
+    const std::unordered_map<uint64_t, core::SparseVector>& sparse,
+    const std::unordered_map<uint64_t, int64_t>& expiry_entries) {
+  if (metadata.size() != vectors.size()) {
+    return absl::InvalidArgumentError("Metadata size must match vector count");
+  }
+  return Add(vectors, ids, metadata, &sparse, expiry_entries);
+}
+
+absl::Status Segment::Add(const std::vector<core::Vector>& vectors,
+                          const std::vector<core::VectorId>& ids,
+                          std::span<const core::Metadata> metadata, const SparseVectorMap* sparse,
+                          const ExpiryMap& expiry_entries) {
   std::unique_lock lock(mutex_);
 
   // Validate state
@@ -46,9 +90,11 @@ absl::Status Segment::AddVectors(const std::vector<core::Vector>& vectors,
 
   // Validate inputs
   RETURN_IF_ERROR(ValidateVectors(vectors, ids));
+  RETURN_IF_ERROR(ValidateMetadataList(metadata));
 
-  // Check if segment would exceed size limit
-  size_t additional_size = 0;
+  // Check if segment would exceed size limit. The size of the metadata is a
+  // rough, conservative estimate.
+  size_t additional_size = metadata.size() * kMetadataBytesEstimate;
   for (const auto& vec : vectors) {
     additional_size += vec.byte_size();
   }
@@ -58,17 +104,135 @@ absl::Status Segment::AddVectors(const std::vector<core::Vector>& vectors,
                                                      " would exceed max size ", max_segment_size_));
   }
 
-  // Add vectors
-  vectors_.insert(vectors_.end(), vectors.begin(), vectors.end());
-  vector_ids_.insert(vector_ids_.end(), ids.begin(), ids.end());
-  memory_usage_ += additional_size;
-
-  // Apply TTL expiry entries atomically with the insert
-  for (const auto& [vid, expiry] : expiry_entries) {
-    expiry_map_[vid] = expiry;
+  // For a client, an expired vector does not exist. When its id comes back
+  // before the sweep, the old vector and its expiry time must go first.
+  std::vector<core::VectorId> expired;
+  const int64_t now = NowEpochSeconds();
+  std::ranges::copy_if(ids, std::back_inserter(expired),
+                       [&](core::VectorId id) { return IsExpired(core::ToUInt64(id), now); });
+  if (!expired.empty()) {
+    RETURN_IF_ERROR(CommitUnlocked({.kind = SegmentChangeKind::kDelete, .ids = expired}));
   }
 
+  return CommitUnlocked({.kind = SegmentChangeKind::kAdd,
+                         .ids = ids,
+                         .vectors = vectors,
+                         .metadata = metadata,
+                         .sparse = sparse,
+                         .expiry = &expiry_entries});
+}
+
+// ========== Changes ==========
+
+absl::Status Segment::CommitUnlocked(SegmentChange change) {
+  if (change.version == 0) change.version = NewVersion();
+  if (log_ != nullptr) RETURN_IF_ERROR(log_->Append(change));
+  ApplyUnlocked(change);
+
+  if (log_ != nullptr && log_->NeedsRewrite()) {
+    const auto old_size = log_->size();
+    auto log = WriteLogUnlocked(log_->path());
+    if (log.ok()) {
+      log_ = std::move(*log);
+      common::Logger::Instance().Info("Rewrote the log of segment {}: {} bytes, {} before",
+                                      core::ToUInt32(id_), log_->size(), old_size);
+    } else {
+      // The old log is complete, so the segment continues with it.
+      log_->PostponeRewrite();
+      common::Logger::Instance().Warn("Cannot rewrite the log of segment {}: {}",
+                                      core::ToUInt32(id_), log.status().message());
+    }
+  }
   return absl::OkStatus();
+}
+
+void Segment::ApplyUnlocked(const SegmentChange& change) {
+  switch (change.kind) {
+    case SegmentChangeKind::kAdd:
+      if (!change.metadata.empty()) memory_usage_ += change.ids.size() * kMetadataBytesEstimate;
+      InsertUnlocked(change);
+      break;
+    case SegmentChangeKind::kUpsert:
+      RemoveUnlocked(change.ids);
+      InsertUnlocked(change);
+      break;
+    case SegmentChangeKind::kDelete:
+      RemoveUnlocked(change.ids);
+      break;
+    case SegmentChangeKind::kSetMetadata:
+      // The scalar indexes list the vector under the values of its metadata.
+      // Take it out under the old values and add it under the new ones, or a
+      // filtered search does not find it by a new value.
+      for (size_t i = 0; i < change.ids.size(); ++i) {
+        const uint64_t id_uint = core::ToUInt64(change.ids[i]);
+        core::Metadata& stored = metadata_map_[id_uint];
+        scalar_indexes_.RemoveVector(id_uint, stored);
+        stored = change.metadata[i];
+        scalar_indexes_.IndexVector(id_uint, stored);
+      }
+      break;
+  }
+  vector_count_ = vectors_.size();
+  version_ = change.version;
+}
+
+void Segment::InsertUnlocked(const SegmentChange& change) {
+  // An upsert can name an id more than once. Its last vector counts.
+  absl::flat_hash_map<uint64_t, size_t> last;
+  if (change.kind == SegmentChangeKind::kUpsert) {
+    for (size_t i = 0; i < change.ids.size(); ++i) last[core::ToUInt64(change.ids[i])] = i;
+  }
+
+  for (size_t i = 0; i < change.ids.size(); ++i) {
+    const uint64_t id_uint = core::ToUInt64(change.ids[i]);
+    if (!last.empty() && last[id_uint] != i) continue;
+    positions_[change.ids[i]].push_back(vectors_.size());
+    vectors_.push_back(change.vectors[i]);
+    vector_ids_.push_back(change.ids[i]);
+    memory_usage_ += change.vectors[i].byte_size();
+    if (!change.metadata.empty()) {
+      metadata_map_[id_uint] = change.metadata[i];
+      scalar_indexes_.IndexVector(id_uint, change.metadata[i]);
+    }
+  }
+
+  if (change.sparse != nullptr) {
+    for (const auto& [id, sparse] : *change.sparse) SetSparseUnlocked(id, sparse);
+  }
+  if (change.expiry != nullptr) {
+    for (const auto& [id, expiry] : *change.expiry) expiry_map_[id] = expiry;
+  }
+}
+
+void Segment::RemoveUnlocked(std::span<const core::VectorId> ids) {
+  for (const auto& id : ids) {
+    const auto entry = positions_.find(id);
+    if (entry == positions_.end()) continue;
+    auto positions = std::move(entry->second);
+    positions_.erase(entry);
+
+    const uint64_t id_uint = core::ToUInt64(id);
+    if (auto it = metadata_map_.find(id_uint); it != metadata_map_.end()) {
+      scalar_indexes_.RemoveVector(id_uint, it->second);
+      metadata_map_.erase(it);
+    }
+    EraseSparseUnlocked(id_uint);
+    expiry_map_.erase(id_uint);
+
+    // The last vector takes the place of the vector that goes away. From the
+    // back to the front, so that the last vector never has this id.
+    std::ranges::sort(positions, std::greater{});
+    for (const size_t position : positions) {
+      memory_usage_ -= vectors_[position].byte_size();
+      if (const size_t last = vectors_.size() - 1; position != last) {
+        *std::ranges::find(positions_.at(vector_ids_[last]), last) = position;
+        vectors_[position] = std::move(vectors_[last]);
+        vector_ids_[position] = vector_ids_[last];
+      }
+      vectors_.pop_back();
+      vector_ids_.pop_back();
+    }
+  }
 }
 
 absl::StatusOr<std::vector<core::Vector>> Segment::ReadVectors(
@@ -79,20 +243,12 @@ absl::StatusOr<std::vector<core::Vector>> Segment::ReadVectors(
   result.reserve(ids.size());
 
   for (const auto& query_id : ids) {
-    // Find vector with matching ID
-    bool found = false;
-    for (size_t i = 0; i < vector_ids_.size(); ++i) {
-      if (vector_ids_[i] == query_id) {
-        result.push_back(vectors_[i]);
-        found = true;
-        break;
-      }
-    }
-
-    if (!found) {
+    const auto it = positions_.find(query_id);
+    if (it == positions_.end()) {
       return absl::NotFoundError(absl::StrCat("Vector ID ", core::ToUInt64(query_id),
                                               " not found in segment ", core::ToUInt32(id_)));
     }
+    result.push_back(vectors_[it->second.front()]);
   }
 
   return result;
@@ -112,105 +268,57 @@ Segment::GetVectorsResult Segment::GetVectors(const std::vector<core::VectorId>&
   int64_t now = NowEpochSeconds();
 
   for (const auto& query_id : ids) {
-    // Find vector with matching ID
-    bool found = false;
-    for (size_t i = 0; i < vector_ids_.size(); ++i) {
-      if (vector_ids_[i] == query_id) {
-        if (IsExpired(core::ToUInt64(query_id), now)) {
-          result.not_found_ids.push_back(query_id);
-          found = true;
-          break;
-        }
-        result.found_ids.push_back(query_id);
-        result.found_vectors.push_back(vectors_[i]);
-
-        if (include_metadata) {
-          // Try to get metadata for this vector
-          auto it = metadata_map_.find(core::ToUInt64(query_id));
-          if (it != metadata_map_.end()) {
-            result.found_metadata.push_back(it->second);
-          } else {
-            // No metadata for this vector, push empty metadata
-            result.found_metadata.emplace_back();
-          }
-        }
-
-        found = true;
-        break;
-      }
-    }
-
-    if (!found) {
+    const uint64_t id_uint = core::ToUInt64(query_id);
+    const auto position = positions_.find(query_id);
+    if (position == positions_.end() || IsExpired(id_uint, now)) {
       result.not_found_ids.push_back(query_id);
+      continue;
+    }
+    result.found_ids.push_back(query_id);
+    result.found_vectors.push_back(vectors_[position->second.front()]);
+    if (include_metadata) {
+      const auto metadata = metadata_map_.find(id_uint);
+      result.found_metadata.push_back(metadata == metadata_map_.end() ? core::Metadata{}
+                                                                      : metadata->second);
     }
   }
 
   return result;
 }
 
+std::vector<core::VectorId> Segment::HeldIds(const std::unordered_set<uint64_t>& ids) const {
+  std::shared_lock lock(mutex_);
+
+  const int64_t now = NowEpochSeconds();
+  std::vector<core::VectorId> held;
+  for (const uint64_t id : ids) {
+    if (positions_.contains(core::MakeVectorId(id)) && !IsExpired(id, now)) {
+      held.push_back(core::MakeVectorId(id));
+    }
+  }
+  return held;
+}
+
 absl::StatusOr<Segment::DeleteVectorsResult> Segment::DeleteVectorsUnlocked(
     const std::vector<core::VectorId>& ids) {
-  // Caller must hold unique_lock on mutex_
-
   // Validate state - can only delete from GROWING segments
   if (state_ != core::SegmentState::GROWING) {
     return absl::FailedPreconditionError(
         absl::StrCat("Cannot delete vectors from segment in state: ", std::to_underlying(state_)));
   }
 
+  // Each id counts once, also when the call has it two times.
   DeleteVectorsResult result;
-  result.deleted_count = 0;
-
-  // Create a set of indices to delete for efficient removal
-  std::vector<size_t> indices_to_delete;
-  indices_to_delete.reserve(ids.size());
-
-  for (const auto& query_id : ids) {
-    // Find vector with matching ID
-    bool found = false;
-    for (size_t i = 0; i < vector_ids_.size(); ++i) {
-      if (vector_ids_[i] == query_id) {
-        indices_to_delete.push_back(i);
-        found = true;
-        break;
-      }
-    }
-
-    if (!found) {
-      result.not_found_ids.push_back(query_id);
-    }
+  std::vector<core::VectorId> held;
+  absl::flat_hash_set<core::VectorId> seen;
+  for (const auto& id : ids) {
+    if (!seen.insert(id).second) continue;
+    (positions_.contains(id) ? held : result.not_found_ids).push_back(id);
   }
-
-  // Sort indices in descending order to delete from back to front
-  // This prevents index invalidation during deletion
-  std::ranges::sort(indices_to_delete, std::greater<>());
-
-  // Delete vectors, IDs, and metadata
-  for (size_t idx : indices_to_delete) {
-    // Update memory usage
-    memory_usage_ -= vectors_[idx].byte_size();
-
-    // Remove metadata and scalar index entries
-    uint64_t id_uint = core::ToUInt64(vector_ids_[idx]);
-    auto md_it = metadata_map_.find(id_uint);
-    if (md_it != metadata_map_.end()) {
-      scalar_indexes_.RemoveVector(id_uint, md_it->second);
-      metadata_map_.erase(md_it);
-    }
-    sparse_vectors_.erase(id_uint);
-    expiry_map_.erase(id_uint);
-
-    // Remove vector and ID using swap-and-pop for efficiency
-    if (idx != vectors_.size() - 1) {
-      std::swap(vectors_[idx], vectors_.back());
-      std::swap(vector_ids_[idx], vector_ids_.back());
-    }
-    vectors_.pop_back();
-    vector_ids_.pop_back();
-
-    result.deleted_count++;
+  if (!held.empty()) {
+    RETURN_IF_ERROR(CommitUnlocked({.kind = SegmentChangeKind::kDelete, .ids = held}));
   }
-
+  result.deleted_count = held.size();
   return result;
 }
 
@@ -230,127 +338,41 @@ absl::Status Segment::UpdateMetadata(core::VectorId id, const core::Metadata& me
         absl::StrCat("Cannot update metadata in segment state: ", std::to_underlying(state_)));
   }
 
-  // Find vector with matching ID
-  bool found = false;
-  for (auto& vector_id : vector_ids_) {
-    if (vector_id == id) {
-      found = true;
-      break;
-    }
-  }
-
-  if (!found) {
+  if (!positions_.contains(id)) {
     return absl::NotFoundError(absl::StrCat("Vector ID ", core::ToUInt64(id),
                                             " not found in segment ", core::ToUInt32(id_)));
   }
 
-  uint64_t id_uint = core::ToUInt64(id);
-
-  // The scalar indexes list the vector under the values of its metadata. Take
-  // it out under the old values and add it under the new ones, or a filtered
-  // search does not find it by a new value.
-  core::Metadata& stored = metadata_map_[id_uint];
-  scalar_indexes_.RemoveVector(id_uint, stored);
+  // A merge updates the existing fields and adds the new ones.
+  core::Metadata updated = metadata;
   if (merge) {
-    // Update the existing fields and add the new ones.
-    for (const auto& [key, value] : metadata) {
-      stored[key] = value;
-    }
-  } else {
-    stored = metadata;
-  }
-  scalar_indexes_.IndexVector(id_uint, stored);
-
-  return absl::OkStatus();
-}
-
-absl::Status Segment::AddVectorsWithMetadata(
-    const std::vector<core::Vector>& vectors, const std::vector<core::VectorId>& ids,
-    const std::vector<core::Metadata>& metadata,
-    const std::unordered_map<uint64_t, int64_t>& expiry_entries) {
-  std::unique_lock lock(mutex_);
-
-  // Validate state
-  if (state_ != core::SegmentState::GROWING) {
-    return absl::FailedPreconditionError(
-        absl::StrCat("Cannot add vectors to segment in state: ", std::to_underlying(state_)));
-  }
-
-  // Validate inputs
-  RETURN_IF_ERROR(ValidateVectors(vectors, ids));
-
-  if (metadata.size() != vectors.size()) {
-    return absl::InvalidArgumentError("Metadata size must match vector count");
-  }
-
-  // Validate all metadata
-  for (size_t i = 0; i < metadata.size(); ++i) {
-    auto validation = core::ValidateMetadata(metadata[i]);
-    if (!validation.ok()) {
-      return absl::InvalidArgumentError(
-          absl::StrCat("Invalid metadata at index ", i, ": ", validation.message()));
+    if (auto it = metadata_map_.find(core::ToUInt64(id)); it != metadata_map_.end()) {
+      updated.insert(it->second.begin(), it->second.end());
     }
   }
+  // A merge can have too many fields although each part has not.
+  RETURN_IF_ERROR(core::ValidateMetadata(updated));
 
-  // Check if segment would exceed size limit
-  size_t additional_size = 0;
-  for (const auto& vec : vectors) {
-    additional_size += vec.byte_size();
-  }
-  // Rough estimate for metadata size (conservative)
-  additional_size += metadata.size() * kMetadataBytesEstimate;
-
-  if (memory_usage_ + additional_size > max_segment_size_) {
-    return absl::ResourceExhaustedError(absl::StrCat("Segment ", core::ToUInt32(id_),
-                                                     " would exceed max size ", max_segment_size_));
-  }
-
-  // Add vectors and metadata
-  vectors_.insert(vectors_.end(), vectors.begin(), vectors.end());
-  vector_ids_.insert(vector_ids_.end(), ids.begin(), ids.end());
-
-  for (size_t i = 0; i < ids.size(); ++i) {
-    uint64_t id_uint = core::ToUInt64(ids[i]);
-    metadata_map_[id_uint] = metadata[i];
-    scalar_indexes_.IndexVector(id_uint, metadata[i]);
-  }
-
-  memory_usage_ += additional_size;
-
-  // Apply TTL expiry entries atomically with the insert
-  for (const auto& [vid, expiry] : expiry_entries) {
-    expiry_map_[vid] = expiry;
-  }
-
-  return absl::OkStatus();
+  return CommitUnlocked(
+      {.kind = SegmentChangeKind::kSetMetadata, .ids = {&id, 1}, .metadata = {&updated, 1}});
 }
 
-// ========== Add Vectors with Sparse ==========
+// ========== Sparse Vectors ==========
 
-absl::Status Segment::AddVectorsWithSparse(
-    const std::vector<core::Vector>& vectors, const std::vector<core::VectorId>& ids,
-    const std::vector<core::Metadata>& metadata,
-    const std::unordered_map<uint64_t, core::SparseVector>& sparse,
-    const std::unordered_map<uint64_t, int64_t>& expiry_entries) {
-  // Delegate to AddVectorsWithMetadata for dense + metadata + expiry
-  RETURN_IF_ERROR(AddVectorsWithMetadata(vectors, ids, metadata, expiry_entries));
+void Segment::SetSparseUnlocked(uint64_t id, core::SparseVector sparse) {
+  EraseSparseUnlocked(id);
+  memory_usage_ += sparse.byte_size();
+  sparse_vectors_.emplace(id, std::move(sparse));
+}
 
-  // Store sparse vectors
-  std::unique_lock lock(mutex_);
-  for (const auto& [vid, sv] : sparse) {
-    sparse_vectors_[vid] = sv;
-    memory_usage_ += sv.byte_size();
-  }
-
-  return absl::OkStatus();
+void Segment::EraseSparseUnlocked(uint64_t id) {
+  auto it = sparse_vectors_.find(id);
+  if (it == sparse_vectors_.end()) return;
+  memory_usage_ -= it->second.byte_size();
+  sparse_vectors_.erase(it);
 }
 
 // ========== TTL ==========
-
-void Segment::SetExpiry(core::VectorId id, int64_t expiry_timestamp) {
-  std::unique_lock lock(mutex_);
-  expiry_map_[core::ToUInt64(id)] = expiry_timestamp;
-}
 
 size_t Segment::SweepExpired() {
   std::unique_lock lock(mutex_);
@@ -360,20 +382,22 @@ size_t Segment::SweepExpired() {
 
   std::vector<core::VectorId> to_delete;
   for (const auto& [vid, expiry] : expiry_map_) {
-    if (now >= expiry) {
-      to_delete.push_back(core::MakeVectorId(vid));
-    }
+    const auto id = core::MakeVectorId(vid);
+    if (now >= expiry && positions_.contains(id)) to_delete.push_back(id);
   }
 
   if (to_delete.empty()) return 0;
 
-  auto result = DeleteVectorsUnlocked(to_delete);
-  if (!result.ok()) {
+  // The other copies of the segment sweep the same vectors, so the version
+  // stays the same.
+  const auto status = CommitUnlocked(
+      {.kind = SegmentChangeKind::kDelete, .ids = to_delete, .version = version_.load()});
+  if (!status.ok()) {
     common::Logger::Instance().Error("TTL sweep delete failed for segment {}: {}",
-                                     core::ToUInt32(id_), result.status().message());
+                                     core::ToUInt32(id_), status.message());
     return 0;
   }
-  return result->deleted_count;
+  return to_delete.size();
 }
 
 // ========== Upsert ==========
@@ -381,6 +405,7 @@ size_t Segment::SweepExpired() {
 absl::StatusOr<Segment::UpsertResult> Segment::UpsertVectors(
     const std::vector<core::Vector>& vectors, const std::vector<core::VectorId>& ids,
     const std::vector<core::Metadata>& metadata,
+    const std::unordered_map<uint64_t, core::SparseVector>& sparse,
     const std::unordered_map<uint64_t, int64_t>& expiry_entries) {
   std::unique_lock lock(mutex_);
 
@@ -395,69 +420,28 @@ absl::StatusOr<Segment::UpsertResult> Segment::UpsertVectors(
     return absl::InvalidArgumentError("Metadata size must match vector count");
   }
 
-  UpsertResult result{0, 0};
+  RETURN_IF_ERROR(ValidateMetadataList(metadata));
 
-  for (size_t i = 0; i < ids.size(); ++i) {
-    uint64_t id_uint = core::ToUInt64(ids[i]);
-    bool existed = false;
+  // An id that is new and that the call has two times counts as an insert and
+  // an update.
+  const absl::flat_hash_set<core::VectorId> distinct(ids.begin(), ids.end());
+  const auto inserted = static_cast<uint64_t>(
+      std::ranges::count_if(distinct, [&](core::VectorId id) { return !positions_.contains(id); }));
 
-    // Check if vector ID already exists: delete old entry
-    for (size_t j = 0; j < vector_ids_.size(); ++j) {
-      if (vector_ids_[j] == ids[i]) {
-        // Remove old metadata from scalar index
-        auto md_it = metadata_map_.find(id_uint);
-        if (md_it != metadata_map_.end()) {
-          scalar_indexes_.RemoveVector(id_uint, md_it->second);
-        }
-
-        memory_usage_ -= vectors_[j].byte_size();
-        metadata_map_.erase(id_uint);
-        sparse_vectors_.erase(id_uint);
-        expiry_map_.erase(id_uint);
-
-        // Swap-and-pop
-        if (j != vectors_.size() - 1) {
-          std::swap(vectors_[j], vectors_.back());
-          std::swap(vector_ids_[j], vector_ids_.back());
-        }
-        vectors_.pop_back();
-        vector_ids_.pop_back();
-        existed = true;
-        break;
-      }
-    }
-
-    // Insert new vector
-    vectors_.push_back(vectors[i]);
-    vector_ids_.push_back(ids[i]);
-    memory_usage_ += vectors[i].byte_size();
-
-    if (!metadata.empty()) {
-      metadata_map_[id_uint] = metadata[i];
-      scalar_indexes_.IndexVector(id_uint, metadata[i]);
-    }
-
-    // Apply TTL for this vector if provided
-    auto expiry_it = expiry_entries.find(id_uint);
-    if (expiry_it != expiry_entries.end()) {
-      expiry_map_[id_uint] = expiry_it->second;
-    }
-
-    if (existed) {
-      result.updated_count++;
-    } else {
-      result.inserted_count++;
-    }
-  }
-
-  return result;
+  RETURN_IF_ERROR(CommitUnlocked({.kind = SegmentChangeKind::kUpsert,
+                                  .ids = ids,
+                                  .vectors = vectors,
+                                  .metadata = metadata,
+                                  .sparse = &sparse,
+                                  .expiry = &expiry_entries}));
+  return UpsertResult{.inserted_count = inserted, .updated_count = ids.size() - inserted};
 }
 
 absl::StatusOr<core::Metadata> Segment::GetMetadata(core::VectorId id) const {
   std::shared_lock lock(mutex_);
 
   auto it = metadata_map_.find(core::ToUInt64(id));
-  if (it == metadata_map_.end()) {
+  if (it == metadata_map_.end() || IsExpired(core::ToUInt64(id), NowEpochSeconds())) {
     return absl::NotFoundError(absl::StrCat("Metadata for vector ", core::ToUInt64(id),
                                             " not found in segment ", core::ToUInt32(id_)));
   }
@@ -530,15 +514,6 @@ core::SegmentState Segment::GetState() const {
   return state_;
 }
 
-size_t Segment::GetVectorCount() const {
-  std::shared_lock lock(mutex_);
-
-  if (index_) {
-    return index_->GetVectorCount();
-  }
-  return vectors_.size();
-}
-
 size_t Segment::GetMemoryUsage() const {
   std::shared_lock lock(mutex_);
 
@@ -571,6 +546,16 @@ bool Segment::HasIndex() const {
 bool Segment::IsFull() const {
   // Must be called with lock held
   return memory_usage_ >= max_segment_size_;
+}
+
+absl::Status Segment::ValidateMetadataList(std::span<const core::Metadata> metadata) {
+  for (size_t i = 0; i < metadata.size(); ++i) {
+    if (auto status = core::ValidateMetadata(metadata[i]); !status.ok()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Invalid metadata at index ", i, ": ", status.message()));
+    }
+  }
+  return absl::OkStatus();
 }
 
 absl::Status Segment::ValidateVectors(const std::vector<core::Vector>& vectors,

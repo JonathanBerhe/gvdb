@@ -25,10 +25,6 @@ import (
 func dataNodeStartupScript(cluster *gvdbv1alpha1.GVDBCluster) string {
 	svcName := WorkloadName(cluster, DataNodeComponent)
 	domain := ClusterDomain(cluster)
-	memGb := cluster.Spec.DataNode.MemoryLimitGb
-	if memGb == 0 {
-		memGb = 4
-	}
 	return fmt.Sprintf(`ORDINAL=${HOSTNAME##*-}
 NODE_ID=$((101 + ORDINAL))
 ADVERTISE="${HOSTNAME}.%s.%s.svc.%s:%d"
@@ -38,13 +34,11 @@ exec /usr/local/bin/gvdb-data-node \
   --advertise-address $ADVERTISE \
   --data-dir /data/gvdb/data_node \
   --config /etc/gvdb/config.yaml \
-  --coordinator %s \
-  --memory-limit-gb %d
+  --coordinator %s
 `,
 		svcName, cluster.Namespace, domain, DataNodeGRPCPort,
 		DataNodeGRPCPort,
 		CoordinatorAddress(cluster),
-		memGb,
 	)
 }
 

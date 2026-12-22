@@ -29,7 +29,7 @@ Every `import_*` helper accepts these kwargs:
 | Arg | Default | Description |
 |-----|---------|-------------|
 | `batch_size` | `10_000` | Rows per insert RPC |
-| `mode` | `"upsert"` | `"upsert"` (idempotent, safe to re-run) or `"stream_insert"` (faster) |
+| `mode` | `"upsert"` | `"upsert"` (a second run adds no duplicates) or `"stream_insert"` (faster) |
 | `metric` | `"cosine"` | Distance metric when auto-creating the collection |
 | `index_type` | `"auto"` | Index type when auto-creating the collection |
 | `max_retries` | `3` | Retries per batch on transient errors |
@@ -160,6 +160,10 @@ client.cancel_import(import_id)      # -> True if accepted
 | 4 | CANCELLED |
 
 **The collection must already exist** when you call `bulk_import` — unlike client-side importers, the server-side path does not auto-create collections.
+
+The collection gets all rows when the job completes. Until then a search does not find them. A job that fails or that you cancel changes nothing in the collection, and its `imported_vectors` and `segments_created` go back to 0. You can then start an import of the same file again.
+
+In a cluster, a job also fails when the collection moves to another data node before the job ends, for example when the node shuts down. Start the import again. A backup of the collection delays the end of the job until the backup ends.
 
 The server reads `.npy` files only. For Parquet, CSV, pandas or AnnData files, or to keep your own ids and metadata, use a client-side importer. The job of a file that is not `.npy` fails, and `error_message` says so.
 

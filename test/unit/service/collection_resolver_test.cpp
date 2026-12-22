@@ -24,6 +24,7 @@
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_manager.h"
 #include "support/temp_dir.h"
+#include "support/vectors.h"
 
 namespace {
 
@@ -194,21 +195,21 @@ TEST_CASE_TEMPLATE("CollectionResolver contract: ListCollections returns every c
   CHECK(found_b);
 }
 
-TEST_CASE_TEMPLATE("CollectionResolver contract: CollectionCount follows create and drop", F,
+TEST_CASE_TEMPLATE("CollectionResolver contract: ListCollections follows create and drop", F,
                    RESOLVER_FIXTURES) {
   F f;
-  CHECK_EQ(f.resolver().CollectionCount(), 0);
+  CHECK_EQ(f.resolver().ListCollections().size(), 0);
 
   REQUIRE(
       f.resolver().CreateCollection("c1", 32, core::MetricType::L2, core::IndexType::FLAT).ok());
-  CHECK_EQ(f.resolver().CollectionCount(), 1);
+  CHECK_EQ(f.resolver().ListCollections().size(), 1);
 
   REQUIRE(
       f.resolver().CreateCollection("c2", 32, core::MetricType::L2, core::IndexType::FLAT).ok());
-  CHECK_EQ(f.resolver().CollectionCount(), 2);
+  CHECK_EQ(f.resolver().ListCollections().size(), 2);
 
   REQUIRE(f.resolver().DropCollection("c1").ok());
-  CHECK_EQ(f.resolver().CollectionCount(), 1);
+  CHECK_EQ(f.resolver().ListCollections().size(), 1);
 }
 
 #undef RESOLVER_FIXTURES
@@ -216,6 +217,29 @@ TEST_CASE_TEMPLATE("CollectionResolver contract: CollectionCount follows create 
 // ============================================================================
 // Local resolver only
 // ============================================================================
+
+TEST_CASE_FIXTURE(LocalResolverFixture, "Local_CountsAndDropsTheSegmentsAfterARotation") {
+  const auto id =
+      resolver_->CreateCollection("rotated", 4, core::MetricType::L2, core::IndexType::FLAT);
+  REQUIRE(id.ok());
+  // The store makes a second segment when the first one is full.
+  const auto second = segment_store_->CreateSegment(*id, 4, core::MetricType::L2);
+  REQUIRE(second.ok());
+  REQUIRE(segment_store_
+              ->WriteVectors(core::ShardSegmentId(*id, 0), test::RandomVectors(3, 4),
+                             test::SequentialIds(3))
+              .ok());
+  REQUIRE(
+      segment_store_->WriteVectors(*second, test::RandomVectors(4, 4), test::SequentialIds(4, 100))
+          .ok());
+
+  const auto list = resolver_->ListCollections();
+  REQUIRE_EQ(list.size(), 1);
+  CHECK_EQ(list[0].vector_count, 7);
+
+  REQUIRE(resolver_->DropCollection("rotated").ok());
+  CHECK_EQ(segment_store_->GetSegmentCount(), 0);
+}
 
 TEST_CASE_FIXTURE(LocalResolverFixture, "Local_DropAndRecreateGetsNewIdAndParams") {
   constexpr size_t kOldShards = 2;
@@ -255,7 +279,7 @@ TEST_CASE_FIXTURE(LocalResolverFixture, "Local_DropAndRecreateGetsNewIdAndParams
   // The old segments are gone from the store, and the new collection owns
   // only its own segment, created with the new parameters.
   for (const auto& old_segment : *old_segments) {
-    CHECK_EQ(segment_store_->GetSegment(old_segment), nullptr);
+    CHECK(absl::IsNotFound(segment_store_->GetSegment(old_segment).status()));
   }
   CHECK(segment_store_->GetCollectionSegments(*old_id).empty());
 
@@ -265,7 +289,7 @@ TEST_CASE_FIXTURE(LocalResolverFixture, "Local_DropAndRecreateGetsNewIdAndParams
   CHECK_EQ((*new_segments)[0], core::ShardSegmentId(*new_id, 0));
   CHECK_EQ(segment_store_->GetSegmentCount(), 1);
 
-  const auto* new_segment = segment_store_->GetSegment((*new_segments)[0]);
+  const auto new_segment = segment_store_->GetSegment((*new_segments)[0]).value_or(nullptr);
   REQUIRE_NE(new_segment, nullptr);
   CHECK_EQ(new_segment->GetCollectionId(), *new_id);
   CHECK_EQ(new_segment->GetDimension(), 1024);
@@ -287,10 +311,6 @@ TEST_CASE_FIXTURE(LocalResolverFixture, "Local_GetSegmentIdsMultiShard") {
   for (uint32_t i = 0; i < 3; ++i) {
     CHECK_EQ((*segs)[i], core::ShardSegmentId(*created, i));
   }
-}
-
-TEST_CASE_FIXTURE(LocalResolverFixture, "Local_GetCoordinatorStubIsNull") {
-  CHECK_EQ(resolver_->GetCoordinatorStub(), nullptr);
 }
 
 // ============================================================================

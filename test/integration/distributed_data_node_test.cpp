@@ -6,10 +6,12 @@
 #include <doctest/doctest.h>
 #include <grpcpp/grpcpp.h>
 
+#include <algorithm>
 #include <chrono>
 #include <initializer_list>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/coordinator/internal_client.h"
@@ -26,6 +28,7 @@
 #include "storage/segment/segment_manager.h"
 #include "support/cluster_tls.h"
 #include "support/temp_dir.h"
+#include "support/vectors.h"
 #include "vectordb.grpc.pb.h"
 
 namespace gvdb::test {
@@ -212,7 +215,7 @@ TEST_CASE_FIXTURE(DistributedDataNodeTest, "CoordinatorCreatesSegmentOnDataNode"
 
   // Verify segment was created on data node (shard 0)
   auto segment_id = core::ShardSegmentId(core::CollectionId(collection_id), 0);
-  auto* segment = dn_segment_store_->GetSegment(segment_id);
+  auto segment = dn_segment_store_->GetSegment(segment_id).value_or(nullptr);
   INFO("Segment not found on data node after CreateCollection");
   REQUIRE_NE(segment, nullptr);
   CHECK_EQ(segment->GetDimension(), 128);
@@ -237,7 +240,7 @@ TEST_CASE_FIXTURE(DistributedDataNodeTest, "CoordinatorCreatesIvfPqAfterFlatDrop
   REQUIRE(flat_status.ok());
 
   auto flat_segment_id = core::ShardSegmentId(core::CollectionId(flat_resp.collection_id()), 0);
-  auto* flat_segment = dn_segment_store_->GetSegment(flat_segment_id);
+  auto flat_segment = dn_segment_store_->GetSegment(flat_segment_id).value_or(nullptr);
   REQUIRE_NE(flat_segment, nullptr);
   CHECK_EQ(flat_segment->GetDimension(), 384);
   CHECK_EQ(flat_segment->GetIndexType(), core::IndexType::FLAT);
@@ -252,7 +255,7 @@ TEST_CASE_FIXTURE(DistributedDataNodeTest, "CoordinatorCreatesIvfPqAfterFlatDrop
       coord_vectordb_service_->DropCollection(&ctx2, &drop_flat_req, &drop_flat_resp);
   INFO("FLAT DropCollection failed: " << drop_flat_status.error_message());
   REQUIRE(drop_flat_status.ok());
-  CHECK_EQ(dn_segment_store_->GetSegment(flat_segment_id), nullptr);
+  CHECK(absl::IsNotFound(dn_segment_store_->GetSegment(flat_segment_id).status()));
 
   // Create an IVF_PQ collection with the same dimension.
   proto::CreateCollectionRequest ivf_req;
@@ -269,7 +272,7 @@ TEST_CASE_FIXTURE(DistributedDataNodeTest, "CoordinatorCreatesIvfPqAfterFlatDrop
   CHECK_NE(ivf_resp.collection_id(), flat_resp.collection_id());
 
   auto ivf_segment_id = core::ShardSegmentId(core::CollectionId(ivf_resp.collection_id()), 0);
-  auto* ivf_segment = dn_segment_store_->GetSegment(ivf_segment_id);
+  auto ivf_segment = dn_segment_store_->GetSegment(ivf_segment_id).value_or(nullptr);
   INFO("IVF_PQ segment not found on data node after CreateCollection");
   REQUIRE_NE(ivf_segment, nullptr);
   CHECK_EQ(ivf_segment->GetDimension(), 384);
@@ -285,7 +288,7 @@ TEST_CASE_FIXTURE(DistributedDataNodeTest, "CoordinatorCreatesIvfPqAfterFlatDrop
       coord_vectordb_service_->DropCollection(&ctx4, &drop_ivf_req, &drop_ivf_resp);
   INFO("IVF_PQ DropCollection failed: " << drop_ivf_status.error_message());
   REQUIRE(drop_ivf_status.ok());
-  CHECK_EQ(dn_segment_store_->GetSegment(ivf_segment_id), nullptr);
+  CHECK(absl::IsNotFound(dn_segment_store_->GetSegment(ivf_segment_id).status()));
 }
 
 // Test: Insert vectors on data node via VectorDBService
@@ -548,10 +551,185 @@ TEST_CASE_FIXTURE(DistributedDataNodeTest, "ReplicateSegmentBetweenNodes") {
   REQUIRE(status.ok());
 
   // Verify data node 2 now has the segment with vectors
-  auto* replicated_segment = dn2_segment_store_->GetSegment(seg_id);
+  auto replicated_segment = dn2_segment_store_->GetSegment(seg_id).value_or(nullptr);
   INFO("Replicated segment not found on node 2");
   REQUIRE_NE(replicated_segment, nullptr);
   CHECK_EQ(replicated_segment->GetVectorCount(), 3);
+}
+
+TEST_CASE_FIXTURE(DistributedDataNodeTest, "Only a replica takes a new copy of a segment") {
+  proto::internal::NodeInfo node;
+  node.set_node_id(200);
+  node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+  node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
+  node.set_grpc_address(StartSecondDataNode(&dn2_tracker_));
+  node_registry_->UpdateNode(node);
+
+  // Both nodes have the segment, with other vectors.
+  const auto id = core::ShardSegmentId(core::MakeCollectionId(7), 0);
+  for (const auto& [store, count] : {std::pair(dn_segment_store_, 5), {dn2_segment_store_, 3}}) {
+    REQUIRE(store
+                ->CreateSegmentWithId(id, core::MakeCollectionId(7), 4, core::MetricType::L2,
+                                      core::IndexType::FLAT)
+                .ok());
+    REQUIRE(store->WriteVectors(id, RandomVectors(count, 4), SequentialIds(count)).ok());
+  }
+  const auto copy_segment = [&] {
+    return coordinator_->ReplicateSegmentData(id, core::MakeNodeId(100), core::MakeNodeId(200));
+  };
+
+  // A failover made the second node the primary while the copy was on its way.
+  REQUIRE(dn2_tracker_.RecordPrimary(0, 1));
+  const auto refused = copy_segment();
+  CHECK(refused.message().contains("this node is the primary of shard 0"));
+  CHECK_EQ(dn2_segment_store_->GetSegment(id).value()->GetVectorCount(), 3);
+
+  REQUIRE(dn2_tracker_.RecordNotPrimary(0, 2));
+  bool sealed = false;
+  SUBCASE("a growing segment") {}
+  SUBCASE("a sealed segment") {
+    sealed = true;
+    core::IndexConfig config;
+    config.index_type = core::IndexType::FLAT;
+    config.dimension = 4;
+    config.metric_type = core::MetricType::L2;
+    REQUIRE(dn_segment_store_->SealSegment(id, config).ok());
+  }
+  const auto status = copy_segment();
+  INFO(status.message());
+  REQUIRE(status.ok());
+
+  // The copy is on the disk of the second node too.
+  storage::SegmentManager restarted((dir_ / "data_node_2").string(), index_factory_.get());
+  REQUIRE(restarted.LoadAllSegments().ok());
+  for (storage::ISegmentStore* store :
+       {dn2_segment_store_.get(), static_cast<storage::ISegmentStore*>(&restarted)}) {
+    const auto copy = store->GetSegment(id).value_or(nullptr);
+    REQUIRE_NE(copy, nullptr);
+    CHECK_EQ(copy->GetVectorCount(), 5);
+    CHECK_EQ(copy->GetVersion(), dn_segment_store_->GetSegment(id).value()->GetVersion());
+    CHECK_EQ(copy->HasIndex(), sealed);
+  }
+}
+
+TEST_CASE_FIXTURE(DistributedDataNodeTest, "A segment of several megabytes moves between nodes") {
+  // 6 MB of vectors. The gRPC default allows 4 MB in one message.
+  constexpr core::Dimension kDimension = 1024;
+  constexpr size_t kVectors = 1500;
+  const auto segment_id = core::MakeSegmentId(70000);
+  const auto vectors = RandomVectors(kVectors, kDimension, 3);
+  REQUIRE(dn_segment_store_
+              ->CreateSegmentWithId(segment_id, core::MakeCollectionId(1), kDimension,
+                                    core::MetricType::L2, core::IndexType::FLAT)
+              .ok());
+  REQUIRE(dn_segment_store_->WriteVectors(segment_id, vectors, SequentialIds(kVectors)).ok());
+
+  proto::internal::NodeInfo node;
+  node.set_node_id(200);
+  node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+  node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
+  node.set_grpc_address(StartSecondDataNode());
+  node_registry_->UpdateNode(node);
+
+  auto status =
+      coordinator_->ReplicateSegmentData(segment_id, core::MakeNodeId(100), core::MakeNodeId(200));
+  INFO(status.message());
+  REQUIRE(status.ok());
+  const auto copy = dn2_segment_store_->GetSegment(segment_id).value_or(nullptr);
+  REQUIRE_NE(copy, nullptr);
+  CHECK_EQ(copy->GetVectorCount(), kVectors);
+  auto copied = copy->ReadVectors(SequentialIds(kVectors));
+  REQUIRE(copied.ok());
+  CHECK(std::ranges::equal(*copied, vectors, [](const core::Vector& a, const core::Vector& b) {
+    return std::equal(a.data(), a.data() + kDimension, b.data());
+  }));
+}
+
+TEST_CASE_FIXTURE(DistributedDataNodeTest, "The copy of a shard has the vectors of that shard") {
+  proto::CreateCollectionRequest create_req;
+  create_req.set_collection_name("two_shards");
+  create_req.set_dimension(4);
+  create_req.set_num_shards(2);
+  proto::CreateCollectionResponse create_resp;
+  grpc::ServerContext create_ctx;
+  REQUIRE(coord_vectordb_service_->CreateCollection(&create_ctx, &create_req, &create_resp).ok());
+  const auto collection = core::MakeCollectionId(create_resp.collection_id());
+
+  proto::InsertRequest insert_req;
+  insert_req.set_collection_name("two_shards");
+  for (uint64_t id = 1; id <= 6; ++id) {
+    auto* entry = insert_req.add_vectors();
+    entry->set_id(id);
+    entry->mutable_vector()->set_dimension(4);
+    for (int i = 0; i < 4; ++i) entry->mutable_vector()->add_values(static_cast<float>(id));
+  }
+  proto::InsertResponse insert_resp;
+  grpc::ServerContext insert_ctx;
+  REQUIRE(dn_vectordb_service_->Insert(&insert_ctx, &insert_req, &insert_resp).ok());
+
+  proto::internal::NodeInfo node;
+  node.set_node_id(200);
+  node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+  node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
+  node.set_grpc_address(StartSecondDataNode());
+  node_registry_->UpdateNode(node);
+
+  for (uint32_t shard : {0U, 1U}) {
+    CAPTURE(shard);
+    const auto segment_id = core::ShardSegmentId(collection, shard);
+    auto status = coordinator_->ReplicateSegmentData(segment_id, core::MakeNodeId(100),
+                                                     core::MakeNodeId(200));
+    INFO(status.message());
+    REQUIRE(status.ok());
+    const auto copy = dn2_segment_store_->GetSegment(segment_id).value_or(nullptr);
+    REQUIRE_NE(copy, nullptr);
+    CHECK_EQ(copy->HeldIds({1, 2, 3, 4, 5, 6}).size(), 3);
+    for (const auto id : copy->HeldIds({1, 2, 3, 4, 5, 6})) {
+      CHECK_EQ(core::ShardIndexForVector(core::ToUInt64(id), 2), shard);
+    }
+  }
+}
+
+TEST_CASE_FIXTURE(DistributedDataNodeTest,
+                  "A data node without shard 0 takes the writes of its shard") {
+  proto::internal::NodeInfo node;
+  node.set_node_id(200);
+  node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+  node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
+  node.set_grpc_address(StartSecondDataNode());
+  node_registry_->UpdateNode(node);
+
+  proto::CreateCollectionRequest create_req;
+  create_req.set_collection_name("spread");
+  create_req.set_dimension(4);
+  create_req.set_num_shards(2);
+  proto::CreateCollectionResponse create_resp;
+  grpc::ServerContext create_ctx;
+  REQUIRE(coord_vectordb_service_->CreateCollection(&create_ctx, &create_req, &create_resp).ok());
+  const auto collection = core::MakeCollectionId(create_resp.collection_id());
+
+  // One node has shard 0 only, the other one shard 1 only.
+  const bool first_has_shard_1 =
+      dn_segment_store_->GetSegment(core::ShardSegmentId(collection, 1)).ok();
+  auto store = first_has_shard_1 ? dn_segment_store_ : dn2_segment_store_;
+  REQUIRE(store->GetSegment(core::ShardSegmentId(collection, 1)).ok());
+  REQUIRE(absl::IsNotFound(store->GetSegment(core::ShardSegmentId(collection, 0)).status()));
+  service::VectorDBService data_node(
+      store, std::make_shared<compute::QueryExecutor>(*store),
+      service::MakeCachedCoordinatorResolver(coord_server_address_, *gvdb::test::ClusterTls()));
+
+  proto::InsertRequest insert_req;
+  insert_req.set_collection_name("spread");
+  auto* entry = insert_req.add_vectors();
+  entry->set_id(1);
+  entry->mutable_vector()->set_dimension(4);
+  for (int i = 0; i < 4; ++i) entry->mutable_vector()->add_values(1.0F);
+  proto::InsertResponse insert_resp;
+  grpc::ServerContext insert_ctx;
+  auto status = data_node.Insert(&insert_ctx, &insert_req, &insert_resp);
+  INFO(status.error_message());
+  REQUIRE(status.ok());
+  CHECK_EQ(insert_resp.inserted_count(), 1);
 }
 
 // Test: Coordinator handles failed node by promoting replica

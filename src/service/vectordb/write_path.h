@@ -5,11 +5,15 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <array>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <span>
 #include <string>
 #include <vector>
 
+#include "cluster/datanode/primary_term_tracker.h"
 #include "compute/query_executor.h"
 #include "core/types.h"
 #include "rpc/primary_term_header.h"
@@ -21,7 +25,6 @@
 
 namespace gvdb {
 namespace cluster {
-class PrimaryTermTracker;
 class ShardWriteGate;
 }  // namespace cluster
 
@@ -47,29 +50,40 @@ class WritePath {
             SegmentLocator& locator, cluster::PrimaryTermTracker* primary_term_tracker,
             cluster::ShardWriteGate* shard_write_gate);
 
-  // The per-write gate. `sample_vector_id` picks the shard with the hash
-  // that the proxy uses (core::ShardIndexForVector).
+  // The running writes of a request, one for each shard that it writes to.
+  using RunningWrites = std::vector<cluster::PrimaryTermTracker::RunningWrite>;
+
+  // The gate of one write to the vectors `ids`. It checks the shard of every
+  // id, with the hash that the proxy uses (core::ShardIndexForVector). The
+  // proxy sends the ids of one shard in a request, but another client can mix
+  // shards, and this node is not the primary of every shard. The caller keeps
+  // `running` until the write ends: a primary swap waits for it before the
+  // last copy of the shard.
   //
   //   - No tracker and no freeze gate (single node, query node, tests): OK.
   //   - The resolver has no segment for the collection: OK, so that the
   //     handler returns its own error.
   //   - The shard is frozen for a backup: RESOURCE_EXHAUSTED.
   //   - No tracker: OK.
-  //   - No term header (an older client): OK.
   //   - A malformed term header: INVALID_ARGUMENT.
-  //   - A stale term, or this node is not the primary: ABORTED.
+  //   - A stale term, or this node is not the primary: ABORTED. A request
+  //     without a term header needs the primary at any term.
   //   - The tracker does not know the shard: FAILED_PRECONDITION.
-  [[nodiscard]] grpc::Status CheckGate(const rpc::PrimaryTermFromHeader& header,
-                                       const std::string& collection_name,
-                                       uint64_t sample_vector_id) const;
+  [[nodiscard]] grpc::Status BeginWrite(const rpc::PrimaryTermFromHeader& header,
+                                        const std::string& collection_name,
+                                        std::span<const uint64_t> ids,
+                                        RunningWrites* running) const;
 
-  // The most vectors that one Insert request, or one message of a
-  // StreamInsert, can hold.
-  static constexpr size_t kMaxInsertBatch = 50000;
+  // The ids of the vectors of a request.
+  [[nodiscard]] static std::vector<uint64_t> IdsOf(
+      const google::protobuf::RepeatedPtrField<proto::VectorWithId>& vectors);
 
-  // Writes an Insert request, or one message of a StreamInsert. It refuses
-  // an empty batch and a batch of more than kMaxInsertBatch vectors with
-  // INVALID_ARGUMENT, and runs CheckGate for the shard of the first vector.
+  // The same gate for a write to each of the shards 0 to num_shards - 1.
+  [[nodiscard]] grpc::Status BeginWriteToAll(const rpc::PrimaryTermFromHeader& header,
+                                             uint32_t num_shards, RunningWrites* running) const;
+
+  // Writes an Insert request, or one message of a StreamInsert. It runs
+  // CheckRequest (request_checks.h) and BeginWrite for the vectors.
   // Then it groups the vectors by shard, splits each shard batch into ranges
   // that fit an empty segment, and writes each range to a writable segment
   // of the collection, with metadata, sparse vectors and TTL. Sets
@@ -77,8 +91,14 @@ class WritePath {
   [[nodiscard]] grpc::Status Insert(const rpc::PrimaryTermFromHeader& header,
                                     const proto::InsertRequest& request, size_t* inserted);
 
-  // Upserts the vectors of `request` into the first writable shard-primary
-  // segment.
+  // Writes each vector of `request` so that the collection holds one copy of
+  // its id. A vector that a segment holds is replaced in that segment. A new
+  // vector goes to a writable segment, like in Insert. When an id comes twice
+  // in the request, the later entry wins.
+  //
+  // A sealed segment cannot change, so an id that a sealed segment holds
+  // gives FAILED_PRECONDITION. This check, and the checks of the vectors, run
+  // before the first write.
   [[nodiscard]] grpc::Status Upsert(const proto::UpsertRequest& request,
                                     storage::Segment::UpsertResult* result);
 
@@ -97,6 +117,9 @@ class WritePath {
                                             proto::UpdateMetadataResponse* response);
 
  private:
+  [[nodiscard]] grpc::Status BeginWriteToShard(const rpc::PrimaryTermFromHeader& header,
+                                               uint32_t shard_id, RunningWrites* running) const;
+
   // Drops the cached query results of the collection.
   void InvalidateCache(core::CollectionId collection_id) const;
 
@@ -106,6 +129,11 @@ class WritePath {
   SegmentLocator& locator_;
   cluster::PrimaryTermTracker* primary_term_tracker_;
   cluster::ShardWriteGate* shard_write_gate_;
+
+  // Upserts of one collection run one after another (the name picks the
+  // mutex). Otherwise two upserts of the same new id can both find no copy,
+  // and each one adds its own.
+  std::array<std::mutex, 16> upsert_mutexes_;
 };
 
 }  // namespace service

@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "common/thread_pool.h"
 #include "core/status.h"
 #include "core/types.h"
@@ -21,6 +22,12 @@
 #include "storage/segment/segment_store.h"
 
 namespace gvdb::storage {
+
+// Gives one restored segment to the collection with a call of `add`. The
+// function can return an error without the call: the restore then stops, and
+// the collection keeps only the segments that it already has. A null function
+// adds each segment.
+using RestoreCommit = std::function<absl::Status(absl::FunctionRef<absl::Status()> add)>;
 
 // Progress of one restore job. The atomics have the same shape as the
 // BackupJob and BulkImporter jobs.
@@ -87,14 +94,13 @@ class RestoreManager {
   [[nodiscard]] absl::StatusOr<BackupManifestV1> ReadManifest(const BackupTarget& source,
                                                               const std::string& backup_id);
 
-  // Schedule a single-shard restore asynchronously.
-  // The restored segments keep their original collection_id from the
-  // backup manifest. The caller MUST ensure `target_collection_id`
-  // matches that id (the single-node path does not remap).
-  [[nodiscard]] absl::StatusOr<std::string> StartRestoreSingleShard(
+  // Schedule a restore of `shard_ids` into the segment store of this process.
+  // The caller creates the target collection first.
+  [[nodiscard]] absl::StatusOr<std::string> StartRestoreLocal(
       const BackupTarget& source, const std::string& backup_id,
       core::CollectionId target_collection_id, const std::string& target_collection_name,
-      core::ShardId shard_id, const std::shared_ptr<ISegmentStore>& segment_store);
+      const std::vector<core::ShardId>& shard_ids,
+      const std::shared_ptr<ISegmentStore>& segment_store, RestoreCommit commit = nullptr);
 
   // Per-shard restore executor used by the multi-shard orchestration
   // path. Caller (Coordinator) dispatches RestoreShard to the data-node
@@ -115,12 +121,13 @@ class RestoreManager {
 
   [[nodiscard]] absl::StatusOr<RestoreJobStatus> GetStatus(const std::string& restore_id) const;
 
-  // Pure synchronous per-shard executor.
+  // Restores one shard and waits for the end.
   [[nodiscard]] absl::Status RunShardRestore(const BackupTarget& source,
                                              const std::string& backup_id,
                                              core::CollectionId target_collection_id,
                                              core::ShardId shard_id,
-                                             const std::shared_ptr<ISegmentStore>& segment_store);
+                                             const std::shared_ptr<ISegmentStore>& segment_store,
+                                             const RestoreCommit& commit = nullptr);
 
  private:
   struct ResolvedTarget {
@@ -129,9 +136,6 @@ class RestoreManager {
     std::string display_prefix;
   };
   [[nodiscard]] absl::StatusOr<ResolvedTarget> ResolveTarget(const BackupTarget& source);
-
-  void ExecuteSingleShardJob(const std::shared_ptr<RestoreJob>& job, core::ShardId shard_id,
-                             const std::shared_ptr<ISegmentStore>& segment_store);
 
   void ExecuteDistributedJob(const std::shared_ptr<RestoreJob>& job,
                              const std::vector<core::ShardId>& shard_ids,

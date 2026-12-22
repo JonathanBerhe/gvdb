@@ -27,6 +27,7 @@ void NodeRegistry::UpdateNode(const proto::internal::NodeInfo& node_info) {
   auto now = clock_();
   const bool is_draining = node_info.status() == proto::internal::NodeStatus::NODE_STATUS_DRAINING;
 
+  expected_.erase(node_id);
   auto it = nodes_.find(node_id);
   if (it != nodes_.end()) {
     // Merge incoming heartbeat into the existing record rather than wholesale
@@ -55,6 +56,10 @@ void NodeRegistry::UpdateNode(const proto::internal::NodeInfo& node_info) {
     if (node_info.disk_total_bytes() > 0) {
       stored.set_disk_total_bytes(node_info.disk_total_bytes());
       stored.set_disk_used_bytes(node_info.disk_used_bytes());
+    }
+
+    if (node_info.has_vector_counts()) {
+      *stored.mutable_vector_counts() = node_info.vector_counts();
     }
 
     it->second.last_heartbeat = now;
@@ -86,6 +91,11 @@ void NodeRegistry::UpdateNode(const proto::internal::NodeInfo& node_info) {
                                     std::to_underlying(node_info.node_type()),
                                     node_info.grpc_address(), is_draining ? ", DRAINING" : "");
   }
+}
+
+void NodeRegistry::ExpectNode(uint32_t node_id, std::chrono::milliseconds time) {
+  std::unique_lock lock(mutex_);
+  if (!nodes_.contains(node_id)) expected_[node_id] = {.due = clock_() + time};
 }
 
 bool NodeRegistry::GetNode(uint32_t node_id, RegisteredNode* node) const {
@@ -155,6 +165,12 @@ std::vector<RegisteredNode> NodeRegistry::GetRoutableNodesByType(
   return result;
 }
 
+bool NodeRegistry::IsNodeHealthy(uint32_t node_id) const {
+  std::shared_lock lock(mutex_);
+  const auto it = nodes_.find(node_id);
+  return it != nodes_.end() && it->second.IsHealthy(heartbeat_timeout_, clock_());
+}
+
 bool NodeRegistry::IsNodeRoutable(uint32_t node_id) const {
   std::shared_lock lock(mutex_);
   auto it = nodes_.find(node_id);
@@ -181,6 +197,7 @@ std::vector<RegisteredNode> NodeRegistry::GetDrainingNodes() const {
 void NodeRegistry::RemoveNode(uint32_t node_id) {
   std::unique_lock lock(mutex_);
 
+  expected_.erase(node_id);
   auto it = nodes_.find(node_id);
   if (it != nodes_.end()) {
     common::Logger::Instance().Info("Removed node {} from registry", node_id);
@@ -223,16 +240,16 @@ NodeRegistry::ClusterStats NodeRegistry::GetClusterStats() const {
   return stats;
 }
 
-std::vector<uint32_t> NodeRegistry::DetectFailedNodes() {
+std::vector<NodeRegistry::FailedNode> NodeRegistry::DetectFailedNodes() {
   std::unique_lock lock(mutex_);
 
   const auto now = clock_();
-  std::vector<uint32_t> failed_node_ids;
+  std::vector<FailedNode> failed;
 
   for (auto& [id, node] : nodes_) {
     if (!node.IsHealthy(heartbeat_timeout_, now)) {
-      failed_node_ids.push_back(id);
       node.missed_heartbeats++;
+      failed.push_back({.node_id = id, .passes = node.missed_heartbeats});
 
       // Warn once per failure. A node that stays down is reported on every
       // pass, so later passes log at debug level.
@@ -249,7 +266,13 @@ std::vector<uint32_t> NodeRegistry::DetectFailedNodes() {
     }
   }
 
-  return failed_node_ids;
+  for (auto& [id, node] : expected_) {
+    if (now < node.due) continue;
+    ++node.missed_passes;
+    failed.push_back({.node_id = id, .passes = node.missed_passes});
+  }
+
+  return failed;
 }
 
 }  // namespace gvdb::cluster

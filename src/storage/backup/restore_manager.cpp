@@ -1,7 +1,7 @@
 // Copyright 2026 jonathanberhe
 // Licensed under the Apache License, Version 2.0
 //
-// RestoreManager: single-shard and distributed restores.
+// RestoreManager: restores to this process and distributed restores.
 
 #include "storage/backup/restore_manager.h"
 #include <algorithm>
@@ -12,11 +12,57 @@
 #include <utility>
 #include "absl/strings/str_cat.h"
 #include "common/logger.h"
+#include "core/status.h"
 #include "storage/backup/backup_util.h"
 #include "storage/backup/segment_export.h"
 #include "storage/objstore/filesystem_object_store.h"
 
 namespace gvdb::storage {
+
+namespace {
+
+// Adds a restored segment to the store. The first segment of a shard takes the
+// place of the empty segment that CreateCollection made for the shard. The
+// others get a new id.
+absl::Status AddRestoredSegment(std::unique_ptr<Segment> segment, core::SegmentId shard_segment_id,
+                                ISegmentStore& store) {
+  core::SegmentId id = shard_segment_id;
+  const auto shard_segment = store.GetSegment(shard_segment_id);
+  if (!shard_segment.ok() && !absl::IsNotFound(shard_segment.status())) {
+    return shard_segment.status();
+  }
+  if (!shard_segment.ok() || (*shard_segment)->GetVectorCount() == 0) {
+    (void)store.DropSegment(shard_segment_id, /*delete_files=*/false);
+  } else {
+    id = store.NewSegmentId();
+  }
+  segment->SetSegmentIdForRestore(id);
+  RETURN_IF_ERROR(store.AddReplicatedSegment(std::move(segment)));
+
+  // A sealed segment becomes a growing one when its index cannot be built,
+  // so the state is read after the install.
+  const auto installed = store.GetSegment(id);
+  if (installed.ok() && (*installed)->GetState() == core::SegmentState::GROWING) {
+    return absl::OkStatus();
+  }
+
+  // Persist non-growing restored segments on THIS node. Their pre-install
+  // FLUSHED state referred to the source node's disk; without a local
+  // flush they are memory-only and a restart silently loses the restored
+  // collection. On a tiered store the flush also schedules the cold-tier
+  // upload. Growing segments follow the normal seal-then-flush lifecycle.
+  // Restore exists to bring data back durably, so a flush failure fails
+  // the shard restore (the job reports FAILED and can be retried) rather
+  // than leaving a restore that quietly evaporates on the next restart.
+  const auto status = store.FlushSegment(id);
+  if (!status.ok()) {
+    common::Logger::Instance().Error("Failed to flush restored segment {}: {}", core::ToUInt32(id),
+                                     status.message());
+  }
+  return status;
+}
+
+}  // namespace
 
 // ============================================================================
 // RestoreManager
@@ -92,13 +138,15 @@ absl::Status RestoreManager::RunShardRestore(const BackupTarget& source,
                                              const std::string& backup_id,
                                              core::CollectionId target_collection_id,
                                              core::ShardId shard_id,
-                                             const std::shared_ptr<ISegmentStore>& segment_store) {
+                                             const std::shared_ptr<ISegmentStore>& segment_store,
+                                             const RestoreCommit& commit) {
   if (backup_id.empty()) {
     return absl::InvalidArgumentError("backup_id is required");
   }
   if (!segment_store) {
     return absl::InvalidArgumentError("segment_store is null");
   }
+
   auto rt_or = ResolveTarget(source);
   if (!rt_or.ok()) return rt_or.status();
   auto& rt = *rt_or;
@@ -132,19 +180,10 @@ absl::Status RestoreManager::RunShardRestore(const BackupTarget& source,
     std::filesystem::remove_all(staging_root, rec);
   };
 
-  // Restoring into a fresh target collection (different collection_id
-  // than the backup recorded) requires remapping segment_ids too, because
-  // the original ids may still be live under the source collection on the
-  // same data-node. core::ShardSegmentId gives the restored segments the
-  // same ids that the resolver hands out for fresh segments. The remap is
-  // a no-op when the manifest's collection_id already matches the target.
-  const bool remap_needed =
-      !mani_or->segments.empty() &&
-      mani_or->segments.front().segment_id !=
-          core::ToUInt32(core::ShardSegmentId(target_collection_id, core::ToUInt16(shard_id)));
+  const auto shard_segment_id =
+      core::ShardSegmentId(target_collection_id, core::ToUInt16(shard_id));
 
-  for (size_t seg_index = 0; seg_index < mani_or->segments.size(); ++seg_index) {
-    const auto& seg = mani_or->segments[seg_index];
+  for (const auto& seg : mani_or->segments) {
     auto seg_dir = staging_root / absl::StrCat("segment_", seg.segment_id);
     std::filesystem::create_directories(seg_dir, ec);
 
@@ -164,50 +203,16 @@ absl::Status RestoreManager::RunShardRestore(const BackupTarget& source,
       return seg_or.status();
     }
 
-    if ((*seg_or)->GetCollectionId() != target_collection_id) {
-      (*seg_or)->SetCollectionIdForRestore(target_collection_id);
-    }
+    (*seg_or)->SetCollectionIdForRestore(target_collection_id);
+    if ((*seg_or)->GetVectorCount() == 0) continue;
 
-    if (remap_needed) {
-      // seg_index=0 overwrites the empty segment the resolver may have
-      // eagerly created on CreateCollection: that's exactly what we
-      // want for the common one-segment-per-shard restore.
-      auto new_seg_id = core::MakeSegmentId(
-          core::ToUInt32(core::ShardSegmentId(target_collection_id, core::ToUInt16(shard_id))) +
-          static_cast<uint32_t>(seg_index));
-      (*seg_or)->SetSegmentIdForRestore(new_seg_id);
-      // Drop any existing segment at this id (the empty
-      // CreateCollection-allocated one) so AddReplicatedSegment doesn't
-      // see AlreadyExists. Idempotent: NotFound is treated as OK.
-      (void)segment_store->DropSegment(new_seg_id,
-                                       /*delete_files=*/false);
-    }
-
-    const auto installed_id = (*seg_or)->GetId();
-    const bool installed_growing = (*seg_or)->GetState() == core::SegmentState::GROWING;
-
-    auto add_status = segment_store->AddReplicatedSegment(std::move(*seg_or));
-    if (!add_status.ok()) {
+    const auto add = [&] {
+      return AddRestoredSegment(std::move(*seg_or), shard_segment_id, *segment_store);
+    };
+    auto status = commit ? commit(add) : add();
+    if (!status.ok()) {
       cleanup();
-      return add_status;
-    }
-
-    // Persist non-growing restored segments on THIS node. Their pre-install
-    // FLUSHED state referred to the source node's disk; without a local
-    // flush they are memory-only and a restart silently loses the restored
-    // collection. On a tiered store the flush also schedules the cold-tier
-    // upload. Growing segments follow the normal seal-then-flush lifecycle.
-    // Restore exists to bring data back durably, so a flush failure fails
-    // the shard restore (the job reports FAILED and can be retried) rather
-    // than leaving a restore that quietly evaporates on the next restart.
-    if (!installed_growing) {
-      auto flush_status = segment_store->FlushSegment(installed_id);
-      if (!flush_status.ok()) {
-        common::Logger::Instance().Error("Failed to flush restored segment {}: {}",
-                                         core::ToUInt32(installed_id), flush_status.message());
-        cleanup();
-        return flush_status;
-      }
+      return status;
     }
   }
 
@@ -215,61 +220,21 @@ absl::Status RestoreManager::RunShardRestore(const BackupTarget& source,
   return absl::OkStatus();
 }
 
-absl::StatusOr<std::string> RestoreManager::StartRestoreSingleShard(
+absl::StatusOr<std::string> RestoreManager::StartRestoreLocal(
     const BackupTarget& source, const std::string& backup_id,
     core::CollectionId target_collection_id, const std::string& target_collection_name,
-    core::ShardId shard_id, const std::shared_ptr<ISegmentStore>& segment_store) {
-  if (backup_id.empty()) {
-    return absl::InvalidArgumentError("backup_id is required");
-  }
+    const std::vector<core::ShardId>& shard_ids,
+    const std::shared_ptr<ISegmentStore>& segment_store, RestoreCommit commit) {
   if (!segment_store) {
     return absl::InvalidArgumentError("segment_store is null");
   }
-  // Pre-validate target so async caller can't paper over a config error.
-  auto rt = ResolveTarget(source);
-  if (!rt.ok()) return rt.status();
-
-  auto id = AllocateRestoreId();
-  auto job = std::make_shared<RestoreJob>();
-  job->id = id;
-  job->source = source;
-  job->backup_id = backup_id;
-  job->target_collection_id = core::ToUInt32(target_collection_id);
-  job->target_collection_name = target_collection_name;
-  job->shards_total = 1;
-  job->start_time = std::chrono::steady_clock::now();
-
-  {
-    std::scoped_lock lk(jobs_mutex_);
-    jobs_[id] = job;
-  }
-
-  (void)pool_->Enqueue([this, job, shard_id, segment_store]() {
-    ExecuteSingleShardJob(job, shard_id, segment_store);
-  });
-
-  return id;
-}
-
-void RestoreManager::ExecuteSingleShardJob(const std::shared_ptr<RestoreJob>& job,
-                                           core::ShardId shard_id,
-                                           const std::shared_ptr<ISegmentStore>& segment_store) {
-  job->state.store(BackupState::RUNNING);
-
-  if (job->cancelled.load()) {
-    job->state.store(BackupState::CANCELLED);
-    return;
-  }
-  auto status =
-      RunShardRestore(job->source, job->backup_id,
-                      core::MakeCollectionId(job->target_collection_id), shard_id, segment_store);
-  if (!status.ok()) {
-    job->SetError(std::string(status.message()));
-    job->state.store(BackupState::FAILED);
-    return;
-  }
-  job->shards_completed.store(1);
-  job->state.store(BackupState::COMPLETED);
+  return StartRestoreDistributed(
+      source, backup_id, target_collection_id, target_collection_name, shard_ids,
+      [this, segment_store, commit = std::move(commit)](
+          const BackupTarget& shard_source, const std::string& id, core::CollectionId collection_id,
+          core::ShardId shard_id) {
+        return RunShardRestore(shard_source, id, collection_id, shard_id, segment_store, commit);
+      });
 }
 
 absl::StatusOr<std::string> RestoreManager::StartRestoreDistributed(

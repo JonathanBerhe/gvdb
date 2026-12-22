@@ -11,6 +11,7 @@
 #include "common/metrics.h"
 #include "core/status.h"
 #include "rpc/primary_term_header.h"
+#include "service/vectordb/request_checks.h"
 #include "service/vectordb/vectordb_service.h"
 
 namespace gvdb::service {
@@ -63,12 +64,9 @@ grpc::Status VectorDBService::StreamInsert(grpc::ServerContext* context,
       status = guard_.Authorize(auth::Permission::STREAM_INSERT, collection_name);
       if (status.ok()) status = ObserveRoutedCollection(context, collection_name);
       if (!status.ok()) break;
-    } else if (chunk.collection_name() != collection_name) {
-      status = grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
-                            absl::StrCat("A StreamInsert writes to one collection: a message for '",
-                                         chunk.collection_name(), "' came after messages for '",
-                                         collection_name, "'"));
-      break;
+    } else {
+      status = CheckStreamCollection(collection_name, chunk);
+      if (!status.ok()) break;
     }
     size_t inserted = 0;
     status = write_path_.Insert(header, chunk, &inserted);
@@ -88,15 +86,12 @@ grpc::Status VectorDBService::Upsert(grpc::ServerContext* context,
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::UPSERT, request->collection_name(),
                                    request->vectors().size()));
   RETURN_IF_ERROR(ObserveRoutedCollection(context, request->collection_name()));
-  if (request->collection_name().empty()) {
-    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Collection name is required");
-  }
-  if (request->vectors().empty()) {
-    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "No vectors provided");
-  }
+  RETURN_IF_ERROR(CheckRequest(*request));
 
-  RETURN_IF_ERROR(write_path_.CheckGate(rpc::ReadPrimaryTermHeader(context),
-                                        request->collection_name(), request->vectors(0).id()));
+  WritePath::RunningWrites running;
+  RETURN_IF_ERROR(write_path_.BeginWrite(rpc::ReadPrimaryTermHeader(context),
+                                         request->collection_name(),
+                                         WritePath::IdsOf(request->vectors()), &running));
 
   storage::Segment::UpsertResult result{0, 0};
   RETURN_IF_ERROR(write_path_.Upsert(*request, &result));
@@ -132,20 +127,11 @@ grpc::Status VectorDBService::Delete(grpc::ServerContext* context,
     return status;
   };
 
-  if (request->ids().empty()) {
-    return fail(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "IDs list cannot be empty"));
-  }
+  if (auto status = CheckRequest(*request); !status.ok()) return fail(status);
 
-  constexpr size_t kMaxDeleteBatchSize = 10000;
-  if (static_cast<size_t>(request->ids().size()) > kMaxDeleteBatchSize) {
-    return fail(
-        grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
-                     absl::StrCat("Cannot delete more than ", kMaxDeleteBatchSize,
-                                  " vectors in one request. Requested: ", request->ids().size())));
-  }
-
-  if (auto gate = write_path_.CheckGate(rpc::ReadPrimaryTermHeader(context),
-                                        request->collection_name(), request->ids(0));
+  WritePath::RunningWrites running;
+  if (auto gate = write_path_.BeginWrite(rpc::ReadPrimaryTermHeader(context),
+                                         request->collection_name(), request->ids(), &running);
       !gate.ok()) {
     return fail(gate);
   }
@@ -186,7 +172,8 @@ grpc::Status VectorDBService::UpdateMetadata(grpc::ServerContext* context,
     return status;
   };
 
-  if (request->id() == 0) {
+  const uint64_t id = request->id();
+  if (id == 0) {
     return fail(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Vector ID cannot be 0"));
   }
 
@@ -194,8 +181,9 @@ grpc::Status VectorDBService::UpdateMetadata(grpc::ServerContext* context,
     return fail(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Metadata cannot be empty"));
   }
 
-  if (auto gate = write_path_.CheckGate(rpc::ReadPrimaryTermHeader(context),
-                                        request->collection_name(), request->id());
+  WritePath::RunningWrites running;
+  if (auto gate = write_path_.BeginWrite(rpc::ReadPrimaryTermHeader(context),
+                                         request->collection_name(), {&id, 1}, &running);
       !gate.ok()) {
     return fail(gate);
   }

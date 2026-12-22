@@ -7,15 +7,19 @@
 #include <chrono>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/coordinator/internal_client.h"
 #include "cluster/coordinator/node_registry.h"
 #include "cluster/shard_manager.h"
+#include "common/collection_gauges.h"
 #include "common/logger.h"
+#include "common/metrics.h"
 #include "compute/query_executor.h"
 #include "config/config.h"
 #include "consensus/raft_config.h"
@@ -131,11 +135,26 @@ absl::Status Run(const Args& args) {
     return server::WithPrefix("Failed to load coordinator registry: ", status);
   }
 
+  // Only the Raft leader exports the counts, so a sum over all coordinators
+  // counts each vector once.
+  using CollectionCounts = std::vector<common::CollectionGauges::Collection>;
+  auto& gauges = common::MetricsRegistry::Instance().Collections();
+  gauges.SetSource([coordinator, &raft = *raft_node]() -> std::optional<CollectionCounts> {
+    if (!raft.IsLeader()) return std::nullopt;
+    CollectionCounts result;
+    for (const auto& collection : coordinator->ListCollections()) {
+      result.push_back({.name = collection.collection_name, .vectors = collection.total_vectors});
+    }
+    return result;
+  });
+  absl::Cleanup remove_source = [&gauges] { gauges.SetSource(nullptr); };
+
   // The coordinator keeps no data, but its services need a segment store
   // and a query executor.
   auto index_factory = std::make_unique<index::IndexFactory>();
-  auto segment_manager =
-      std::make_shared<storage::SegmentManager>(args.data_dir + "/segments", index_factory.get());
+  auto segment_manager = std::make_shared<storage::SegmentManager>(
+      args.data_dir + "/segments", index_factory.get(), storage::Segment::kMaxSegmentSize,
+      storage::SegmentManager::GrowingSegments::kForget);
   auto query_executor = std::make_shared<compute::QueryExecutor>(*segment_manager);
 
   // The service shares the Raft node without owning it. raft_node outlives
@@ -185,7 +204,9 @@ absl::Status Run(const Args& args) {
     }
   });
 
-  // The health-check loop reads the Raft leadership, so it stops first.
+  // The metrics and the health-check loop read the Raft leadership, so they
+  // stop first.
+  std::move(remove_source).Invoke();
   (void)coordinator->Shutdown();
 
   // Leave the Raft group before the gRPC server stops, while the leader can

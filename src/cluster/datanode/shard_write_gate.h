@@ -4,9 +4,11 @@
 #pragma once
 
 #include <chrono>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 #include "core/types.h"
 
@@ -19,7 +21,7 @@ namespace gvdb::cluster {
 // The coordinator brackets a per-shard backup with FreezeWrites /
 // UnfreezeWrites so segment files do not change under the uploader.
 // While a shard is frozen, the data-node's write-path gate
-// (WritePath::CheckGate) returns RESOURCE_EXHAUSTED so
+// (WritePath::BeginWrite) returns RESOURCE_EXHAUSTED so
 // clients retry once the backup finishes.
 //
 // Each freeze carries an opaque token chosen by the coordinator. The
@@ -33,7 +35,12 @@ namespace gvdb::cluster {
 // Thread-safety: every method is thread-safe.
 class ShardWriteGate {
  public:
-  ShardWriteGate() = default;
+  // Returns the current time. The gate reads it for every lease, so a test
+  // can pass a fake clock and move time forward without waiting.
+  using Clock = std::function<std::chrono::steady_clock::time_point()>;
+
+  explicit ShardWriteGate(Clock clock = [] { return std::chrono::steady_clock::now(); })
+      : clock_(std::move(clock)) {}
 
   ShardWriteGate(const ShardWriteGate&) = delete;
   ShardWriteGate& operator=(const ShardWriteGate&) = delete;
@@ -69,6 +76,7 @@ class ShardWriteGate {
   // Returns true iff the entry was erased.
   bool MaybeExpire(uint16_t key, std::chrono::steady_clock::time_point now) const;
 
+  Clock clock_;
   mutable std::mutex mu_;
   // Mutable so const IsFrozen can lazily evict.
   mutable std::unordered_map<uint16_t, Entry> frozen_;

@@ -3,8 +3,11 @@
 //
 // Backup and restore: start, status, list and cancel.
 
+#include <cstdint>
 #include <utility>
+#include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "cluster/coordinator/coordinator.h"
 #include "core/status.h"
 #include "rpc/proto_conversions.h"
@@ -17,12 +20,14 @@ namespace gvdb::service {
 
 BackupOps::BackupOps(ICollectionResolver& resolver,
                      std::shared_ptr<storage::ISegmentStore> segment_store,
+                     std::shared_ptr<compute::QueryExecutor> query_executor,
                      const RequestGuard& guard,
                      std::shared_ptr<storage::BackupManager> backup_manager,
                      std::shared_ptr<storage::RestoreManager> restore_manager,
                      std::shared_ptr<cluster::Coordinator> coordinator)
     : resolver_(resolver),
       segment_store_(std::move(segment_store)),
+      query_executor_(std::move(query_executor)),
       guard_(guard),
       backup_manager_(std::move(backup_manager)),
       restore_manager_(std::move(restore_manager)),
@@ -40,8 +45,8 @@ grpc::Status BackupOps::BackupCollection(const proto::BackupCollectionRequest& r
   }
 
   // Dispatch to coordinator-side multi-shard orchestration when wired
-  // (coordinator binary). Falls through to the local single-shard path
-  // on a single-node binary.
+  // (coordinator binary). Falls through to the local path on a single-node
+  // binary.
   if (coordinator_) {
     auto result = coordinator_->StartBackupDistributed(request.collection_name(), *target,
                                                        request.backup_id());
@@ -55,9 +60,8 @@ grpc::Status BackupOps::BackupCollection(const proto::BackupCollectionRequest& r
     return grpc::Status(grpc::StatusCode::UNIMPLEMENTED, "Backup is not configured on this server");
   }
 
-  // Single-shard path: resolve collection metadata for the manifest.
-  // The resolver knows the collection's id, dimension, metric, index
-  // type, and shard count.
+  // Local path: resolve collection metadata for the manifest. The resolver
+  // knows the collection's id, dimension, metric, index type, and shards.
   auto collections = resolver_.ListCollections();
   const service::CollectionInfo* coll_info = nullptr;
   for (const auto& c : collections) {
@@ -71,12 +75,13 @@ grpc::Status BackupOps::BackupCollection(const proto::BackupCollectionRequest& r
                         "Collection not found: " + request.collection_name());
   }
 
-  auto result = backup_manager_->StartBackupSingleShard(
+  auto shard_segments = resolver_.GetSegmentIds(request.collection_name());
+  if (!shard_segments.ok()) return rpc::ToGrpcStatus(shard_segments.status());
+
+  auto result = backup_manager_->StartBackupLocal(
       request.collection_name(), coll_info->collection_id, coll_info->dimension,
-      coll_info->metric_type, coll_info->index_type,
-      /*num_shards=*/1,
-      /*replication_factor=*/1, core::MakeShardId(0),
-      /*primary_term=*/0, *target, segment_store_, request.backup_id());
+      coll_info->metric_type, coll_info->index_type, static_cast<uint32_t>(shard_segments->size()),
+      *target, segment_store_, request.backup_id());
   if (!result.ok()) {
     return rpc::ToGrpcStatus(result.status());
   }
@@ -123,10 +128,9 @@ grpc::Status BackupOps::RestoreCollection(const proto::RestoreCollectionRequest&
   // overwrite is set, then create a fresh collection entry from the
   // manifest's metadata. Without this the restored segments would
   // install via AddReplicatedSegment but the resolver would have no
-  // collection entry: Search / Get would return NotFound. The
-  // segment-id remap inside RestoreManager::RunShardRestore reconciles
-  // ids when the freshly-created collection's id differs from the
-  // backup's.
+  // collection entry: Search / Get would return NotFound.
+  // RestoreManager::RunShardRestore gives the restored segments the ids of
+  // the new collection.
   const std::string target_name = !request.target_collection_name().empty()
                                       ? request.target_collection_name()
                                       : manifest->collection.collection_name;
@@ -148,8 +152,22 @@ grpc::Status BackupOps::RestoreCollection(const proto::RestoreCollectionRequest&
       manifest->collection.num_shards);
   if (!create_or.ok()) return rpc::ToGrpcStatus(create_or.status());
 
-  auto result = restore_manager_->StartRestoreSingleShard(
-      *source, request.backup_id(), *create_or, target_name, core::MakeShardId(0), segment_store_);
+  // The backup of a cluster has more than one shard. This node restores all.
+  std::vector<core::ShardId> shard_ids;
+  shard_ids.reserve(manifest->shards.size());
+  for (const auto& shard : manifest->shards) {
+    shard_ids.push_back(core::MakeShardId(static_cast<uint16_t>(shard.shard_id)));
+  }
+  // A search before the end of the restore must not hide its vectors.
+  auto commit = [query_executor = query_executor_, collection = core::ToUInt32(*create_or)](
+                    absl::FunctionRef<absl::Status()> add) -> absl::Status {
+    auto status = add();
+    if (auto* cache = query_executor->GetCache()) cache->InvalidateCollection(collection);
+    return status;
+  };
+  auto result =
+      restore_manager_->StartRestoreLocal(*source, request.backup_id(), *create_or, target_name,
+                                          shard_ids, segment_store_, std::move(commit));
   if (!result.ok()) {
     return rpc::ToGrpcStatus(result.status());
   }
@@ -164,7 +182,7 @@ grpc::Status BackupOps::GetBackupStatus(const proto::GetBackupStatusRequest& req
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "backup_id is required");
   }
   // Coordinator owns the multi-shard job state; query it when wired.
-  // Otherwise consult the local single-shard BackupManager.
+  // Otherwise consult the local BackupManager.
   absl::StatusOr<storage::BackupJobStatus> status =
       coordinator_
           ? coordinator_->GetDistributedBackupStatus(request.backup_id())

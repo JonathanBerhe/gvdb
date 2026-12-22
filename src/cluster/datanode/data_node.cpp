@@ -11,10 +11,20 @@
 
 namespace gvdb::cluster {
 
-DataNode::DataNode(std::unique_ptr<index::IndexFactory> index_factory,
-                   std::shared_ptr<storage::ISegmentStore> segment_store)
-    : index_factory_(std::move(index_factory)), segment_store_(std::move(segment_store)) {
+DataNode::DataNode(std::shared_ptr<storage::ISegmentStore> segment_store)
+    : segment_store_(std::move(segment_store)) {
   common::Logger::Instance().Info("DataNode initialized");
+}
+
+std::shared_ptr<DataNode> DataNode::Create(std::shared_ptr<storage::ISegmentStore> segment_store) {
+  auto& store = *segment_store;
+  const std::shared_ptr<DataNode> data_node(new DataNode(std::move(segment_store)));
+  store.SetSealCallback(
+      [weak = std::weak_ptr(data_node)](core::SegmentId segment_id, core::IndexType index_type) {
+        const auto node = weak.lock();
+        if (node) (void)node->ScheduleBuildTask({segment_id, index_type, 100});
+      });
+  return data_node;
 }
 
 absl::Status DataNode::ScheduleBuildTask(const BuildTask& task) {
@@ -31,10 +41,7 @@ absl::Status DataNode::ScheduleBuildTask(const BuildTask& task) {
 }
 
 absl::Status DataNode::BuildIndex(core::SegmentId segment_id, core::IndexType index_type) {
-  auto* segment = segment_store_->GetSegment(segment_id);
-  if (!segment) {
-    return absl::NotFoundError(absl::StrCat("Segment not found: ", core::ToUInt32(segment_id)));
-  }
+  ASSIGN_OR_RETURN(const auto segment, segment_store_->GetSegment(segment_id));
 
   if (segment->GetState() != core::SegmentState::GROWING) {
     return absl::FailedPreconditionError(absl::StrCat(

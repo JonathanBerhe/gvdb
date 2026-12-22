@@ -6,6 +6,7 @@
 #include <chrono>
 #include <utility>
 #include "cluster/datanode/primary_term_tracker.h"
+#include "cluster/datanode/vector_counts.h"
 #include "common/logger.h"
 
 namespace gvdb::cluster {
@@ -14,14 +15,16 @@ HeartbeatSender::HeartbeatSender(std::string coordinator_address,
                                  std::shared_ptr<const rpc::InternalTls> tls, int node_id,
                                  std::string grpc_address, proto::internal::NodeType node_type,
                                  std::atomic<bool>& shutdown_flag,
-                                 PrimaryTermTracker* primary_term_tracker)
+                                 PrimaryTermTracker* primary_term_tracker,
+                                 std::shared_ptr<const storage::ISegmentStore> segment_store)
     : coordinator_address_(std::move(coordinator_address)),
       tls_(std::move(tls)),
       node_id_(node_id),
       grpc_address_(std::move(grpc_address)),
       node_type_(node_type),
       shutdown_flag_(shutdown_flag),
-      primary_term_tracker_(primary_term_tracker) {}
+      primary_term_tracker_(primary_term_tracker),
+      segment_store_(std::move(segment_store)) {}
 
 HeartbeatSender::~HeartbeatSender() { Stop(); }
 
@@ -91,6 +94,10 @@ void HeartbeatSender::SendLoop() {
       node_info->set_node_type(node_type_);
       node_info->set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
       node_info->set_grpc_address(grpc_address_);
+      if (segment_store_ && primary_term_tracker_ != nullptr) {
+        *node_info->mutable_vector_counts() =
+            CountPrimaryVectors(*segment_store_, *primary_term_tracker_);
+      }
 
       grpc::ClientContext context;
       context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));

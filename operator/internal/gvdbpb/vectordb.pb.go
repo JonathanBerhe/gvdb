@@ -703,7 +703,7 @@ type CreateCollectionRequest struct {
 	Dimension      uint32                             `protobuf:"varint,2,opt,name=dimension,proto3" json:"dimension,omitempty"`
 	Metric         CreateCollectionRequest_MetricType `protobuf:"varint,3,opt,name=metric,proto3,enum=gvdb.proto.CreateCollectionRequest_MetricType" json:"metric,omitempty"`
 	IndexType      CreateCollectionRequest_IndexType  `protobuf:"varint,4,opt,name=index_type,json=indexType,proto3,enum=gvdb.proto.CreateCollectionRequest_IndexType" json:"index_type,omitempty"`
-	NumShards      uint32                             `protobuf:"varint,5,opt,name=num_shards,json=numShards,proto3" json:"num_shards,omitempty"` // Number of shards (0 = default 1)
+	NumShards      uint32                             `protobuf:"varint,5,opt,name=num_shards,json=numShards,proto3" json:"num_shards,omitempty"` // Number of shards (0 = default 1, at most 1000)
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -2951,10 +2951,6 @@ type BackupCollectionRequest struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	CollectionName string                 `protobuf:"bytes,1,opt,name=collection_name,json=collectionName,proto3" json:"collection_name,omitempty"`
 	Target         *BackupTarget          `protobuf:"bytes,2,opt,name=target,proto3" json:"target,omitempty"`
-	// Optional: parent backup_id for an incremental backup. The current
-	// implementation always takes a full backup and ignores this field;
-	// the seam is preserved for a later incremental implementation.
-	IncrementalFrom string `protobuf:"bytes,3,opt,name=incremental_from,json=incrementalFrom,proto3" json:"incremental_from,omitempty"`
 	// Optional: client-supplied backup_id for idempotency. Empty = server
 	// allocates one of the form "bk-<RFC3339>-<rand>".
 	BackupId      string `protobuf:"bytes,4,opt,name=backup_id,json=backupId,proto3" json:"backup_id,omitempty"`
@@ -3004,13 +3000,6 @@ func (x *BackupCollectionRequest) GetTarget() *BackupTarget {
 		return x.Target
 	}
 	return nil
-}
-
-func (x *BackupCollectionRequest) GetIncrementalFrom() string {
-	if x != nil {
-		return x.IncrementalFrom
-	}
-	return ""
 }
 
 func (x *BackupCollectionRequest) GetBackupId() string {
@@ -3981,12 +3970,11 @@ const file_vectordb_proto_rawDesc = "" +
 	"\x06bucket\x18\x01 \x01(\tR\x06bucket\x12\x16\n" +
 	"\x06prefix\x18\x02 \x01(\tR\x06prefix\"!\n" +
 	"\vLocalTarget\x12\x12\n" +
-	"\x04path\x18\x01 \x01(\tR\x04path\"\xbc\x01\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\"\xa9\x01\n" +
 	"\x17BackupCollectionRequest\x12'\n" +
 	"\x0fcollection_name\x18\x01 \x01(\tR\x0ecollectionName\x120\n" +
-	"\x06target\x18\x02 \x01(\v2\x18.gvdb.proto.BackupTargetR\x06target\x12)\n" +
-	"\x10incremental_from\x18\x03 \x01(\tR\x0fincrementalFrom\x12\x1b\n" +
-	"\tbackup_id\x18\x04 \x01(\tR\bbackupId\"Q\n" +
+	"\x06target\x18\x02 \x01(\v2\x18.gvdb.proto.BackupTargetR\x06target\x12\x1b\n" +
+	"\tbackup_id\x18\x04 \x01(\tR\bbackupIdJ\x04\b\x03\x10\x04R\x10incremental_from\"Q\n" +
 	"\x18BackupCollectionResponse\x12\x1b\n" +
 	"\tbackup_id\x18\x01 \x01(\tR\bbackupId\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"\xbd\x01\n" +
