@@ -95,7 +95,7 @@ The BM25 score of a document uses the word statistics of its segment, not of the
 
 ## Return shape
 
-Each `SearchResult` carries `id`, `distance` (the RRF sum, a higher value is a better match), and optional `metadata`. There is no separate `score` field — use `distance` for both pure vector and hybrid results.
+Each `SearchResult` carries `id`, `distance` (the RRF sum, a higher value is a better match), and optional `metadata`. There is no separate `score` field. Use `distance` for both pure vector and hybrid results.
 
 ## See also
 
