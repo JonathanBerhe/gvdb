@@ -138,6 +138,61 @@ TEST_CASE_FIXTURE(ReadPathFixture, "ReadPath::ListVectors pages through the coll
   }
 }
 
+TEST_CASE_FIXTURE(ReadPathFixture, "ReadPath reads one shard of a collection") {
+  constexpr uint32_t kShards = 3;
+  REQUIRE(resolver_
+              ->CreateCollection("sharded", kDimension, core::MetricType::L2, core::IndexType::FLAT,
+                                 kShards)
+              .ok());
+  const auto segments = resolver_->GetSegmentIds("sharded");
+  REQUIRE(segments.ok());
+  proto::GetRequest get;
+  get.set_collection_name("sharded");
+  for (uint64_t id = 1; id <= kVectorCount; ++id) {
+    const auto segment = (*segments)[core::ShardIndexForVector(id, kShards)];
+    REQUIRE(
+        segment_store_->WriteVectors(segment, {vectors_[id - 1]}, {core::MakeVectorId(id)}).ok());
+    get.add_ids(id);
+  }
+  proto::ListVectorsRequest list;
+  list.set_collection_name("sharded");
+  list.set_limit(100);
+  proto::HybridSearchRequest search;
+  search.set_collection_name("sharded");
+  *search.mutable_query_vector() = Query();
+  search.set_top_k(100);
+
+  proto::GetResponse everything;
+  REQUIRE(read_path_->Get(get, &everything).ok());
+  CHECK_EQ(everything.vectors_size(), kVectorCount);
+
+  uint64_t total = 0;
+  for (uint32_t shard = 0; shard < kShards; ++shard) {
+    CAPTURE(shard);
+    const auto in_shard = [&](const auto& entry) {
+      return core::ShardIndexForVector(entry.id(), kShards) == shard;
+    };
+    proto::GetResponse got;
+    REQUIRE(read_path_->Get(get, &got, shard).ok());
+    CHECK(std::ranges::all_of(got.vectors(), in_shard));
+    CHECK_EQ(got.vectors_size() + got.not_found_ids_size(), kVectorCount);
+    proto::ListVectorsResponse listed;
+    REQUIRE(read_path_->ListVectors(list, &listed, shard).ok());
+    CHECK(std::ranges::all_of(listed.vectors(), in_shard));
+    CHECK_EQ(listed.total_count(), got.vectors_size());
+    proto::HybridSearchResponse found;
+    REQUIRE(read_path_->HybridSearch(search, &found, shard).ok());
+    CHECK(std::ranges::all_of(found.results(), in_shard));
+    CHECK_EQ(found.results_size(), got.vectors_size());
+    total += listed.total_count();
+  }
+  CHECK_EQ(total, kVectorCount);
+
+  // An empty answer would look like a shard without vectors.
+  proto::GetResponse missing;
+  CHECK_EQ(read_path_->Get(get, &missing, kShards).error_code(), grpc::StatusCode::NOT_FOUND);
+}
+
 // When the shard segment is full, new writes go to a new segment of the
 // collection. Every search, and the metadata of its results, must include it.
 TEST_CASE_FIXTURE(ReadPathFixture, "ReadPath searches the segment that replaced a full one") {

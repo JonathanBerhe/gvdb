@@ -6,6 +6,9 @@
 #include <unordered_set>
 #include <utility>
 
+#include "absl/strings/str_cat.h"
+#include "core/status.h"
+
 namespace gvdb::service {
 
 SegmentLocator::SegmentLocator(std::shared_ptr<storage::ISegmentStore> segment_store,
@@ -13,7 +16,9 @@ SegmentLocator::SegmentLocator(std::shared_ptr<storage::ISegmentStore> segment_s
     : segment_store_(std::move(segment_store)), resolver_(resolver) {}
 
 absl::StatusOr<std::vector<std::shared_ptr<storage::Segment>>> SegmentLocator::CollectionSegments(
-    const std::string& collection_name) {
+    const std::string& collection_name, std::optional<uint32_t> shard_index) {
+  if (shard_index) return ShardSegments(collection_name, *shard_index);
+
   // The resolver knows the shard-primary segments but not the rotated ones
   // auto-seal created; those live in the store keyed by collection id. Start
   // from the primaries, then add every segment the store tracks for the
@@ -54,6 +59,21 @@ absl::StatusOr<std::vector<std::shared_ptr<storage::Segment>>> SegmentLocator::C
     if (segment) segments.push_back(segment);
   }
 
+  return segments;
+}
+
+absl::StatusOr<std::vector<std::shared_ptr<storage::Segment>>> SegmentLocator::ShardSegments(
+    const std::string& collection_name, uint32_t shard_index) {
+  ASSIGN_OR_RETURN(const core::CollectionId collection_id,
+                   resolver_.GetCollectionId(collection_name));
+  std::vector<std::shared_ptr<storage::Segment>> segments;
+  for (const auto& seg_id : segment_store_->GetShardSegments(collection_id, shard_index)) {
+    if (auto segment = segment_store_->GetSegment(seg_id)) segments.push_back(std::move(segment));
+  }
+  if (segments.empty()) {
+    return absl::NotFoundError(absl::StrCat("This node has no segment of shard ", shard_index,
+                                            " of collection '", collection_name, "'"));
+  }
   return segments;
 }
 

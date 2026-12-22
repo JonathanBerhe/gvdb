@@ -51,11 +51,17 @@ class ReadPath {
                                     proto::SearchResponse* response);
   [[nodiscard]] grpc::Status RangeSearch(const proto::RangeSearchRequest& request,
                                          proto::RangeSearchResponse* response);
+
+  // With a `shard_index`, these three read only that shard of the collection.
+  // Otherwise they read every shard that this node holds.
   [[nodiscard]] grpc::Status HybridSearch(const proto::HybridSearchRequest& request,
-                                          proto::HybridSearchResponse* response);
-  [[nodiscard]] grpc::Status Get(const proto::GetRequest& request, proto::GetResponse* response);
+                                          proto::HybridSearchResponse* response,
+                                          std::optional<uint32_t> shard_index = std::nullopt);
+  [[nodiscard]] grpc::Status Get(const proto::GetRequest& request, proto::GetResponse* response,
+                                 std::optional<uint32_t> shard_index = std::nullopt);
   [[nodiscard]] grpc::Status ListVectors(const proto::ListVectorsRequest& request,
-                                         proto::ListVectorsResponse* response);
+                                         proto::ListVectorsResponse* response,
+                                         std::optional<uint32_t> shard_index = std::nullopt);
 
   // The number of searches and range searches since start, and the summed
   // time of the searches. GetStats reports them.

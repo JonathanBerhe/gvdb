@@ -678,6 +678,30 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest,
   CHECK(resp.target_node_addresses(0) == opts[0].node_address());
 }
 
+// The caller takes the position of a shard in the answer as its index, so the
+// answer never leaves a shard out.
+TEST_CASE_FIXTURE(InternalServiceRpcTest, "RouteQuery fails when a shard has no primary") {
+  proto::internal::NodeInfo info;
+  info.set_node_id(1);
+  info.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+  info.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
+  info.set_grpc_address("localhost:50051");
+  node_registry_->UpdateNode(info);
+  REQUIRE(
+      coordinator_->CreateCollection("three", 8, core::MetricType::L2, core::IndexType::FLAT, 1, 3)
+          .ok());
+  proto::internal::RouteQueryRequest request;
+  request.set_collection_name("three");
+  proto::internal::RouteQueryResponse response;
+  grpc::ServerContext context;
+  REQUIRE(service_->RouteQuery(&context, &request, &response).ok());
+  CHECK_EQ(response.per_shard_options_size(), 3);
+
+  REQUIRE(shard_manager_->SetPrimaryNode(core::MakeShardId(1), core::kInvalidNodeId).ok());
+  CHECK_EQ(service_->RouteQuery(&context, &request, &response).error_code(),
+           grpc::StatusCode::UNAVAILABLE);
+}
+
 // When the primary is draining and the caller opts into replica fallback,
 // options[0] must be a routable replica and the draining primary must be
 // the *last* fallback (not absent, see RouteQuery_FallsBackToPrimary…).

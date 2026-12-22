@@ -3,14 +3,18 @@
 
 #include "rpc/replica_fallback.h"
 
+#include <algorithm>
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "common/logger.h"
 #include "common/metrics.h"
+#include "core/status.h"
 #include "rpc/collection_id_header.h"
 #include "rpc/primary_term_header.h"
+#include "rpc/shard_index_header.h"
 
 namespace gvdb::rpc {
 
@@ -27,9 +31,8 @@ bool IsTransientReplicaError(grpc::StatusCode code) {
   // ABORTED with detail "stale_primary_term" or "not_primary_for_shard"
   // when its local PrimaryTermTracker rejects a write that the proxy
   // routed using stale RouteQuery cache. The proxy must re-route via
-  // a fresh RouteQuery: handled by RouteWriteAndCallWithFallback,
-  // which re-issues RouteQuery on each retry rather than reusing a
-  // stale options list.
+  // a fresh RouteQuery: handled by WriteToShard, which re-issues
+  // RouteQuery on each retry rather than reusing a stale options list.
   //
   // Codes intentionally NOT considered transient (do not broaden this
   // set without re-examining each):
@@ -138,72 +141,81 @@ ReplicaFallbackResult CallWithReplicaFallback(
   return result;
 }
 
-grpc::Status RouteReadAndCallWithFallback(proto::internal::InternalService::Stub* internal_client,
-                                          const std::string& collection_name,
-                                          const std::string& operation_label,
-                                          std::chrono::milliseconds total_attempt_budget,
-                                          DialFn dial_fn, StubCallFn call_fn) {
+namespace {
+
+grpc::Status QueryRoutes(proto::internal::InternalService::Stub* internal_client,
+                         const std::string& collection_name, bool prefer_routable_replica,
+                         proto::internal::RouteQueryResponse* routes) {
   if (!internal_client) {
-    return grpc::Status(grpc::StatusCode::UNAVAILABLE, "no coordinator client to call RouteQuery");
+    return grpc::Status(grpc::StatusCode::UNAVAILABLE, "No coordinator available");
   }
-
-  proto::internal::RouteQueryRequest route_req;
-  route_req.set_collection_name(collection_name);
-  route_req.set_prefer_routable_replica(true);
-
-  proto::internal::RouteQueryResponse route_resp;
-  grpc::ClientContext route_ctx;
-  // Bounded deadline so a paused / unreachable coordinator can't stall
-  // every proxy read indefinitely.
-  route_ctx.set_deadline(std::chrono::system_clock::now() + kRouteQueryRpcDeadline);
-  auto route_status = internal_client->RouteQuery(&route_ctx, route_req, &route_resp);
-  if (!route_status.ok()) {
-    common::Logger::Instance().Warn("replica_fallback[{}]: RouteQuery failed: {}", operation_label,
-                                    route_status.error_message());
-    return route_status;
+  proto::internal::RouteQueryRequest request;
+  request.set_collection_name(collection_name);
+  request.set_prefer_routable_replica(prefer_routable_replica);
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + kRouteQueryRpcDeadline);
+  if (auto status = internal_client->RouteQuery(&context, request, routes); !status.ok()) {
+    common::Logger::Instance().Warn("RouteQuery for collection '{}' failed: {}", collection_name,
+                                    status.error_message());
+    return status;
   }
-  if (route_resp.per_shard_options_size() == 0) {
-    return grpc::Status(grpc::StatusCode::UNAVAILABLE, "RouteQuery returned no shards");
+  const bool complete = std::ranges::all_of(
+      routes->per_shard_options(),
+      [](const auto& shard_options) { return shard_options.options_size() > 0; });
+  if (routes->per_shard_options().empty() || !complete) {
+    return grpc::Status(grpc::StatusCode::UNAVAILABLE,
+                        "RouteQuery returned no data node for a shard");
   }
+  return grpc::Status::OK;
+}
 
-  const auto& options = route_resp.per_shard_options(0).options();
-  const auto collection_id = core::MakeCollectionId(route_resp.collection_id());
+}  // namespace
 
-  auto adapter = [&](grpc::ClientContext* ctx, const std::string& addr) -> grpc::Status {
-    proto::VectorDBService::Stub* stub = dial_fn(addr);
+grpc::Status QueryReadRoutes(proto::internal::InternalService::Stub* internal_client,
+                             const std::string& collection_name,
+                             proto::internal::RouteQueryResponse* routes) {
+  return QueryRoutes(internal_client, collection_name, /*prefer_routable_replica=*/true, routes);
+}
+
+grpc::Status ReadFromShard(const proto::internal::RouteQueryResponse& routes, uint32_t shard,
+                           const std::string& operation_label,
+                           std::chrono::milliseconds total_attempt_budget, DialFn dial_fn,
+                           StubCallFn call_fn) {
+  auto call = [&](grpc::ClientContext* context, const std::string& address) -> grpc::Status {
+    proto::VectorDBService::Stub* stub = dial_fn(address);
     if (!stub) {
       return grpc::Status(grpc::StatusCode::UNAVAILABLE, "could not dial target");
     }
-    StampCollectionIdHeader(ctx, collection_id);
-    return call_fn(ctx, stub);
+    StampCollectionIdHeader(context, core::MakeCollectionId(routes.collection_id()));
+    StampShardIndexHeader(context, shard);
+    return call_fn(context, stub);
   };
-
-  auto result = CallWithReplicaFallback(options, total_attempt_budget, operation_label, adapter);
-  return result.final_status;
+  return CallWithReplicaFallback(routes.per_shard_options(static_cast<int>(shard)).options(),
+                                 total_attempt_budget, operation_label, call)
+      .final_status;
 }
 
-grpc::Status QueryPrimaryRoute(proto::internal::InternalService::Stub* internal_client,
-                               const std::string& collection_name, int shard, PrimaryRoute* route) {
-  proto::internal::RouteQueryRequest request;
-  request.set_collection_name(collection_name);
-  // Writes always go to the primary. A draining-but-routable replica
-  // is fine for reads but fatal for writes (lost on next swap).
-  request.set_prefer_routable_replica(false);
+void StampWriteHeaders(grpc::ClientContext* context, const PrimaryRoute& route) {
+  if (route.term > 0) StampPrimaryTermHeader(context, route.term);
+  StampCollectionIdHeader(context, route.collection_id);
+}
 
+grpc::Status QueryPrimaryRoutes(proto::internal::InternalService::Stub* internal_client,
+                                const std::string& collection_name,
+                                std::vector<PrimaryRoute>* routes) {
+  // A write to a replica is lost with the next primary swap, so a write never
+  // takes a replica as its target.
   proto::internal::RouteQueryResponse response;
-  grpc::ClientContext context;
-  context.set_deadline(std::chrono::system_clock::now() + kRouteQueryRpcDeadline);
-  if (auto status = internal_client->RouteQuery(&context, request, &response); !status.ok()) {
-    return status;
+  RETURN_IF_ERROR(
+      QueryRoutes(internal_client, collection_name, /*prefer_routable_replica=*/false, &response));
+  routes->clear();
+  routes->reserve(response.per_shard_options_size());
+  for (const auto& shard_options : response.per_shard_options()) {
+    const auto& primary = shard_options.options(0);
+    routes->push_back({.address = primary.node_address(),
+                       .term = primary.primary_term(),
+                       .collection_id = core::MakeCollectionId(response.collection_id())});
   }
-  if (shard >= response.per_shard_options_size() ||
-      response.per_shard_options(shard).options_size() == 0) {
-    return grpc::Status(grpc::StatusCode::UNAVAILABLE, "RouteQuery returned no target");
-  }
-  const auto& primary = response.per_shard_options(shard).options(0);
-  *route = {.address = primary.node_address(),
-            .term = primary.primary_term(),
-            .collection_id = core::MakeCollectionId(response.collection_id())};
   return grpc::Status::OK;
 }
 
@@ -215,101 +227,68 @@ bool IsWriteGateError(grpc::StatusCode code) {
 }
 
 grpc::Status RerouteWrite(proto::internal::InternalService::Stub* internal_client,
-                          const std::string& collection_name, int shard, const grpc::Status& error,
-                          int attempt, PrimaryRoute* route) {
+                          const std::string& collection_name, uint32_t shard,
+                          const grpc::Status& error, int attempt, PrimaryRoute* route) {
   common::Logger::Instance().Info(
       "Re-routing a write to shard {} of '{}' (re-route {}/{}) after code={} at term {}: {}", shard,
       collection_name, attempt, kRouteWriteMaxReroutes, std::to_underlying(error.error_code()),
       route->term, error.error_message());
+  const auto query = [&]() -> grpc::Status {
+    std::vector<PrimaryRoute> routes;
+    RETURN_IF_ERROR(QueryPrimaryRoutes(internal_client, collection_name, &routes));
+    if (shard >= routes.size()) {
+      return grpc::Status(grpc::StatusCode::UNAVAILABLE,
+                          "The number of shards of the collection changed during the write");
+    }
+    *route = routes[shard];
+    return grpc::Status::OK;
+  };
   if (error.error_code() == grpc::StatusCode::FAILED_PRECONDITION) {
     std::this_thread::sleep_for(kRouteWriteBackoff * attempt);
   }
   const PrimaryRoute failed = *route;
-  auto status = QueryPrimaryRoute(internal_client, collection_name, shard, route);
+  auto status = query();
   if (status.ok() && error.error_code() == grpc::StatusCode::ABORTED && *route == failed) {
     std::this_thread::sleep_for(kRouteWriteBackoff * attempt);
-    status = QueryPrimaryRoute(internal_client, collection_name, shard, route);
+    status = query();
   }
   return status;
 }
 
-grpc::Status RouteWriteAndCallWithFallback(proto::internal::InternalService::Stub* internal_client,
-                                           const std::string& collection_name,
-                                           const std::string& operation_label,
-                                           std::chrono::milliseconds per_attempt_deadline,
-                                           DialFn dial_fn, StubCallFn call_fn) {
-  if (!internal_client) {
-    return grpc::Status(grpc::StatusCode::UNAVAILABLE, "no coordinator client to call RouteQuery");
-  }
-
-  grpc::Status last_status = grpc::Status(grpc::StatusCode::UNAVAILABLE, "no attempts made");
-  PrimaryRoute route;
-
-  // attempt 0 = first try, attempts 1..kRouteWriteMaxReroutes = re-route retries.
-  for (int attempt = 0; attempt <= kRouteWriteMaxReroutes; ++attempt) {
-    auto route_status =
-        attempt == 0 ? QueryPrimaryRoute(internal_client, collection_name, /*shard=*/0, &route)
-                     : RerouteWrite(internal_client, collection_name, /*shard=*/0, last_status,
-                                    attempt, &route);
-    if (!route_status.ok()) {
-      // RouteQuery's own error: not retryable here. The coordinator is
-      // either down or returning a hard error. Caller can retry the whole
-      // request later if they want.
-      common::Logger::Instance().Warn("write_fallback[{}]: RouteQuery failed on attempt {}/{}: {}",
-                                      operation_label, attempt + 1, kRouteWriteMaxReroutes + 1,
-                                      route_status.error_message());
-      return route_status;
-    }
-
-    proto::VectorDBService::Stub* stub = dial_fn(route.address);
+grpc::Status WriteToShard(proto::internal::InternalService::Stub* internal_client,
+                          const std::string& collection_name, uint32_t shard,
+                          const std::string& operation_label,
+                          std::chrono::milliseconds per_attempt_deadline, PrimaryRoute* route,
+                          DialFn dial_fn, StubCallFn call_fn) {
+  for (int reroutes = 0;; ++reroutes) {
+    proto::VectorDBService::Stub* stub = dial_fn(route->address);
     if (!stub) {
-      last_status = grpc::Status(grpc::StatusCode::UNAVAILABLE, "could not dial primary");
-      // Dialing failure is a transient routing problem; re-route.
-      common::Logger::Instance().Warn(
-          "write_fallback[{}]: dial failed for {}; re-routing (attempt {}/{})", operation_label,
-          route.address, attempt + 1, kRouteWriteMaxReroutes + 1);
-      continue;
+      return grpc::Status(grpc::StatusCode::UNAVAILABLE, "could not dial primary");
     }
+    grpc::ClientContext context;
+    context.set_deadline(std::chrono::system_clock::now() + per_attempt_deadline);
+    StampWriteHeaders(&context, *route);
+    common::Logger::Instance().Debug("{}: write to shard {} at {} (term={}, re-routes={})",
+                                     operation_label, shard, route->address, route->term, reroutes);
 
-    grpc::ClientContext call_ctx;
-    call_ctx.set_deadline(std::chrono::system_clock::now() + per_attempt_deadline);
-    if (route.term > 0) StampPrimaryTermHeader(&call_ctx, route.term);
-    StampCollectionIdHeader(&call_ctx, route.collection_id);
-
-    common::Logger::Instance().Debug("write_fallback[{}]: attempt {}/{} target={} term={}",
-                                     operation_label, attempt + 1, kRouteWriteMaxReroutes + 1,
-                                     route.address, route.term);
-
-    last_status = call_fn(&call_ctx, stub);
-    if (last_status.ok()) {
-      if (attempt > 0) {
-        // Surfaces in metrics so a primary-swap-induced retry is observable.
+    auto status = call_fn(&context, stub);
+    if (status.ok()) {
+      if (reroutes > 0) {
+        // Shows in the metrics that a primary swap made a write retry.
         common::MetricsRegistry::Instance().IncReadReplicaFallback(operation_label,
                                                                    "primary_term_swap");
-        common::Logger::Instance().Info(
-            "write_fallback[{}]: succeeded after {} re-route(s) (term={})", operation_label,
-            attempt, route.term);
       }
-      return last_status;
+      return status;
     }
-    if (!IsWriteGateError(last_status.error_code())) {
-      common::Logger::Instance().Debug(
-          "write_fallback[{}]: non-retryable status code={} on attempt {}; "
-          "short-circuiting",
-          operation_label, std::to_underlying(last_status.error_code()), attempt + 1);
-      return last_status;
+    if (!IsWriteGateError(status.error_code()) || reroutes == kRouteWriteMaxReroutes) {
+      common::Logger::Instance().Warn("{}: write to shard {} at {} failed after {} re-route(s): {}",
+                                      operation_label, shard, route->address, reroutes,
+                                      status.error_message());
+      return status;
     }
+    RETURN_IF_ERROR(
+        RerouteWrite(internal_client, collection_name, shard, status, reroutes + 1, route));
   }
-
-  // Exhausted re-routes. Either a swap that takes longer than our bounded
-  // waits or a primary record that hasn't landed; surface the last
-  // status and let the upstream client retry.
-  common::Logger::Instance().Warn(
-      "write_fallback[{}]: exhausted {} re-route(s); last status code={} "
-      "message=\"{}\"",
-      operation_label, kRouteWriteMaxReroutes, std::to_underlying(last_status.error_code()),
-      last_status.error_message());
-  return last_status;
 }
 
 }  // namespace gvdb::rpc

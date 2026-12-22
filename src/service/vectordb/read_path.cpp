@@ -25,6 +25,7 @@
 #include "index/bm25_index.h"
 #include "index/sparse_index.h"
 #include "rpc/proto_conversions.h"
+#include "service/vectordb/request_checks.h"
 
 namespace gvdb::service {
 
@@ -328,7 +329,8 @@ grpc::Status ReadPath::RangeSearch(const proto::RangeSearchRequest& request,
 }
 
 grpc::Status ReadPath::HybridSearch(const proto::HybridSearchRequest& request,
-                                    proto::HybridSearchResponse* response) {
+                                    proto::HybridSearchResponse* response,
+                                    std::optional<uint32_t> shard_index) {
   common::Timer search_timer;
 
   bool has_vector = request.has_query_vector() && request.query_vector().dimension() > 0;
@@ -369,7 +371,7 @@ grpc::Status ReadPath::HybridSearch(const proto::HybridSearchRequest& request,
 
   // Every segment of the collection, with the ones that replaced a full
   // shard segment.
-  auto segments = locator_.CollectionSegments(request.collection_name());
+  auto segments = locator_.CollectionSegments(request.collection_name(), shard_index);
   if (!segments.ok()) {
     return rpc::ToGrpcStatus(segments.status());
   }
@@ -458,11 +460,12 @@ grpc::Status ReadPath::HybridSearch(const proto::HybridSearchRequest& request,
   return grpc::Status::OK;
 }
 
-grpc::Status ReadPath::Get(const proto::GetRequest& request, proto::GetResponse* response) {
+grpc::Status ReadPath::Get(const proto::GetRequest& request, proto::GetResponse* response,
+                           std::optional<uint32_t> shard_index) {
   // Consult every segment of the collection, not just the resolver's active
   // one: once a segment rotates, ids move to rotated segments and a
   // single-segment lookup would report them as not found.
-  auto segments_result = locator_.CollectionSegments(request.collection_name());
+  auto segments_result = locator_.CollectionSegments(request.collection_name(), shard_index);
   if (!segments_result.ok()) {
     common::MetricsRegistry::Instance().RecordGet(request.collection_name(), false);
     return rpc::ToGrpcStatus(segments_result.status());
@@ -495,10 +498,11 @@ grpc::Status ReadPath::Get(const proto::GetRequest& request, proto::GetResponse*
 }
 
 grpc::Status ReadPath::ListVectors(const proto::ListVectorsRequest& request,
-                                   proto::ListVectorsResponse* response) {
+                                   proto::ListVectorsResponse* response,
+                                   std::optional<uint32_t> shard_index) {
   // List across every segment of the collection so rotated segments are
   // included; a single-segment listing would miss everything past the first.
-  auto segments_result = locator_.CollectionSegments(request.collection_name());
+  auto segments_result = locator_.CollectionSegments(request.collection_name(), shard_index);
   if (!segments_result.ok()) {
     return rpc::ToGrpcStatus(segments_result.status());
   }
@@ -511,7 +515,7 @@ grpc::Status ReadPath::ListVectors(const proto::ListVectorsRequest& request,
   }
 
   uint64_t total = all_ids.size();
-  uint32_t limit = request.limit() > 0 ? request.limit() : 20;
+  uint32_t limit = request.limit() > 0 ? request.limit() : kDefaultListLimit;
   uint64_t offset = request.offset();
 
   response->set_total_count(total);

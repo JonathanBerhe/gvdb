@@ -98,7 +98,7 @@ class PrimarySwapCoordinator : public proto::internal::InternalService::Service 
 // accepted_term_. A header-absent call is accepted (matches the
 // back-compat path on a real data-node when the proxy hasn't been
 // upgraded). Upsert is the simplest write path that goes through
-// RouteWriteAndCallWithFallback, so we exercise it for the retry test.
+// WriteToShard, so we exercise it for the retry test.
 class PrimarySwapDataNode : public proto::VectorDBService::Service {
  public:
   std::atomic<int> upsert_calls{0};
@@ -212,7 +212,7 @@ class PrimarySwapTest {
     mock_b_server_.reset();
   }
 
-  // Single-vector Upsert to exercise RouteWriteAndCallWithFallback.
+  // Single-vector Upsert to exercise WriteToShard.
   grpc::Status IssueUpsert(uint64_t vector_id) {
     proto::UpsertRequest req;
     req.set_collection_name("primary_swap_test");
@@ -306,6 +306,22 @@ TEST_CASE_FIXTURE(PrimarySwapTest, "A write waits for the end of a primary swap"
     grpc::ClientContext context;
     status = client_->Insert(&context, request, &response);
     CHECK_EQ(response.inserted_count(), 40);
+  }
+  SUBCASE("a stream insert") {
+    proto::InsertResponse response;
+    grpc::ClientContext context;
+    auto writer = client_->StreamInsert(&context, &response);
+    for (uint64_t id = 1; id <= 2; ++id) {
+      proto::InsertRequest message;
+      message.set_collection_name("primary_swap_test");
+      message.add_vectors()->set_id(id);
+      REQUIRE(writer->Write(message));
+    }
+    writer->WritesDone();
+    status = writer->Finish();
+    CHECK_EQ(response.inserted_count(), 2);
+    // The second message starts at the route that the first one ended with.
+    CHECK_EQ(coord_->route_query_calls.load(), 4);
   }
   INFO(status.error_message());
   CHECK(status.ok());
