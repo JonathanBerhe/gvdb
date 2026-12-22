@@ -51,6 +51,8 @@ HeaderFilterRegex: '/(src|test)/'
 ExcludeHeaderFilterRegex: '/(_deps|deps|build)/'
 CheckOptions:
   readability-identifier-naming.NamespaceCase: lower_case
+  # The namespace of Apple's metal-cpp, which GVDB declares ahead.
+  readability-identifier-naming.NamespaceIgnoredRegexp: '^MTL$'
   readability-identifier-naming.ClassCase: CamelCase
   readability-identifier-naming.StructCase: CamelCase
   readability-identifier-naming.EnumCase: CamelCase
