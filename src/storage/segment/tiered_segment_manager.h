@@ -67,6 +67,8 @@ class TieredSegmentManager : public ISegmentStore {
 
   [[nodiscard]] absl::Status AddReplicatedSegment(std::unique_ptr<Segment> segment) override;
 
+  [[nodiscard]] core::SegmentId NewSegmentId() override;
+
   [[nodiscard]] absl::Status WriteVectors(core::SegmentId segment_id,
                                           const std::vector<core::Vector>& vectors,
                                           const std::vector<core::VectorId>& ids) override;

@@ -490,6 +490,19 @@ void Segment::SetSegmentIdForRestore(core::SegmentId segment_id) {
   id_ = segment_id;
 }
 
+void Segment::KeepShardForRestore(const core::ShardScope& shard) {
+  std::unique_lock lock(mutex_);
+  std::vector<core::VectorId> others;
+  std::ranges::copy_if(vector_ids_, std::back_inserter(others),
+                       [&](core::VectorId id) { return !shard.Contains(core::ToUInt64(id)); });
+  if (others.empty()) return;
+
+  RemoveUnlocked(others);
+  index_.reset();
+  text_index_.reset();
+  sparse_index_.reset();
+}
+
 core::SegmentState Segment::GetState() const {
   std::shared_lock lock(mutex_);
   return state_;
