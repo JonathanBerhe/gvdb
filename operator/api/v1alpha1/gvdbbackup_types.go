@@ -87,20 +87,6 @@ type GVDBBackupSpec struct {
 	// must be set; the reconciler rejects empty or doubly-set targets.
 	// +kubebuilder:validation:Required
 	Target BackupTargetSpec `json:"target"`
-
-	// IncrementalFromRef optionally names a parent GVDBBackup. v1alpha1
-	// accepts the field but the C++ runtime currently always performs a
-	// full backup; the seam is preserved for a later incremental
-	// implementation.
-	// +optional
-	IncrementalFromRef *LocalObjectReference `json:"incrementalFromRef,omitempty"`
-
-	// RetentionDays caps how long the produced backup artifacts are kept
-	// by the operator's reaper. v1alpha1 records the field but reaping
-	// lands in a follow-up; 0 means "retain indefinitely".
-	// +kubebuilder:default:=0
-	// +optional
-	RetentionDays int32 `json:"retentionDays,omitempty"`
 }
 
 // GVDBBackupPhase is a high-level enum of the backup's lifecycle.
