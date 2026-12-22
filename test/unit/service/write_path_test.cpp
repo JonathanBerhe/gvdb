@@ -11,13 +11,13 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "cluster/datanode/primary_term_tracker.h"
-#include "cluster/datanode/shard_write_gate.h"
 #include "compute/query_executor.h"
 #include "core/types.h"
 #include "index/index_factory.h"
@@ -25,12 +25,14 @@
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/segment_locator.h"
 #include "service/vectordb/write_path.h"
+#include "storage/backup/shard_write_gate.h"
 #include "storage/segment/segment_manager.h"
 #include "support/file_size_limit.h"
 #include "support/temp_dir.h"
 #include "support/unloadable_segment_store.h"
 #include "support/vectors.h"
 #include "support/wait.h"
+#include "support/write_gate.h"
 
 namespace {
 
@@ -68,7 +70,7 @@ struct WritePathFixture {
   }
 
   service::WritePath MakeWritePath(cluster::PrimaryTermTracker* tracker,
-                                   cluster::ShardWriteGate* gate) {
+                                   storage::ShardWriteGate* gate) {
     return {segment_store_, query_executor_, *resolver_, *locator_, tracker, gate};
   }
 
@@ -90,36 +92,23 @@ TEST_CASE_FIXTURE(WritePathFixture, "WritePath::BeginWrite decisions") {
   struct Row {
     const char* name;
     Tracker tracker;
-    bool freeze_gate;  // a freeze gate is plumbed in
-    bool frozen;       // shard 0 is frozen for a backup
     const char* collection;
     rpc::PrimaryTermFromHeader header;
     grpc::StatusCode expected;
   };
   const Row rows[] = {
-      {"no tracker and no freeze gate", Tracker::kNone, false, false, "c", term(1),
+      {"no tracker", Tracker::kNone, "c", term(1), grpc::StatusCode::OK},
+      {"unknown collection defers to the handler", Tracker::kPrimaryAt5, "missing", term(4),
        grpc::StatusCode::OK},
-      {"freeze gate, shard not frozen", Tracker::kNone, true, false, "c", no_header,
-       grpc::StatusCode::OK},
-      {"freeze gate, shard frozen", Tracker::kNone, true, true, "c", no_header,
-       grpc::StatusCode::RESOURCE_EXHAUSTED},
-      {"the freeze wins over a valid term", Tracker::kPrimaryAt5, true, true, "c", term(5),
-       grpc::StatusCode::RESOURCE_EXHAUSTED},
-      {"unknown collection defers to the handler", Tracker::kPrimaryAt5, false, false, "missing",
-       term(4), grpc::StatusCode::OK},
-      {"no term header, primary", Tracker::kPrimaryAt5, false, false, "c", no_header,
-       grpc::StatusCode::OK},
-      {"no term header, not the primary", Tracker::kNotPrimaryAt7, false, false, "c", no_header,
+      {"no term header, primary", Tracker::kPrimaryAt5, "c", no_header, grpc::StatusCode::OK},
+      {"no term header, not the primary", Tracker::kNotPrimaryAt7, "c", no_header,
        grpc::StatusCode::ABORTED},
-      {"malformed term header", Tracker::kPrimaryAt5, false, false, "c", malformed,
+      {"malformed term header", Tracker::kPrimaryAt5, "c", malformed,
        grpc::StatusCode::INVALID_ARGUMENT},
-      {"primary at the request term", Tracker::kPrimaryAt5, false, false, "c", term(5),
-       grpc::StatusCode::OK},
-      {"stale term", Tracker::kPrimaryAt5, false, false, "c", term(4), grpc::StatusCode::ABORTED},
-      {"not the primary", Tracker::kNotPrimaryAt7, false, false, "c", term(7),
-       grpc::StatusCode::ABORTED},
-      {"unknown shard", Tracker::kEmpty, false, false, "c", term(3),
-       grpc::StatusCode::FAILED_PRECONDITION},
+      {"primary at the request term", Tracker::kPrimaryAt5, "c", term(5), grpc::StatusCode::OK},
+      {"stale term", Tracker::kPrimaryAt5, "c", term(4), grpc::StatusCode::ABORTED},
+      {"not the primary", Tracker::kNotPrimaryAt7, "c", term(7), grpc::StatusCode::ABORTED},
+      {"unknown shard", Tracker::kEmpty, "c", term(3), grpc::StatusCode::FAILED_PRECONDITION},
   };
 
   for (const Row& row : rows) {
@@ -127,21 +116,47 @@ TEST_CASE_FIXTURE(WritePathFixture, "WritePath::BeginWrite decisions") {
     cluster::PrimaryTermTracker tracker;
     if (row.tracker == Tracker::kPrimaryAt5) REQUIRE(tracker.RecordPrimary(0, 5));
     if (row.tracker == Tracker::kNotPrimaryAt7) REQUIRE(tracker.RecordNotPrimary(0, 7));
-    cluster::ShardWriteGate gate;
-    if (row.frozen) REQUIRE(gate.Freeze(core::MakeShardId(0), "backup", 60'000));
-
-    auto write_path = MakeWritePath(row.tracker == Tracker::kNone ? nullptr : &tracker,
-                                    row.freeze_gate ? &gate : nullptr);
+    storage::ShardWriteGate gate;
+    auto write_path = MakeWritePath(row.tracker == Tracker::kNone ? nullptr : &tracker, &gate);
     service::WritePath::RunningWrites running;
     const uint64_t id = 42;
     auto status = write_path.BeginWrite(row.header, row.collection, {&id, 1}, &running);
     CHECK_EQ(status.error_code(), row.expected);
     // The write runs until the caller lets it go.
-    const bool runs = row.tracker != Tracker::kNone && status.ok() && row.collection[0] == 'c';
-    CHECK_EQ(tracker.WaitForWrites(0, std::chrono::milliseconds(0)), !runs);
+    const bool runs = status.ok() && row.collection[0] == 'c';
+    CHECK_EQ(test::CanPauseWrites(gate, 0), !runs);
+    CHECK_EQ(tracker.WaitForWrites(0, std::chrono::milliseconds(0)),
+             !runs || row.tracker == Tracker::kNone);
     running.clear();
+    CHECK(test::CanPauseWrites(gate, 0));
     CHECK(tracker.WaitForWrites(0, std::chrono::milliseconds(0)));
   }
+}
+
+TEST_CASE_FIXTURE(WritePathFixture, "A write waits for a backup, and then for the right primary") {
+  cluster::PrimaryTermTracker tracker;
+  REQUIRE(tracker.RecordPrimary(0, 5));
+  storage::ShardWriteGate gate;
+  auto write_path = MakeWritePath(&tracker, &gate);
+  auto pause = gate.PauseWrites(0, std::chrono::milliseconds(0));
+  REQUIRE(pause.ok());
+  auto write = std::async(std::launch::async, [&] {
+    service::WritePath::RunningWrites running;
+    const uint64_t id = 42;
+    return write_path.BeginWrite({}, "c", {&id, 1}, &running).error_code();
+  });
+  CHECK_EQ(write.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+  // A primary swap does not wait for a write that did not begin.
+  CHECK(tracker.WaitForWrites(0, std::chrono::milliseconds(0)));
+
+  auto expected = grpc::StatusCode::OK;
+  SUBCASE("The shard has the same primary") {}
+  SUBCASE("The shard has another primary now") {
+    REQUIRE(tracker.RecordNotPrimary(0, 6));
+    expected = grpc::StatusCode::ABORTED;
+  }
+  pause->unlock();
+  CHECK_EQ(write.get(), expected);
 }
 
 // A request can have vectors of several shards. This node is the primary of

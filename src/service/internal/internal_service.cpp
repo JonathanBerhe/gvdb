@@ -27,8 +27,7 @@ InternalService::InternalService(std::shared_ptr<cluster::ShardManager> shard_ma
       backup_manager_(std::move(options.backup_manager)),
       restore_manager_(std::move(options.restore_manager)),
       primary_term_tracker_(options.primary_term_tracker),
-      running_write_limit_(options.running_write_limit),
-      shard_write_gate_(options.shard_write_gate) {
+      running_write_limit_(options.running_write_limit) {
   common::Logger::Instance().Info(
       "InternalService initialized (node_registry={}, coordinator={}, raft_node={})",
       node_registry_ != nullptr ? "yes" : "no", coordinator_ != nullptr ? "yes" : "no",

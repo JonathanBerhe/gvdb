@@ -719,16 +719,6 @@ class MockClient : public IInternalServiceClient {
     resp->set_success(true);
     return grpc::Status::OK;
   }
-  grpc::Status FreezeWrites(grpc::ClientContext*, const proto::internal::FreezeWritesRequest&,
-                            proto::internal::FreezeWritesResponse* resp) override {
-    resp->set_success(true);
-    return grpc::Status::OK;
-  }
-  grpc::Status UnfreezeWrites(grpc::ClientContext*, const proto::internal::UnfreezeWritesRequest&,
-                              proto::internal::UnfreezeWritesResponse* resp) override {
-    resp->set_success(true);
-    return grpc::Status::OK;
-  }
 };
 
 // Factory that returns copies of pre-configured mock clients

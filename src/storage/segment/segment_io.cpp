@@ -256,7 +256,7 @@ void Segment::WriteBytes(std::ostream& ss) const {
   // The reader of the bytes has no index build that runs. For it, the segment
   // is a sealed one without an index.
   auto state = static_cast<int32_t>(
-      state_ == core::SegmentState::SEALING ? core::SegmentState::SEALED : state_);
+      state_ == core::SegmentState::SEALING ? core::SegmentState::SEALED : state_.load());
   const uint64_t version = version_.load();
 
   ss << kBytesMagic;

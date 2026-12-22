@@ -16,29 +16,20 @@
 namespace gvdb::storage {
 
 // ============================================================================
-// SegmentExporter - package and reconstruct one segment for backup/restore
+// SegmentExporter - the files of one segment in a backup
 // ============================================================================
 //
-// Backup direction (`Export`):
-//   - Flushed segments are already on disk under <flushed_root>/segment_<id>/
-//     with files {metadata.txt, vectors.bin, index.faiss}. Export returns
-//     paths pointing into that directory without any copy. The caller
-//     uploads them and does not need to clean anything up.
-//   - GROWING segments, and sealed ones before their flush, are not on disk.
-//     Export takes Segment::mutex_ via Segment::SerializeToBytes() (under the
-//     segment's shared_lock) and writes a `growing.bin` file plus a
-//     `metadata.txt` describing the segment to a fresh per-segment
-//     subdirectory under `tmp_root`. The caller deletes `tmp_dir` after upload.
+// A segment has one of two layouts in a backup:
+//   - The files of a flush: metadata.txt, vectors.bin and, for a segment with
+//     an index, index.faiss. `ExportFlushed` finds them on the disk of the
+//     node and copies nothing.
+//   - A snapshot: growing.bin with the bytes of Segment::SerializeToBytes, and
+//     a metadata.txt for people. `Snapshot` writes these files, for a segment
+//     that a write can still change and for one whose flush did not run yet.
 //
-// Restore direction (`Import`):
-//   - Given a local directory containing the files produced by Export,
-//     reconstruct a Segment. SEALED layout uses Segment::Load; GROWING
-//     layout uses Segment::DeserializeFromBytes. The returned Segment
-//     can be installed via ISegmentStore::AddReplicatedSegment.
-//
-// The exporter does NOT remap collection_id or segment_id. Restoring
-// into a collection with a different collection_id is the caller's
-// responsibility (see RestoreManager).
+// `Import` makes a segment from the files of either layout. It keeps the
+// segment ID and the collection ID. RestoreManager changes them when the
+// target needs other ones.
 
 struct SegmentExportFile {
   // Display name of the file as it appears in the backup manifest:
@@ -50,32 +41,25 @@ struct SegmentExportFile {
 };
 
 struct SegmentExport {
-  uint64_t segment_id = 0;
   bool is_growing = false;
   uint64_t vector_count = 0;
   uint64_t total_size_bytes = 0;
-  std::vector<SegmentExportFile> files;
-  // Directory the caller should delete after upload. Empty for SEALED
-  // segments (their files live in the durable flushed-segments tree
-  // and must NOT be deleted by the caller).
-  std::filesystem::path tmp_dir;
+  std::vector<SegmentExportFile> files{};
 };
 
 class SegmentExporter {
  public:
-  // Materialize a snapshot of the segment suitable for upload.
-  // `flushed_segments_root` is the base path the segment manager uses
-  // for Segment::Flush, that is, the value such that the flushed sealed
-  // segment lives at <flushed_segments_root>/segment_<id>/.
-  // `tmp_root` is a writable directory used for GROWING-segment
-  // snapshots.
-  [[nodiscard]] static absl::StatusOr<SegmentExport> Export(
-      const Segment& segment, const std::filesystem::path& flushed_segments_root,
-      const std::filesystem::path& tmp_root);
+  // The files that Segment::Flush wrote to
+  // <flushed_segments_root>/segment_<id>/. The segment is sealed. NotFound
+  // when the folder has no complete flush.
+  [[nodiscard]] static absl::StatusOr<SegmentExport> ExportFlushed(
+      const Segment& segment, const std::filesystem::path& flushed_segments_root);
 
-  // Inverse of Export. The directory must contain the files Export
-  // produced (either SEALED-layout or GROWING-layout). Returns a
-  // Segment owned by the caller, ready to hand to
+  // Writes the content that the segment has now to <folder>/segment_<id>/.
+  [[nodiscard]] static absl::StatusOr<SegmentExport> Snapshot(const Segment& segment,
+                                                              const std::filesystem::path& folder);
+
+  // Makes the segment from the files of an export. The caller hands it to
   // ISegmentStore::AddReplicatedSegment.
   [[nodiscard]] static absl::StatusOr<std::unique_ptr<Segment>> Import(
       const std::filesystem::path& segment_dir, core::SegmentId segment_id);

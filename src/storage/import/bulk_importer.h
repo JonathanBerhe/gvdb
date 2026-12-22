@@ -35,10 +35,8 @@ enum class ImportState {
 
 // Gives the segments of an import to the collection with a call of `add`. The
 // function can wait before the call, or return an error without the call: the
-// collection then stays as it is. While it waits it looks at `cancelled`, and
-// returns CancelledError when that is true.
-using ImportCommit = std::function<absl::Status(absl::FunctionRef<absl::Status()> add,
-                                                const std::atomic<bool>& cancelled)>;
+// collection then stays as it is.
+using ImportCommit = std::function<absl::Status(absl::FunctionRef<absl::Status()> add)>;
 
 // ============================================================================
 // ImportJob - Tracks the lifecycle of a single bulk import operation

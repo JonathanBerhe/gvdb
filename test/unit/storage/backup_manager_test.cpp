@@ -10,12 +10,15 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <ranges>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "absl/strings/str_cat.h"
@@ -29,10 +32,12 @@
 #include "storage/objstore/object_store.h"
 #include "storage/segment/segment_manager.h"
 #include "support/failing_index_factory.h"
+#include "support/hooked_object_store.h"
 #include "support/temp_dir.h"
 #include "support/unloadable_segment_store.h"
 #include "support/vectors.h"
 #include "support/wait.h"
+#include "support/write_gate.h"
 
 namespace {
 
@@ -65,6 +70,19 @@ BackupState WaitForRestore(RestoreManager& mgr, const std::string& id) {
   return done ? state : BackupState::RUNNING;  // RUNNING: timed out
 }
 
+// Calls `on_get` with the ID of each segment that the caller asks for.
+class WatchedSegmentStore : public gvdb::test::UnloadableSegmentStore {
+ public:
+  using UnloadableSegmentStore::UnloadableSegmentStore;
+
+  std::function<void(core::SegmentId)> on_get;
+
+  absl::StatusOr<std::shared_ptr<Segment>> GetSegment(core::SegmentId id) override {
+    if (on_get) on_get(id);
+    return UnloadableSegmentStore::GetSegment(id);
+  }
+};
+
 struct BackupFixture {
   // Declared first, so the folder is removed after everything that uses it.
   gvdb::test::ScopedTempDir scoped_dir{"gvdb_backup_test"};
@@ -72,8 +90,8 @@ struct BackupFixture {
   std::string flushed_root;
   std::string tmp_root;
   std::unique_ptr<index::IndexFactory> factory;
-  std::shared_ptr<gvdb::test::UnloadableSegmentStore> store;
-  std::unique_ptr<InMemoryObjectStore> object_store;
+  std::shared_ptr<WatchedSegmentStore> store;
+  std::unique_ptr<gvdb::test::HookedObjectStore> object_store;
   core::CollectionId collection_id{1};
   core::Dimension dimension = 4;
   core::MetricType metric = core::MetricType::L2;
@@ -85,8 +103,8 @@ struct BackupFixture {
     fs::create_directories(flushed_root);
     fs::create_directories(tmp_root);
     factory = std::make_unique<index::IndexFactory>();
-    store = std::make_shared<gvdb::test::UnloadableSegmentStore>(flushed_root, factory.get());
-    object_store = std::make_unique<InMemoryObjectStore>();
+    store = std::make_shared<WatchedSegmentStore>(flushed_root, factory.get());
+    object_store = std::make_unique<gvdb::test::HookedObjectStore>();
   }
 
   // Adds the vectors with the ids `first` to `first + n - 1` to a segment.
@@ -143,6 +161,27 @@ struct BackupFixture {
 
   BackupTarget MakeS3Target(const std::string& prefix = "bk") {
     return BackupTarget{S3BackupTarget{"test-bucket", prefix}};
+  }
+
+  absl::Status BackUpShard(BackupManager& backups, const std::string& backup_id) {
+    return backups
+        .RunShardBackup(backup_id, collection_id, core::MakeShardId(0), /*primary_term=*/0,
+                        MakeS3Target(), store)
+        .status();
+  }
+
+  // The number of vectors that a restore of the backup gives.
+  size_t VectorsInBackup(const std::string& backup_id) {
+    auto restored =
+        std::make_shared<SegmentManager>(test_dir + "/restored_" + backup_id, factory.get());
+    RestoreManager restores(MakeRestoreOptions());
+    REQUIRE(restores
+                .RunShardRestore(MakeS3Target(), backup_id, collection_id, core::MakeShardId(0),
+                                 restored)
+                .ok());
+    size_t vectors = 0;
+    for (const auto& segment : restored->ListSegments()) vectors += segment.vectors;
+    return vectors;
   }
 };
 
@@ -259,6 +298,78 @@ TEST_SUITE("BackupManager") {
     auto r =
         mgr.StartBackupLocal("c", collection_id, dimension, metric, index_type, 1, escape, store);
     CHECK_FALSE(r.ok());
+  }
+
+  TEST_CASE_FIXTURE(BackupFixture, "A backup does not start while a write to the shard runs") {
+    SeedGrowingSegment(3);
+    auto options = MakeBackupOptions();
+    options.running_write_limit = std::chrono::milliseconds(10);
+    BackupManager backups(options);
+    auto write = backups.WriteGate().BeginWrite(0);
+    absl::Status status;
+    std::thread([&] { status = BackUpShard(backups, "bk-early"); }).join();
+    CHECK(absl::IsUnavailable(status));
+    write.unlock();
+    CHECK(BackUpShard(backups, "bk-late").ok());
+    CHECK_EQ(VectorsInBackup("bk-late"), 3);
+  }
+
+  TEST_CASE_FIXTURE(BackupFixture, "A backup has no write that came during its uploads") {
+    const auto sealed = SeedGrowingSegment(3);
+    core::IndexConfig flat;
+    flat.index_type = index_type;
+    flat.dimension = dimension;
+    REQUIRE(store->SealSegment(sealed, flat).ok());
+    REQUIRE(store->FlushSegment(sealed).ok());
+    const std::vector growing{store->CreateSegment(collection_id, dimension, metric).value(),
+                              store->CreateSegment(collection_id, dimension, metric).value()};
+    WriteIds(growing[0], 100, 5);
+    WriteIds(growing[1], 200, 7);
+
+    BackupManager backups(MakeBackupOptions());
+    uint64_t next_id = 1000;
+    object_store->on_upload = [&](const std::string&) {
+      // The writes do not wait for the uploads.
+      CHECK(gvdb::test::CanPauseWrites(backups.WriteGate(), 0));
+      for (const auto segment : growing) WriteIds(segment, next_id++, 1);
+      return absl::OkStatus();
+    };
+    // The load of a sealed segment can take long. The writes do not wait for
+    // it, but they wait for the copies of the growing segments.
+    store->on_get = [&](core::SegmentId id) {
+      CHECK_EQ(gvdb::test::CanPauseWrites(backups.WriteGate(), 0), id == sealed);
+    };
+    REQUIRE(BackUpShard(backups, "bk").ok());
+    store->on_get = nullptr;
+    CHECK_GT(next_id, 1000);
+    CHECK_EQ(VectorsInBackup("bk"), 15);
+  }
+
+  TEST_CASE_FIXTURE(BackupFixture, "Two backups can copy one shard at the same time") {
+    SeedGrowingSegment(3);
+    BackupManager backups(MakeBackupOptions());
+    object_store->on_upload = [&](const std::string&) {
+      object_store->on_upload = nullptr;
+      return BackUpShard(backups, "bk-second");
+    };
+    REQUIRE(BackUpShard(backups, "bk-first").ok());
+    CHECK_EQ(VectorsInBackup("bk-first"), 3);
+    CHECK_EQ(VectorsInBackup("bk-second"), 3);
+  }
+
+  TEST_CASE_FIXTURE(BackupFixture, "A backup leaves no temporary files") {
+    SeedGrowingSegment(3);
+    const auto options = MakeBackupOptions();
+    // A process that ended during a backup left these.
+    fs::create_directories(options.tmp_dir + "/old/segment_1");
+    BackupManager backups(options);
+    CHECK_FALSE(fs::exists(options.tmp_dir + "/old"));
+
+    REQUIRE(BackUpShard(backups, "bk-good").ok());
+    CHECK(fs::is_empty(options.tmp_dir));
+    object_store->on_upload = [](const std::string&) { return absl::UnavailableError("down"); };
+    CHECK(absl::IsUnavailable(BackUpShard(backups, "bk-bad")));
+    CHECK(fs::is_empty(options.tmp_dir));
   }
 
 }  // TEST_SUITE("BackupManager")

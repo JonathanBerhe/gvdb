@@ -4,12 +4,12 @@
 #include "storage/backup/segment_export.h"
 
 #include <fstream>
-#include <sstream>
 #include <system_error>
 #include <utility>
 
 #include "absl/strings/str_cat.h"
 #include "common/file_util.h"
+#include "core/status.h"
 
 namespace gvdb::storage {
 
@@ -20,27 +20,32 @@ constexpr const char* kVectorsFile = "vectors.bin";
 constexpr const char* kIndexFile = "index.faiss";
 constexpr const char* kGrowingFile = "growing.bin";
 
-uint64_t FileSize(const std::filesystem::path& p) {
-  std::error_code ec;
-  auto sz = std::filesystem::file_size(p, ec);
-  return ec ? 0 : sz;
+std::filesystem::path SegmentFolder(const std::filesystem::path& root, const Segment& segment) {
+  return root / absl::StrCat("segment_", core::ToUInt64(segment.GetId()));
 }
 
-// Render a minimal metadata.txt for a GROWING-segment snapshot. This is
-// a human-readable companion to growing.bin; the bytes in growing.bin
-// already carry the full segment header. We write the same key=value
-// shape Segment::Flush uses so the file looks familiar to operators.
-std::string RenderGrowingMetadata(const Segment& segment) {
-  std::ostringstream ss;
-  ss << "segment_id=" << core::ToUInt64(segment.GetId()) << "\n";
-  ss << "collection_id=" << core::ToUInt32(segment.GetCollectionId()) << "\n";
-  ss << "shard_index=" << segment.GetShardIndex() << "\n";
-  ss << "dimension=" << segment.GetDimension() << "\n";
-  ss << "metric=" << std::to_underlying(segment.GetMetric()) << "\n";
-  ss << "vector_count=" << segment.GetVectorCount() << "\n";
-  ss << "index_type=" << std::to_underlying(segment.GetIndexType()) << "\n";
-  ss << "state=growing\n";
-  return ss.str();
+absl::Status AddFile(SegmentExport& out, const char* name, const std::filesystem::path& path) {
+  std::error_code ec;
+  const uint64_t size = std::filesystem::file_size(path, ec);
+  if (ec) {
+    return absl::NotFoundError(absl::StrCat("Cannot read ", path.string(), ": ", ec.message()));
+  }
+  out.files.push_back({.name = name, .source_path = path, .size = size});
+  out.total_size_bytes += size;
+  return absl::OkStatus();
+}
+
+// A companion of growing.bin for people. Import does not read it. It has the
+// key=value format of the metadata.txt that Segment::Flush writes.
+std::string RenderSnapshotMetadata(const Segment& segment, bool growing) {
+  return absl::StrCat("segment_id=", core::ToUInt64(segment.GetId()), "\n",               //
+                      "collection_id=", core::ToUInt32(segment.GetCollectionId()), "\n",  //
+                      "shard_index=", segment.GetShardIndex(), "\n",                      //
+                      "dimension=", segment.GetDimension(), "\n",                         //
+                      "metric=", std::to_underlying(segment.GetMetric()), "\n",           //
+                      "vector_count=", segment.GetVectorCount(), "\n",                    //
+                      "index_type=", std::to_underlying(segment.GetIndexType()), "\n",    //
+                      "state=", growing ? "growing" : "sealed", "\n");
 }
 
 }  // namespace
@@ -49,89 +54,44 @@ std::string RenderGrowingMetadata(const Segment& segment) {
 // Export
 // ============================================================================
 
-absl::StatusOr<SegmentExport> SegmentExporter::Export(
-    const Segment& segment, const std::filesystem::path& flushed_segments_root,
-    const std::filesystem::path& tmp_root) {
-  SegmentExport out;
-  out.segment_id = core::ToUInt64(segment.GetId());
-  out.vector_count = segment.GetVectorCount();
-
-  const auto state = segment.GetState();
-  const auto seg_dir = flushed_segments_root / absl::StrCat("segment_", out.segment_id);
-  std::error_code ec;
+absl::StatusOr<SegmentExport> SegmentExporter::ExportFlushed(
+    const Segment& segment, const std::filesystem::path& flushed_segments_root) {
+  SegmentExport out{.vector_count = segment.GetVectorCount()};
+  const auto folder = SegmentFolder(flushed_segments_root, segment);
   // A flush writes metadata.txt last, so the other files are complete when it
   // is there.
-  if ((state == core::SegmentState::SEALED || state == core::SegmentState::FLUSHED) &&
-      std::filesystem::exists(seg_dir / kMetadataFile, ec)) {
-    out.is_growing = false;
-    // metadata.txt and vectors.bin are mandatory; index.faiss is
-    // expected for sealed segments but tolerated as missing if the
-    // index hadn't been built (defensive).
-    for (const char* name : {kMetadataFile, kVectorsFile, kIndexFile}) {
-      auto p = seg_dir / name;
-      if (!std::filesystem::exists(p, ec)) {
-        if (name == std::string(kIndexFile)) continue;  // tolerate
-        return absl::FailedPreconditionError(
-            absl::StrCat("Sealed segment ", out.segment_id, " missing required file ", name));
-      }
-      auto sz = FileSize(p);
-      out.total_size_bytes += sz;
-      out.files.push_back(SegmentExportFile{name, p, sz});
-    }
-    return out;
+  RETURN_IF_ERROR(AddFile(out, kMetadataFile, folder / kMetadataFile));
+  RETURN_IF_ERROR(AddFile(out, kVectorsFile, folder / kVectorsFile));
+  std::error_code ec;
+  if (std::filesystem::exists(folder / kIndexFile, ec)) {
+    RETURN_IF_ERROR(AddFile(out, kIndexFile, folder / kIndexFile));
   }
+  return out;
+}
 
-  // The segment is not on the disk (yet): snapshot via SerializeToBytes.
-  out.is_growing = true;
-  auto bytes_or = segment.SerializeToBytes();
-  if (!bytes_or.ok()) {
-    return bytes_or.status();
-  }
+absl::StatusOr<SegmentExport> SegmentExporter::Snapshot(const Segment& segment,
+                                                        const std::filesystem::path& folder) {
+  SegmentExport out{.is_growing = segment.GetState() == core::SegmentState::GROWING,
+                    .vector_count = segment.GetVectorCount()};
+  ASSIGN_OR_RETURN(const auto bytes, segment.SerializeToBytes());
 
-  std::filesystem::create_directories(tmp_root, ec);
-  // Use a per-segment subdir so concurrent exports on the same shard
-  // can't collide.
-  auto tmp_dir = tmp_root / absl::StrCat("segment_", out.segment_id);
-  std::filesystem::remove_all(tmp_dir, ec);
-  std::filesystem::create_directories(tmp_dir, ec);
+  const auto segment_folder = SegmentFolder(folder, segment);
+  std::error_code ec;
+  std::filesystem::create_directories(segment_folder, ec);
   if (ec) {
     return absl::InternalError(
-        absl::StrCat("Failed to create export tmp dir: ", tmp_dir.string(), ": ", ec.message()));
+        absl::StrCat("Failed to create ", segment_folder.string(), ": ", ec.message()));
   }
-  out.tmp_dir = tmp_dir;
-
-  // Write growing.bin.
-  auto growing_path = tmp_dir / kGrowingFile;
-  {
-    std::ofstream f(growing_path, std::ios::binary);
-    if (!f.is_open()) {
-      return absl::InternalError(absl::StrCat("Failed to open ", growing_path.string()));
-    }
-    f.write(bytes_or->data(), static_cast<std::streamsize>(bytes_or->size()));
-    if (!f.good()) {
-      return absl::InternalError(absl::StrCat("Failed to write ", growing_path.string()));
-    }
-  }
-  auto growing_size = FileSize(growing_path);
-  out.total_size_bytes += growing_size;
-  out.files.push_back(SegmentExportFile{kGrowingFile, growing_path, growing_size});
-
-  // Write metadata.txt companion.
-  auto meta_path = tmp_dir / kMetadataFile;
-  {
-    std::ofstream f(meta_path);
-    if (!f.is_open()) {
-      return absl::InternalError(absl::StrCat("Failed to open ", meta_path.string()));
-    }
-    f << RenderGrowingMetadata(segment);
-    if (!f.good()) {
-      return absl::InternalError(absl::StrCat("Failed to write ", meta_path.string()));
-    }
-  }
-  auto meta_size = FileSize(meta_path);
-  out.total_size_bytes += meta_size;
-  out.files.push_back(SegmentExportFile{kMetadataFile, meta_path, meta_size});
-
+  const auto write = [&](const char* name, const std::string& content) -> absl::Status {
+    const auto path = segment_folder / name;
+    std::ofstream file(path, std::ios::binary);
+    file.write(content.data(), static_cast<std::streamsize>(content.size()));
+    file.close();
+    if (!file) return absl::InternalError(absl::StrCat("Failed to write ", path.string()));
+    return AddFile(out, name, path);
+  };
+  RETURN_IF_ERROR(write(kGrowingFile, bytes));
+  RETURN_IF_ERROR(write(kMetadataFile, RenderSnapshotMetadata(segment, out.is_growing)));
   return out;
 }
 

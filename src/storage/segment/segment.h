@@ -223,12 +223,12 @@ class Segment {
   [[nodiscard]] core::CollectionId GetCollectionId() const { return collection_id_; }
   // The shard of the collection that all vectors of the segment belong to.
   [[nodiscard]] uint32_t GetShardIndex() const { return shard_index_; }
-  [[nodiscard]] core::SegmentState GetState() const;
+  // This function, GetVectorCount and GetVersion do not take the lock of the
+  // segment, so a heartbeat does not wait for a write.
+  [[nodiscard]] core::SegmentState GetState() const { return state_.load(); }
   [[nodiscard]] core::Dimension GetDimension() const { return dimension_; }
   [[nodiscard]] core::MetricType GetMetric() const { return metric_; }
   [[nodiscard]] core::IndexType GetIndexType() const { return index_type_; }
-  // Does not take the lock of the segment, so a heartbeat does not wait for a
-  // write.
   [[nodiscard]] size_t GetVectorCount() const { return vector_count_.load(); }
   // A random number that each change of the content replaces. A copy of the
   // segment has the same version, so two copies with the same version have
@@ -301,7 +301,8 @@ class Segment {
 
   // State management
   mutable std::shared_mutex mutex_;
-  core::SegmentState state_{core::SegmentState::GROWING};
+  // Changes only under the lock.
+  std::atomic<core::SegmentState> state_{core::SegmentState::GROWING};
 
   // Vector storage (for GROWING state)
   std::vector<core::Vector> vectors_;

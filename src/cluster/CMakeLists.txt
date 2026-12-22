@@ -3,8 +3,8 @@
 #                 registry, the client that calls the data nodes, the
 #                 registry that the coordinators share through Raft and the
 #                 gRPC client that Raft uses to reach the other coordinators
-#   datanode/     the index build queue, the heartbeat, the primary-term
-#                 tracker and the backup write fence of a data node
+#   datanode/     the index build queue, the heartbeat and the primary-term
+#                 tracker of a data node
 #   shard_manager  the shard map that both roles use
 #   rebalance_plan picks the shards that move to another data node
 gvdb_add_library(cluster
@@ -27,7 +27,6 @@ gvdb_add_library(cluster
     datanode/data_node.cpp
     datanode/heartbeat_sender.cpp
     datanode/primary_term_tracker.cpp
-    datanode/shard_write_gate.cpp
     datanode/vector_counts.cpp
     rebalance_plan.cpp
     shard_manager.cpp

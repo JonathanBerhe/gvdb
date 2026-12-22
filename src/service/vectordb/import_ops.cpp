@@ -3,8 +3,6 @@
 //
 // Server-side bulk import: start, status and cancel.
 
-#include <chrono>
-#include <thread>
 #include <utility>
 
 #include "absl/strings/str_cat.h"
@@ -14,13 +12,6 @@
 #include "service/vectordb/import_ops.h"
 
 namespace gvdb::service {
-
-namespace {
-
-// The time between two looks at a shard that a backup freezes.
-constexpr std::chrono::milliseconds kFrozenShardPoll{100};
-
-}  // namespace
 
 ImportOps::ImportOps(ICollectionResolver& resolver, const RequestGuard& guard,
                      const WritePath& write_path,
@@ -74,9 +65,8 @@ grpc::Status ImportOps::BulkImport(const rpc::PrimaryTermFromHeader& header,
 
   auto result = bulk_importer_->StartImport(
       request.collection_name(), *collection_id, space->dimension, num_shards, request.source_uri(),
-      [this, id = *collection_id, num_shards](absl::FunctionRef<absl::Status()> add,
-                                              const std::atomic<bool>& cancelled) {
-        return Commit(id, num_shards, add, cancelled);
+      [this, id = *collection_id, num_shards](absl::FunctionRef<absl::Status()> add) {
+        return Commit(id, num_shards, add);
       });
 
   if (!result.ok()) {
@@ -89,18 +79,9 @@ grpc::Status ImportOps::BulkImport(const rpc::PrimaryTermFromHeader& header,
 }
 
 absl::Status ImportOps::Commit(core::CollectionId collection_id, uint32_t num_shards,
-                               absl::FunctionRef<absl::Status()> add,
-                               const std::atomic<bool>& cancelled) const {
+                               absl::FunctionRef<absl::Status()> add) const {
   WritePath::RunningWrites running;
-  auto gate = write_path_.BeginWriteToAll({}, num_shards, &running);
-  while (gate.error_code() == grpc::StatusCode::RESOURCE_EXHAUSTED) {
-    // A backup ends soon, and the import has all its vectors ready.
-    running.clear();
-    if (cancelled.load()) return absl::CancelledError("Import cancelled by user");
-    std::this_thread::sleep_for(kFrozenShardPoll);
-    gate = write_path_.BeginWriteToAll({}, num_shards, &running);
-  }
-  if (!gate.ok()) {
+  if (const auto gate = write_path_.BeginWriteToAll({}, num_shards, &running); !gate.ok()) {
     return absl::AbortedError(
         absl::StrCat("The collection moved to another data node during the import, so it did not "
                      "get the vectors. Start the import again (",

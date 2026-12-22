@@ -539,11 +539,14 @@ std::vector<ISegmentStore::SegmentSummary> SegmentManager::ListSegments() const 
   std::vector<SegmentSummary> summaries;
   summaries.reserve(segments_.size());
   for (const auto& [id, segment] : segments_) {
-    summaries.push_back({.segment_id = id,
-                         .collection_id = segment->GetCollectionId(),
-                         .shard_index = segment->GetShardIndex(),
-                         .vectors = segment->GetVectorCount(),
-                         .version = segment->GetVersion()});
+    const auto state = segment->GetState();
+    summaries.push_back(
+        {.segment_id = id,
+         .collection_id = segment->GetCollectionId(),
+         .shard_index = segment->GetShardIndex(),
+         .vectors = segment->GetVectorCount(),
+         .version = segment->GetVersion(),
+         .growing = state == core::SegmentState::GROWING || state == core::SegmentState::SEALING});
   }
   return summaries;
 }

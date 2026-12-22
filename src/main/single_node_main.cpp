@@ -13,7 +13,6 @@
 
 #include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_cat.h"
-#include "cluster/datanode/shard_write_gate.h"
 #include "common/collection_gauges.h"
 #include "common/logger.h"
 #include "common/metrics.h"
@@ -77,9 +76,6 @@ absl::Status Run(const Args& args) {
                                                             .data_dir = data_dir,
                                                             .version = "single-node",
                                                             .node_id = node_id});
-  // The backup write fence. Single node has one shard, and the fence works
-  // the same way.
-  cluster::ShardWriteGate shard_write_gate;
 
   auto resolver = service::MakeLocalResolver(segment_store, data_dir);
   auto& collections = *resolver;
@@ -88,8 +84,7 @@ absl::Status Run(const Args& args) {
       service::VectorDBServiceOptions{.rbac_store = rbac_store,
                                       .bulk_importer = server::MakeBulkImporter(storage, data_dir),
                                       .backup_manager = backup.backup,
-                                      .restore_manager = backup.restore,
-                                      .shard_write_gate = &shard_write_gate});
+                                      .restore_manager = backup.restore});
 
   // The source reads the resolver of the service, so the cleanup removes it
   // before the service ends.

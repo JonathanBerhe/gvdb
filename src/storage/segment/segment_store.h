@@ -34,6 +34,8 @@ class ISegmentStore {
     uint64_t vectors = 0;
     // See Segment::GetVersion.
     uint64_t version = 0;
+    // A write can change the segment, now or after an index build that fails.
+    bool growing = false;
   };
 
   virtual ~ISegmentStore() = default;

@@ -44,8 +44,6 @@ const (
 	InternalService_PreparePromote_FullMethodName          = "/gvdb.proto.internal.InternalService/PreparePromote"
 	InternalService_BackupShard_FullMethodName             = "/gvdb.proto.internal.InternalService/BackupShard"
 	InternalService_RestoreShard_FullMethodName            = "/gvdb.proto.internal.InternalService/RestoreShard"
-	InternalService_FreezeWrites_FullMethodName            = "/gvdb.proto.internal.InternalService/FreezeWrites"
-	InternalService_UnfreezeWrites_FullMethodName          = "/gvdb.proto.internal.InternalService/UnfreezeWrites"
 )
 
 // InternalServiceClient is the client API for InternalService service.
@@ -90,12 +88,9 @@ type InternalServiceClient interface {
 	// Backup and restore orchestration (Coordinator → Data Node).
 	// BackupShard / RestoreShard execute the per-shard half of a backup
 	// or restore against the data-node's local segment store and the
-	// configured IObjectStore. FreezeWrites / UnfreezeWrites bracket the
-	// BackupShard call so segment contents are stable for the upload.
+	// configured IObjectStore.
 	BackupShard(ctx context.Context, in *BackupShardRequest, opts ...grpc.CallOption) (*BackupShardResponse, error)
 	RestoreShard(ctx context.Context, in *RestoreShardRequest, opts ...grpc.CallOption) (*RestoreShardResponse, error)
-	FreezeWrites(ctx context.Context, in *FreezeWritesRequest, opts ...grpc.CallOption) (*FreezeWritesResponse, error)
-	UnfreezeWrites(ctx context.Context, in *UnfreezeWritesRequest, opts ...grpc.CallOption) (*UnfreezeWritesResponse, error)
 }
 
 type internalServiceClient struct {
@@ -338,26 +333,6 @@ func (c *internalServiceClient) RestoreShard(ctx context.Context, in *RestoreSha
 	return out, nil
 }
 
-func (c *internalServiceClient) FreezeWrites(ctx context.Context, in *FreezeWritesRequest, opts ...grpc.CallOption) (*FreezeWritesResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(FreezeWritesResponse)
-	err := c.cc.Invoke(ctx, InternalService_FreezeWrites_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *internalServiceClient) UnfreezeWrites(ctx context.Context, in *UnfreezeWritesRequest, opts ...grpc.CallOption) (*UnfreezeWritesResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(UnfreezeWritesResponse)
-	err := c.cc.Invoke(ctx, InternalService_UnfreezeWrites_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 // InternalServiceServer is the server API for InternalService service.
 // All implementations must embed UnimplementedInternalServiceServer
 // for forward compatibility.
@@ -400,12 +375,9 @@ type InternalServiceServer interface {
 	// Backup and restore orchestration (Coordinator → Data Node).
 	// BackupShard / RestoreShard execute the per-shard half of a backup
 	// or restore against the data-node's local segment store and the
-	// configured IObjectStore. FreezeWrites / UnfreezeWrites bracket the
-	// BackupShard call so segment contents are stable for the upload.
+	// configured IObjectStore.
 	BackupShard(context.Context, *BackupShardRequest) (*BackupShardResponse, error)
 	RestoreShard(context.Context, *RestoreShardRequest) (*RestoreShardResponse, error)
-	FreezeWrites(context.Context, *FreezeWritesRequest) (*FreezeWritesResponse, error)
-	UnfreezeWrites(context.Context, *UnfreezeWritesRequest) (*UnfreezeWritesResponse, error)
 	mustEmbedUnimplementedInternalServiceServer()
 }
 
@@ -481,12 +453,6 @@ func (UnimplementedInternalServiceServer) BackupShard(context.Context, *BackupSh
 }
 func (UnimplementedInternalServiceServer) RestoreShard(context.Context, *RestoreShardRequest) (*RestoreShardResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RestoreShard not implemented")
-}
-func (UnimplementedInternalServiceServer) FreezeWrites(context.Context, *FreezeWritesRequest) (*FreezeWritesResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method FreezeWrites not implemented")
-}
-func (UnimplementedInternalServiceServer) UnfreezeWrites(context.Context, *UnfreezeWritesRequest) (*UnfreezeWritesResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method UnfreezeWrites not implemented")
 }
 func (UnimplementedInternalServiceServer) mustEmbedUnimplementedInternalServiceServer() {}
 func (UnimplementedInternalServiceServer) testEmbeddedByValue()                         {}
@@ -887,42 +853,6 @@ func _InternalService_RestoreShard_Handler(srv interface{}, ctx context.Context,
 	return interceptor(ctx, in, info, handler)
 }
 
-func _InternalService_FreezeWrites_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(FreezeWritesRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(InternalServiceServer).FreezeWrites(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: InternalService_FreezeWrites_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(InternalServiceServer).FreezeWrites(ctx, req.(*FreezeWritesRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _InternalService_UnfreezeWrites_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(UnfreezeWritesRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(InternalServiceServer).UnfreezeWrites(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: InternalService_UnfreezeWrites_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(InternalServiceServer).UnfreezeWrites(ctx, req.(*UnfreezeWritesRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 // InternalService_ServiceDesc is the grpc.ServiceDesc for InternalService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -1009,14 +939,6 @@ var InternalService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RestoreShard",
 			Handler:    _InternalService_RestoreShard_Handler,
-		},
-		{
-			MethodName: "FreezeWrites",
-			Handler:    _InternalService_FreezeWrites_Handler,
-		},
-		{
-			MethodName: "UnfreezeWrites",
-			Handler:    _InternalService_UnfreezeWrites_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

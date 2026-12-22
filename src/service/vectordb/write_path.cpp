@@ -18,7 +18,6 @@
 #include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
-#include "cluster/datanode/shard_write_gate.h"
 #include "common/logger.h"
 #include "common/metrics.h"
 #include "core/vector.h"
@@ -53,7 +52,7 @@ WritePath::WritePath(std::shared_ptr<storage::ISegmentStore> segment_store,
                      std::shared_ptr<compute::QueryExecutor> query_executor,
                      ICollectionResolver& resolver, SegmentLocator& locator,
                      cluster::PrimaryTermTracker* primary_term_tracker,
-                     cluster::ShardWriteGate* shard_write_gate)
+                     storage::ShardWriteGate* shard_write_gate)
     : segment_store_(std::move(segment_store)),
       query_executor_(std::move(query_executor)),
       resolver_(resolver),
@@ -103,19 +102,15 @@ grpc::Status WritePath::BeginWriteToAll(const rpc::PrimaryTermFromHeader& header
 
 grpc::Status WritePath::BeginWriteToShard(const rpc::PrimaryTermFromHeader& header,
                                           uint32_t shard_id, RunningWrites* running) const {
-  // Per-shard backup freeze: a frozen shard rejects writes for the
-  // duration of an in-flight backup, regardless of primary-term state.
-  // Checked BEFORE the primary-term check because a frozen shard's
-  // term is fine: we just need writes to back off briefly. A single node has
-  // this gate too, but no tracker.
-  if (shard_write_gate_ != nullptr &&
-      shard_write_gate_->IsFrozen(core::MakeShardId(static_cast<uint16_t>(shard_id)))) {
-    return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED,
-                        absl::StrCat("shard ", shard_id,
-                                     " is frozen for backup; retry after the backup completes"));
-  }
+  // This can wait for a backup, and the shard can get another primary in the
+  // meantime. So it comes before the look at the primary term.
+  RunningWrite write;
+  if (shard_write_gate_ != nullptr) write.for_backup = shard_write_gate_->BeginWrite(shard_id);
 
-  if (primary_term_tracker_ == nullptr) return grpc::Status::OK;
+  if (primary_term_tracker_ == nullptr) {
+    running->push_back(std::move(write));
+    return grpc::Status::OK;
+  }
   if (header.has_term && header.parse_error) {
     return grpc::Status(
         grpc::StatusCode::INVALID_ARGUMENT,
@@ -127,7 +122,8 @@ grpc::Status WritePath::BeginWriteToShard(const rpc::PrimaryTermFromHeader& head
       shard_id, header.has_term ? std::optional(header.term) : std::nullopt);
   switch (start.decision) {
     case D::Accept:
-      running->push_back(std::move(start.running));
+      write.for_swap = std::move(start.running);
+      running->push_back(std::move(write));
       return grpc::Status::OK;
     case D::StaleTerm: {
       // The proxy's cached routing has the wrong term. ABORTED tells

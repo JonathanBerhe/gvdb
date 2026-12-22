@@ -12,7 +12,6 @@
 
 #include "cluster/datanode/data_node.h"
 #include "cluster/datanode/primary_term_tracker.h"
-#include "cluster/datanode/shard_write_gate.h"
 #include "cluster/shard_manager.h"
 #include "common/logger.h"
 #include "compute/query_cache.h"
@@ -66,15 +65,15 @@ absl::Status Run(const Args& args) {
   auto query_executor = std::make_shared<compute::QueryExecutor>(
       *segment_store, nullptr, std::make_shared<compute::QueryCache>(10000));
 
-  // Both services and the heartbeat keep raw pointers to the write fence and
-  // to the primary-term tracker, so these two outlive all three. The fence
-  // blocks writes to a shard while the coordinator backs it up. The tracker
-  // tells the write path whether this node is the primary of a shard and at
-  // which term. The heartbeat fills it from the coordinator, and the primary
-  // swap RPCs change it.
-  cluster::ShardWriteGate shard_write_gate;
+  // Both services and the heartbeat keep a raw pointer to the primary-term
+  // tracker, so it outlives all three. The tracker tells the write path
+  // whether this node is the primary of a shard and at which term. The
+  // heartbeat fills it from the coordinator, and the primary swap RPCs change
+  // it.
   cluster::PrimaryTermTracker primary_term_tracker;
 
+  // Both services share the backup manager: the writes of one wait for a
+  // backup that the other one runs.
   auto backup = server::BuildBackupEngines(config.storage, {.object_store = storage.object_store,
                                                             .data_dir = args.data_dir,
                                                             .version = "data-node",
@@ -87,8 +86,7 @@ absl::Status Run(const Args& args) {
       query_executor,
       service::InternalServiceOptions{.backup_manager = backup.backup,
                                       .restore_manager = backup.restore,
-                                      .primary_term_tracker = tracker,
-                                      .shard_write_gate = &shard_write_gate});
+                                      .primary_term_tracker = tracker});
 
   auto resolver = in_cluster
                       ? service::MakeCachedCoordinatorResolver(args.coordinators, *internal_tls)
@@ -98,8 +96,7 @@ absl::Status Run(const Args& args) {
       service::VectorDBServiceOptions{.bulk_importer = std::move(bulk_importer),
                                       .backup_manager = backup.backup,
                                       .restore_manager = backup.restore,
-                                      .primary_term_tracker = tracker,
-                                      .shard_write_gate = &shard_write_gate});
+                                      .primary_term_tracker = tracker});
 
   server::InterceptorFactories interceptors;
   server::AddAuditInterceptor(config.logging.audit, interceptors);

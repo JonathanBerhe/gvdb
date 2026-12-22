@@ -8,7 +8,6 @@ gvdb_add_test(cluster_tests DISCOVER
     data_node_test.cpp
     node_registry_test.cpp
     rebalance_plan_test.cpp
-    shard_write_gate_test.cpp
     shared_registry_test.cpp
     heartbeat_sender_test.cpp
     coordinator_backup_test.cpp

@@ -17,7 +17,6 @@
 #include "absl/functional/function_ref.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
-#include "cluster/datanode/shard_write_gate.h"
 #include "common/logger.h"
 #include "core/filter.h"
 #include "core/status.h"
@@ -684,47 +683,6 @@ grpc::Status InternalService::RestoreShard(grpc::ServerContext* /*context*/,
   // Segment count is captured by the per-shard manifest the caller already
   // wrote at backup time; we surface zero here and rely on GetRestoreStatus
   // for progress reporting in a multi-shard restore.
-  return grpc::Status::OK;
-}
-
-grpc::Status InternalService::FreezeWrites(grpc::ServerContext* /*context*/,
-                                           const proto::internal::FreezeWritesRequest* request,
-                                           proto::internal::FreezeWritesResponse* response) {
-  if (!shard_write_gate_) {
-    return grpc::Status(grpc::StatusCode::UNIMPLEMENTED,
-                        "Write fence is not configured on this server");
-  }
-  if (request->fence_token().empty()) {
-    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "fence_token is required");
-  }
-  if (request->lease_ms() <= 0) {
-    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "lease_ms must be positive");
-  }
-  const auto shard_id = core::MakeShardId(static_cast<uint16_t>(request->shard_id()));
-  const bool ok = shard_write_gate_->Freeze(shard_id, request->fence_token(), request->lease_ms());
-  response->set_success(ok);
-  if (!ok) {
-    response->set_message("Shard already frozen by another backup token");
-    return grpc::Status::OK;
-  }
-  response->set_message("Writes frozen");
-  return grpc::Status::OK;
-}
-
-grpc::Status InternalService::UnfreezeWrites(grpc::ServerContext* /*context*/,
-                                             const proto::internal::UnfreezeWritesRequest* request,
-                                             proto::internal::UnfreezeWritesResponse* response) {
-  if (!shard_write_gate_) {
-    return grpc::Status(grpc::StatusCode::UNIMPLEMENTED,
-                        "Write fence is not configured on this server");
-  }
-  if (request->fence_token().empty()) {
-    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "fence_token is required");
-  }
-  const auto shard_id = core::MakeShardId(static_cast<uint16_t>(request->shard_id()));
-  const bool ok = shard_write_gate_->Unfreeze(shard_id, request->fence_token());
-  response->set_success(ok);
-  response->set_message(ok ? "Writes unfrozen" : "No matching freeze for token");
   return grpc::Status::OK;
 }
 

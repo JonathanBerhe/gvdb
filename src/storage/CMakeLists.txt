@@ -23,6 +23,7 @@ gvdb_add_library(storage
     import/bulk_importer.cpp
     backup/backup_manifest.cpp
     backup/segment_export.cpp
+    backup/shard_write_gate.cpp
     backup/backup_manager.cpp
     backup/restore_manager.cpp
     backup/backup_util.cpp

@@ -597,39 +597,6 @@ message RestoreShardResponse {
   uint32 segments_restored = 3;
 }
 
-// Per-shard write fence. Toggled by the coordinator around the
-// BackupShard call so SEALED segment file mtimes and GROWING segment
-// contents are stable for the duration of the upload. Writes that
-// arrive during a freeze return RESOURCE_EXHAUSTED so clients retry.
-//
-// The freeze auto-expires after lease_ms even if UnfreezeWrites is
-// never called — this caps the blast radius of a coordinator crash
-// mid-backup. The coordinator extends the lease by re-calling
-// FreezeWrites with the same fence_token if the upload exceeds it.
-message FreezeWritesRequest {
-  uint32 shard_id = 1;
-  // Opaque token chosen by the coordinator. UnfreezeWrites must present
-  // the same token, so a stale (e.g. retried) Unfreeze cannot drop a
-  // newer freeze.
-  string fence_token = 2;
-  int64 lease_ms = 3;
-}
-
-message FreezeWritesResponse {
-  bool success = 1;
-  string message = 2;
-}
-
-message UnfreezeWritesRequest {
-  uint32 shard_id = 1;
-  string fence_token = 2;
-}
-
-message UnfreezeWritesResponse {
-  bool success = 1;
-  string message = 2;
-}
-
 // ============================================================================
 // InternalService - Node-to-Node Communication
 // ============================================================================
@@ -684,10 +651,7 @@ service InternalService {
   // Backup and restore orchestration (Coordinator → Data Node).
   // BackupShard / RestoreShard execute the per-shard half of a backup
   // or restore against the data-node's local segment store and the
-  // configured IObjectStore. FreezeWrites / UnfreezeWrites bracket the
-  // BackupShard call so segment contents are stable for the upload.
+  // configured IObjectStore.
   rpc BackupShard(BackupShardRequest) returns (BackupShardResponse);
   rpc RestoreShard(RestoreShardRequest) returns (RestoreShardResponse);
-  rpc FreezeWrites(FreezeWritesRequest) returns (FreezeWritesResponse);
-  rpc UnfreezeWrites(UnfreezeWritesRequest) returns (UnfreezeWritesResponse);
 }

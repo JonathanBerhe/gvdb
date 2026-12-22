@@ -14,7 +14,6 @@
 namespace gvdb {
 namespace cluster {
 class PrimaryTermTracker;
-class ShardWriteGate;
 }  // namespace cluster
 namespace storage {
 class BackupManager;
@@ -58,9 +57,6 @@ struct InternalServiceOptions {
   // PausePrimary waits this long for the running writes of the shard. The
   // coordinator waits 30 seconds for its answer.
   std::chrono::milliseconds running_write_limit{20'000};
-  // The backup write fence of FreezeWrites and UnfreezeWrites. Null makes
-  // these RPCs return UNIMPLEMENTED.
-  cluster::ShardWriteGate* shard_write_gate = nullptr;
 };
 
 // Implementation of the InternalService gRPC service for node-to-node communication
@@ -197,14 +193,6 @@ class InternalService final : public proto::internal::InternalService::Service {
                             const proto::internal::RestoreShardRequest* request,
                             proto::internal::RestoreShardResponse* response) override;
 
-  grpc::Status FreezeWrites(grpc::ServerContext* context,
-                            const proto::internal::FreezeWritesRequest* request,
-                            proto::internal::FreezeWritesResponse* response) override;
-
-  grpc::Status UnfreezeWrites(grpc::ServerContext* context,
-                              const proto::internal::UnfreezeWritesRequest* request,
-                              proto::internal::UnfreezeWritesResponse* response) override;
-
  private:
   // Puts a copy of a segment into the store, and on the disk. Refuses it when
   // this node is the primary of the shard.
@@ -225,7 +213,6 @@ class InternalService final : public proto::internal::InternalService::Service {
   std::shared_ptr<storage::RestoreManager> restore_manager_;
   cluster::PrimaryTermTracker* primary_term_tracker_;
   std::chrono::milliseconds running_write_limit_;
-  cluster::ShardWriteGate* shard_write_gate_;
 };
 
 }  // namespace service
