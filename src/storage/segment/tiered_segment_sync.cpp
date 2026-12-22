@@ -28,6 +28,15 @@ constexpr auto kMaxRetryDelay = std::chrono::minutes(5);
 // than Warn so operators notice segments that are not reaching the cold tier.
 constexpr uint32_t kUploadErrorThreshold = 5;
 
+// True when the entry describes this segment. An uploaded segment is sealed,
+// so its vectors do not change after the upload.
+bool DescribesSegment(const ManifestEntry& entry, const Segment& segment) {
+  return entry.collection_id == core::ToUInt32(segment.GetCollectionId()) &&
+         static_cast<core::Dimension>(entry.dimension) == segment.GetDimension() &&
+         static_cast<core::MetricType>(entry.metric) == segment.GetMetric() &&
+         entry.vector_count == segment.GetVectorCount();
+}
+
 }  // namespace
 
 // ============================================================================
@@ -87,10 +96,9 @@ absl::Status TieredSegmentManager::UploadSegmentToS3(core::SegmentId id) {
   // Approximate size
   entry.size_bytes = seg->GetVectorCount() * seg->GetDimension() * sizeof(float);
 
-  auto manifest_status = UpdateManifest(entry);
-  if (!manifest_status.ok()) {
-    (void)manifest_status;
-  }
+  // A restart finds an uploaded segment only through the manifest. So an
+  // upload without its entry is a failed upload, and the retry repeats it.
+  RETURN_IF_ERROR(UpdateManifest(entry));
 
   // Register in cache
   if (cache_) {
@@ -206,8 +214,8 @@ void TieredSegmentManager::RetryLoop() {
 void TieredSegmentManager::RedriveUnuploadedSegments() {
   // Segments recovered from local disk report SEALED once their index is
   // rebuilt on load (or FLUSHED if the rebuild was skipped); either way their
-  // flush files exist on disk. Any such segment that is not present in the
-  // remote manifest never reached the cold tier (the process died or the
+  // flush files exist on disk. Any such segment that the remote manifest does
+  // not describe never reached the cold tier (the process died or the
   // object store was unreachable during the original upload), so re-enqueue
   // it to restore durability. Only called from LoadAllSegments, where every
   // in-memory segment came from disk; a SEALED-but-never-flushed segment
@@ -297,62 +305,63 @@ absl::Status TieredSegmentManager::DownloadSegmentFromS3(core::SegmentId id) con
   return absl::OkStatus();
 }
 
-absl::Status TieredSegmentManager::DiscoverSegmentsFromS3() {
-  auto manifest_key = absl::StrCat(prefix_, "/manifest.json");
+absl::Status TieredSegmentManager::LoadManifest() {
+  std::scoped_lock lock(manifest_mutex_);
+  return LoadManifestLocked();
+}
 
-  // Try reading manifest
-  auto manifest_result = object_store_->GetObject(manifest_key);
-  if (manifest_result.ok()) {
-    auto entries = SegmentManifest::Deserialize(*manifest_result);
-    if (entries.ok()) {
-      std::unique_lock lock(remote_mutex_);
-      for (const auto& e : *entries) {
-        // A new segment with this id would replace the uploaded one.
-        local_->ReserveSegmentId(static_cast<core::SegmentId>(e.segment_id));
-        // Skip if already loaded locally
-        if (local_->GetSegment(static_cast<core::SegmentId>(e.segment_id)) != nullptr) {
-          continue;
-        }
-        remote_segments_[e.segment_id] =
-            RemoteSegmentInfo{static_cast<core::CollectionId>(e.collection_id),
-                              static_cast<core::Dimension>(e.dimension),
-                              static_cast<core::MetricType>(e.metric),
-                              static_cast<core::IndexType>(e.index_type),
-                              e.vector_count,
-                              e.size_bytes};
-      }
+absl::Status TieredSegmentManager::LoadManifestLocked() {
+  if (manifest_loaded_) return absl::OkStatus();
 
-      std::scoped_lock mlock(manifest_mutex_);
-      manifest_json_ = *manifest_result;
-
-      // Manifest loaded successfully
-      return absl::OkStatus();
-    }
+  auto manifest = object_store_->GetObject(ManifestKey());
+  // The first upload of a new store makes the manifest.
+  if (absl::IsNotFound(manifest.status())) {
+    manifest_loaded_ = true;
+    return absl::OkStatus();
   }
+  if (!manifest.ok()) return manifest.status();
+  ASSIGN_OR_RETURN(const auto entries, SegmentManifest::Deserialize(*manifest));
 
-  // Fallback: list objects (slower but works if manifest is missing/corrupt)
-  // Manifest not found or corrupt: fall back to ListObjects
-  auto list_result = object_store_->ListObjects(absl::StrCat(prefix_, "/collections/"));
-  if (!list_result.ok()) return list_result.status();
-
-  // Parse segment IDs from keys like: prefix/collections/1/segments/5/metadata.txt
-  // For now, just log that we'd need to download metadata.txt for each
-  // This is a degraded path: the manifest is the primary discovery mechanism
-  (void)list_result;
+  std::unique_lock lock(remote_mutex_);
+  for (const auto& e : entries) {
+    const auto segment_id = static_cast<core::SegmentId>(e.segment_id);
+    // A new segment with this id would replace the uploaded one.
+    local_->ReserveSegmentId(segment_id);
+    if (const auto* segment = local_->GetSegment(segment_id)) {
+      // A segment that differs from its entry needs a new upload, so it
+      // does not count as remote.
+      if (!DescribesSegment(e, *segment)) continue;
+      if (cache_) (void)cache_->RegisterSegment(segment_id, e.size_bytes);
+    }
+    remote_segments_[e.segment_id] =
+        RemoteSegmentInfo{static_cast<core::CollectionId>(e.collection_id),
+                          static_cast<core::Dimension>(e.dimension),
+                          static_cast<core::MetricType>(e.metric),
+                          static_cast<core::IndexType>(e.index_type),
+                          e.vector_count,
+                          e.size_bytes};
+  }
+  manifest_json_ = std::move(*manifest);
+  manifest_loaded_ = true;
   return absl::OkStatus();
 }
 
 absl::Status TieredSegmentManager::UpdateManifest(const ManifestEntry& entry, bool remove) {
   std::scoped_lock lock(manifest_mutex_);
+  // A manifest that starts empty here would replace the stored one and drop
+  // its entries.
+  RETURN_IF_ERROR(LoadManifestLocked());
 
   if (remove) {
     manifest_json_ = SegmentManifest::RemoveEntry(manifest_json_, entry.segment_id);
   } else {
     manifest_json_ = SegmentManifest::AddEntry(manifest_json_, entry);
   }
+  return object_store_->PutObject(ManifestKey(), manifest_json_);
+}
 
-  auto manifest_key = absl::StrCat(prefix_, "/manifest.json");
-  return object_store_->PutObject(manifest_key, manifest_json_);
+std::string TieredSegmentManager::ManifestKey() const {
+  return absl::StrCat(prefix_, "/manifest.json");
 }
 
 absl::Status TieredSegmentManager::EnsureSegmentLoaded(core::SegmentId id) const {

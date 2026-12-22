@@ -47,9 +47,15 @@ struct SegmentStoreParts {
 // object store, the tiered manager puts it behind a cache in
 // <data_dir>/cache. The store then loads the segments that are already on
 // disk, and a load error is only logged.
+//
+// `node_folder` is a folder below the prefix of the object store. The data
+// nodes of a cluster share one bucket and one prefix, and each of them must
+// pass a different folder: a store expects that no other process writes its
+// objects and its manifest. Empty means the prefix itself.
 absl::StatusOr<SegmentStoreParts> BuildSegmentStore(const config::StorageConfig& storage,
                                                     const std::string& data_dir,
-                                                    ObjectStoreFailure on_failure);
+                                                    ObjectStoreFailure on_failure,
+                                                    const std::string& node_folder = "");
 
 // Seals a full segment and flushes it in the calling thread. A program
 // without a background index builder uses this.

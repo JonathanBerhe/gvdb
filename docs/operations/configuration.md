@@ -68,7 +68,7 @@ storage:
     secret_key: ""                 # S3/MinIO only
     bucket: ""                     # for "filesystem": the root directory
     region: "us-east-1"            # S3 only
-    prefix: "gvdb"                 # object key prefix
+    prefix: "gvdb"                 # object key prefix; a data node adds /node-<node id>
     use_ssl: true                  # S3/MinIO
     project: ""                    # GCS only; ADC usually supplies it
     credentials_path: ""           # GCS only; service-account JSON
