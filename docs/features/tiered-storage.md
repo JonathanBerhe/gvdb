@@ -40,7 +40,7 @@ graph LR
 - `TieredSegmentManager` composes the local `SegmentManager` + `IObjectStore` + an LRU `SegmentCache`.
 - **Sealed** segments upload asynchronously after local flush.
 - **Reads** hit local disk first; on miss, the segment downloads to the cache.
-- A **manifest** in the bucket lists every segment for fast startup discovery (no `ListObjects` scan).
+- A **manifest** in the bucket lists every segment for fast startup discovery (no `ListObjects` scan). A restart uploads only the local segments that the manifest does not list.
 
 ## Enable at build time
 

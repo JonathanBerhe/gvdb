@@ -19,6 +19,8 @@ A collection has **one growing segment per shard** at a time; auto-seal rotates 
 
 Search, range search and hybrid search look in every segment of the collection: the sealed segments and the growing segment that replaced them. On a data node, a shard query also looks in every segment of the collection and keeps the vectors of its shard.
 
+Only a `GROWING` segment can change. An upsert, a delete or a metadata update of a vector in a sealed or flushed segment fails with `FAILED_PRECONDITION`. An upsert that fails this way writes nothing of its request.
+
 ## Write-ahead log
 
 - **16 MB buffer**, fsync every **1 s** by default.

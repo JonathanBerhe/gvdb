@@ -20,9 +20,11 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace gvdb::storage {
@@ -130,6 +132,31 @@ class BlockingObjectStore : public InMemoryObjectStore {
   std::mutex mutex_;
   std::condition_variable released_cv_;
   bool released_ = false;
+};
+
+// The objects of another store, and a count of the file uploads. The caller
+// shares the count, so it can read it after the manager and the store are gone.
+class CountingObjectStore : public InMemoryObjectStore {
+ public:
+  CountingObjectStore(InMemoryObjectStore& source, std::shared_ptr<std::atomic<int>> file_uploads)
+      : file_uploads_(std::move(file_uploads)) {
+    auto keys = source.ListObjects("");
+    REQUIRE(keys.ok());
+    for (const auto& key : *keys) {
+      auto data = source.GetObject(key);
+      REQUIRE(data.ok());
+      REQUIRE(InMemoryObjectStore::PutObject(key, *data).ok());
+    }
+  }
+
+  absl::Status PutObjectFromFile(const std::string& key,
+                                 const std::string& local_file_path) override {
+    file_uploads_->fetch_add(1);
+    return InMemoryObjectStore::PutObjectFromFile(key, local_file_path);
+  }
+
+ private:
+  std::shared_ptr<std::atomic<int>> file_uploads_;
 };
 
 struct TieredTest {
@@ -263,6 +290,25 @@ TEST_CASE_FIXTURE(TieredTest, "ManifestDiscovery") {
   auto entries = WaitForManifestEntries(*store1, 1);
   REQUIRE_EQ(entries.size(), 1);
   CHECK_EQ(entries[0].vector_count, 50);
+}
+
+TEST_CASE_FIXTURE(TieredTest, "A new segment does not take the id of an uploaded one") {
+  // The manifest lists a segment that is not on the local disk, for example
+  // because the disk is new.
+  ManifestEntry uploaded;
+  uploaded.segment_id = core::kFirstStoreSegmentId + 1'000'000'005;
+  uploaded.collection_id = core::ToUInt32(collection_id_);
+  uploaded.dimension = dimension_;
+  uploaded.vector_count = 50;
+  auto object_store = std::make_unique<InMemoryObjectStore>();
+  REQUIRE(object_store->PutObject(kManifestKey, SegmentManifest::Serialize({uploaded})).ok());
+
+  auto tiered =
+      MakeTieredOver(std::move(object_store), /*upload_threads=*/1, std::chrono::seconds(3)).tiered;
+  REQUIRE(tiered->LoadAllSegments().ok());
+  const auto created = tiered->CreateSegment(collection_id_, dimension_, metric_);
+  REQUIRE(created.ok());
+  CHECK_EQ(core::ToUInt32(*created), uploaded.segment_id + 1);
 }
 
 TEST_CASE_FIXTURE(TieredTest, "DropUploadedSegmentRemovesRemoteCopy") {
@@ -513,6 +559,45 @@ TEST_CASE_FIXTURE(TieredTest, "StartupRedrivesUnuploadedSegments") {
   CHECK(uploaded);
   CHECK(store2->ObjectCount() > 0);
   CHECK(tiered2->GetFailedUploads().empty());
+}
+
+TEST_CASE_FIXTURE(TieredTest, "RestartUploadsOnlyWhatTheManifestDoesNotDescribe") {
+  auto [first, first_store] = MakeTieredWithStore();
+  const auto seg_id = FlushOneSegment(*first, 20);
+  auto entries = WaitForManifestEntries(*first_store, 1);
+  REQUIRE_EQ(entries.size(), 1);
+
+  auto uploads = std::make_shared<std::atomic<int>>(0);
+  const auto restart = [&] {
+    return MakeTieredOver(std::make_unique<CountingObjectStore>(*first_store, uploads),
+                          /*upload_threads=*/1, std::chrono::seconds(3));
+  };
+
+  SUBCASE("an uploaded segment is not uploaded again") {
+    auto parts = restart();
+    REQUIRE(parts.tiered->LoadAllSegments().ok());
+    CHECK_EQ(parts.tiered->GetSegmentCount(), 1);
+    CHECK_EQ(parts.tiered->GetCollectionSegments(collection_id_).size(), 1);
+    // The destructor waits for the uploads in the pool.
+    parts.tiered.reset();
+    CHECK_EQ(uploads->load(), 0);
+  }
+  SUBCASE("a drop removes the uploaded segment from the bucket") {
+    auto parts = restart();
+    REQUIRE(parts.tiered->LoadAllSegments().ok());
+    REQUIRE(parts.tiered->DropSegment(seg_id, /*delete_files=*/true).ok());
+    CHECK_EQ(parts.tiered->GetSegmentCount(), 0);
+    CHECK(WaitForManifestEntries(*parts.store, 0).empty());
+    CHECK(parts.store->ListObjects(SegmentKeyPrefix(seg_id))->empty());
+  }
+  SUBCASE("a segment that differs from its entry is uploaded") {
+    entries[0].vector_count = 19;
+    REQUIRE(first_store->PutObject(kManifestKey, SegmentManifest::Serialize(entries)).ok());
+    auto parts = restart();
+    REQUIRE(parts.tiered->LoadAllSegments().ok());
+    parts.tiered.reset();
+    CHECK_GT(uploads->load(), 0);
+  }
 }
 
 }  // namespace
