@@ -26,10 +26,6 @@ constexpr std::chrono::seconds kPromoteTimeout{5};
 // (InternalServiceOptions::running_write_limit).
 constexpr std::chrono::seconds kPauseTimeout{30};
 
-// The shard takes no writes during the last copy, so the copy has a limit.
-// After it, the old primary goes on, and the next try has less to copy.
-constexpr std::chrono::seconds kPausedCopyTime{60};
-
 }  // namespace
 
 absl::Status Coordinator::TransferPrimary(core::ShardId shard_id, core::NodeId old_node,
@@ -102,6 +98,7 @@ absl::Status Coordinator::SwapPrimary(core::ShardId shard_id, core::NodeId old_n
 
 absl::Status Coordinator::CopyAndPromote(core::ShardId shard_id, core::NodeId old_node,
                                          core::NodeId new_node, uint64_t new_term) {
+  // After the end, the old primary goes on, and the next try has less to copy.
   const auto end = std::chrono::system_clock::now() + kPausedCopyTime;
   return CopyThenChange(shard_id, old_node, new_node, end, [&](ShardManager& shards) {
     RETURN_IF_ERROR(PromoteOnNode(shard_id, new_node, new_term));
