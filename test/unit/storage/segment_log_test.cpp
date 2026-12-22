@@ -403,6 +403,21 @@ TEST_CASE("A dropped growing segment does not come back") {
   CHECK_EQ(Values(f.Restart(), {1, 2}), std::vector<float>{0, 2});
 }
 
+TEST_CASE("A start deletes the log of a segment that never got into the store") {
+  LogFixture f;
+  Add(f.segment(), 1);
+  f.Stop();
+  const auto orphan = fs::path(f.root()) / "segment_2000";
+  fs::create_directories(orphan);
+  // With a log of the store beside it, only the temporary one goes.
+  fs::copy_file(f.log_path(), orphan / "wal.log.new");
+  fs::copy_file(f.log_path(), f.segment_dir() / "wal.log.new");
+
+  CHECK_EQ(f.Restart().GetVectorCount(), 1);
+  CHECK_FALSE(fs::exists(orphan));
+  CHECK_FALSE(fs::exists(f.segment_dir() / "wal.log.new"));
+}
+
 TEST_CASE("Each change of a segment gives it a new version") {
   LogFixture f;
   CHECK_EQ(f.segment().GetVersion(), 0);

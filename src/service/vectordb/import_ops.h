@@ -7,6 +7,7 @@
 
 #include <memory>
 
+#include "compute/query_executor.h"
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/request_guard.h"
 #include "storage/import/bulk_importer.h"
@@ -23,6 +24,7 @@ namespace gvdb::service {
 class ImportOps {
  public:
   ImportOps(ICollectionResolver& resolver, const RequestGuard& guard,
+            std::shared_ptr<compute::QueryExecutor> query_executor,
             std::shared_ptr<storage::BulkImporter> bulk_importer);
 
   [[nodiscard]] grpc::Status BulkImport(const proto::BulkImportRequest& request,
@@ -37,6 +39,7 @@ class ImportOps {
  private:
   ICollectionResolver& resolver_;
   const RequestGuard& guard_;
+  std::shared_ptr<compute::QueryExecutor> query_executor_;
   std::shared_ptr<storage::BulkImporter> bulk_importer_;
 };
 

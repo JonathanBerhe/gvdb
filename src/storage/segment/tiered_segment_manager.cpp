@@ -258,6 +258,24 @@ std::shared_ptr<Segment> TieredSegmentManager::GetWritableSegment(core::Collecti
   return local_->GetWritableSegment(collection_id, shard_index, required_bytes);
 }
 
+absl::StatusOr<std::unique_ptr<Segment>> TieredSegmentManager::MakeSegment(
+    core::CollectionId collection_id, uint32_t shard_index) {
+  EnsureCollectionIsLocal(collection_id);
+  return local_->MakeSegment(collection_id, shard_index);
+}
+
+absl::Status TieredSegmentManager::AddSegments(std::vector<std::unique_ptr<Segment>> segments) {
+  for (const auto& segment : segments) EnsureCollectionIsLocal(segment->GetCollectionId());
+  return local_->AddSegments(std::move(segments));
+}
+
+void TieredSegmentManager::EnsureCollectionIsLocal(core::CollectionId collection_id) {
+  if (!local_->GetCollectionSegments(collection_id).empty()) return;
+  for (const auto id : GetCollectionSegments(collection_id)) {
+    if (GetSegment(id) != nullptr) return;
+  }
+}
+
 void TieredSegmentManager::RunTTLSweepLoop(const std::atomic<bool>& shutdown) {
   local_->RunTTLSweepLoop(shutdown);
 }
