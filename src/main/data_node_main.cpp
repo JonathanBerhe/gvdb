@@ -58,7 +58,8 @@ absl::Status Run(const Args& args) {
 
   ASSIGN_OR_RETURN(server::SegmentStoreParts storage,
                    server::BuildSegmentStore(config.storage, args.data_dir,
-                                             server::ObjectStoreFailure::kLocalOnly));
+                                             server::ObjectStoreFailure::kLocalOnly,
+                                             "node-" + std::to_string(args.node_id)));
   auto segment_store = storage.segment_store;
   auto bulk_importer = server::MakeBulkImporter(storage, args.data_dir);
   auto data_node =
