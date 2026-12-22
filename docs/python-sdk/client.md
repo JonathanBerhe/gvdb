@@ -47,7 +47,7 @@ client.list_collections()     # -> list[CollectionInfo(name, id, dimension, vect
 client.drop_collection("my_collection")
 ```
 
-A collection name has 1 to 255 characters: ASCII letters, digits, `_` and `-`. The server refuses another name with `INVALID_ARGUMENT`.
+A collection name has 1 to 255 characters: ASCII letters, digits, `_` and `-`. The server refuses another name with `INVALID_ARGUMENT`. It also refuses `"ivf_pq"` with a dimension that is not a multiple of 8.
 
 On a cluster, `vector_count` comes from the heartbeats of the data nodes, so it can be 2 seconds old.
 

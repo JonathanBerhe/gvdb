@@ -7,6 +7,7 @@
 
 #include "absl/strings/str_cat.h"
 #include "common/logger.h"
+#include "core/config.h"
 #include "core/type_names.h"
 #include "rpc/proto_conversions.h"
 
@@ -38,6 +39,14 @@ grpc::Status CollectionAdmin::CreateCollection(const proto::CreateCollectionRequ
 
   auto index_type_result = rpc::FromProto(request.index_type());
   if (!index_type_result.ok()) return rpc::ToGrpcStatus(index_type_result.status());
+
+  // Without this, the collection takes vectors until its first segment is
+  // full, and then no node can build the index.
+  core::IndexConfig index;
+  index.index_type = *index_type_result;
+  index.dimension = static_cast<core::Dimension>(request.dimension());
+  index.metric_type = *metric_result;
+  if (auto status = index.Validate(); !status.ok()) return rpc::ToGrpcStatus(status);
 
   size_t num_shards = request.num_shards() > 0 ? request.num_shards() : 1;
   if (num_shards > core::kMaxShardsPerCollection) {

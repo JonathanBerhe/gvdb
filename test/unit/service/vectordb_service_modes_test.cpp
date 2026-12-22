@@ -224,6 +224,13 @@ TEST_CASE_TEMPLATE("VectorDBService modes: CreateCollection rejects invalid argu
     CHECK_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
   }
 
+  SUBCASE("IVF_PQ with a dimension that is not a multiple of 8") {
+    auto status = f.CreateCollection("pq", 100, proto::CreateCollectionRequest::L2,
+                                     proto::CreateCollectionRequest::IVF_PQ);
+    CHECK_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+    CHECK_EQ(status.error_message(), "IVF_PQ needs a dimension that is a multiple of 8, got 100");
+  }
+
   // A rejected create leaves nothing behind.
   CHECK_EQ(f.ListCollections().collections_size(), 0);
 }

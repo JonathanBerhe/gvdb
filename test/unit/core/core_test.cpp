@@ -948,10 +948,18 @@ TEST_CASE("FilterTest - LargeInListAccepted") {
 
 TEST_CASE("ConfigTest - IndexConfigValidation") {
   IndexConfig config;
-  CHECK_FALSE(config.IsValid());  // dimension is 0
+  CHECK(absl::IsInvalidArgument(config.Validate()));  // dimension is 0
 
-  config.dimension = 128;
-  CHECK(config.IsValid());
+  config.dimension = 100;
+  CHECK(config.Validate().ok());
+
+  config.index_type = IndexType::IVF_PQ;
+  CHECK_EQ(config.Validate().message(),
+           "IVF_PQ needs a dimension that is a multiple of 8, got 100");
+  config.ivf_params.pq_m = 10;
+  CHECK(config.Validate().ok());
+  config.ivf_params.pq_m = 0;
+  CHECK(absl::IsInvalidArgument(config.Validate()));
 }
 
 // ============================================================================

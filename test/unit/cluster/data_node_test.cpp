@@ -228,6 +228,22 @@ TEST_CASE_FIXTURE(DataNodeTest, "ProcessBuildQueue handles failed tasks") {
   CHECK_EQ(processed, 1);  // Only the valid one succeeds
 }
 
+// PQ cannot cut 100 dimensions into 8 equal parts. CreateCollection refuses
+// such a collection, but the disk can have an older one.
+TEST_CASE_FIXTURE(DataNodeTest, "A segment that no index can hold does not stop the build queue") {
+  dimension_ = 100;
+  const auto id = CreateSegmentWithVectors(50);
+  REQUIRE(data_node_->ScheduleBuildTask({id, core::IndexType::IVF_PQ, 1}).ok());
+  CHECK_EQ(data_node_->ProcessBuildQueue(), 0);
+
+  const auto segment = segment_store_->GetSegment(id).value();
+  CHECK_EQ(segment->GetState(), core::SegmentState::GROWING);
+  const auto query = gvdb::test::RandomVectors(1, dimension_);
+  const auto found = segment->Search(query[0], 5);
+  REQUIRE(found.ok());
+  CHECK_EQ(found->entries.size(), 5);
+}
+
 TEST_CASE_FIXTURE(DataNodeTest, "The store schedules a build task for a full segment") {
   // 8191 vectors of 128 bytes leave room for one more.
   const auto full = CreateSegmentWithVectors(kSegmentMaxBytes / 128 - 1);
