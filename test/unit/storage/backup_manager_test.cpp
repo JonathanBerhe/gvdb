@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "absl/strings/str_cat.h"
 #include "core/config.h"
 #include "core/types.h"
 #include "core/vector.h"
@@ -27,6 +28,7 @@
 #include "storage/backup/restore_manager.h"
 #include "storage/objstore/object_store.h"
 #include "storage/segment/segment_manager.h"
+#include "support/failing_index_factory.h"
 #include "support/temp_dir.h"
 #include "support/unloadable_segment_store.h"
 #include "support/vectors.h"
@@ -335,6 +337,46 @@ TEST_SUITE("RestoreManager") {
     const auto kept = store->GetSegment(target_segment);
     REQUIRE(kept.ok());
     CHECK_EQ((*kept)->GetVectorCount(), 5);
+  }
+
+  TEST_CASE_FIXTURE(BackupFixture, "A restore works on a node that cannot build the index") {
+    const auto segment = core::ShardSegmentId(collection_id, 0);
+    REQUIRE(store->CreateSegmentWithId(segment, collection_id, dimension, metric, index_type).ok());
+    WriteIds(segment, 1, 10);
+    core::IndexConfig flat;
+    flat.index_type = index_type;
+    flat.dimension = dimension;
+    REQUIRE(store->SealSegment(segment, flat).ok());
+    REQUIRE(store->FlushSegment(segment).ok());
+    // The backup has no index either.
+    fs::remove(fs::path(store->GetBasePath()) / absl::StrCat("segment_", core::ToUInt64(segment)) /
+               "index.faiss");
+    BackupManager backups(MakeBackupOptions());
+    const auto backup =
+        backups.StartBackupLocal("c", collection_id, dimension, metric, index_type,
+                                 /*num_shards=*/1, MakeS3Target("p"), store, "bk-index");
+    REQUIRE(backup.ok());
+    REQUIRE_EQ(WaitForBackup(backups, *backup), BackupState::COMPLETED);
+
+    const auto target = core::MakeCollectionId(5);
+    gvdb::test::FailingIndexFactory failing(/*create=*/true);
+    auto restored = std::make_shared<SegmentManager>(test_dir + "/restored", &failing);
+    RestoreManager restores(MakeRestoreOptions());
+    const auto restore = restores.StartRestoreLocal(MakeS3Target("p"), "bk-index", target, "t",
+                                                    {core::MakeShardId(0)}, restored);
+    REQUIRE(restore.ok());
+    CHECK_EQ(WaitForRestore(restores, *restore), BackupState::COMPLETED);
+
+    index::IndexFactory factory;
+    SegmentManager restarted(test_dir + "/restored", &factory);
+    REQUIRE(restarted.LoadAllSegments().ok());
+    for (SegmentManager* node : {restored.get(), &restarted}) {
+      const auto found = node->SearchCollection(
+          target, gvdb::test::RandomVectors(10, dimension, 1).front(), /*k=*/10);
+      REQUIRE(found.ok());
+      REQUIRE_EQ(found->entries.size(), 10);
+      CHECK_EQ(core::ToUInt64(found->entries.front().id), 1);
+    }
   }
 
   TEST_CASE_FIXTURE(BackupFixture, "A restore of two shards gives each vector back once") {

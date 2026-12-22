@@ -43,6 +43,8 @@ A single node or a data node does these steps before it accepts traffic:
 
 If the index file is missing, is damaged or does not fit the vectors, the node builds the index again from the vectors. If a file exists but the node cannot use it, the log of the server has a warning with the reason.
 
+If the node cannot build the index, the segment stays closed for changes, and each search scans its vectors. The results are correct, but the search is slower. The log of the server has a warning, and the next start of the node builds the index again. The same rule applies to a copy from another node and to a restored segment.
+
 A crash can cut the last record of a write-ahead log. The node then uses all records before it, writes a warning, and moves the rest of the file to `wal.log.cut`.
 
 ## Replication

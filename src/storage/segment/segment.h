@@ -167,7 +167,12 @@ class Segment {
 
   // Seal the segment (transition from GROWING to SEALED)
   // This builds the index and makes the segment immutable
-  [[nodiscard]] absl::Status Seal(core::IVectorIndex* index);
+  [[nodiscard]] absl::Status Seal(std::unique_ptr<core::IVectorIndex> index);
+
+  // Builds the index of a sealed segment that came without one, from another
+  // node or from the disk. A segment works without an index: it stays sealed,
+  // and each search scans the vectors.
+  [[nodiscard]] absl::Status BuildMissingIndex(std::unique_ptr<core::IVectorIndex> index);
 
   // Flush segment data to persistent storage: the index, a small text file
   // with the index type, and vectors.bin in the byte format of
@@ -350,6 +355,10 @@ class Segment {
   void ApplyUnlocked(const SegmentChange& change);
   void InsertUnlocked(const SegmentChange& change);
   void RemoveUnlocked(std::span<const core::VectorId> ids);
+
+  // Builds `index` from the vectors and seals the segment. An error leaves
+  // the segment as it is. The caller holds unique_lock.
+  [[nodiscard]] absl::Status BuildIndexUnlocked(std::unique_ptr<core::IVectorIndex> index);
 
   // The parts of the public functions that they share.
   [[nodiscard]] absl::Status Add(const std::vector<core::Vector>& vectors,

@@ -29,15 +29,11 @@ constexpr std::string_view kBytesMagic = "GVDBSEG4";
 absl::Status Segment::Flush(const std::string& base_path) {
   std::shared_lock lock(mutex_);
 
-  // Validate state
-  if (state_ != core::SegmentState::SEALED) {
+  // A copy from another node keeps the state FLUSHED, but it is not on the
+  // disk of this node.
+  if (state_ == core::SegmentState::GROWING) {
     return absl::FailedPreconditionError(
-        absl::StrCat("Cannot flush segment in state: ", std::to_underlying(state_)));
-  }
-
-  if (!index_) {
-    return absl::FailedPreconditionError(
-        absl::StrCat("Segment ", core::ToUInt64(id_), " has no index"));
+        absl::StrCat("Cannot flush the growing segment ", core::ToUInt64(id_)));
   }
 
   // Segment directory (must be created by SegmentManager before calling Flush)
@@ -45,9 +41,18 @@ absl::Status Segment::Flush(const std::string& base_path) {
 
   // The flushed segment is valid when metadata.txt is there, so that file
   // comes last.
-  RETURN_IF_ERROR(common::ReplaceFile(
-      absl::StrCat(segment_path, "/index.faiss"),
-      [&](const std::string& tmp_path) { return index_->Serialize(tmp_path); }));
+  const std::string index_path = absl::StrCat(segment_path, "/index.faiss");
+  if (index_) {
+    RETURN_IF_ERROR(common::ReplaceFile(
+        index_path, [&](const std::string& tmp_path) { return index_->Serialize(tmp_path); }));
+  } else {
+    // The folder can have the index of an older copy of this segment.
+    std::error_code ec;
+    std::filesystem::remove(index_path, ec);
+    if (ec) {
+      return absl::InternalError(absl::StrCat("Cannot delete ", index_path, ": ", ec.message()));
+    }
+  }
 
   // Persist vectors, ids, metadata, sparse vectors and expiry times to
   // vectors.bin, in the byte format of SerializeToBytes.
@@ -70,8 +75,9 @@ absl::Status Segment::Flush(const std::string& base_path) {
                    "shard_index=", shard_index_, "\n",                      //
                    "dimension=", dimension_, "\n",                          //
                    "metric=", std::to_underlying(metric_), "\n",            //
-                   "vector_count=", index_->GetVectorCount(), "\n",         //
-                   "index_type=", std::to_underlying(index_->GetIndexType()), "\n"));
+                   "vector_count=", vectors_.size(), "\n",                  //
+                   "index_type=", std::to_underlying(index_ ? index_->GetIndexType() : index_type_),
+                   "\n"));
 }
 
 // ========== Log of a growing segment ==========

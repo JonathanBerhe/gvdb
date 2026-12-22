@@ -442,7 +442,7 @@ absl::StatusOr<core::Metadata> Segment::GetMetadata(core::VectorId id) const {
 
 // ========== State Management ==========
 
-absl::Status Segment::Seal(core::IVectorIndex* index) {
+absl::Status Segment::Seal(std::unique_ptr<core::IVectorIndex> index) {
   std::unique_lock lock(mutex_);
 
   // Validate state transition
@@ -450,7 +450,19 @@ absl::Status Segment::Seal(core::IVectorIndex* index) {
     return absl::FailedPreconditionError(
         absl::StrCat("Cannot seal segment in state: ", std::to_underlying(state_)));
   }
+  return BuildIndexUnlocked(std::move(index));
+}
 
+absl::Status Segment::BuildMissingIndex(std::unique_ptr<core::IVectorIndex> index) {
+  std::unique_lock lock(mutex_);
+  if (state_ == core::SegmentState::GROWING) {
+    return absl::FailedPreconditionError(
+        absl::StrCat("Segment ", core::ToUInt64(id_), " is growing and has no index"));
+  }
+  return BuildIndexUnlocked(std::move(index));
+}
+
+absl::Status Segment::BuildIndexUnlocked(std::unique_ptr<core::IVectorIndex> index) {
   if (vectors_.empty()) {
     return absl::FailedPreconditionError(
         absl::StrCat("Cannot seal empty segment ", core::ToUInt64(id_)));
@@ -463,8 +475,7 @@ absl::Status Segment::Seal(core::IVectorIndex* index) {
   // Build the index
   RETURN_IF_ERROR(index->Build(vectors_, vector_ids_));
 
-  // Take ownership of the index
-  index_.reset(index);
+  index_ = std::move(index);
 
   // COMPACTION STRATEGY: Keep vectors in memory for fast compaction
   // Memory overhead: 2x (vectors + index both in RAM)
@@ -508,12 +519,7 @@ core::SegmentState Segment::GetState() const {
 size_t Segment::GetMemoryUsage() const {
   std::shared_lock lock(mutex_);
 
-  if (state_ == core::SegmentState::GROWING) {
-    return memory_usage_;
-  } else if (index_) {
-    return index_->GetMemoryUsage();
-  }
-  return 0;
+  return index_ ? index_->GetMemoryUsage() : memory_usage_;
 }
 
 bool Segment::CanAcceptWrites() const {
