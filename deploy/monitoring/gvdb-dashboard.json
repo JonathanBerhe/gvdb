@@ -13,18 +13,18 @@
       "title": "Total QPS",
       "type": "stat",
       "gridPos": { "h": 4, "w": 4, "x": 0, "y": 1 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "targets": [{ "expr": "sum(rate(gvdb_insert_requests_total[1m])) + sum(rate(gvdb_search_requests_total[1m])) + sum(rate(gvdb_get_requests_total[1m])) + sum(rate(gvdb_delete_requests_total[1m]))", "legendFormat": "QPS" }],
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "expr": "sum(rate(gvdb_requests_total{job=\"$job\"}[1m]))", "legendFormat": "QPS" }],
       "fieldConfig": { "defaults": { "unit": "reqps", "thresholds": { "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 1000 }, { "color": "red", "value": 5000 }] } } }
     },
     {
-      "title": "Insert RPS",
+      "title": "Write RPS",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 5, "x": 4, "y": 1 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
-        { "expr": "sum(rate(gvdb_insert_requests_total{status=\"success\"}[1m])) by (collection)", "legendFormat": "{{collection}} ok" },
-        { "expr": "sum(rate(gvdb_insert_requests_total{status=\"error\"}[1m])) by (collection)", "legendFormat": "{{collection}} err" }
+        { "expr": "sum(rate(gvdb_requests_total{job=\"$job\",operation=~\"Insert|StreamInsert|Upsert\",status=\"OK\"}[1m])) by (operation, collection)", "legendFormat": "{{operation}} {{collection}} ok" },
+        { "expr": "sum(rate(gvdb_requests_total{job=\"$job\",operation=~\"Insert|StreamInsert|Upsert\",status!=\"OK\"}[1m])) by (operation, collection)", "legendFormat": "{{operation}} {{collection}} err" }
       ],
       "fieldConfig": { "defaults": { "unit": "reqps" } }
     },
@@ -32,32 +32,32 @@
       "title": "Search RPS",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 5, "x": 9, "y": 1 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
-        { "expr": "sum(rate(gvdb_search_requests_total{status=\"success\"}[1m])) by (collection)", "legendFormat": "{{collection}} ok" },
-        { "expr": "sum(rate(gvdb_search_requests_total{status=\"error\"}[1m])) by (collection)", "legendFormat": "{{collection}} err" }
+        { "expr": "sum(rate(gvdb_requests_total{job=\"$job\",operation=~\"Search|RangeSearch|HybridSearch\",status=\"OK\"}[1m])) by (operation, collection)", "legendFormat": "{{operation}} {{collection}} ok" },
+        { "expr": "sum(rate(gvdb_requests_total{job=\"$job\",operation=~\"Search|RangeSearch|HybridSearch\",status!=\"OK\"}[1m])) by (operation, collection)", "legendFormat": "{{operation}} {{collection}} err" }
       ],
       "fieldConfig": { "defaults": { "unit": "reqps" } }
     },
     {
-      "title": "Get RPS",
+      "title": "Get / List RPS",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 5, "x": 14, "y": 1 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
-        { "expr": "sum(rate(gvdb_get_requests_total{status=\"success\"}[1m])) by (collection)", "legendFormat": "{{collection}} ok" },
-        { "expr": "sum(rate(gvdb_get_requests_total{status=\"error\"}[1m])) by (collection)", "legendFormat": "{{collection}} err" }
+        { "expr": "sum(rate(gvdb_requests_total{job=\"$job\",operation=~\"Get|ListVectors\",status=\"OK\"}[1m])) by (operation, collection)", "legendFormat": "{{operation}} {{collection}} ok" },
+        { "expr": "sum(rate(gvdb_requests_total{job=\"$job\",operation=~\"Get|ListVectors\",status!=\"OK\"}[1m])) by (operation, collection)", "legendFormat": "{{operation}} {{collection}} err" }
       ],
       "fieldConfig": { "defaults": { "unit": "reqps" } }
     },
     {
-      "title": "Delete RPS",
+      "title": "Delete / Update RPS",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 5, "x": 19, "y": 1 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
-        { "expr": "sum(rate(gvdb_delete_requests_total{status=\"success\"}[1m])) by (collection)", "legendFormat": "{{collection}} ok" },
-        { "expr": "sum(rate(gvdb_delete_requests_total{status=\"error\"}[1m])) by (collection)", "legendFormat": "{{collection}} err" }
+        { "expr": "sum(rate(gvdb_requests_total{job=\"$job\",operation=~\"Delete|UpdateMetadata\",status=\"OK\"}[1m])) by (operation, collection)", "legendFormat": "{{operation}} {{collection}} ok" },
+        { "expr": "sum(rate(gvdb_requests_total{job=\"$job\",operation=~\"Delete|UpdateMetadata\",status!=\"OK\"}[1m])) by (operation, collection)", "legendFormat": "{{operation}} {{collection}} err" }
       ],
       "fieldConfig": { "defaults": { "unit": "reqps" } }
     },
@@ -68,32 +68,27 @@
       "type": "row"
     },
     {
-      "title": "Insert Success Rate",
+      "title": "Write Success Rate",
       "type": "stat",
       "gridPos": { "h": 4, "w": 6, "x": 0, "y": 11 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "targets": [{ "expr": "sum(rate(gvdb_insert_requests_total{status=\"success\"}[5m])) / sum(rate(gvdb_insert_requests_total[5m])) * 100", "legendFormat": "Insert" }],
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "expr": "sum(rate(gvdb_requests_total{job=\"$job\",operation=~\"Insert|StreamInsert|Upsert\",status=\"OK\"}[5m])) / sum(rate(gvdb_requests_total{job=\"$job\",operation=~\"Insert|StreamInsert|Upsert\"}[5m])) * 100", "legendFormat": "Writes" }],
       "fieldConfig": { "defaults": { "unit": "percent", "min": 0, "max": 100, "thresholds": { "steps": [{ "color": "red", "value": null }, { "color": "yellow", "value": 95 }, { "color": "green", "value": 99 }] } } }
     },
     {
       "title": "Search Success Rate",
       "type": "stat",
       "gridPos": { "h": 4, "w": 6, "x": 6, "y": 11 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "targets": [{ "expr": "sum(rate(gvdb_search_requests_total{status=\"success\"}[5m])) / sum(rate(gvdb_search_requests_total[5m])) * 100", "legendFormat": "Search" }],
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "expr": "sum(rate(gvdb_requests_total{job=\"$job\",operation=~\"Search|RangeSearch|HybridSearch\",status=\"OK\"}[5m])) / sum(rate(gvdb_requests_total{job=\"$job\",operation=~\"Search|RangeSearch|HybridSearch\"}[5m])) * 100", "legendFormat": "Searches" }],
       "fieldConfig": { "defaults": { "unit": "percent", "min": 0, "max": 100, "thresholds": { "steps": [{ "color": "red", "value": null }, { "color": "yellow", "value": 95 }, { "color": "green", "value": 99 }] } } }
     },
     {
       "title": "Errors by Operation",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 11 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "targets": [
-        { "expr": "sum(rate(gvdb_insert_requests_total{status=\"error\"}[1m]))", "legendFormat": "Insert" },
-        { "expr": "sum(rate(gvdb_search_requests_total{status=\"error\"}[1m]))", "legendFormat": "Search" },
-        { "expr": "sum(rate(gvdb_get_requests_total{status=\"error\"}[1m]))", "legendFormat": "Get" },
-        { "expr": "sum(rate(gvdb_delete_requests_total{status=\"error\"}[1m]))", "legendFormat": "Delete" }
-      ],
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "expr": "sum(rate(gvdb_requests_total{job=\"$job\",status!=\"OK\"}[1m])) by (operation, status)", "legendFormat": "{{operation}} {{status}}" }],
       "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "drawStyle": "bars" } } }
     },
     {
@@ -103,14 +98,14 @@
       "type": "row"
     },
     {
-      "title": "Insert Latency",
+      "title": "Write Latency",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 8, "x": 0, "y": 21 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
-        { "expr": "histogram_quantile(0.50, sum(rate(gvdb_insert_duration_seconds_bucket[1m])) by (le))", "legendFormat": "p50" },
-        { "expr": "histogram_quantile(0.95, sum(rate(gvdb_insert_duration_seconds_bucket[1m])) by (le))", "legendFormat": "p95" },
-        { "expr": "histogram_quantile(0.99, sum(rate(gvdb_insert_duration_seconds_bucket[1m])) by (le))", "legendFormat": "p99" }
+        { "expr": "histogram_quantile(0.50, sum(rate(gvdb_request_duration_seconds_bucket{job=\"$job\",operation=~\"Insert|Upsert\"}[1m])) by (le))", "legendFormat": "p50" },
+        { "expr": "histogram_quantile(0.95, sum(rate(gvdb_request_duration_seconds_bucket{job=\"$job\",operation=~\"Insert|Upsert\"}[1m])) by (le))", "legendFormat": "p95" },
+        { "expr": "histogram_quantile(0.99, sum(rate(gvdb_request_duration_seconds_bucket{job=\"$job\",operation=~\"Insert|Upsert\"}[1m])) by (le))", "legendFormat": "p99" }
       ],
       "fieldConfig": { "defaults": { "unit": "s" } }
     },
@@ -118,24 +113,20 @@
       "title": "Search Latency",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 8, "x": 8, "y": 21 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
-        { "expr": "histogram_quantile(0.50, sum(rate(gvdb_search_duration_seconds_bucket[1m])) by (le))", "legendFormat": "p50" },
-        { "expr": "histogram_quantile(0.95, sum(rate(gvdb_search_duration_seconds_bucket[1m])) by (le))", "legendFormat": "p95" },
-        { "expr": "histogram_quantile(0.99, sum(rate(gvdb_search_duration_seconds_bucket[1m])) by (le))", "legendFormat": "p99" }
+        { "expr": "histogram_quantile(0.50, sum(rate(gvdb_request_duration_seconds_bucket{job=\"$job\",operation=~\"Search|RangeSearch|HybridSearch\"}[1m])) by (le))", "legendFormat": "p50" },
+        { "expr": "histogram_quantile(0.95, sum(rate(gvdb_request_duration_seconds_bucket{job=\"$job\",operation=~\"Search|RangeSearch|HybridSearch\"}[1m])) by (le))", "legendFormat": "p95" },
+        { "expr": "histogram_quantile(0.99, sum(rate(gvdb_request_duration_seconds_bucket{job=\"$job\",operation=~\"Search|RangeSearch|HybridSearch\"}[1m])) by (le))", "legendFormat": "p99" }
       ],
       "fieldConfig": { "defaults": { "unit": "s" } }
     },
     {
-      "title": "Get / Delete / Update Latency (p99)",
+      "title": "Other Latency (p99)",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 8, "x": 16, "y": 21 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "targets": [
-        { "expr": "histogram_quantile(0.99, sum(rate(gvdb_get_duration_seconds_bucket[1m])) by (le))", "legendFormat": "Get p99" },
-        { "expr": "histogram_quantile(0.99, sum(rate(gvdb_delete_duration_seconds_bucket[1m])) by (le))", "legendFormat": "Delete p99" },
-        { "expr": "histogram_quantile(0.99, sum(rate(gvdb_update_metadata_duration_seconds_bucket[1m])) by (le))", "legendFormat": "Update p99" }
-      ],
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "expr": "histogram_quantile(0.99, sum(rate(gvdb_request_duration_seconds_bucket{job=\"$job\",operation=~\"Get|ListVectors|Delete|UpdateMetadata\"}[1m])) by (le, operation))", "legendFormat": "{{operation}}" }],
       "fieldConfig": { "defaults": { "unit": "s" } }
     },
     {
@@ -148,7 +139,7 @@
       "title": "Collections",
       "type": "stat",
       "gridPos": { "h": 4, "w": 4, "x": 0, "y": 31 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [{ "expr": "gvdb_collection_count", "legendFormat": "Collections" }],
       "fieldConfig": { "defaults": { "thresholds": { "steps": [{ "color": "blue", "value": null }] } } }
     },
@@ -156,7 +147,7 @@
       "title": "Total Vectors",
       "type": "stat",
       "gridPos": { "h": 4, "w": 4, "x": 4, "y": 31 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [{ "expr": "sum(gvdb_vector_count)", "legendFormat": "Vectors" }],
       "fieldConfig": { "defaults": { "thresholds": { "steps": [{ "color": "blue", "value": null }] } } }
     },
@@ -164,7 +155,7 @@
       "title": "Segments Waiting for Their Index",
       "type": "timeseries",
       "gridPos": { "h": 4, "w": 8, "x": 0, "y": 35 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [{ "expr": "gvdb_index_builds_pending", "legendFormat": "{{instance}}" }],
       "fieldConfig": { "defaults": { "decimals": 0, "min": 0 } }
     },
@@ -172,21 +163,43 @@
       "title": "Vectors per Collection",
       "type": "bargauge",
       "gridPos": { "h": 8, "w": 8, "x": 8, "y": 31 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [{ "expr": "gvdb_vector_count", "legendFormat": "{{collection}}" }]
     },
     {
-      "title": "Insert Throughput (vectors/sec)",
+      "title": "Written Vectors (vectors/sec)",
       "type": "timeseries",
       "gridPos": { "h": 8, "w": 8, "x": 16, "y": 31 },
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "targets": [{ "expr": "sum(rate(gvdb_insert_vectors_total[1m])) by (collection)", "legendFormat": "{{collection}}" }],
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [{ "expr": "sum(rate(gvdb_vectors_written_total[1m])) by (collection)", "legendFormat": "{{collection}}" }],
       "fieldConfig": { "defaults": { "unit": "cps" } }
     }
   ],
   "refresh": "10s",
   "schemaVersion": 39,
   "tags": ["gvdb", "vector-database"],
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "label": "Data source",
+        "type": "datasource",
+        "query": "prometheus",
+        "refresh": 1
+      },
+      {
+        "name": "job",
+        "label": "Program",
+        "description": "The scrape job whose requests the dashboard shows. In a cluster, choose the proxy.",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "${datasource}" },
+        "definition": "label_values(gvdb_requests_total, job)",
+        "query": { "query": "label_values(gvdb_requests_total, job)", "refId": "job" },
+        "refresh": 2,
+        "sort": 1
+      }
+    ]
+  },
   "time": { "from": "now-1h", "to": "now" },
   "title": "GVDB Overview",
   "uid": "gvdb-overview",

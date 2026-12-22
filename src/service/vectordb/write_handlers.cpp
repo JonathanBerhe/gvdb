@@ -7,8 +7,8 @@
 #include <grpcpp/grpcpp.h>
 
 #include "absl/strings/str_cat.h"
+#include "auth/request_details.h"
 #include "common/logger.h"
-#include "common/metrics.h"
 #include "core/status.h"
 #include "rpc/primary_term_header.h"
 #include "service/vectordb/request_checks.h"
@@ -26,12 +26,6 @@ grpc::Status VectorDBService::Insert(grpc::ServerContext* context,
   common::Logger::Instance().Info("Insert: {} vectors into {}", request->vectors().size(),
                                   request->collection_name());
 
-  common::MetricsRegistry::Instance().RecordBatchSize(request->vectors().size());
-
-  common::MetricsTimer timer(common::MetricsRegistry::Instance(),
-                             common::MetricsTimer::OperationType::INSERT,
-                             request->collection_name());
-
   size_t inserted = 0;
   RETURN_IF_ERROR(write_path_.Insert(rpc::ReadPrimaryTermHeader(context), *request, &inserted));
 
@@ -46,8 +40,6 @@ grpc::Status VectorDBService::StreamInsert(grpc::ServerContext* context,
   // The collection is known only from the first message, so the permission
   // is checked before the stream is read, and the collection after.
   RETURN_IF_ERROR(guard_.Check(auth::Permission::STREAM_INSERT, ""));
-  common::MetricsTimer timer(common::MetricsRegistry::Instance(),
-                             common::MetricsTimer::OperationType::INSERT, "stream");
 
   // Each message goes through the checks and the write of Insert. A stream
   // writes to one collection: the collection of its first message.
@@ -72,9 +64,9 @@ grpc::Status VectorDBService::StreamInsert(grpc::ServerContext* context,
     status = write_path_.Insert(header, chunk, &inserted);
     total_inserted += inserted;
   }
+  auth::RequestDetails::SetItemCount(static_cast<int64_t>(total_inserted));
   if (!status.ok()) return status;
 
-  common::MetricsRegistry::Instance().RecordBatchSize(total_inserted);
   response->set_inserted_count(total_inserted);
   response->set_message("Vectors inserted successfully");
   return grpc::Status::OK;
@@ -118,29 +110,14 @@ grpc::Status VectorDBService::Delete(grpc::ServerContext* context,
   common::Logger::Instance().Info("Delete: {} IDs from {}", request->ids().size(),
                                   request->collection_name());
 
-  common::MetricsTimer timer(common::MetricsRegistry::Instance(),
-                             common::MetricsTimer::OperationType::DELETE,
-                             request->collection_name());
-
-  // Records a failed delete in the metrics and returns `status`.
-  auto fail = [&](grpc::Status status) {
-    common::MetricsRegistry::Instance().RecordDelete(request->collection_name(), false);
-    return status;
-  };
-
-  if (auto status = CheckRequest(*request); !status.ok()) return fail(status);
+  RETURN_IF_ERROR(CheckRequest(*request));
 
   WritePath::RunningWrites running;
-  if (auto gate = write_path_.BeginWrite(rpc::ReadPrimaryTermHeader(context),
-                                         request->collection_name(), request->ids(), &running);
-      !gate.ok()) {
-    return fail(gate);
-  }
+  RETURN_IF_ERROR(write_path_.BeginWrite(rpc::ReadPrimaryTermHeader(context),
+                                         request->collection_name(), request->ids(), &running));
 
   WritePath::DeleteOutcome outcome;
-  if (auto status = write_path_.Delete(*request, &outcome); !status.ok()) {
-    return fail(status);
-  }
+  RETURN_IF_ERROR(write_path_.Delete(*request, &outcome));
 
   response->set_deleted_count(outcome.deleted_count);
   for (const auto& id : outcome.not_found_ids) {
@@ -150,7 +127,6 @@ grpc::Status VectorDBService::Delete(grpc::ServerContext* context,
                                      " vector(s) from collection '", request->collection_name(),
                                      "'"));
 
-  common::MetricsRegistry::Instance().RecordDelete(request->collection_name(), true);
   return grpc::Status::OK;
 }
 
@@ -163,37 +139,20 @@ grpc::Status VectorDBService::UpdateMetadata(grpc::ServerContext* context,
   common::Logger::Instance().Info("UpdateMetadata: ID {} in {}", request->id(),
                                   request->collection_name());
 
-  common::MetricsTimer timer(common::MetricsRegistry::Instance(),
-                             common::MetricsTimer::OperationType::UPDATE_METADATA,
-                             request->collection_name());
-
-  // Records a failed update in the metrics and returns `status`.
-  auto fail = [&](grpc::Status status) {
-    common::MetricsRegistry::Instance().RecordUpdateMetadata(request->collection_name(), false);
-    return status;
-  };
-
   const uint64_t id = request->id();
   if (id == 0) {
-    return fail(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Vector ID cannot be 0"));
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Vector ID cannot be 0");
   }
 
   if (request->metadata().fields().empty()) {
-    return fail(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Metadata cannot be empty"));
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Metadata cannot be empty");
   }
 
   WritePath::RunningWrites running;
-  if (auto gate = write_path_.BeginWrite(rpc::ReadPrimaryTermHeader(context),
-                                         request->collection_name(), {&id, 1}, &running);
-      !gate.ok()) {
-    return fail(gate);
-  }
+  RETURN_IF_ERROR(write_path_.BeginWrite(rpc::ReadPrimaryTermHeader(context),
+                                         request->collection_name(), {&id, 1}, &running));
 
-  if (auto status = write_path_.UpdateMetadata(*request, response); !status.ok()) {
-    return fail(status);
-  }
-
-  common::MetricsRegistry::Instance().RecordUpdateMetadata(request->collection_name(), true);
+  RETURN_IF_ERROR(write_path_.UpdateMetadata(*request, response));
 
   response->set_updated(true);
   response->set_message(absl::StrCat("Updated metadata for vector ID ", request->id(),

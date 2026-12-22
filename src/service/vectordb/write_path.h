@@ -141,6 +141,12 @@ class WritePath {
   // Drops the cached query results of the collection.
   void InvalidateCache(core::CollectionId collection_id) const;
 
+  // The end of an insert or upsert that wrote `count` vectors, also of one
+  // that failed after some of them: drops the cached query results and counts
+  // the vectors in the metrics.
+  void FinishWrite(core::CollectionId collection_id, const std::string& collection_name,
+                   size_t count) const;
+
   std::shared_ptr<storage::ISegmentStore> segment_store_;
   std::shared_ptr<compute::QueryExecutor> query_executor_;
   ICollectionResolver& resolver_;

@@ -19,6 +19,7 @@
 #include "common/file_util.h"
 #include "common/metrics.h"
 #include "core/status.h"
+#include "rpc/interceptors/metrics_interceptor.h"
 #include "rpc/message_limits.h"
 #include "rpc/tls_files.h"
 
@@ -119,9 +120,8 @@ absl::StatusOr<std::unique_ptr<grpc::Server>> StartGrpcServer(
   }
   builder.SetMaxReceiveMessageSize(rpc::kMaxMessageBytes);
   builder.SetMaxSendMessageSize(rpc::kMaxMessageBytes);
-  if (!interceptors.empty()) {
-    builder.experimental().SetInterceptorCreators(std::move(interceptors));
-  }
+  interceptors.push_back(std::make_unique<rpc::MetricsInterceptorFactory>());
+  builder.experimental().SetInterceptorCreators(std::move(interceptors));
 
   auto server = builder.BuildAndStart();
   if (!server) {

@@ -13,7 +13,7 @@ make run             # gvdb-single-node on localhost:50051, metrics on :9090
 make monitoring-up   # Prometheus on localhost:9091, Grafana on localhost:3000
 ```
 
-Open Grafana at http://localhost:3000 and log in with `admin` / `admin`. The dashboard is in the GVDB folder. Prometheus scrapes `host.docker.internal:9090`, which is the server that `make run` started on this host.
+Open Grafana at http://localhost:3000 and log in with `admin` / `admin`. The dashboard is `GVDB Overview` on the page Dashboards. Prometheus scrapes `host.docker.internal:9090`, which is the server that `make run` started on this host.
 
 To stop everything:
 
@@ -85,9 +85,11 @@ sudo systemctl start grafana-server
 
 ### Example Queries
 
+In a cluster, add the `job` label of the proxy to each query on requests, for example `gvdb_requests_total{job="gvdb-proxy"}`. The other programs count the calls that the proxy sends to them.
+
 **Average insert latency:**
 ```promql
-rate(gvdb_insert_duration_seconds_sum[5m]) / rate(gvdb_insert_duration_seconds_count[5m])
+sum(rate(gvdb_request_duration_seconds_sum{operation="Insert"}[5m])) / sum(rate(gvdb_request_duration_seconds_count{operation="Insert"}[5m]))
 ```
 
 **Total vectors across all collections:**
@@ -97,7 +99,7 @@ sum(gvdb_vector_count)
 
 **Error rate percentage:**
 ```promql
-sum(rate(gvdb_insert_requests_total{status="error"}[5m])) / sum(rate(gvdb_insert_requests_total[5m])) * 100
+sum(rate(gvdb_requests_total{status!="OK"}[5m])) / sum(rate(gvdb_requests_total[5m])) * 100
 ```
 
 ## Alerting (Optional)
@@ -113,8 +115,8 @@ groups:
     rules:
       - alert: HighErrorRate
         expr: |
-          sum(rate(gvdb_insert_requests_total{status="error"}[5m])) /
-          sum(rate(gvdb_insert_requests_total[5m])) > 0.05
+          sum(rate(gvdb_requests_total{status!="OK"}[5m])) /
+          sum(rate(gvdb_requests_total[5m])) > 0.05
         for: 5m
         labels:
           severity: warning
@@ -125,7 +127,7 @@ groups:
       - alert: HighLatency
         expr: |
           histogram_quantile(0.99,
-            sum(rate(gvdb_search_duration_seconds_bucket[5m])) by (le)
+            sum(rate(gvdb_request_duration_seconds_bucket{operation="Search"}[5m])) by (le)
           ) > 0.1
         for: 5m
         labels:
@@ -143,7 +145,7 @@ groups:
 2. **Check Prometheus targets**: http://localhost:9091/targets
    - Should show `gvdb` target as "UP"
 3. **Check Prometheus scraping**: http://localhost:9091/graph
-   - Query: `gvdb_insert_requests_total`
+   - Query: `gvdb_requests_total`
 
 ### Metrics Not Updating
 

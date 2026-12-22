@@ -23,26 +23,22 @@ A metric appears in the output after its first value. For example, `gvdb_rebalan
 
 ### Requests
 
-The single node, the data nodes and the query nodes export these metrics for the requests that they answer. `status` is `success` or `error`.
+Every program counts each call of the [client API](https://github.com/JonathanBerhe/gvdb/blob/main/proto/vectordb.proto) that it answers, also a call that it refuses:
 
 | Metric | Type | Labels | Meaning |
 |--------|------|--------|---------|
-| `gvdb_insert_requests_total` | Counter | `collection`, `status` | Inserts. Each message of a stream insert counts as one. |
-| `gvdb_insert_vectors_total` | Counter | `collection` | Vectors that inserts added |
-| `gvdb_insert_batch_size` | Histogram | | Vectors in one insert, or in one whole stream insert |
-| `gvdb_insert_duration_seconds` | Histogram | `collection` | Time of an insert. For a stream insert, `collection` is `stream`. |
-| `gvdb_search_requests_total` | Counter | `collection`, `status` | Searches |
-| `gvdb_search_duration_seconds` | Histogram | `collection` | Time of a search |
-| `gvdb_get_requests_total` | Counter | `collection`, `status` | Requests for vectors by ID |
-| `gvdb_get_duration_seconds` | Histogram | `collection` | Time of such a request |
-| `gvdb_delete_requests_total` | Counter | `collection`, `status` | Deletes |
-| `gvdb_delete_duration_seconds` | Histogram | `collection` | Time of a delete |
-| `gvdb_update_metadata_requests_total` | Counter | `collection`, `status` | Changes of the metadata of a vector |
-| `gvdb_update_metadata_duration_seconds` | Histogram | `collection` | Time of such a change |
+| `gvdb_requests_total` | Counter | `operation`, `collection`, `status` | Calls |
+| `gvdb_request_duration_seconds` | Histogram | `operation`, `collection` | Time of a call. The time of a stream insert includes the time that the client needs to send it. |
+| `gvdb_request_items` | Histogram | `operation` | Vectors in one insert or upsert, or IDs in one get or delete. For a stream insert, the vectors that it wrote. |
+| `gvdb_vectors_written_total` | Counter | `collection` | Vectors that inserts and upserts wrote. The single node and the data nodes export it. Bulk imports do not count. |
 
-In a cluster, the proxy sends each part of a write to the data node of its shard. Each data node then counts its part as one request.
+The labels have these values:
 
-Upserts, range searches, hybrid searches and lists of vectors have no metrics.
+- `operation` is the name of the method, for example `Insert`, `StreamInsert`, `Upsert`, `Search`, `RangeSearch`, `HybridSearch`, `Get` or `ListVectors`.
+- `status` is the name of the gRPC status code, for example `OK`, `INVALID_ARGUMENT` or `UNAVAILABLE`.
+- `collection` is the name in the request. It is empty for a call that names no collection, for a call without permission, and when the status is `NOT_FOUND`.
+
+In a cluster, the proxy counts the request of the client. It then sends calls of the same API to the other programs, and these count them again. A write is one call for each shard that it changes. Do not add up the programs: use the `job` label of Prometheus to choose the proxy for the traffic of the clients.
 
 ### Data and index builds
 
@@ -88,10 +84,12 @@ GVDB ships a Grafana dashboard that follows the RED method: **R**ate, **E**rrors
 
 The dashboard has these rows:
 
-- Request rates: requests per second for inserts, searches, gets and deletes
-- Error rates: share of the inserts and searches that succeeded, and errors per second
-- Latency: p50, p95 and p99 of inserts and searches, and p99 of gets, deletes and metadata updates
-- System health: collections, vectors for each collection, inserted vectors per second, and segments that wait for their index
+- Request rates: requests per second for writes, searches, reads by ID and deletes
+- Error rates: share of the writes and searches that succeeded, and errors per second with their status
+- Latency: p50, p95 and p99 of writes and searches, and p99 of the other requests
+- System health: collections, vectors for each collection, written vectors per second, and segments that wait for their index
+
+The first three rows show the requests of one program. Choose its scrape job in the `Program` list at the top of the dashboard. For a cluster, choose the proxy.
 
 ## Health check
 

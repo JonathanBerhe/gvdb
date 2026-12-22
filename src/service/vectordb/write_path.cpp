@@ -247,8 +247,10 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
   const size_t max_segment_bytes = segment_store_->GetMaxSegmentSize();
   size_t total_inserted = 0;
   // A range can fail after other ranges were written, so every return from
-  // here on clears the cache.
-  absl::Cleanup clear_cache = [this, collection_id] { InvalidateCache(collection_id); };
+  // here on clears the cache and counts the vectors.
+  absl::Cleanup finish = [&] {
+    FinishWrite(collection_id, request.collection_name(), total_inserted);
+  };
   for (uint32_t i = 0; i < num_shards; ++i) {
     auto& batch = shard_batches[i];
     if (batch.ids.empty()) continue;
@@ -265,7 +267,6 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
     }
     auto ranges_or = storage::SplitBatchBySize(item_costs, max_segment_bytes);
     if (!ranges_or.ok()) {
-      common::MetricsRegistry::Instance().RecordInsert(request.collection_name(), false, 0);
       return rpc::ToGrpcStatus(ranges_or.status());
     }
 
@@ -312,7 +313,6 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
         return seg.AddVectors(range_vectors, range_ids, range_expiry);
       });
       if (!status.ok()) {
-        common::MetricsRegistry::Instance().RecordInsert(request.collection_name(), false, 0);
         return rpc::ToGrpcStatus(status);
       }
 
@@ -320,7 +320,6 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
     }
   }
 
-  common::MetricsRegistry::Instance().RecordInsert(request.collection_name(), true, total_inserted);
   *inserted = total_inserted;
   return grpc::Status::OK;
 }
@@ -472,9 +471,12 @@ grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
   }
 
   // A batch can fail after other batches were written, so every return from
-  // here on clears the cache.
+  // here on clears the cache and counts the vectors.
   const core::CollectionId collection_id = segments.front()->GetCollectionId();
-  absl::Cleanup clear_cache = [this, collection_id] { InvalidateCache(collection_id); };
+  absl::Cleanup finish = [&] {
+    FinishWrite(collection_id, request.collection_name(),
+                written.inserted_count + written.updated_count);
+  };
 
   auto write_batch = [&](storage::Segment& segment, const Batch& batch) {
     auto upserted = segment.UpsertVectors(batch.vectors, batch.ids, batch.metadata, batch.sparse,
@@ -625,6 +627,12 @@ void WritePath::InvalidateCache(core::CollectionId collection_id) const {
   if (auto* cache = query_executor_->GetCache()) {
     cache->InvalidateCollection(core::ToUInt32(collection_id));
   }
+}
+
+void WritePath::FinishWrite(core::CollectionId collection_id, const std::string& collection_name,
+                            size_t count) const {
+  InvalidateCache(collection_id);
+  common::MetricsRegistry::Instance().AddVectorsWritten(collection_name, count);
 }
 
 }  // namespace gvdb::service

@@ -11,16 +11,19 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "auth/auth_context.h"
 #include "auth/rbac.h"
 #include "internal.grpc.pb.h"
+#include "rpc/interceptors/metrics_interceptor.h"
 #include "service/proxy/proxy_service.h"
 #include "service/proxy/shard_parts.h"
 #include "service/vectordb/request_checks.h"
 #include "storage/import/import_id.h"
 #include "support/grpc_server.h"
+#include "support/metrics.h"
 #include "vectordb.grpc.pb.h"
 
 namespace {
@@ -574,6 +577,53 @@ struct ShardedProxyServiceTest : ProxyServiceTest {
     return proxy_service_->Delete(&context, &request, &response);
   }
 };
+
+TEST_CASE_FIXTURE(ProxyServiceTest, "The metrics of the proxy have the collection and the items") {
+  std::vector<std::unique_ptr<grpc::experimental::ServerInterceptorFactoryInterface>> creators;
+  creators.push_back(std::make_unique<rpc::MetricsInterceptorFactory>());
+  grpc::ServerBuilder builder;
+  int port = 0;
+  builder.AddListeningPort("localhost:0", grpc::InsecureServerCredentials(), &port);
+  builder.RegisterService(proxy_service_.get());
+  builder.experimental().SetInterceptorCreators(std::move(creators));
+  const auto server = builder.BuildAndStart();
+  REQUIRE(server != nullptr);
+  // Closed before the server stops, because the server waits for it.
+  auto stub = proto::VectorDBService::NewStub(
+      grpc::CreateChannel("localhost:" + std::to_string(port), grpc::InsecureChannelCredentials()));
+
+  // The data node of this test has no ListVectors, so only the count matters.
+  grpc::ClientContext list_context;
+  proto::ListVectorsRequest list;
+  list.set_collection_name("proxy_listed");
+  proto::ListVectorsResponse vectors;
+  (void)stub->ListVectors(&list_context, list, &vectors);
+  const auto listed =
+      test::FindMetric("gvdb_request_duration_seconds",
+                       {{"operation", "ListVectors"}, {"collection", "proxy_listed"}});
+  REQUIRE(listed.has_value());
+  CHECK_EQ(listed->histogram.sample_count, 1);
+
+  grpc::ClientContext stream_context;
+  proto::InsertResponse inserted;
+  auto writer = stub->StreamInsert(&stream_context, &inserted);
+  for (uint64_t first_id : {1, 4}) {
+    proto::InsertRequest message;
+    message.set_collection_name("proxy_streamed");
+    for (uint64_t id = first_id; id < first_id + 3; ++id) message.add_vectors()->set_id(id);
+    writer->Write(message);
+  }
+  writer->WritesDone();
+  REQUIRE(writer->Finish().ok());
+  CHECK_EQ(test::RequestCount("StreamInsert", "proxy_streamed", "OK"), 1);
+  const auto items = test::FindMetric("gvdb_request_items", {{"operation", "StreamInsert"}});
+  REQUIRE(items.has_value());
+  CHECK_EQ(items->histogram.sample_sum, 6);
+
+  writer.reset();
+  stub.reset();
+  server->Shutdown();
+}
 
 TEST_CASE_FIXTURE(ShardedProxyServiceTest, "The error of a write says that some shards wrote") {
   CHECK(Insert().ok());

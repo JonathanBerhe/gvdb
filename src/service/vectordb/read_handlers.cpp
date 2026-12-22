@@ -7,7 +7,6 @@
 #include <grpcpp/grpcpp.h>
 
 #include "common/logger.h"
-#include "common/metrics.h"
 #include "core/status.h"
 #include "rpc/proto_conversions.h"
 #include "rpc/shard_index_header.h"
@@ -39,10 +38,6 @@ grpc::Status VectorDBService::Search(grpc::ServerContext* context,
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::SEARCH, request->collection_name()));
   RETURN_IF_ERROR(ObserveRoutedCollection(context, request->collection_name()));
 
-  common::MetricsTimer metrics_timer(common::MetricsRegistry::Instance(),
-                                     common::MetricsTimer::OperationType::SEARCH,
-                                     request->collection_name());
-
   return read_path_.Search(*request, response);
 }
 
@@ -67,19 +62,10 @@ grpc::Status VectorDBService::Get(grpc::ServerContext* context, const proto::Get
   common::Logger::Instance().Info("Get: {} IDs from {}", request->ids().size(),
                                   request->collection_name());
 
-  common::MetricsTimer timer(common::MetricsRegistry::Instance(),
-                             common::MetricsTimer::OperationType::GET, request->collection_name());
-
-  // Records a failed get in the metrics and returns `status`.
-  auto fail = [&](grpc::Status status) {
-    common::MetricsRegistry::Instance().RecordGet(request->collection_name(), false);
-    return status;
-  };
-
-  if (auto status = CheckRequest(*request); !status.ok()) return fail(status);
+  RETURN_IF_ERROR(CheckRequest(*request));
 
   const auto shard_index = rpc::ReadShardIndexHeader(context);
-  if (!shard_index.ok()) return fail(rpc::ToGrpcStatus(shard_index.status()));
+  if (!shard_index.ok()) return rpc::ToGrpcStatus(shard_index.status());
   return read_path_.Get(*request, response, *shard_index);
 }
 

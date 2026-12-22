@@ -16,7 +16,6 @@
 
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
-#include "common/metrics.h"
 #include "common/timer.h"
 #include "core/distance.h"
 #include "core/filter.h"
@@ -162,18 +161,15 @@ grpc::Status ReadPath::Search(const proto::SearchRequest& request,
   // Get collection ID
   auto collection_id_result = resolver_.GetCollectionId(request.collection_name());
   if (!collection_id_result.ok()) {
-    common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), false);
     return rpc::ToGrpcStatus(collection_id_result.status());
   }
 
   // Convert query vector
   auto query_result = rpc::FromProto(request.query_vector());
   if (!query_result.ok()) {
-    common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), false);
     return rpc::ToGrpcStatus(query_result.status());
   }
   if (auto space = CheckQueryVector(request.collection_name(), *query_result); !space.ok()) {
-    common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), false);
     return rpc::ToGrpcStatus(space.status());
   }
 
@@ -182,10 +178,8 @@ grpc::Status ReadPath::Search(const proto::SearchRequest& request,
   // local path parses it in QueryExecutor.
   auto fan_out = [&](const std::vector<ShardTarget>& shard_targets) -> grpc::Status {
     if (auto filter = ParseRequestFilter(request.filter()); !filter.ok()) {
-      common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), false);
       return rpc::ToGrpcStatus(filter.status());
     }
-    common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), true);
     return SearchDistributed(&request, response, *query_result, shard_targets);
   };
 
@@ -193,19 +187,16 @@ grpc::Status ReadPath::Search(const proto::SearchRequest& request,
   auto segment_ids_result = resolver_.GetSegmentIds(request.collection_name());
   const auto shard_targets = FansOut(segment_ids_result, targets);
   if (!shard_targets.ok()) {
-    common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), false);
     return rpc::ToGrpcStatus(shard_targets.status());
   }
   if (*shard_targets != nullptr) return fan_out(**shard_targets);
   if (!segment_ids_result.ok()) {
-    common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), false);
     return rpc::ToGrpcStatus(segment_ids_result.status());
   }
 
   // Search only when a segment of the collection is here.
   if (const auto status = segment_store_->GetAnySegment(*segment_ids_result).status();
       !status.ok()) {
-    common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), false);
     return rpc::ToGrpcStatus(status);
   }
 
@@ -215,7 +206,6 @@ grpc::Status ReadPath::Search(const proto::SearchRequest& request,
       query_executor_->Search(collection_id, *query_result, request.top_k(), request.filter());
 
   if (!search_result.ok()) {
-    common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), false);
     return rpc::ToGrpcStatus(search_result.status());
   }
 
@@ -225,13 +215,10 @@ grpc::Status ReadPath::Search(const proto::SearchRequest& request,
   if (request.return_metadata()) {
     auto segments = locator_.LocalCollectionSegments(collection_id);
     if (!segments.ok()) {
-      common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), false);
       return rpc::ToGrpcStatus(segments.status());
     }
     searched_segments = *std::move(segments);
   }
-
-  common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), true);
 
   // Build response with optional metadata enrichment
   for (const auto& entry : search_result->entries) {
@@ -382,7 +369,6 @@ grpc::Status ReadPath::Get(const proto::GetRequest& request, proto::GetResponse*
   // single-segment lookup would report them as not found.
   auto segments_result = locator_.CollectionSegments(request.collection_name(), shard_index);
   if (!segments_result.ok()) {
-    common::MetricsRegistry::Instance().RecordGet(request.collection_name(), false);
     return rpc::ToGrpcStatus(segments_result.status());
   }
 
@@ -406,8 +392,6 @@ grpc::Status ReadPath::Get(const proto::GetRequest& request, proto::GetResponse*
       rpc::ToProto(it->second.metadata, proto_vec->mutable_metadata());
     }
   }
-
-  common::MetricsRegistry::Instance().RecordGet(request.collection_name(), true);
 
   return grpc::Status::OK;
 }

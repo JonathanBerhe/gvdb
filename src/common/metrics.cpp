@@ -20,80 +20,22 @@ MetricsRegistry::MetricsRegistry()
     : registry_(std::make_shared<prometheus::Registry>()), exposer_(nullptr) {
   // Create metric families with labels
 
-  // Insert request counter: labels = {collection, status}
-  insert_requests_total_ = &prometheus::BuildCounter()
-                                .Name("gvdb_insert_requests_total")
-                                .Help("Total number of insert requests")
+  requests_total_ = &prometheus::BuildCounter()
+                         .Name("gvdb_requests_total")
+                         .Help("Calls of the client API, with the gRPC status of their answer")
+                         .Register(*registry_);
+  request_duration_seconds_ = &prometheus::BuildHistogram()
+                                   .Name("gvdb_request_duration_seconds")
+                                   .Help("Time of a call of the client API in seconds")
+                                   .Register(*registry_);
+  request_items_ = &prometheus::BuildHistogram()
+                        .Name("gvdb_request_items")
+                        .Help("Vectors or IDs in one call of the client API")
+                        .Register(*registry_);
+  vectors_written_total_ = &prometheus::BuildCounter()
+                                .Name("gvdb_vectors_written_total")
+                                .Help("Vectors that inserts and upserts wrote")
                                 .Register(*registry_);
-
-  // Insert vectors counter: labels = {collection}
-  insert_vectors_total_ = &prometheus::BuildCounter()
-                               .Name("gvdb_insert_vectors_total")
-                               .Help("Total number of vectors inserted")
-                               .Register(*registry_);
-
-  // Search request counter: labels = {collection, status}
-  search_requests_total_ = &prometheus::BuildCounter()
-                                .Name("gvdb_search_requests_total")
-                                .Help("Total number of search requests")
-                                .Register(*registry_);
-
-  // Get request counter: labels = {collection, status}
-  get_requests_total_ = &prometheus::BuildCounter()
-                             .Name("gvdb_get_requests_total")
-                             .Help("Total number of get requests")
-                             .Register(*registry_);
-
-  // Delete request counter: labels = {collection, status}
-  delete_requests_total_ = &prometheus::BuildCounter()
-                                .Name("gvdb_delete_requests_total")
-                                .Help("Total number of delete requests")
-                                .Register(*registry_);
-
-  // UpdateMetadata request counter: labels = {collection, status}
-  update_metadata_requests_total_ = &prometheus::BuildCounter()
-                                         .Name("gvdb_update_metadata_requests_total")
-                                         .Help("Total number of update metadata requests")
-                                         .Register(*registry_);
-
-  // Insert latency histogram: labels = {collection}
-  // Buckets: 1ms, 5ms, 10ms, 50ms, 100ms, 500ms, 1s, 5s, 10s
-  insert_duration_seconds_ = &prometheus::BuildHistogram()
-                                  .Name("gvdb_insert_duration_seconds")
-                                  .Help("Insert request duration in seconds")
-                                  .Register(*registry_);
-
-  // Search latency histogram: labels = {collection}
-  // Buckets: 1ms, 5ms, 10ms, 50ms, 100ms, 500ms, 1s
-  search_duration_seconds_ = &prometheus::BuildHistogram()
-                                  .Name("gvdb_search_duration_seconds")
-                                  .Help("Search request duration in seconds")
-                                  .Register(*registry_);
-
-  // Get latency histogram
-  get_duration_seconds_ = &prometheus::BuildHistogram()
-                               .Name("gvdb_get_duration_seconds")
-                               .Help("Get request duration in seconds")
-                               .Register(*registry_);
-
-  // Delete latency histogram
-  delete_duration_seconds_ = &prometheus::BuildHistogram()
-                                  .Name("gvdb_delete_duration_seconds")
-                                  .Help("Delete request duration in seconds")
-                                  .Register(*registry_);
-
-  // UpdateMetadata latency histogram
-  update_metadata_duration_seconds_ = &prometheus::BuildHistogram()
-                                           .Name("gvdb_update_metadata_duration_seconds")
-                                           .Help("Update metadata request duration in seconds")
-                                           .Register(*registry_);
-
-  // Batch size histogram
-  // Buckets: 1, 10, 100, 1000, 5000, 10000, 25000, 50000
-  insert_batch_size_ = &prometheus::BuildHistogram()
-                            .Name("gvdb_insert_batch_size")
-                            .Help("Number of vectors per insert batch")
-                            .Register(*registry_);
 
   // Pending failed tiered-upload gauge. Non-zero means sealed segments are
   // stranded on local disk and have not reached object storage.
@@ -185,105 +127,33 @@ std::vector<prometheus::MetricFamily> MetricsRegistry::Collect() const {
 }
 
 // ============================================================================
-// Insert Metrics
+// Request Metrics
 // ============================================================================
 
-void MetricsRegistry::RecordInsert(const std::string& collection_name, bool success,
-                                   size_t vector_count) {
-  std::string status = success ? "success" : "error";
+void MetricsRegistry::RecordRequest(const Request& request) {
+  static const auto seconds = prometheus::Histogram::BucketBoundaries{
+      0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0};
+  static const auto items =
+      prometheus::Histogram::BucketBoundaries{1, 10, 100, 1000, 5000, 10000, 25000, 50000};
 
-  insert_requests_total_->Add({{"collection", collection_name}, {"status", status}}).Increment();
-
-  if (success && vector_count > 0) {
-    insert_vectors_total_->Add({{"collection", collection_name}}).Increment(vector_count);
+  requests_total_
+      ->Add({{"operation", request.operation},
+             {"collection", request.collection},
+             {"status", request.status}})
+      .Increment();
+  request_duration_seconds_
+      ->Add({{"operation", request.operation}, {"collection", request.collection}}, seconds)
+      .Observe(request.duration_seconds);
+  if (request.item_count > 0) {
+    request_items_->Add({{"operation", request.operation}}, items)
+        .Observe(static_cast<double>(request.item_count));
   }
 }
 
-void MetricsRegistry::RecordInsertLatency(const std::string& collection_name,
-                                          double duration_seconds) {
-  // Use standard Prometheus buckets
-  static const auto buckets =
-      prometheus::Histogram::BucketBoundaries{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 10.0};
-
-  insert_duration_seconds_->Add({{"collection", collection_name}}, buckets)
-      .Observe(duration_seconds);
-}
-
-void MetricsRegistry::RecordBatchSize(size_t batch_size) {
-  static const auto buckets =
-      prometheus::Histogram::BucketBoundaries{1, 10, 100, 1000, 5000, 10000, 25000, 50000};
-
-  insert_batch_size_->Add({}, buckets).Observe(static_cast<double>(batch_size));
-}
-
-// ============================================================================
-// Search Metrics
-// ============================================================================
-
-void MetricsRegistry::RecordSearch(const std::string& collection_name, bool success) {
-  std::string status = success ? "success" : "error";
-
-  search_requests_total_->Add({{"collection", collection_name}, {"status", status}}).Increment();
-}
-
-void MetricsRegistry::RecordSearchLatency(const std::string& collection_name,
-                                          double duration_seconds) {
-  static const auto buckets =
-      prometheus::Histogram::BucketBoundaries{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0};
-
-  search_duration_seconds_->Add({{"collection", collection_name}}, buckets)
-      .Observe(duration_seconds);
-}
-
-// ============================================================================
-// Get Metrics
-// ============================================================================
-
-void MetricsRegistry::RecordGet(const std::string& collection_name, bool success) {
-  std::string status = success ? "success" : "error";
-  get_requests_total_->Add({{"collection", collection_name}, {"status", status}}).Increment();
-}
-
-void MetricsRegistry::RecordGetLatency(const std::string& collection_name,
-                                       double duration_seconds) {
-  static const auto buckets =
-      prometheus::Histogram::BucketBoundaries{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0};
-  get_duration_seconds_->Add({{"collection", collection_name}}, buckets).Observe(duration_seconds);
-}
-
-// ============================================================================
-// Delete Metrics
-// ============================================================================
-
-void MetricsRegistry::RecordDelete(const std::string& collection_name, bool success) {
-  std::string status = success ? "success" : "error";
-  delete_requests_total_->Add({{"collection", collection_name}, {"status", status}}).Increment();
-}
-
-void MetricsRegistry::RecordDeleteLatency(const std::string& collection_name,
-                                          double duration_seconds) {
-  static const auto buckets =
-      prometheus::Histogram::BucketBoundaries{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0};
-  delete_duration_seconds_->Add({{"collection", collection_name}}, buckets)
-      .Observe(duration_seconds);
-}
-
-// ============================================================================
-// UpdateMetadata Metrics
-// ============================================================================
-
-void MetricsRegistry::RecordUpdateMetadata(const std::string& collection_name, bool success) {
-  std::string status = success ? "success" : "error";
-  update_metadata_requests_total_->Add({{"collection", collection_name}, {"status", status}})
-      .Increment();
-}
-
-void MetricsRegistry::RecordUpdateMetadataLatency(const std::string& collection_name,
-                                                  double duration_seconds) {
-  static const auto buckets =
-      prometheus::Histogram::BucketBoundaries{0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0};
-  update_metadata_duration_seconds_->Add({{"collection", collection_name}}, buckets)
-      .Observe(duration_seconds);
+void MetricsRegistry::AddVectorsWritten(const std::string& collection_name, uint64_t count) {
+  if (count == 0) return;
+  vectors_written_total_->Add({{"collection", collection_name}})
+      .Increment(static_cast<double>(count));
 }
 
 // ============================================================================
@@ -327,41 +197,6 @@ void MetricsRegistry::RecordReadAttempts(const std::string& operation, uint32_t 
   // ≥4 indicates a fanout cluster or infrastructure trouble.
   static const auto buckets = prometheus::Histogram::BucketBoundaries{1, 2, 3, 4, 5, 10};
   read_attempts_->Add({{"operation", operation}}, buckets).Observe(static_cast<double>(attempts));
-}
-
-// ============================================================================
-// MetricsTimer Implementation
-// ============================================================================
-
-MetricsTimer::MetricsTimer(MetricsRegistry& registry, OperationType type,
-                           std::string collection_name)
-    : registry_(registry),
-      type_(type),
-      collection_name_(std::move(collection_name)),
-      start_(std::chrono::steady_clock::now()) {}
-
-MetricsTimer::~MetricsTimer() {
-  auto end = std::chrono::steady_clock::now();
-  auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start_);
-  double duration_seconds = duration.count() / 1000000.0;
-
-  switch (type_) {
-    case OperationType::INSERT:
-      registry_.RecordInsertLatency(collection_name_, duration_seconds);
-      break;
-    case OperationType::SEARCH:
-      registry_.RecordSearchLatency(collection_name_, duration_seconds);
-      break;
-    case OperationType::GET:
-      registry_.RecordGetLatency(collection_name_, duration_seconds);
-      break;
-    case OperationType::DELETE:
-      registry_.RecordDeleteLatency(collection_name_, duration_seconds);
-      break;
-    case OperationType::UPDATE_METADATA:
-      registry_.RecordUpdateMetadataLatency(collection_name_, duration_seconds);
-      break;
-  }
 }
 
 }  // namespace gvdb::common
