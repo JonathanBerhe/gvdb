@@ -1,6 +1,6 @@
 # Persistence
 
-GVDB survives restarts without data loss. Every insert is journaled, segments flush to disk, and indexes rebuild from the persisted vectors on startup.
+GVDB survives restarts without data loss. Every insert is journaled, segments flush to disk, and a restart loads the saved vectors and indexes.
 
 ## Segment lifecycle
 
@@ -30,11 +30,11 @@ Only a `GROWING` segment can change. An upsert, a delete or a metadata update of
 ## Recovery on startup
 
 1. Load the segment manifest (local or from object storage).
-2. For each sealed segment: memory-map vectors, rebuild the index from raw vectors.
+2. For each sealed segment: load the vectors and the saved index (`index.faiss`).
 3. Replay the WAL into the growing segment's memtable.
 4. Announce readiness.
 
-This means **indexes are never persisted raw** — they are always rebuilt from vectors. This keeps the on-disk format stable across index-type migrations.
+If the index file is missing, is damaged or does not fit the vectors, the node builds the index again from the vectors. If a file exists but the node cannot use it, the log has a warning with the reason.
 
 ## Replication
 
