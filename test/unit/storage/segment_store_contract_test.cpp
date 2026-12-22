@@ -267,6 +267,64 @@ TEST_CASE_TEMPLATE("SegmentStore contract: ReplaceSegment installs a copy", F,
   check_copy();
 }
 
+TEST_CASE_TEMPLATE("SegmentStore contract: AddSegments adds segments that the caller filled", F,
+                   SEGMENT_STORE_FIXTURES) {
+  F f;
+  const auto old_id = core::ShardSegmentId(kCollection, 0);
+  REQUIRE(f.store()
+              .CreateSegmentWithId(old_id, kCollection, kDimension, kMetric, core::IndexType::HNSW)
+              .ok());
+  std::vector<core::SegmentId> sealed;
+  f.store().SetSealCallback([&](core::SegmentId id, core::IndexType type) {
+    CHECK_EQ(type, core::IndexType::HNSW);
+    sealed.push_back(id);
+  });
+  CHECK(absl::IsNotFound(f.store().MakeSegment(core::CollectionId(77), 0).status()));
+
+  // Two segments of shard 1, and one of shard 2.
+  std::vector<std::unique_ptr<Segment>> segments;
+  std::vector<core::SegmentId> ids;
+  for (const uint32_t shard : {1U, 1U, 2U}) {
+    auto segment = f.store().MakeSegment(kCollection, shard);
+    REQUIRE(segment.ok());
+    CHECK_EQ((*segment)->GetShardIndex(), shard);
+    CHECK_EQ((*segment)->GetIndexType(), core::IndexType::HNSW);
+    CHECK_EQ((*segment)->GetMetric(), kMetric);
+    REQUIRE((*segment)
+                ->AddVectors(test::RandomVectors(5, kDimension, 42),
+                             test::SequentialIds(5, 1 + 5 * ids.size()))
+                .ok());
+    ids.push_back((*segment)->GetId());
+    segments.push_back(std::move(*segment));
+  }
+  CHECK_EQ(f.store().GetCollectionSegments(kCollection), std::vector{old_id});
+
+  SUBCASE("the collection is gone") {
+    REQUIRE(f.store().DropSegment(old_id, /*delete_files=*/true).ok());
+    CHECK(absl::IsNotFound(f.store().AddSegments(std::move(segments))));
+    CHECK(sealed.empty());
+    CHECK_EQ(f.store().GetSegmentCount(), 0);
+    f.Reopen();
+    REQUIRE(f.store().LoadAllSegments().ok());
+    CHECK_EQ(f.store().GetSegmentCount(), 0);
+    return;
+  }
+  SUBCASE("the collection is there") {
+    REQUIRE(f.store().AddSegments(std::move(segments)).ok());
+    CHECK_EQ(sealed, std::vector{ids[0]});
+    CHECK_EQ(f.store().GetShardSegments(kCollection, 1), std::vector{ids[0], ids[1]});
+    CHECK_EQ(f.store().GetShardSegments(kCollection, 2), std::vector{ids[2]});
+    f.Reopen();
+    REQUIRE(f.store().LoadAllSegments().ok());
+    CHECK_EQ(f.store().GetSegmentCount(), 4);
+    for (const auto id : ids) {
+      const auto segment = f.store().GetSegment(id);
+      REQUIRE_NE(segment, nullptr);
+      CHECK_EQ(segment->GetVectorCount(), 5);
+    }
+  }
+}
+
 TEST_CASE_TEMPLATE("SegmentStore contract: ListSegments lists each segment", F,
                    SEGMENT_STORE_FIXTURES) {
   F f;

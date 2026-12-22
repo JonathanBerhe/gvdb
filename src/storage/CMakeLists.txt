@@ -35,6 +35,7 @@ gvdb_add_library(storage
     absl::statusor
     absl::strings
   PRIVATE_DEPS
+    absl::cleanup
     absl::crc32c
     absl::flat_hash_set
 )

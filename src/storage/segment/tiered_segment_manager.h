@@ -87,6 +87,11 @@ class TieredSegmentManager : public ISegmentStore {
                                                             uint32_t shard_index,
                                                             size_t required_bytes) override;
 
+  [[nodiscard]] absl::StatusOr<std::unique_ptr<Segment>> MakeSegment(
+      core::CollectionId collection_id, uint32_t shard_index) override;
+
+  [[nodiscard]] absl::Status AddSegments(std::vector<std::unique_ptr<Segment>> segments) override;
+
   void RunTTLSweepLoop(const std::atomic<bool>& shutdown) override;
 
   [[nodiscard]] absl::Status LoadAllSegments() override;
@@ -232,6 +237,10 @@ class TieredSegmentManager : public ISegmentStore {
 
   // Ensure a remote segment is loaded locally (lazy load)
   absl::Status EnsureSegmentLoaded(core::SegmentId id) const;
+
+  // Loads one segment of the collection when no segment of it is local. The
+  // local store takes the configuration of a new segment from another one.
+  void EnsureCollectionIsLocal(core::CollectionId collection_id);
 
   // Build S3 key for a segment file
   [[nodiscard]] std::string MakeS3Key(uint32_t collection_id, uint32_t segment_id,

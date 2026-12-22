@@ -4,9 +4,12 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <optional>
+#include <set>
 #include <string>
 
 #include "core/config.h"
@@ -450,14 +453,44 @@ TEST_SUITE("BulkImporter") {
 
     size_t total = 0;
     for (uint32_t shard = 0; shard < kShards; ++shard) {
-      const auto ids =
-          segment_store->GetSegment(core::ShardSegmentId(collection, shard))->GetAllVectorIds();
-      total += ids.size();
-      CHECK(std::ranges::all_of(ids, [&](core::VectorId id) {
-        return core::ShardIndexForVector(core::ToUInt64(id), kShards) == shard;
-      }));
+      for (const auto segment_id : segment_store->GetShardSegments(collection, shard)) {
+        const auto ids = segment_store->GetSegment(segment_id)->GetAllVectorIds();
+        total += ids.size();
+        CHECK(std::ranges::all_of(ids, [&](core::VectorId id) {
+          return core::ShardIndexForVector(core::ToUInt64(id), kShards) == shard;
+        }));
+      }
     }
     CHECK_EQ(total, 100);
+  }
+
+  TEST_CASE_FIXTURE(BulkImportFixture, "An import fills more than one segment") {
+    // 1000 vectors of 16 bytes fit into a segment.
+    segment_store = std::make_shared<gvdb::storage::SegmentManager>(data_dir + "/segments",
+                                                                    index_factory.get(), 16000);
+    const auto cid = SetupCollection(4);
+    UploadNpy("test/large.npy", 25500, 4);
+    gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
+    const auto job = importer.StartImport("test", cid, 4, 1, "s3://bucket/test/large.npy");
+    REQUIRE(job.ok());
+    REQUIRE(WaitForTerminalState(importer, *job));
+    const auto status = importer.GetStatus(*job);
+    REQUIRE(status.ok());
+    INFO(status->error_message);
+    REQUIRE_EQ(status->state, gvdb::storage::ImportState::COMPLETED);
+
+    // The first segment is the empty one of the new collection.
+    const auto segments = segment_store->GetCollectionSegments(cid);
+    REQUIRE_EQ(segments.size(), status->segments_created + 1);
+    CHECK_GE(status->segments_created, 26);
+    std::set<uint64_t> ids;
+    for (size_t i = 1; i < segments.size(); ++i) {
+      const auto segment = segment_store->GetSegment(segments[i]);
+      for (const auto id : segment->GetAllVectorIds()) ids.insert(gvdb::core::ToUInt64(id));
+      // Only the last one takes more vectors.
+      CHECK_EQ(segment->HasIndex(), i + 1 < segments.size());
+    }
+    CHECK_EQ(ids.size(), 25500);
   }
 }
 

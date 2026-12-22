@@ -115,6 +115,22 @@ class ISegmentStore {
   [[nodiscard]] virtual std::shared_ptr<Segment> GetWritableSegment(
       core::CollectionId collection_id, uint32_t shard_index, size_t required_bytes) = 0;
 
+  // ========== Segments of an import ==========
+
+  // Makes a growing segment for one shard, with the configuration of the
+  // collection. The store does not have it yet: the caller fills it and gives
+  // it to AddSegments. NotFound when the store has no segment of the
+  // collection.
+  [[nodiscard]] virtual absl::StatusOr<std::unique_ptr<Segment>> MakeSegment(
+      core::CollectionId collection_id, uint32_t shard_index) = 0;
+
+  // Adds segments from MakeSegment, all of them or none. NotFound when the
+  // collection is gone. If the list has more than one segment of a shard,
+  // only the last one stays writable. The others are full, so the store
+  // invokes the seal callback for them.
+  [[nodiscard]] virtual absl::Status AddSegments(
+      std::vector<std::unique_ptr<Segment>> segments) = 0;
+
   // Run TTL sweep loop: blocks until shutdown. Sweeps expired vectors from
   // GROWING segments at periodic interval.
   virtual void RunTTLSweepLoop(const std::atomic<bool>& shutdown) = 0;

@@ -106,6 +106,11 @@ class SegmentManager : public ISegmentStore {
                                                             uint32_t shard_index,
                                                             size_t required_bytes) override;
 
+  [[nodiscard]] absl::StatusOr<std::unique_ptr<Segment>> MakeSegment(
+      core::CollectionId collection_id, uint32_t shard_index) override;
+
+  [[nodiscard]] absl::Status AddSegments(std::vector<std::unique_ptr<Segment>> segments) override;
+
   [[nodiscard]] std::vector<core::SegmentId> GetAllSegmentIds() const;
 
   // Never gives `id` to a new segment. A store with a second tier calls this
@@ -158,6 +163,9 @@ class SegmentManager : public ISegmentStore {
   [[nodiscard]] absl::Status WriteLog(Segment& segment);
   [[nodiscard]] absl::Status ActivateLog(Segment& segment);
 
+  // Deletes the log of a segment that did not get into the store.
+  void DiscardLog(Segment& segment);
+
   // Puts the changes of all growing segments on the disk.
   void SyncLogs();
   void RunLogSyncLoop();
@@ -201,6 +209,11 @@ class SegmentManager : public ISegmentStore {
   [[nodiscard]] core::SegmentId AllocateSegmentId();
   void ReserveSegmentIdLocked(core::SegmentId id);
   [[nodiscard]] std::string GetSegmentPath(core::SegmentId id) const;
+
+  // A new segment with the configuration of the collection, or null when the
+  // collection has no segment. Needs the exclusive lock.
+  [[nodiscard]] std::unique_ptr<Segment> MakeSegmentLocked(core::CollectionId collection_id,
+                                                           uint32_t shard_index);
 
   // The segments of one shard, oldest first. Needs the lock.
   [[nodiscard]] std::vector<core::SegmentId> ShardSegmentsLocked(core::CollectionId collection_id,

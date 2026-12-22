@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "compute/query_cache.h"
 #include "compute/query_executor.h"
 #include "index/index_factory.h"
 #include "service/vectordb/collection_resolver.h"
@@ -112,7 +113,8 @@ class ImportServiceFixtureBase {
     index_factory_ = std::make_unique<index::IndexFactory>();
     segment_store_ = std::make_shared<storage::SegmentManager>((test_dir_ / "data").string(),
                                                                index_factory_.get());
-    query_executor_ = std::make_shared<compute::QueryExecutor>(*segment_store_);
+    query_executor_ = std::make_shared<compute::QueryExecutor>(
+        *segment_store_, nullptr, std::make_shared<compute::QueryCache>());
 
     object_store_ = std::make_unique<GatedObjectStore>();
     if (with_importer) {
@@ -424,6 +426,20 @@ TEST_CASE_FIXTURE(ImportServiceTest, "NpyImportCompletesAndVectorsAreSearchable"
   CHECK_EQ(past_end.not_found_ids(0), kNumVectors + 1);
 }
 
+TEST_CASE_FIXTURE(ImportServiceTest, "A search after an import finds its vectors") {
+  CreateCollection("coll", kDim);
+  PutNpy("data/vectors.npy", 20, kDim);
+  // The cache keeps this empty result.
+  CHECK_EQ(Search("coll", Row(7, kDim), 1).results_size(), 0);
+
+  proto::BulkImportResponse start;
+  REQUIRE(StartImport("coll", "s3://bucket/data/vectors.npy", &start).ok());
+  REQUIRE_EQ(WaitForTerminal(start.import_id()).state(), proto::IMPORT_COMPLETED);
+  const auto found = Search("coll", Row(7, kDim), 1);
+  REQUIRE_EQ(found.results_size(), 1);
+  CHECK_EQ(found.results(0).id(), 8);
+}
+
 TEST_CASE_FIXTURE(ImportServiceTest, "BulkImportSameSourceReturnsExistingJob") {
   CreateCollection("coll", kDim);
   PutNpy("data/vectors.npy", 20, kDim);
@@ -459,6 +475,24 @@ TEST_CASE_FIXTURE(ImportServiceTest, "NpyImportWithWrongDimensionFails") {
   CHECK_EQ(CollectionVectorCount("coll"), 0u);
 }
 
+TEST_CASE_FIXTURE(ImportServiceTest, "An import into a dropped collection fails") {
+  CreateCollection("coll", kDim);
+  PutNpy("data/vectors.npy", 20, kDim);
+  object_store_->Hold();
+  proto::BulkImportResponse start;
+  REQUIRE(StartImport("coll", "s3://bucket/data/vectors.npy", &start).ok());
+
+  grpc::ServerContext context;
+  proto::DropCollectionRequest request;
+  request.set_collection_name("coll");
+  proto::DropCollectionResponse response;
+  REQUIRE(service_->DropCollection(&context, &request, &response).ok());
+  object_store_->Release();
+
+  CHECK_EQ(WaitForTerminal(start.import_id()).state(), proto::IMPORT_FAILED);
+  CHECK_EQ(segment_store_->GetSegmentCount(), 0);
+}
+
 TEST_CASE_FIXTURE(ImportServiceTest, "ImportOfMissingObjectFails") {
   CreateCollection("coll", kDim);
 
@@ -469,6 +503,51 @@ TEST_CASE_FIXTURE(ImportServiceTest, "ImportOfMissingObjectFails") {
   CHECK_EQ(final_status.state(), proto::IMPORT_FAILED);
   CHECK_FALSE(final_status.error_message().empty());
   CHECK_EQ(final_status.imported_vectors(), 0u);
+}
+
+TEST_CASE_FIXTURE(ImportServiceTest, "An import that does not finish changes nothing") {
+  CreateCollection("coll", kDim);
+  const auto insert = [&](uint64_t id) {
+    grpc::ServerContext context;
+    proto::InsertRequest request;
+    request.set_collection_name("coll");
+    auto* vector = request.add_vectors();
+    vector->set_id(id);
+    vector->mutable_vector()->set_dimension(kDim);
+    for (const float v : Row(id, kDim)) vector->mutable_vector()->add_values(v);
+    proto::InsertResponse response;
+    return service_->Insert(&context, &request, &response);
+  };
+  constexpr uint64_t kOld = 900001;
+  REQUIRE(insert(kOld).ok());
+
+  // The import reads the rows in batches, so the first ones are good.
+  constexpr size_t kRows = 100000;
+  auto file = test::BuildNpy(kRows, kDim, RowValue);
+  auto expected = proto::IMPORT_FAILED;
+  SUBCASE("the file is too short") { file.resize(file.size() / 2); }
+  SUBCASE("a client cancels it") { expected = proto::IMPORT_CANCELLED; }
+  REQUIRE(object_store_->PutObject("data/vectors.npy", file).ok());
+
+  proto::BulkImportResponse start;
+  REQUIRE(StartImport("coll", "s3://bucket/data/vectors.npy", &start).ok());
+  if (expected == proto::IMPORT_CANCELLED) {
+    PollStatus(start.import_id(), [](const auto& r) { return r.imported_vectors() > 0; });
+    proto::CancelImportResponse cancel;
+    REQUIRE(CancelImport(start.import_id(), &cancel).ok());
+  }
+  const auto done = WaitForTerminal(start.import_id());
+  // The cancel can come too late.
+  if (done.state() == proto::IMPORT_COMPLETED) return;
+  REQUIRE_EQ(done.state(), expected);
+  CHECK_EQ(done.imported_vectors(), 0);
+  CHECK_EQ(done.segments_created(), 0);
+
+  CHECK_EQ(CollectionVectorCount("coll"), 1);
+  CHECK_EQ(Get("coll", {kOld}).vectors_size(), 1);
+  CHECK_EQ(Get("coll", {1}).vectors_size(), 0);
+  CHECK(insert(kOld + 1).ok());
+  CHECK_EQ(CollectionVectorCount("coll"), 2);
 }
 
 // ============================================================================

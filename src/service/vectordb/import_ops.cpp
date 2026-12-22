@@ -13,8 +13,12 @@
 namespace gvdb::service {
 
 ImportOps::ImportOps(ICollectionResolver& resolver, const RequestGuard& guard,
+                     std::shared_ptr<compute::QueryExecutor> query_executor,
                      std::shared_ptr<storage::BulkImporter> bulk_importer)
-    : resolver_(resolver), guard_(guard), bulk_importer_(std::move(bulk_importer)) {}
+    : resolver_(resolver),
+      guard_(guard),
+      query_executor_(std::move(query_executor)),
+      bulk_importer_(std::move(bulk_importer)) {}
 
 grpc::Status ImportOps::BulkImport(const proto::BulkImportRequest& request,
                                    proto::BulkImportResponse* response) {
@@ -49,7 +53,11 @@ grpc::Status ImportOps::BulkImport(const proto::BulkImportRequest& request,
 
   auto result = bulk_importer_->StartImport(
       request.collection_name(), *collection_id, space->dimension,
-      static_cast<uint32_t>(shard_segments->size()), request.source_uri());
+      static_cast<uint32_t>(shard_segments->size()), request.source_uri(),
+      // A search before the end of the import must not hide its vectors.
+      [executor = query_executor_, id = core::ToUInt32(*collection_id)] {
+        if (auto* cache = executor->GetCache()) cache->InvalidateCollection(id);
+      });
 
   if (!result.ok()) {
     return rpc::ToGrpcStatus(result.status());

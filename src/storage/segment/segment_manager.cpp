@@ -137,6 +137,16 @@ absl::Status SegmentManager::ActivateLog(Segment& segment) {
   return absl::OkStatus();
 }
 
+void SegmentManager::DiscardLog(Segment& segment) {
+  segment.DeleteLog();
+  const std::string segment_path = GetSegmentPath(segment.GetId());
+  std::error_code ec;
+  // A write that failed leaves a part of the log.
+  std::filesystem::remove(segment_path + "/wal.log.new", ec);
+  // Deletes only an empty folder.
+  std::filesystem::remove(segment_path, ec);
+}
+
 void SegmentManager::SyncLogs() {
   // A sync can take long, so it runs without the lock.
   std::vector<std::shared_ptr<SegmentLog>> logs;
@@ -414,6 +424,14 @@ absl::Status SegmentManager::LoadAllSegments() {
     // Look for directories named "segment_N"
     if (!dir_name.starts_with("segment_")) continue;
 
+    // The process can stop before a segment with this log is in the store.
+    std::error_code ec;
+    if (std::filesystem::remove(entry.path() / "wal.log.new", ec) &&
+        std::filesystem::is_empty(entry.path(), ec)) {
+      std::filesystem::remove(entry.path(), ec);
+      continue;
+    }
+
     try {
       uint32_t seg_id_raw = std::stoul(dir_name.substr(8));
       auto seg_id = static_cast<core::SegmentId>(seg_id_raw);
@@ -472,7 +490,10 @@ absl::Status SegmentManager::ReplaceSegment(std::unique_ptr<Segment> copy,
   // The log of a large segment takes time, so the store writes it without the
   // lock that the searches need.
   std::scoped_lock install_lock(install_mutex_);
-  RETURN_IF_ERROR(WriteLog(*segment));
+  if (auto status = WriteLog(*segment); !status.ok()) {
+    DiscardLog(*segment);
+    return status;
+  }
   {
     std::unique_lock lock(mutex_);
     const auto old = segments_.find(id);
@@ -482,10 +503,7 @@ absl::Status SegmentManager::ReplaceSegment(std::unique_ptr<Segment> copy,
       status = old != segments_.end() ? old->second->HandOverLog(activate) : activate();
     }
     if (!status.ok()) {
-      segment->DeleteLog();
-      // Deletes only an empty folder.
-      std::error_code ec;
-      std::filesystem::remove(GetSegmentPath(id), ec);
+      DiscardLog(*segment);
       return status;
     }
 
@@ -665,23 +683,7 @@ std::shared_ptr<Segment> SegmentManager::GetWritableSegment(core::CollectionId c
   };
   if (auto segment = find_writable()) return segment;
 
-  // No writable segment: need to rotate. Any segment of the collection has
-  // the configuration for the new one.
-  const Segment* ref = nullptr;
-  if (auto it = collection_segments_.find(collection_id); it != collection_segments_.end()) {
-    for (const auto id : it->second) {
-      if (auto segment = segments_.find(id); segment != segments_.end()) {
-        ref = segment->second.get();
-        break;
-      }
-    }
-  }
-  if (ref == nullptr) return nullptr;
-
-  const auto dim = ref->GetDimension();
-  const auto metric = ref->GetMetric();
-  const auto idx_type = ref->GetIndexType();
-
+  // No writable segment: need to rotate.
   if (seal_callback_) {
     // The callback runs without the lock, so another thread can drop a
     // segment of this list before its turn.
@@ -691,8 +693,9 @@ std::shared_ptr<Segment> SegmentManager::GetWritableSegment(core::CollectionId c
       const auto& segment = *it->second;
       if (segment.GetState() == core::SegmentState::GROWING && segment.GetVectorCount() > 0 &&
           !accepts_batch(segment)) {
+        const auto index_type = segment.GetIndexType();
         lock.unlock();
-        seal_callback_(id, idx_type);
+        seal_callback_(id, index_type);
         lock.lock();
       }
     }
@@ -700,29 +703,99 @@ std::shared_ptr<Segment> SegmentManager::GetWritableSegment(core::CollectionId c
 
   // Another thread can drop the collection or make a writable segment while
   // the callback runs.
-  auto coll_it = collection_segments_.find(collection_id);
-  if (coll_it == collection_segments_.end() || coll_it->second.empty()) return nullptr;
   if (auto segment = find_writable()) return segment;
 
   // Create new GROWING segment
-  auto new_id = AllocateSegmentId();
-  auto new_seg = std::make_shared<Segment>(new_id, collection_id, dim, metric, max_segment_size_);
-  new_seg->shard_index_ = shard_index;
-  new_seg->index_type_ = idx_type;
+  std::shared_ptr<Segment> new_seg = MakeSegmentLocked(collection_id, shard_index);
+  if (new_seg == nullptr) return nullptr;
   if (auto status = StartLog(*new_seg); !status.ok()) {
     common::Logger::Instance().Error("Cannot make a new segment for collection {}: {}",
                                      core::ToUInt32(collection_id), status.message());
     return nullptr;
   }
-  segments_[new_id] = new_seg;
-  coll_it->second.push_back(new_id);
+  segments_[new_seg->GetId()] = new_seg;
+  collection_segments_[collection_id].push_back(new_seg->GetId());
 
   common::Logger::Instance().Info(
       "Rotated: created new segment {} for collection {} shard {} (dim={}, metric={})",
-      core::ToUInt32(new_id), core::ToUInt32(collection_id), shard_index, dim,
-      static_cast<int>(metric));
+      core::ToUInt32(new_seg->GetId()), core::ToUInt32(collection_id), shard_index,
+      new_seg->GetDimension(), static_cast<int>(new_seg->GetMetric()));
 
   return new_seg;
+}
+
+std::unique_ptr<Segment> SegmentManager::MakeSegmentLocked(core::CollectionId collection_id,
+                                                           uint32_t shard_index) {
+  const auto collection = collection_segments_.find(collection_id);
+  if (collection == collection_segments_.end() || collection->second.empty()) return nullptr;
+  // Any segment of the collection has the configuration for the new one.
+  const auto& model = *segments_.at(collection->second.front());
+  auto segment = std::make_unique<Segment>(AllocateSegmentId(), collection_id, model.GetDimension(),
+                                           model.GetMetric(), max_segment_size_);
+  segment->shard_index_ = shard_index;
+  segment->index_type_ = model.GetIndexType();
+  return segment;
+}
+
+absl::StatusOr<std::unique_ptr<Segment>> SegmentManager::MakeSegment(
+    core::CollectionId collection_id, uint32_t shard_index) {
+  std::unique_lock lock(mutex_);
+  auto segment = MakeSegmentLocked(collection_id, shard_index);
+  if (segment == nullptr) {
+    return absl::NotFoundError(
+        absl::StrCat("No segment of collection ", core::ToUInt32(collection_id)));
+  }
+  return segment;
+}
+
+absl::Status SegmentManager::AddSegments(std::vector<std::unique_ptr<Segment>> added) {
+  const std::vector<std::shared_ptr<Segment>> segments(std::make_move_iterator(added.begin()),
+                                                       std::make_move_iterator(added.end()));
+  const auto discard = [&](absl::Status status) {
+    for (const auto& segment : segments) DiscardLog(*segment);
+    return status;
+  };
+
+  // The logs of large segments take time, so the store writes them without
+  // the lock that the searches need.
+  for (const auto& segment : segments) {
+    if (auto status = WriteLog(*segment); !status.ok()) return discard(status);
+    if (const auto log = segment->GetLog()) {
+      if (auto status = log->Sync(); !status.ok()) return discard(status);
+    }
+  }
+
+  SealCallback seal;
+  {
+    std::unique_lock lock(mutex_);
+    for (const auto& segment : segments) {
+      const auto collection = collection_segments_.find(segment->GetCollectionId());
+      if (collection == collection_segments_.end() || collection->second.empty()) {
+        return discard(absl::NotFoundError(absl::StrCat("Collection ",
+                                                        core::ToUInt32(segment->GetCollectionId()),
+                                                        " does not exist any more")));
+      }
+    }
+    for (const auto& segment : segments) {
+      if (auto status = ActivateLog(*segment); !status.ok()) return discard(status);
+    }
+    for (const auto& segment : segments) {
+      segments_[segment->GetId()] = segment;
+      collection_segments_[segment->GetCollectionId()].push_back(segment->GetId());
+    }
+    seal = seal_callback_;
+  }
+
+  if (!seal) return absl::OkStatus();
+  for (auto it = segments.begin(); it != segments.end(); ++it) {
+    const auto& segment = **it;
+    const bool full = std::any_of(std::next(it), segments.end(), [&](const auto& later) {
+      return later->GetCollectionId() == segment.GetCollectionId() &&
+             later->GetShardIndex() == segment.GetShardIndex();
+    });
+    if (full) seal(segment.GetId(), segment.GetIndexType());
+  }
+  return absl::OkStatus();
 }
 
 std::vector<core::SegmentId> SegmentManager::GetAllSegmentIds() const {

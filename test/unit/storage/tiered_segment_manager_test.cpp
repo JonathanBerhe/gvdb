@@ -394,6 +394,37 @@ TEST_CASE_FIXTURE(TieredTest, "ListSegments does not load a segment that is only
   CHECK_EQ(counts[0].vectors, 50);
 }
 
+TEST_CASE_FIXTURE(TieredTest, "A collection that is only remote takes the segments of an import") {
+  auto copy = std::make_unique<InMemoryObjectStore>();
+  {
+    auto [tiered, store] = MakeTieredWithStore();
+    FlushOneSegment(*tiered, 50);
+    REQUIRE_EQ(WaitForManifestEntries(*store, 1).size(), 1);
+    const auto keys = store->ListObjects("");
+    REQUIRE(keys.ok());
+    for (const auto& key : *keys) {
+      const auto data = store->GetObject(key);
+      REQUIRE(data.ok());
+      REQUIRE(copy->PutObject(key, *data).ok());
+    }
+  }
+  // The local disk is new.
+  std::filesystem::remove_all(test_dir_);
+  std::filesystem::create_directories(test_dir_);
+  auto tiered =
+      MakeTieredOver(std::move(copy), /*upload_threads=*/1, std::chrono::seconds(3)).tiered;
+  REQUIRE(tiered->LoadAllSegments().ok());
+
+  auto segment = tiered->MakeSegment(collection_id_, 0);
+  REQUIRE(segment.ok());
+  CHECK_EQ((*segment)->GetDimension(), dimension_);
+  REQUIRE((*segment)->AddVectors(MakeVectors(5), MakeIds(5, 101)).ok());
+  std::vector<std::unique_ptr<Segment>> segments;
+  segments.push_back(std::move(*segment));
+  REQUIRE(tiered->AddSegments(std::move(segments)).ok());
+  CHECK_EQ(tiered->GetCollectionSegments(collection_id_).size(), 2);
+}
+
 TEST_CASE_FIXTURE(TieredTest, "A new copy of a segment replaces the uploaded one") {
   auto [tiered, store] = MakeTieredWithStore();
   const auto seg_id = FlushOneSegment(*tiered, 10);
