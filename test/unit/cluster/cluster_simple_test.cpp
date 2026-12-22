@@ -202,6 +202,33 @@ TEST_CASE_FIXTURE(CoordinatorTest, "ListCollections") {
   CHECK_EQ(collections.size(), 3);
 }
 
+TEST_CASE_FIXTURE(CoordinatorTest, "ListCollections adds the vector counts of the data nodes") {
+  const auto heartbeat = [&](uint32_t node_id, const std::map<uint32_t, uint64_t>& counts) {
+    proto::internal::NodeInfo node;
+    node.set_node_id(node_id);
+    node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+    node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
+    node.set_grpc_address("localhost:50051");
+    node.mutable_vector_counts()->mutable_by_collection()->insert(counts.begin(), counts.end());
+    node_registry_->UpdateNode(node);
+  };
+  heartbeat(1, {});
+  const auto docs =
+      coordinator_->CreateCollection("docs", 64, core::MetricType::L2, core::IndexType::FLAT, 1);
+  const auto images =
+      coordinator_->CreateCollection("images", 64, core::MetricType::L2, core::IndexType::FLAT, 1);
+  REQUIRE(docs.ok());
+  REQUIRE(images.ok());
+
+  heartbeat(1, {{core::ToUInt32(*docs), 10}, {core::ToUInt32(*images), 5}});
+  heartbeat(2, {{core::ToUInt32(*docs), 20}});
+  std::map<std::string, uint64_t> totals;
+  for (const auto& collection : coordinator_->ListCollections()) {
+    totals[collection.collection_name] = collection.total_vectors;
+  }
+  CHECK_EQ(totals, std::map<std::string, uint64_t>{{"docs", 30}, {"images", 5}});
+}
+
 TEST_CASE_FIXTURE(CoordinatorTest, "DropCollection") {
   proto::internal::NodeInfo proto_node;
   proto_node.set_node_id(1);

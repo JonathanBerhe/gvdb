@@ -135,14 +135,14 @@ void Segment::ApplyUnlocked(const SegmentChange& change) {
     case SegmentChangeKind::kAdd:
       if (!change.metadata.empty()) memory_usage_ += change.ids.size() * kMetadataBytesEstimate;
       InsertUnlocked(change);
-      return;
+      break;
     case SegmentChangeKind::kUpsert:
       RemoveUnlocked(change.ids);
       InsertUnlocked(change);
-      return;
+      break;
     case SegmentChangeKind::kDelete:
       RemoveUnlocked(change.ids);
-      return;
+      break;
     case SegmentChangeKind::kSetMetadata:
       // The scalar indexes list the vector under the values of its metadata.
       // Take it out under the old values and add it under the new ones, or a
@@ -154,9 +154,9 @@ void Segment::ApplyUnlocked(const SegmentChange& change) {
         stored = change.metadata[i];
         scalar_indexes_.IndexVector(id_uint, stored);
       }
-      return;
+      break;
   }
-  std::unreachable();
+  vector_count_ = vectors_.size();
 }
 
 void Segment::InsertUnlocked(const SegmentChange& change) {
@@ -492,34 +492,14 @@ void Segment::SetSegmentIdForRestore(core::SegmentId segment_id) {
 
 void Segment::KeepShardForRestore(const core::ShardScope& shard) {
   std::unique_lock lock(mutex_);
-  size_t kept = 0;
-  size_t kept_bytes = 0;
-  for (size_t i = 0; i < vector_ids_.size(); ++i) {
-    const uint64_t id = core::ToUInt64(vector_ids_[i]);
-    if (shard.Contains(id)) {
-      kept_bytes += vectors_[i].byte_size();
-      if (auto it = sparse_vectors_.find(id); it != sparse_vectors_.end()) {
-        kept_bytes += it->second.byte_size();
-      }
-      if (kept != i) {
-        vectors_[kept] = std::move(vectors_[i]);
-        vector_ids_[kept] = vector_ids_[i];
-      }
-      ++kept;
-      continue;
-    }
-    if (auto it = metadata_map_.find(id); it != metadata_map_.end()) {
-      scalar_indexes_.RemoveVector(id, it->second);
-      metadata_map_.erase(it);
-    }
-    sparse_vectors_.erase(id);
-    expiry_map_.erase(id);
-  }
-  if (kept == vector_ids_.size()) return;
+  std::vector<core::VectorId> others;
+  std::ranges::copy_if(vector_ids_, std::back_inserter(others), [&](core::VectorId id) {
+    return !shard.Contains(core::ToUInt64(id));
+  });
+  if (others.empty()) return;
 
-  vectors_.erase(vectors_.begin() + static_cast<std::ptrdiff_t>(kept), vectors_.end());
-  vector_ids_.erase(vector_ids_.begin() + static_cast<std::ptrdiff_t>(kept), vector_ids_.end());
-  memory_usage_ = kept_bytes;
+  RemoveUnlocked(others);
+  vector_count_ = vectors_.size();
   index_.reset();
   text_index_.reset();
   sparse_index_.reset();
@@ -528,15 +508,6 @@ void Segment::KeepShardForRestore(const core::ShardScope& shard) {
 core::SegmentState Segment::GetState() const {
   std::shared_lock lock(mutex_);
   return state_;
-}
-
-size_t Segment::GetVectorCount() const {
-  std::shared_lock lock(mutex_);
-
-  if (index_) {
-    return index_->GetVectorCount();
-  }
-  return vectors_.size();
 }
 
 size_t Segment::GetMemoryUsage() const {

@@ -268,6 +268,22 @@ std::vector<core::SegmentId> TieredSegmentManager::GetCollectionSegments(
   return local_segs;
 }
 
+std::vector<ISegmentStore::SegmentVectorCount> TieredSegmentManager::CountVectors() const {
+  auto counts = local_->CountVectors();
+  absl::flat_hash_set<uint32_t> local_ids;
+  local_ids.reserve(counts.size());
+  for (const auto& count : counts) local_ids.insert(core::ToUInt32(count.segment_id));
+
+  std::shared_lock lock(remote_mutex_);
+  for (const auto& [id, info] : remote_segments_) {
+    if (local_ids.contains(id)) continue;
+    counts.push_back({.segment_id = core::MakeSegmentId(id),
+                      .collection_id = info.collection_id,
+                      .vectors = info.vector_count});
+  }
+  return counts;
+}
+
 size_t TieredSegmentManager::GetSegmentCount() const {
   auto local_count = local_->GetSegmentCount();
   std::shared_lock lock(remote_mutex_);

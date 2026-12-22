@@ -263,6 +263,20 @@ void InsertAndSearch(proto::VectorDBService::Stub& client, const std::string& na
   CHECK_EQ(Search(client, name, api_key), std::vector<uint64_t>{1, 2, 3, 4, 5});
 }
 
+// The vector count of the collection `name` in ListCollections, or -1
+// without an answer for it.
+int64_t VectorCount(proto::VectorDBService::Stub& client, const std::string& name,
+                    const std::string& api_key = "") {
+  proto::ListCollectionsResponse resp;
+  if (!client.ListCollections(NewContext(api_key).get(), {}, &resp).ok()) return -1;
+  for (const auto& collection : resp.collections()) {
+    if (collection.collection_name() == name) {
+      return static_cast<int64_t>(collection.vector_count());
+    }
+  }
+  return -1;
+}
+
 // Stops the program and checks that it exits with 0 after its last
 // shutdown step.
 void StopCleanly(Program& program, const std::string& name) {
@@ -418,6 +432,7 @@ TEST_CASE("The single node with tiered storage keeps its vectors over a SIGTERM 
       INFO("CreateCollection: " << status.error_message());
       REQUIRE(status.ok());
       InsertAndSearch(*client, "smoke");
+      CHECK_EQ(VectorCount(*client, "smoke"), 5);
     }
     // The client channel is closed here. A server shutdown waits for every
     // open channel to answer its GOAWAY, which an idle channel can delay.
@@ -514,6 +529,10 @@ TEST_CASE("A coordinator, a data node, a query node and a proxy serve a collecti
     INFO("CreateCollection: " << status.error_message());
     REQUIRE(status.ok());
     InsertAndSearch(*client, "smoke", kAdminKey);
+    // The coordinator gets the count with the next heartbeat of the data
+    // node, which sends one every 10 s.
+    CHECK(WaitFor([&] { return VectorCount(*client, "smoke", kAdminKey) == 5; }, seconds(30),
+                  std::chrono::milliseconds(200)));
 
     // The proxy refuses a client without a key.
     CHECK_EQ(CreateCollection(*client, "no_key").error_code(), grpc::StatusCode::UNAUTHENTICATED);

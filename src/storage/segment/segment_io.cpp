@@ -377,6 +377,7 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::DeserializeFromBytes(
   segment->positions_.reserve(ids.size());
   for (size_t i = 0; i < ids.size(); ++i) segment->positions_[ids[i]].push_back(i);
   segment->vectors_ = std::move(vectors);
+  segment->vector_count_ = segment->vectors_.size();
   segment->vector_ids_ = std::move(ids);
   segment->memory_usage_ = vector_count * dim * sizeof(float);
 

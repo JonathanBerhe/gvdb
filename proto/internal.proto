@@ -41,6 +41,11 @@ enum NodeStatus {
   NODE_STATUS_DRAINING = 6;
 }
 
+// The vectors that a data node holds as the primary, by collection ID.
+message VectorCounts {
+  map<uint32, uint64> by_collection = 1;
+}
+
 message NodeInfo {
   uint32 node_id = 1;
   NodeType node_type = 2;
@@ -52,6 +57,10 @@ message NodeInfo {
   uint64 memory_total_bytes = 7;
   uint64 disk_used_bytes = 8;
   uint64 disk_total_bytes = 9;
+
+  // Only the regular heartbeat of a data node sets it. Without it, the
+  // coordinator keeps the counts of the last heartbeat.
+  VectorCounts vector_counts = 13;
 
   reserved 4, 10, 11, 12;
   reserved "raft_address", "total_requests", "avg_latency_ms", "error_count";

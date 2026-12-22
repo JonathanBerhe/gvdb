@@ -9,9 +9,12 @@
 #include <doctest/doctest.h>
 
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "index/index_factory.h"
@@ -179,6 +182,26 @@ TEST_CASE_TEMPLATE("SegmentStore contract: DropSegment removes the segment", F,
   REQUIRE(f.store().DropSegment(segment_id).ok());
   CHECK_EQ(f.store().GetSegmentCount(), 0);
   CHECK_EQ(f.store().GetSegment(segment_id), nullptr);
+}
+
+TEST_CASE_TEMPLATE("SegmentStore contract: CountVectors counts each segment", F,
+                   SEGMENT_STORE_FIXTURES) {
+  F f;
+  CHECK(f.store().CountVectors().empty());
+  const auto other = core::CollectionId(2);
+  const auto first = *f.store().CreateSegment(kCollection, kDimension, kMetric);
+  const auto second = *f.store().CreateSegment(other, kDimension, kMetric);
+  REQUIRE(f.store()
+              .WriteVectors(first, test::RandomVectors(5, kDimension, 42), test::SequentialIds(5))
+              .ok());
+
+  std::map<core::SegmentId, std::pair<core::CollectionId, uint64_t>> counts;
+  for (const auto& count : f.store().CountVectors()) {
+    counts[count.segment_id] = {count.collection_id, count.vectors};
+  }
+  REQUIRE_EQ(counts.size(), 2);
+  CHECK_EQ(counts[first], std::pair{kCollection, uint64_t{5}});
+  CHECK_EQ(counts[second], std::pair{other, uint64_t{0}});
 }
 
 TEST_CASE_TEMPLATE("SegmentStore contract: Clear removes every segment", F,
