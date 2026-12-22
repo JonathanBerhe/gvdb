@@ -1,13 +1,7 @@
 {{/*
-ClusterRole mirrors the permissions the reconciler needs, derived from the
-+kubebuilder:rbac markers in operator/internal/controller/*.go. Must stay
-in sync with operator/config/rbac/role.yaml (the controller-gen output).
-
-If you add a +kubebuilder:rbac marker, do BOTH:
-  1. `make -C operator manifests` — regenerates operator/config/rbac/role.yaml
-  2. Update the `rules:` block below by hand to match
-
-A CI drift check is tracked as a follow-up.
+The rights of the reconcilers come from files/role.yaml and the CRDs from
+crds/. `make -C operator manifests` generates both from the kubebuilder markers
+in operator/, and CI fails when a copy is old.
 */}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -16,45 +10,8 @@ metadata:
   labels:
     {{- include "gvdb-operator.labels" . | nindent 4 }}
 rules:
-  # GVDBCluster CR + status + finalizers
-  - apiGroups: ["gvdb.io"]
-    resources: ["gvdbclusters"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  - apiGroups: ["gvdb.io"]
-    resources: ["gvdbclusters/status"]
-    verbs: ["get", "update", "patch"]
-  - apiGroups: ["gvdb.io"]
-    resources: ["gvdbclusters/finalizers"]
-    verbs: ["update"]
-  # Workloads
-  - apiGroups: ["apps"]
-    resources: ["statefulsets", "deployments"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # Core
-  - apiGroups: [""]
-    resources: ["services", "configmaps", "serviceaccounts"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # The certificate of each cluster, to dial its coordinators. Read one by
-  # one, without list or watch.
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["get"]
-  # Hardening primitives
-  - apiGroups: ["policy"]
-    resources: ["poddisruptionbudgets"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  - apiGroups: ["scheduling.k8s.io"]
-    resources: ["priorityclasses"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # The internal certificate of each cluster (cert-manager)
-  - apiGroups: ["cert-manager.io"]
-    resources: ["certificates", "issuers"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # Lease-based leader election for the operator Deployment itself
+  {{- (.Files.Get "files/role.yaml" | fromYaml).rules | toYaml | nindent 2 }}
+  # The leader election between the replicas of the operator
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # Event emission for user-visible reconciliation errors
-  - apiGroups: [""]
-    resources: ["events"]
-    verbs: ["create", "patch"]
