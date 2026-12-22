@@ -6,11 +6,14 @@
 #include <iosfwd>
 #include <memory>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/inlined_vector.h"
 #include "core/filter.h"
 #include "core/interfaces.h"
 #include "core/metadata.h"
@@ -21,6 +24,7 @@
 #include "index/sparse_index.h"
 #include "index/text_index.h"
 #include "storage/segment/scalar_index.h"
+#include "storage/segment/segment_log.h"
 
 namespace gvdb::storage {
 
@@ -81,8 +85,8 @@ class Segment {
 
   // Delete vectors by ID (only valid for GROWING state)
   struct DeleteVectorsResult {
-    uint64_t deleted_count;
-    std::vector<core::VectorId> not_found_ids;
+    uint64_t deleted_count = 0;
+    std::vector<core::VectorId> not_found_ids{};
   };
   [[nodiscard]] absl::StatusOr<DeleteVectorsResult> DeleteVectors(
       const std::vector<core::VectorId>& ids);
@@ -117,8 +121,8 @@ class Segment {
   // replaced vector loses its old metadata, sparse vector and expiry time, and
   // takes the ones of the call.
   struct UpsertResult {
-    uint64_t inserted_count;
-    uint64_t updated_count;
+    uint64_t inserted_count = 0;
+    uint64_t updated_count = 0;
   };
   [[nodiscard]] absl::StatusOr<UpsertResult> UpsertVectors(
       const std::vector<core::Vector>& vectors, const std::vector<core::VectorId>& ids,
@@ -148,9 +152,6 @@ class Segment {
   // Build sparse index from stored sparse vectors
   absl::Status BuildSparseIndex(std::unique_ptr<index::SparseIndex> sparse_index);
 
-  // TTL: set expiry timestamp for a vector
-  void SetExpiry(core::VectorId id, int64_t expiry_timestamp);
-
   // TTL: sweep expired vectors from GROWING segment (returns count deleted)
   size_t SweepExpired();
 
@@ -169,6 +170,11 @@ class Segment {
   // with the index type, and vectors.bin in the byte format of
   // SerializeToBytes (vectors, ids, metadata, sparse vectors, expiry times).
   [[nodiscard]] absl::Status Flush(const std::string& base_path);
+
+  // Make a growing segment again from its log, <base_path>/segment_<id>/wal.log.
+  // The segment keeps the log for its next changes.
+  [[nodiscard]] static absl::StatusOr<std::unique_ptr<Segment>> LoadFromLog(
+      const std::string& base_path, core::SegmentId id, size_t max_segment_size);
 
   // Load segment from persistent storage
   [[nodiscard]] static absl::StatusOr<std::unique_ptr<Segment>> Load(const std::string& base_path,
@@ -197,6 +203,11 @@ class Segment {
   // are still in use on the target node (a different live collection
   // can occupy the original id space).
   void SetSegmentIdForRestore(core::SegmentId segment_id);
+
+  // Remove every vector that is not in `shard`. Same restore-only contract as
+  // SetCollectionIdForRestore. A segment that loses vectors also loses its
+  // indexes, and AddReplicatedSegment builds the vector index again.
+  void KeepShardForRestore(const core::ShardScope& shard);
 
   // Get all vector IDs in this segment
   [[nodiscard]] std::vector<core::VectorId> GetAllVectorIds() const;
@@ -245,6 +256,19 @@ class Segment {
   // mutex_.
   void WriteBytes(std::ostream& out) const;
 
+  // Makes a log at `path` with the content of the segment. From then on, each
+  // change goes to the log before it goes to memory, and a change that the
+  // log cannot take is not made.
+  [[nodiscard]] absl::Status StartLog(const std::string& path);
+  [[nodiscard]] absl::StatusOr<std::shared_ptr<SegmentLog>> WriteLogUnlocked(
+      const std::string& path) const;
+
+  // The log, or null for a segment without one.
+  [[nodiscard]] std::shared_ptr<SegmentLog> GetLog() const;
+
+  // Deletes the log file. The segment is flushed or dropped.
+  void DeleteLog();
+
   // Segment identification
   core::SegmentId id_;
   core::CollectionId collection_id_;
@@ -259,6 +283,9 @@ class Segment {
   // Vector storage (for GROWING state)
   std::vector<core::Vector> vectors_;
   std::vector<core::VectorId> vector_ids_;
+  // Where the vectors of an id are in vectors_. Inserts can store an id more
+  // than once.
+  absl::flat_hash_map<core::VectorId, absl::InlinedVector<size_t, 1>> positions_;
   size_t memory_usage_{0};
   size_t max_segment_size_;
 
@@ -281,6 +308,10 @@ class Segment {
   // Scalar indexes on metadata fields (built incrementally + during seal)
   ScalarIndexSet scalar_indexes_;
 
+  // The changes on disk while the segment grows. Null for a segment that is
+  // not in a store that keeps logs, and for a flushed segment.
+  std::shared_ptr<SegmentLog> log_;
+
   // Helper methods
   [[nodiscard]] bool IsFull() const;
   // Defined here because the search loops call it once per vector.
@@ -291,8 +322,25 @@ class Segment {
   }
   [[nodiscard]] absl::Status ValidateVectors(const std::vector<core::Vector>& vectors,
                                              const std::vector<core::VectorId>& ids) const;
+  // A load refuses metadata that is not valid, so no write can accept it.
+  [[nodiscard]] static absl::Status ValidateMetadataList(std::span<const core::Metadata> metadata);
 
-  // Delete vectors without acquiring the lock. Caller must hold unique_lock.
+  // Every change of a growing segment has three steps: make sure that the
+  // change is possible, write it to the log, apply it in memory. The caller
+  // of these functions holds unique_lock.
+  //
+  // CommitUnlocked does the last two steps. ApplyUnlocked only does the last
+  // step, and it cannot fail, so a load from the log uses it too.
+  [[nodiscard]] absl::Status CommitUnlocked(const SegmentChange& change);
+  void ApplyUnlocked(const SegmentChange& change);
+  void InsertUnlocked(const SegmentChange& change);
+  void RemoveUnlocked(std::span<const core::VectorId> ids);
+
+  // The parts of the public functions that they share.
+  [[nodiscard]] absl::Status Add(const std::vector<core::Vector>& vectors,
+                                 const std::vector<core::VectorId>& ids,
+                                 std::span<const core::Metadata> metadata,
+                                 const SparseVectorMap* sparse, const ExpiryMap& expiry_entries);
   [[nodiscard]] absl::StatusOr<DeleteVectorsResult> DeleteVectorsUnlocked(
       const std::vector<core::VectorId>& ids);
 

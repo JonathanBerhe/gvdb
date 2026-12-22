@@ -63,6 +63,10 @@ class ISegmentStore {
   // Add replicated segment (from network transfer)
   [[nodiscard]] virtual absl::Status AddReplicatedSegment(std::unique_ptr<Segment> segment) = 0;
 
+  // An id that no segment of this store has, for a segment that
+  // AddReplicatedSegment installs next.
+  [[nodiscard]] virtual core::SegmentId NewSegmentId() = 0;
+
   // ========== Data Operations ==========
 
   // Write vectors to a segment
@@ -95,7 +99,8 @@ class ISegmentStore {
 
   // ========== Management ==========
 
-  // Load all previously-flushed segments from persistent storage (startup)
+  // Load all segments from persistent storage (startup): the flushed ones, and
+  // the growing ones from their logs.
   [[nodiscard]] virtual absl::Status LoadAllSegments() = 0;
 
   // Get all segment IDs for a collection

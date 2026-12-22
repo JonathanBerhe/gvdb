@@ -28,6 +28,12 @@ restore is the inverse: read the top manifest, drop-and-recreate the
 target collection from the recorded metadata, then dispatch
 `RestoreShard` to each primary.
 
+A data node can keep the vectors of one shard in any of its segments, so
+the backup of a shard contains all segments of the collection on that
+node. The restore keeps only the vectors of the shard. The shards can
+thus go to other nodes than before, and a single node can restore the
+backup of a cluster.
+
 The top-level manifest is written **last**. A backup that crashes
 mid-flight leaves orphan segment objects but no manifest, so a restore
 that can't find the top manifest treats the backup as nonexistent.
@@ -165,7 +171,7 @@ collection.
 | Sparse vectors | yes |
 | TTL expiry timestamps | yes |
 | Collection metadata (dimension, metric, index type, shard count, replication factor) | yes |
-| Indexes (`index.faiss`) | yes, copied as-is for sealed segments |
+| Indexes (`index.faiss`) | yes, copied as-is for sealed segments. A restore builds the index again from the vectors. |
 | GROWING segment state | yes, snapshotted via `Segment::SerializeToBytes` under a shared lock |
 | Coordinator metadata for collections **other** than the one being backed up | no |
 | Raft state / cluster topology | no |

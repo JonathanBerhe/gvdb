@@ -3,7 +3,9 @@
 //
 // Backup and restore: start, status, list and cancel.
 
+#include <cstdint>
 #include <utility>
+#include <vector>
 
 #include "cluster/coordinator/coordinator.h"
 #include "core/status.h"
@@ -123,10 +125,9 @@ grpc::Status BackupOps::RestoreCollection(const proto::RestoreCollectionRequest&
   // overwrite is set, then create a fresh collection entry from the
   // manifest's metadata. Without this the restored segments would
   // install via AddReplicatedSegment but the resolver would have no
-  // collection entry: Search / Get would return NotFound. The
-  // segment-id remap inside RestoreManager::RunShardRestore reconciles
-  // ids when the freshly-created collection's id differs from the
-  // backup's.
+  // collection entry: Search / Get would return NotFound.
+  // RestoreManager::RunShardRestore gives the restored segments the ids of
+  // the new collection.
   const std::string target_name = !request.target_collection_name().empty()
                                       ? request.target_collection_name()
                                       : manifest->collection.collection_name;
@@ -148,8 +149,14 @@ grpc::Status BackupOps::RestoreCollection(const proto::RestoreCollectionRequest&
       manifest->collection.num_shards);
   if (!create_or.ok()) return rpc::ToGrpcStatus(create_or.status());
 
-  auto result = restore_manager_->StartRestoreSingleShard(
-      *source, request.backup_id(), *create_or, target_name, core::MakeShardId(0), segment_store_);
+  // The backup of a cluster has more than one shard. This node restores all.
+  std::vector<core::ShardId> shard_ids;
+  shard_ids.reserve(manifest->shards.size());
+  for (const auto& shard : manifest->shards) {
+    shard_ids.push_back(core::MakeShardId(static_cast<uint16_t>(shard.shard_id)));
+  }
+  auto result = restore_manager_->StartRestoreLocal(*source, request.backup_id(), *create_or,
+                                                    target_name, shard_ids, segment_store_);
   if (!result.ok()) {
     return rpc::ToGrpcStatus(result.status());
   }
