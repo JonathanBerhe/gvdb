@@ -612,8 +612,10 @@ spec:
                     type: object
                   terminationGracePeriodSeconds:
                     default: 60
-                    description: terminationGracePeriodSeconds is the drain window
-                      for DRAINING heartbeat
+                    description: |-
+                      terminationGracePeriodSeconds is the time between SIGTERM and SIGKILL.
+                      In this time the data node gives its shards to the other data nodes.
+                      Large shards need a higher value.
                     format: int64
                     type: integer
                   topologySpreadConstraints:

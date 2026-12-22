@@ -95,7 +95,7 @@ Every 60 seconds, the coordinator compares the data nodes and moves shards from 
 - Shards move only when the load of a node is more than 20% away from the average. A shard does not move if the new node then has almost the load that the old one had. One very large shard thus stays where it is.
 - One rebalance moves at most 4 shards. Searches continue during a move. The shard takes no writes while the new primary gets the last changes.
 - No shard moves while a data node that has shards is not available.
-- The metrics `gvdb_rebalance_moves_total` and `gvdb_rebalance_failures_total` of the coordinator count the moved shards and the rebalances with an error.
+- The metrics `gvdb_rebalance_moves_total` and `gvdb_rebalance_failures_total` of the coordinator count the moved shards and the rebalances with an error. The first one also counts the shards that move because their [data node stops](#stop-a-data-node).
 
 ## Replication and fault tolerance
 
@@ -104,7 +104,16 @@ Every 60 seconds, the coordinator compares the data nodes and moves shards from 
 - After a restart, the coordinator waits 5 minutes for the first heartbeat of each data node that has shards, because the data nodes can restart at the same time. Then it replaces the nodes that did not come back.
 - If a shard has fewer replicas than its collection asks for, the coordinator copies the shard to another healthy data node.
 - When a data node comes back and other nodes have its shards now, the coordinator deletes the old segments on that node. See [Leftover segments](../features/persistence.md#leftover-segments).
-- When a data node shuts down, the coordinator first gives each of its primary shards to a replica. The shard takes no writes while the replica gets the last changes. The proxy tries a write again for a short time, and then it returns an error, so your client must be able to repeat a write.
+
+### Stop a data node
+
+A data node that gets `SIGTERM` first gives its shards away (it drains). It answers requests until each of its shards is on another data node, and then it stops. A restart of the data nodes one after another thus keeps all shards available, also the shards without replicas.
+
+- If a shard has a healthy replica, the replica becomes the primary. If not, the coordinator moves the shard to the data node with the least data.
+- The shard takes no writes while the new primary gets the last changes. The proxy tries a write again for a short time, and then it returns an error, so your client must be able to repeat a write.
+- The data node waits for its shards for at most [`--drain-wait-seconds`](../reference/cli.md#gvdb-data-node). In Kubernetes, this is `dataNode.terminationGracePeriodSeconds` minus 15 seconds. If your shards are large, use a higher value. A shard that has no replica and did not move is not available until the node starts again.
+- If no other data node is ready for 10 seconds, or if no coordinator answers for 10 seconds, the data node stops with its shards.
+- When a data node or a query node stopped after its drain and has no shards, the coordinator forgets it after 30 seconds. It then no longer counts as a failed node.
 
 ### Coordinators
 

@@ -41,7 +41,7 @@ struct Args {
   // One target for all coordinators. See rpc::MakeLeaderChannel.
   std::string coordinators;
   // How long shutdown waits for the coordinator to move the shards off this
-  // node. In Kubernetes, terminationGracePeriodSeconds bounds it.
+  // node. In Kubernetes, it must be less than terminationGracePeriodSeconds.
   int drain_wait_seconds = 15;
 };
 
@@ -125,20 +125,17 @@ absl::Status Run(const Args& args) {
       proto::internal::NodeType::NODE_TYPE_DATA_NODE, &primary_term_tracker, segment_store);
   server::WaitForShutdown();
 
-  // Tell the coordinator that this node drains, so it stops routing new
-  // work at once. DrainAndStop joins the heartbeat loop first, so no READY
-  // heartbeat can overwrite the DRAINING one.
-  if (heartbeat) heartbeat->DrainAndStop();
-  background.StopAndJoin();
-  heartbeat.reset();
-
-  // Keep serving until the coordinator moved the shards off this node:
-  // other data nodes still pull segments from it to promote replicas. After
-  // the timeout the coordinator evicts the node when its heartbeat times out.
+  // The coordinator gives a node that drains no new work and moves its shards
+  // to other nodes. This node answers and sends heartbeats until then.
+  if (heartbeat) heartbeat->Drain();
   if (in_cluster) {
     server::WaitForDrainCompletion(args.coordinators, args.node_id,
-                                   std::chrono::seconds(args.drain_wait_seconds), *internal_tls);
+                                   {.timeout = std::chrono::seconds(args.drain_wait_seconds)},
+                                   *internal_tls);
   }
+  // The index build that ran at the signal went on in the meantime.
+  background.StopAndJoin();
+  heartbeat.reset();
   server::StopServing(*grpc_server);
   return absl::OkStatus();
 }

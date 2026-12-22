@@ -29,7 +29,6 @@ constexpr std::chrono::milliseconds kSleepStep{100};
 HeartbeatSender::HeartbeatSender(std::string coordinators,
                                  std::shared_ptr<const rpc::InternalTls> tls, int node_id,
                                  std::string grpc_address, proto::internal::NodeType node_type,
-                                 std::atomic<bool>& shutdown_flag,
                                  PrimaryTermTracker* primary_term_tracker,
                                  std::shared_ptr<const storage::ISegmentStore> segment_store)
     : coordinators_(std::move(coordinators)),
@@ -37,7 +36,6 @@ HeartbeatSender::HeartbeatSender(std::string coordinators,
       node_id_(node_id),
       grpc_address_(std::move(grpc_address)),
       node_type_(node_type),
-      shutdown_flag_(shutdown_flag),
       primary_term_tracker_(primary_term_tracker),
       segment_store_(std::move(segment_store)),
       leader_(
@@ -51,18 +49,21 @@ void HeartbeatSender::Start() {
 }
 
 void HeartbeatSender::Stop() {
+  stop_ = true;
   if (thread_ && thread_->joinable()) {
     thread_->join();
     common::Logger::Instance().Info("Heartbeat thread stopped");
   }
 }
 
-bool HeartbeatSender::SendHeartbeat(proto::internal::NodeStatus status) {
+bool HeartbeatSender::SendHeartbeat() {
+  const std::scoped_lock lock(send_mutex_);
   proto::internal::HeartbeatRequest request;
   auto* node_info = request.mutable_node_info();
   node_info->set_node_id(node_id_);
   node_info->set_node_type(node_type_);
-  node_info->set_status(status);
+  node_info->set_status(draining_ ? proto::internal::NodeStatus::NODE_STATUS_DRAINING
+                                  : proto::internal::NodeStatus::NODE_STATUS_READY);
   node_info->set_grpc_address(grpc_address_);
   if (segment_store_ && primary_term_tracker_ != nullptr) {
     *node_info->mutable_vector_counts() =
@@ -134,18 +135,15 @@ void HeartbeatSender::SendToOthers(const proto::internal::HeartbeatRequest& requ
   }
 }
 
-bool HeartbeatSender::DrainAndStop() {
-  // Join the send loop first so no racing NODE_STATUS_READY heartbeat can
-  // overwrite our DRAINING signal at the coordinator. Assumes shutdown_flag_
-  // has already been set by the caller (SIGTERM handler).
-  Stop();
-
-  // One fast retry: drain is best-effort but worth a second try if the
-  // first RPC raced a transient coordinator hiccup.
-  bool acknowledged = SendHeartbeat(proto::internal::NodeStatus::NODE_STATUS_DRAINING);
+bool HeartbeatSender::Drain() {
+  {
+    const std::scoped_lock lock(send_mutex_);
+    draining_ = true;
+  }
+  bool acknowledged = SendHeartbeat();
   if (!acknowledged) {
     std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    acknowledged = SendHeartbeat(proto::internal::NodeStatus::NODE_STATUS_DRAINING);
+    acknowledged = SendHeartbeat();
   }
   if (acknowledged) {
     common::Logger::Instance().Info("Drain heartbeat acknowledged (node_id={})", node_id_);
@@ -158,16 +156,16 @@ bool HeartbeatSender::DrainAndStop() {
 void HeartbeatSender::SendLoop() {
   common::Logger::Instance().Info("Heartbeat sender started (coordinators={})", coordinators_);
 
-  while (!shutdown_flag_.load()) {
+  while (!stop_.load()) {
     try {
-      SendHeartbeat(proto::internal::NodeStatus::NODE_STATUS_READY);
+      SendHeartbeat();
     } catch (const std::exception& e) {
       common::Logger::Instance().Error("Heartbeat error: {}", e.what());
     }
 
-    // Short steps, so that a shutdown does not wait.
+    // Short steps, so that Stop() does not wait.
     const auto end = std::chrono::steady_clock::now() + kInterval;
-    while (std::chrono::steady_clock::now() < end && !shutdown_flag_.load()) {
+    while (std::chrono::steady_clock::now() < end && !stop_.load()) {
       std::this_thread::sleep_for(kSleepStep);
     }
   }

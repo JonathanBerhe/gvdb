@@ -179,6 +179,26 @@ func TestDataNodeStatefulSet(t *testing.T) {
 	}
 }
 
+// A data node that waits longer than its grace period gets a SIGKILL in the
+// middle of its drain.
+func TestDataNodeDrainWaitFitsTheGracePeriod(t *testing.T) {
+	for _, tc := range []struct {
+		grace int64
+		want  string
+	}{
+		{0, "--drain-wait-seconds 45 "},
+		{300, "--drain-wait-seconds 285 "},
+		{10, "--drain-wait-seconds 5 "},
+	} {
+		c := testCluster("prod", "gvdb", 1, 3, 1)
+		c.Spec.DataNode.TerminationGracePeriodSeconds = tc.grace
+		args := DataNodeStatefulSet(c, Options{}).Spec.Template.Spec.Containers[0].Args[0]
+		if !strings.Contains(args, tc.want) {
+			t.Errorf("grace %d: args must contain %q, got %q", tc.grace, tc.want, args)
+		}
+	}
+}
+
 func TestQueryNodeStatefulSet(t *testing.T) {
 	c := testCluster("prod", "gvdb", 1, 2, 2)
 	sts := QueryNodeStatefulSet(c, Options{})

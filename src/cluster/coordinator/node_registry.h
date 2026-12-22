@@ -129,6 +129,8 @@ class NodeRegistry {
     uint32_t node_id = 0;
     // The calls of DetectFailedNodes in a row that found the node down.
     uint64_t passes = 0;
+    // The last heartbeat said that the node drains, so it stopped on purpose.
+    bool drained = false;
   };
   // Returns the nodes without a heartbeat in time.
   std::vector<FailedNode> DetectFailedNodes();

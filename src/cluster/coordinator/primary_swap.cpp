@@ -110,6 +110,11 @@ absl::Status Coordinator::CopyAndPromote(core::ShardId shard_id, core::NodeId ol
     std::erase_if(collections,
                   [&](const auto& collection) { return copied.contains(collection.first); });
     if (collections.empty()) {
+      // The copy can take long, and the new node can start to drain meanwhile.
+      if (!node_registry_->IsNodeRoutable(core::ToUInt32(new_node))) {
+        return absl::UnavailableError(
+            absl::StrCat("node ", core::ToUInt32(new_node), " is not available any more"));
+      }
       // A create holds the mutex until its collection is in the registry, so
       // no collection comes between the last look and the new shard map.
       RETURN_IF_ERROR(PromoteOnNode(shard_id, new_node, new_term));

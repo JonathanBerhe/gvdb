@@ -4,6 +4,7 @@
 #include "cluster/rebalance_plan.h"
 #include <algorithm>
 #include <optional>
+#include <utility>
 
 namespace gvdb::cluster {
 
@@ -24,15 +25,10 @@ bool HasShard(const ShardInfo& shard, core::NodeId node) {
   return shard.primary_node == node || std::ranges::contains(shard.replica_nodes, node);
 }
 
-}  // namespace
-
-std::vector<RebalanceMove> PlanRebalance(std::vector<ShardInfo> shards,
-                                         const std::vector<core::NodeId>& nodes,
-                                         const std::map<core::ShardId, uint64_t>& sizes,
-                                         size_t max_moves) {
-  std::vector<RebalanceMove> moves;
-  std::erase_if(shards, [&](const ShardInfo& shard) { return !sizes.contains(shard.shard_id); });
-
+// The load of each node of `nodes`. Every shard has a size.
+std::map<core::NodeId, double> Loads(const std::vector<ShardInfo>& shards,
+                                     const std::vector<core::NodeId>& nodes,
+                                     const std::map<core::ShardId, uint64_t>& sizes) {
   std::map<core::NodeId, double> loads;
   for (const auto& node : nodes) loads[node] = 0;
   const auto add = [&](core::NodeId node, double weight) {
@@ -43,6 +39,19 @@ std::vector<RebalanceMove> PlanRebalance(std::vector<ShardInfo> shards,
     add(shard.primary_node, Weight(size, true));
     for (const auto& replica : shard.replica_nodes) add(replica, Weight(size, false));
   }
+  return loads;
+}
+
+}  // namespace
+
+std::vector<RebalanceMove> PlanRebalance(std::vector<ShardInfo> shards,
+                                         const std::vector<core::NodeId>& nodes,
+                                         const std::map<core::ShardId, uint64_t>& sizes,
+                                         size_t max_moves) {
+  std::vector<RebalanceMove> moves;
+  std::erase_if(shards, [&](const ShardInfo& shard) { return !sizes.contains(shard.shard_id); });
+
+  auto loads = Loads(shards, nodes, sizes);
   double average = 0;
   for (const auto& [node, load] : loads) average += load / static_cast<double>(loads.size());
   const auto balanced = [&](double load) {
@@ -78,10 +87,36 @@ std::vector<RebalanceMove> PlanRebalance(std::vector<ShardInfo> shards,
     }
     if (!best) break;
 
-    add(best->source_node, -best_weight);
-    add(best->target_node, best_weight);
+    loads.at(best->source_node) -= best_weight;
+    loads.at(best->target_node) += best_weight;
     std::erase_if(shards, [&](const ShardInfo& s) { return s.shard_id == best->shard_id; });
     moves.push_back(*best);
+  }
+  return moves;
+}
+
+std::vector<RebalanceMove> PlanDrain(std::vector<ShardInfo> shards,
+                                     const std::vector<core::NodeId>& nodes,
+                                     const std::map<core::ShardId, uint64_t>& sizes,
+                                     const std::set<core::ShardId>& leaving) {
+  std::vector<RebalanceMove> moves;
+  if (nodes.empty()) return moves;
+  std::erase_if(shards, [&](const ShardInfo& shard) { return !sizes.contains(shard.shard_id); });
+  auto loads = Loads(shards, nodes, sizes);
+  std::erase_if(shards, [&](const ShardInfo& shard) { return !leaving.contains(shard.shard_id); });
+  std::ranges::sort(shards, {}, [&](const ShardInfo& shard) {
+    return std::pair(sizes.at(shard.shard_id), shard.shard_id);
+  });
+
+  moves.reserve(shards.size());
+  for (const auto& shard : shards) {
+    const auto target =
+        std::ranges::min_element(loads, {}, [](const auto& load) { return load.second; });
+    moves.push_back({.shard_id = shard.shard_id,
+                     .source_node = shard.primary_node,
+                     .target_node = target->first,
+                     .is_primary = true});
+    target->second += Weight(sizes.at(shard.shard_id), true);
   }
   return moves;
 }

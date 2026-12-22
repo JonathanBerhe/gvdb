@@ -8,6 +8,7 @@
 #include <map>
 #include <random>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -152,6 +153,36 @@ TEST_CASE("A copy of a shard goes only to a node without the shard") {
     CHECK_EQ(move.target_node, core::MakeNodeId(3));
     cluster.Apply(move);
   }
+}
+
+TEST_CASE("A drain gives each shard to the node with the least load") {
+  // Node 1 drains. Node 2 has more data than node 3.
+  TestCluster cluster(3);
+  cluster.Add(40, 1);
+  cluster.Add(10, 1);
+  cluster.Add(20, 1);
+  cluster.Add(50, 2);
+  cluster.Add(25, 3);
+  cluster.Add(30, 3, {1});
+  cluster.nodes.erase(cluster.nodes.begin());
+  const std::set<core::ShardId> leaving = {core::MakeShardId(0), core::MakeShardId(1),
+                                           core::MakeShardId(2)};
+
+  const auto moves = PlanDrain(cluster.shards, cluster.nodes, cluster.sizes, leaving);
+  // The small shards first: 50 and 55, then 60 and 55, then 60 and 75.
+  REQUIRE_EQ(moves.size(), 3);
+  const std::vector<std::pair<uint16_t, uint32_t>> expected = {{1, 2}, {2, 3}, {0, 2}};
+  for (size_t i = 0; i < moves.size(); ++i) {
+    CAPTURE(i);
+    CHECK_EQ(moves[i].shard_id, core::MakeShardId(expected[i].first));
+    CHECK_EQ(moves[i].source_node, core::MakeNodeId(1));
+    CHECK_EQ(moves[i].target_node, core::MakeNodeId(expected[i].second));
+    CHECK(moves[i].is_primary);
+    cluster.Apply(moves[i]);
+  }
+
+  // No node is left for the shards.
+  CHECK(PlanDrain(cluster.shards, {}, cluster.sizes, leaving).empty());
 }
 
 TEST_CASE("A shard without a size does not count") {

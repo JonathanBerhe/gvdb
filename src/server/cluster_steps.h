@@ -68,13 +68,19 @@ std::unique_ptr<cluster::HeartbeatSender> StartHeartbeat(
     proto::internal::NodeType node_type, cluster::PrimaryTermTracker* tracker = nullptr,
     std::shared_ptr<const storage::ISegmentStore> segment_store = nullptr);
 
-// Polls the leader of the coordinators until no shard is assigned to `node_id` any more,
-// or until `timeout` passes. A data node calls it during shutdown and keeps
-// its gRPC server up meanwhile, so that the coordinator can copy the
-// node's segments to the replicas it promotes. A failed poll is retried
-// until the timeout: an early exit would close the server before the
-// migration ends.
-void WaitForDrainCompletion(const std::string& coordinators, int node_id,
-                            std::chrono::seconds timeout, const rpc::InternalTls& tls);
+struct DrainWait {
+  // The longest time to wait.
+  std::chrono::milliseconds timeout{0};
+  std::chrono::milliseconds poll{1000};
+  // The node also stops when for this time no other data node is ready, or the
+  // leader of the coordinators does not answer: its shards then cannot move.
+  std::chrono::milliseconds give_up{10000};
+};
+
+// Waits until the coordinator moved every shard off `node_id`. Returns whether
+// it did. A data node calls it at shutdown, while its gRPC server and its
+// heartbeats still run, because the other data nodes copy the shards from it.
+bool WaitForDrainCompletion(const std::string& coordinators, int node_id, const DrainWait& wait,
+                            const rpc::InternalTls& tls);
 
 }  // namespace gvdb::server

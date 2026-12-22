@@ -74,10 +74,8 @@ absl::Status Run(const Args& args) {
                                           proto::internal::NodeType::NODE_TYPE_QUERY_NODE);
   server::WaitForShutdown();
 
-  // Tell the coordinator that this node drains, so it stops routing new
-  // work at once. DrainAndStop joins the heartbeat loop first, so no READY
-  // heartbeat can overwrite the DRAINING one.
-  if (heartbeat) heartbeat->DrainAndStop();
+  // Tell the coordinator that this node stops on purpose.
+  if (heartbeat) heartbeat->Drain();
   heartbeat.reset();
   server::StopServing(*grpc_server);
   return absl::OkStatus();

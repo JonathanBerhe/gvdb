@@ -1291,6 +1291,62 @@ TEST_CASE_FIXTURE(LostNodeTest, "A shard gets a new replica when a node leaves")
   }
 }
 
+TEST_CASE_FIXTURE(LostNodeTest, "A replica that drains stays until another node has the shard") {
+  draining_ = {primary_, replica_};
+  Pass();
+  CHECK_EQ(Primary(), primary_);
+  CHECK_EQ(Replicas(), std::vector<uint32_t>{replica_});
+
+  SUBCASE("the primary gives the shard to the third node") {
+    coordinator_->MoveShardsOffDrainingNodes();
+  }
+  SUBCASE("the primary stops first") {
+    down_ = {primary_};
+    Pass();
+    CHECK_EQ(Primary(), replica_);
+    CHECK_EQ(Replicas(), std::vector<uint32_t>{third_});
+  }
+  Pass();
+  CHECK_EQ(Primary(), third_);
+  CHECK(Replicas().empty());
+}
+
+TEST_CASE_FIXTURE(LostNodeTest, "The coordinator forgets a node that stopped after its drain") {
+  const auto knows = [&](uint32_t id) {
+    RegisteredNode node;
+    return node_registry_->GetNode(id, &node);
+  };
+  SUBCASE("a node without shards") {
+    draining_ = {third_};
+    Pass();
+    CHECK(knows(third_));
+    down_ = {third_};
+    Pass();
+    CHECK_FALSE(knows(third_));
+    CHECK_EQ(node_registry_->GetClusterStats().failed_nodes, 0);
+
+    // It starts again.
+    draining_.clear();
+    down_.clear();
+    Pass();
+    CHECK(node_registry_->IsNodeRoutable(third_));
+  }
+  SUBCASE("a node that failed without a drain") {
+    down_ = {third_};
+    Pass();
+    CHECK(knows(third_));
+    CHECK_EQ(node_registry_->GetClusterStats().failed_nodes, 1);
+  }
+  SUBCASE("a node that still has the only copy of a shard") {
+    draining_ = {1, 2, 3};
+    Pass();
+    down_ = {primary_, replica_};
+    Pass();
+    CHECK(knows(primary_));
+    CHECK_EQ(Primary(), primary_);
+  }
+}
+
 TEST_CASE_FIXTURE(LostNodeTest, "A failover that fails is tried again") {
   auto& promote_status = *nodes_[replica_ - 1].promote_status;
   promote_status = {grpc::StatusCode::UNAVAILABLE, "node busy"};
@@ -1641,6 +1697,97 @@ TEST_CASE_FIXTURE(RebalanceTest, "A coordinator that stops does not wait for the
   CHECK(coordinator_->Shutdown().ok());
   // The plan has four moves.
   CHECK_EQ(Primaries(), std::vector<size_t>{7, 1, 0});
+}
+
+// Two data nodes have the eight shards of a collection without replicas, and a
+// third one is empty.
+class DrainTest : public RebalanceTest {
+ public:
+  DrainTest() {
+    for (uint32_t id = 1; id <= 2; ++id) Join(id);
+    Create("single", 1, 8);
+    Join(3);
+    REQUIRE_EQ(Primaries(), std::vector<size_t>{4, 4, 0});
+  }
+
+  void StartToDrain(uint32_t id) { Join(id, proto::internal::NodeStatus::NODE_STATUS_DRAINING); }
+};
+
+TEST_CASE_FIXTURE(DrainTest, "A node that drains gives its shards to the other nodes") {
+  coordinator_->MoveShardsOffDrainingNodes();
+  CHECK_EQ(Primaries(), std::vector<size_t>{4, 4, 0});
+
+  StartToDrain(1);
+  SUBCASE("by the size of the shards") {}
+  SUBCASE("also when a node does not tell the sizes") { *Mock(2).list_fails = true; }
+  coordinator_->MoveShardsOffDrainingNodes();
+  CHECK_EQ(Primaries(), std::vector<size_t>{0, 4, 4});
+  CHECK_GT(coordinator_->LastRebalanceUnixMs(), 0);
+  // Each swap copies the shard before and after the pause of the primary.
+  CHECK_EQ(Mock(1).sent->size(), 8);
+}
+
+TEST_CASE_FIXTURE(DrainTest, "The shards of the last data node stay there") {
+  for (uint32_t id = 1; id <= 3; ++id) StartToDrain(id);
+  coordinator_->MoveShardsOffDrainingNodes();
+  CHECK_EQ(Primaries(), std::vector<size_t>{4, 4, 0});
+  CHECK(Mock(1).sent->empty());
+}
+
+TEST_CASE_FIXTURE(DrainTest, "A shard does not move to a node that starts to drain") {
+  StartToDrain(1);
+  Mock(1).promoted_terms->clear();
+  Mock(3).promoted_terms->clear();
+  *Mock(1).on_pause = [this] { StartToDrain(3); };
+  coordinator_->MoveShardsOffDrainingNodes();
+  CHECK_EQ(Primaries(), std::vector<size_t>{4, 4, 0});
+  // The old primary takes writes again.
+  CHECK_EQ(Mock(1).promoted_terms->size(), 1);
+  CHECK(Mock(3).promoted_terms->empty());
+
+  coordinator_->MoveShardsOffDrainingNodes();
+  CHECK_EQ(Primaries(), std::vector<size_t>{0, 8, 0});
+}
+
+TEST_CASE_FIXTURE(DrainTest, "A move that fails does not stop the others") {
+  StartToDrain(1);
+  bool failed = false;
+  *Mock(1).on_pause = [&] {
+    *Mock(1).pause_status =
+        failed ? grpc::Status::OK : grpc::Status(grpc::StatusCode::UNAVAILABLE, "busy");
+    failed = true;
+  };
+  coordinator_->MoveShardsOffDrainingNodes();
+  CHECK_EQ(Primaries()[0], 1);
+  coordinator_->MoveShardsOffDrainingNodes();
+  CHECK_EQ(Primaries()[0], 0);
+}
+
+TEST_CASE_FIXTURE(DrainTest, "A rebalance stops when a node starts to drain") {
+  const auto drain = [this] { StartToDrain(1); };
+  *Mock(1).on_pause = drain;
+  *Mock(2).on_pause = drain;
+  // The plan has more than one move.
+  CHECK_EQ(coordinator_->RebalanceShards().moves, 1);
+}
+
+TEST_CASE_FIXTURE(DrainTest, "The leader moves the shards of a draining node without a request") {
+  test::SharedDocument group;
+  const auto document = group.AddMember();
+  group.Elect(document);
+  Restart({.document = document});
+  Create("shared", 1, 8);
+  const auto shards = Primaries()[0];
+  REQUIRE_GT(shards, 0);
+  group.StepDown();
+  REQUIRE(coordinator_->Start("localhost:0").ok());
+  StartToDrain(1);
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  CHECK_EQ(Primaries()[0], shards);
+
+  group.Resume(document);
+  CHECK(test::WaitFor([&] { return Primaries()[0] == 0; }));
+  CHECK(coordinator_->Shutdown().ok());
 }
 
 // Shard S has its primary on node 2 and a replica on node 1, and it has most

@@ -6,9 +6,12 @@
 #include <grpcpp/grpcpp.h>
 
 #include <algorithm>
+#include <chrono>
+#include <string>
 #include <thread>
 #include <utility>
 
+#include "absl/strings/str_cat.h"
 #include "cluster/coordinator/raft_peer_client.h"
 #include "common/logger.h"
 #include "internal.grpc.pb.h"
@@ -124,67 +127,90 @@ std::unique_ptr<cluster::HeartbeatSender> StartHeartbeat(
     std::shared_ptr<const storage::ISegmentStore> segment_store) {
   if (coordinators.empty()) return nullptr;
   const std::string& address = advertise_address.empty() ? bind_address : advertise_address;
-  auto heartbeat = std::make_unique<cluster::HeartbeatSender>(coordinators, std::move(tls), node_id,
-                                                              address, node_type, ShutdownFlag(),
-                                                              tracker, std::move(segment_store));
+  auto heartbeat = std::make_unique<cluster::HeartbeatSender>(
+      coordinators, std::move(tls), node_id, address, node_type, tracker, std::move(segment_store));
   heartbeat->Start();
   return heartbeat;
 }
 
-void WaitForDrainCompletion(const std::string& coordinators, int node_id,
-                            std::chrono::seconds timeout, const rpc::InternalTls& tls) {
-  if (coordinators.empty() || timeout.count() <= 0) return;
+namespace {
 
-  auto channel = rpc::MakeLeaderChannel(tls, coordinators);
-  auto stub = proto::internal::InternalService::NewStub(channel);
+using InternalStub = proto::internal::InternalService::Stub;
 
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
-  // The coordinator health loop runs once a second, so a faster poll only
-  // spins before the coordinator sees the draining node.
-  const auto poll_interval = std::chrono::milliseconds(1000);
-  int consecutive_rpc_failures = 0;
+void SetPollDeadline(grpc::ClientContext& context) {
+  context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(2));
+}
 
-  while (std::chrono::steady_clock::now() < deadline) {
-    proto::internal::GetShardAssignmentsRequest req;
-    req.set_collection_id(0);  // All collections.
-    proto::internal::GetShardAssignmentsResponse resp;
-    grpc::ClientContext ctx;
-    ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(2));
+// Whether the shard map still gives a shard to the node.
+absl::StatusOr<bool> HasShards(InternalStub& stub, uint32_t node_id) {
+  proto::internal::GetShardAssignmentsRequest request;
+  request.set_collection_id(0);  // all collections
+  proto::internal::GetShardAssignmentsResponse response;
+  grpc::ClientContext context;
+  SetPollDeadline(context);
+  if (const auto status = stub.GetShardAssignments(&context, request, &response); !status.ok()) {
+    return absl::UnavailableError(status.error_message());
+  }
+  return std::ranges::any_of(response.assignments(), [&](const auto& shard) {
+    return shard.primary_node_id() == node_id || std::ranges::contains(shard.node_ids(), node_id);
+  });
+}
 
-    auto status = stub->GetShardAssignments(&ctx, req, &resp);
-    if (!status.ok()) {
-      ++consecutive_rpc_failures;
-      common::Logger::Instance().Warn("Drain wait: GetShardAssignments failed (attempt {}): {}",
-                                      consecutive_rpc_failures, status.error_message());
-      // A short exponential backoff, capped so the loop still polls within
-      // the budget.
-      auto backoff = std::chrono::milliseconds(
-          std::min(2000, 250 * (1 << std::min(3, consecutive_rpc_failures - 1))));
-      if (std::chrono::steady_clock::now() + backoff >= deadline) break;
-      std::this_thread::sleep_for(backoff);
-      continue;
+// Whether another data node can take the shards of the node.
+absl::StatusOr<bool> OtherDataNodeIsReady(InternalStub& stub, uint32_t node_id) {
+  proto::internal::GetClusterHealthResponse response;
+  grpc::ClientContext context;
+  SetPollDeadline(context);
+  const auto status = stub.GetClusterHealth(&context, {}, &response);
+  if (!status.ok()) return absl::UnavailableError(status.error_message());
+  return std::ranges::any_of(response.nodes(), [&](const auto& node) {
+    return node.node_id() != node_id &&
+           node.node_type() == proto::internal::NodeType::NODE_TYPE_DATA_NODE &&
+           node.status() == proto::internal::NodeStatus::NODE_STATUS_READY;
+  });
+}
+
+}  // namespace
+
+bool WaitForDrainCompletion(const std::string& coordinators, int node_id, const DrainWait& wait,
+                            const rpc::InternalTls& tls) {
+  if (coordinators.empty() || wait.timeout.count() <= 0) return false;
+  const auto stub =
+      proto::internal::InternalService::NewStub(rpc::MakeLeaderChannel(tls, coordinators));
+  const auto id = static_cast<uint32_t>(node_id);
+
+  const auto start = std::chrono::steady_clock::now();
+  // The last time when the shards could move.
+  auto last_hope = start;
+  std::string reason;
+  while (true) {
+    const auto has_shards = HasShards(*stub, id);
+    if (has_shards.ok() && !*has_shards) {
+      common::Logger::Instance().Info("Drain: no shard is on this node any more");
+      return true;
     }
-    consecutive_rpc_failures = 0;
-
-    const auto self = static_cast<uint32_t>(node_id);
-    const bool still_assigned =
-        std::any_of(resp.assignments().begin(), resp.assignments().end(), [&](const auto& a) {
-          return a.primary_node_id() == self ||
-                 std::find(a.node_ids().begin(), a.node_ids().end(), self) != a.node_ids().end();
-        });
-    if (!still_assigned) {
-      common::Logger::Instance().Info("Drain wait: node {} has no remaining shard assignments",
-                                      node_id);
-      return;
+    const auto other_node = OtherDataNodeIsReady(*stub, id);
+    const auto now = std::chrono::steady_clock::now();
+    if (has_shards.ok() && other_node.ok() && *other_node) {
+      last_hope = now;
+    } else {
+      reason = other_node.ok() && has_shards.ok()
+                   ? "no other data node is ready"
+                   : absl::StrCat("the leader of the coordinators does not answer: ",
+                                  (has_shards.ok() ? other_node : has_shards).status().message());
+      if (now - last_hope >= wait.give_up) break;
     }
-    // Do not sleep past the deadline when it is close.
-    if (std::chrono::steady_clock::now() + poll_interval >= deadline) break;
-    std::this_thread::sleep_for(poll_interval);
+    if (now + wait.poll - start >= wait.timeout) {
+      reason = absl::StrCat("the time of ", wait.timeout.count() / 1000, " seconds is over");
+      break;
+    }
+    std::this_thread::sleep_for(wait.poll);
   }
   common::Logger::Instance().Warn(
-      "Drain wait: timeout reached with shards still assigned to node {} "
-      "(coordinator will fall back to heartbeat-timeout eviction)",
-      node_id);
+      "Drain: this node stops and still has shards, because {}. A shard without another copy is "
+      "not available until the node starts again",
+      reason);
+  return false;
 }
 
 }  // namespace gvdb::server
