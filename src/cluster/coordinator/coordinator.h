@@ -80,19 +80,23 @@ class Coordinator {
   std::vector<meta::NodeInfo> GetHealthyNodes(meta::NodeType type) const;
 
   // Collection management
+
+  // Creates one segment for each shard on its primary data node. When a node
+  // does not create its segment, the call fails and removes the collection
+  // again.
   absl::StatusOr<core::CollectionId> CreateCollection(
       const std::string& name, core::Dimension dimension, core::MetricType metric_type,
       core::IndexType index_type, size_t replication_factor, size_t num_shards = 1);
+
+  // Deletes the segments of the collection on each primary and replica of its
+  // shards. When a node does not delete them, the call fails and the
+  // collection stays, so that the caller can drop it again.
   absl::Status DropCollection(const std::string& name);
   absl::StatusOr<meta::CollectionMetadata> GetCollectionMetadata(const std::string& name) const;
   absl::StatusOr<meta::CollectionMetadata> GetCollectionMetadata(core::CollectionId id) const;
   // total_vectors is the sum of the counts in the last heartbeat of each
   // healthy data node.
   std::vector<meta::CollectionMetadata> ListCollections() const;
-
-  // Shard assignment for collections
-  absl::Status AssignShardsToCollection(core::CollectionId collection_id, size_t num_shards,
-                                        size_t replication_factor);
 
   // Failure detection and recovery
   void StartHealthCheckLoop();
@@ -336,6 +340,19 @@ class Coordinator {
 
   // Get or create client for a data node
   IInternalServiceClient* GetOrCreateDataNodeClient(core::NodeId node_id);
+
+  // Parts of CreateCollection and DropCollection. The caller holds
+  // collection_mutex_. Collections share the shards of the cluster, so
+  // AssignShards keeps the primary of a shard that another collection uses,
+  // and ReleaseShards does not touch such a shard.
+  absl::StatusOr<std::vector<core::ShardId>> AssignShards(size_t num_shards,
+                                                          size_t replication_factor);
+  void ReleaseShards(const meta::CollectionMetadata& metadata);
+  bool IsShardInUse(core::ShardId shard_id) const;
+  absl::Status CreateShardSegment(const meta::CollectionMetadata& metadata, uint32_t shard_index);
+  absl::Status DeleteCollectionSegments(const meta::CollectionMetadata& metadata);
+  absl::Status DeleteCollectionSegmentsOnNode(core::CollectionId collection_id,
+                                              core::NodeId node_id);
 
   // Backup / restore engines. Null on a coordinator that doesn't host
   // backups; the public Start* methods return UNIMPLEMENTED in that case.
