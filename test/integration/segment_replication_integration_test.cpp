@@ -6,7 +6,11 @@
 #include <doctest/doctest.h>
 #include <grpcpp/grpcpp.h>
 #include <chrono>
+#include <cstdint>
+#include <map>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/coordinator/node_registry.h"
@@ -21,6 +25,7 @@
 #include "storage/segment/segment_manager.h"
 #include "support/cluster_tls.h"
 #include "support/temp_dir.h"
+#include "support/vectors.h"
 #include "vectordb.grpc.pb.h"
 
 namespace gvdb::test {
@@ -152,6 +157,32 @@ TEST_CASE_FIXTURE(SegmentReplicationIntegrationTest,
 // Read Repair Integration Test
 // ============================================================================
 
+constexpr core::Dimension kDimension = 8;
+
+// The stores of the primary and of the replica of one shard.
+struct ShardStores {
+  storage::ISegmentStore& primary;
+  storage::ISegmentStore& replica;
+};
+
+// A vector that has `value` in every dimension.
+core::Vector VectorOf(float value) { return core::Vector(std::vector<float>(kDimension, value)); }
+
+std::vector<core::Vector> VectorsOf(float value, size_t count) {
+  return std::vector<core::Vector>(count, VectorOf(value));
+}
+
+// The first value of each vector of the segment, by vector ID.
+std::map<uint64_t, float> ValuesOf(const storage::Segment& segment) {
+  std::map<uint64_t, float> values;
+  for (const auto& id : segment.GetAllVectorIds()) {
+    const auto found = segment.GetVectors({id}, /*include_metadata=*/false);
+    REQUIRE_EQ(found.found_vectors.size(), 1);
+    values[core::ToUInt64(id)] = found.found_vectors[0][0];
+  }
+  return values;
+}
+
 class ReadRepairIntegrationTest {
  public:
   ReadRepairIntegrationTest() {
@@ -255,6 +286,16 @@ class ReadRepairIntegrationTest {
     replica_segment_store_->Clear();
   }
 
+  // Node 1 has the first store and node 2 the second one.
+  ShardStores StoresOf(const std::string& collection, size_t shard_index) {
+    const auto metadata = coordinator_->GetCollectionMetadata(collection);
+    REQUIRE(metadata.ok());
+    const auto primary = shard_manager_->GetPrimaryNode(metadata->shard_ids.at(shard_index));
+    REQUIRE(primary.ok());
+    if (*primary == core::MakeNodeId(1)) return {*primary_segment_store_, *replica_segment_store_};
+    return {*replica_segment_store_, *primary_segment_store_};
+  }
+
   ScopedTempDir dir_{"gvdb_read_repair"};
   std::unique_ptr<index::IndexFactory> index_factory_;
   std::shared_ptr<cluster::ShardManager> shard_manager_;
@@ -276,69 +317,48 @@ class ReadRepairIntegrationTest {
   std::string replica_addr_;
 };
 
-TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "ReadRepairFixesDivergentReplica") {
-  // 1. Create collection with replication_factor=2
-  //    The coordinator creates the segment on the primary node via RPC.
-  auto coll_result = coordinator_->CreateCollection("repair_collection", 64, core::MetricType::L2,
-                                                    core::IndexType::FLAT, 2);
-  REQUIRE(coll_result.ok());
-  auto coll_id = *coll_result;
+// The coordinator makes the replica of each shard equal to its primary.
+TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "The repair makes a replica equal to its primary") {
+  const auto collection_id = coordinator_->CreateCollection(
+      "repair", kDimension, core::MetricType::L2, core::IndexType::FLAT, /*replication_factor=*/2);
+  REQUIRE(collection_id.ok());
+  auto [primary, replica] = StoresOf("repair", 0);
+  const auto segment_id = core::ShardSegmentId(*collection_id, 0);
+  const auto segment = primary.GetSegment(segment_id);
+  REQUIRE_NE(segment, nullptr);
 
-  // Determine which node is primary and which is replica for shard 0
-  auto metadata = coordinator_->GetCollectionMetadata("repair_collection");
-  REQUIRE(metadata.ok());
-  auto shard_id = metadata->shard_ids[0];
-  auto primary_node = *shard_manager_->GetPrimaryNode(shard_id);
-  auto replicas = *shard_manager_->GetReplicaNodes(shard_id);
-  REQUIRE_FALSE(replicas.empty());
-  auto replica_node = replicas[0];
+  // The replica gets its first copy.
+  REQUIRE(segment->AddVectors(VectorsOf(1, 3), SequentialIds(3)).ok());
+  coordinator_->RunConsistencyCheck();
+  REQUIRE_NE(replica.GetSegment(segment_id), nullptr);
+  REQUIRE_EQ(ValuesOf(*replica.GetSegment(segment_id)), ValuesOf(*segment));
 
-  // Map node IDs to segment managers based on which gRPC server they run
-  // Node 1 → primary_segment_store_ (first server)
-  // Node 2 → replica_segment_store_ (second server)
-  auto* node1_sm = primary_segment_store_.get();
-  auto* node2_sm = replica_segment_store_.get();
-  auto* primary_sm = (core::ToUInt32(primary_node) == 1) ? node1_sm : node2_sm;
-  auto* replica_sm = (core::ToUInt32(replica_node) == 1) ? node1_sm : node2_sm;
-
-  // 2. The coordinator's CreateCollection already created the segment on the
-  //    primary via CreateSegment RPC. Create it on the replica too (simulating
-  //    initial replication that happened before the crash).
-  core::SegmentId seg_id = core::ShardSegmentId(coll_id, 0);
-
-  // Primary already has the segment from CreateCollection. Verify.
-  auto primary_seg = primary_sm->GetSegment(seg_id);
-  REQUIRE_NE(primary_seg, nullptr);
-
-  // Replica does NOT have the segment, simulates a node that crashed before
-  // initial replication completed, or a new node joining.
-  CHECK(replica_sm->GetSegment(seg_id) == nullptr);
-
-  // 3. Insert vectors on primary ONLY (simulate writes during replica downtime)
-  std::vector<core::Vector> vectors;
-  std::vector<core::VectorId> ids;
-  for (int i = 0; i < 20; i++) {
-    std::vector<float> data(64, static_cast<float>(i));
-    vectors.emplace_back(data);
-    ids.push_back(core::MakeVectorId(i + 1));
+  SUBCASE("after new vectors") {
+    REQUIRE(segment->AddVectors(VectorsOf(2, 4), SequentialIds(4, 4)).ok());
   }
-  REQUIRE(primary_seg->AddVectors(vectors, ids).ok());
-  CHECK_EQ(primary_seg->GetVectorCount(), 20);
-
-  // 4. Run consistency check, coordinator detects divergence and repairs
+  SUBCASE("after a change that keeps the number of vectors") {
+    REQUIRE(segment->UpsertVectors({VectorOf(9)}, {core::MakeVectorId(2)}, {}).ok());
+  }
+  SUBCASE("after the delete of every vector") {
+    REQUIRE(segment->DeleteVectors(SequentialIds(3)).ok());
+  }
+  SUBCASE("after the shard got a second segment") {
+    const auto second =
+        primary.GetWritableSegment(*collection_id, 0, storage::Segment::kMaxSegmentSize);
+    REQUIRE_NE(second, nullptr);
+    REQUIRE_NE(second, segment);
+    REQUIRE(second->AddVectors(VectorsOf(3, 5), SequentialIds(5, 100)).ok());
+  }
   coordinator_->RunConsistencyCheck();
 
-  // 5. After repair, the replica should have received the full segment via RPC.
-  //    ReplicateSegmentData calls GetSegment on primary → ReplicateSegment on replica.
-  //    The replicated segment may have a different ID (AddReplicatedSegment).
-  auto replica_segments = replica_sm->GetCollectionSegments(coll_id);
-  uint64_t replica_total = 0;
-  for (auto& sid : replica_segments) {
-    auto seg = replica_sm->GetSegment(sid);
-    if (seg) replica_total += seg->GetVectorCount();
+  const auto expected = primary.GetShardSegments(*collection_id, 0);
+  CHECK_EQ(replica.GetShardSegments(*collection_id, 0).size(), expected.size());
+  for (const auto id : expected) {
+    CAPTURE(core::ToUInt32(id));
+    const auto copy = replica.GetSegment(id);
+    REQUIRE_NE(copy, nullptr);
+    CHECK_EQ(ValuesOf(*copy), ValuesOf(*primary.GetSegment(id)));
   }
-
-  CHECK_EQ(replica_total, 20);
 }
 
 }  // namespace gvdb::test

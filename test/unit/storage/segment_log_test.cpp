@@ -14,6 +14,7 @@
 #include <fstream>
 #include <memory>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -400,6 +401,61 @@ TEST_CASE("A dropped growing segment does not come back") {
               .ok());
   Add(f.segment(), 2);
   CHECK_EQ(Values(f.Restart(), {1, 2}), std::vector<float>{0, 2});
+}
+
+TEST_CASE("Each change of a segment gives it a new version") {
+  LogFixture f;
+  CHECK_EQ(f.segment().GetVersion(), 0);
+  std::set<uint64_t> versions{0};
+  const auto check_new_version = [&] {
+    CHECK(versions.insert(f.segment().GetVersion()).second);
+    // A replica compares the versions, also after a restart of a node.
+    CHECK_EQ(f.AfterKill().GetVersion(), f.segment().GetVersion());
+  };
+  Add(f.segment(), 1);
+  check_new_version();
+  REQUIRE(f.segment().UpsertVectors({VectorOf(2)}, {Id(1)}, {}).ok());
+  check_new_version();
+  REQUIRE(f.segment().UpdateMetadata(Id(1), Color("red"), /*merge=*/false).ok());
+  check_new_version();
+  REQUIRE(f.segment().DeleteVectors({Id(1)}).ok());
+  check_new_version();
+
+  // Calls that change nothing.
+  const uint64_t version = f.segment().GetVersion();
+  REQUIRE(f.segment().DeleteVectors({Id(1)}).ok());
+  CHECK_FALSE(f.segment().UpdateMetadata(Id(1), Color("red"), /*merge=*/false).ok());
+  CHECK_EQ(f.segment().GetVersion(), version);
+}
+
+TEST_CASE("Two copies of a segment have the same version after they delete expired vectors") {
+  LogFixture f;
+  Add(f.segment(), 1);
+  REQUIRE(
+      f.segment().AddVectors({VectorOf(2)}, {Id(2)}, {{2, Segment::NowEpochSeconds() - 1}}).ok());
+  const auto bytes = f.segment().SerializeToBytes();
+  REQUIRE(bytes.ok());
+  const auto copy = Segment::DeserializeFromBytes(*bytes);
+  REQUIRE(copy.ok());
+  CHECK_EQ((*copy)->GetVersion(), f.segment().GetVersion());
+
+  CHECK_EQ(f.segment().SweepExpired(), 1);
+  CHECK_EQ(f.segment().GetVectorCount(), 1);
+  CHECK_EQ((*copy)->GetVersion(), f.segment().GetVersion());
+  CHECK_EQ(f.Restart().GetVersion(), (*copy)->GetVersion());
+}
+
+TEST_CASE("A flushed segment has its version after a restart") {
+  LogFixture f;
+  Add(f.segment(), 1);
+  const uint64_t version = f.segment().GetVersion();
+  core::IndexConfig config;
+  config.index_type = core::IndexType::FLAT;
+  config.dimension = kDimension;
+  config.metric_type = core::MetricType::L2;
+  REQUIRE(f.store().SealSegment(kSegment, config).ok());
+  REQUIRE(f.store().FlushSegment(kSegment).ok());
+  CHECK_EQ(f.Restart().GetVersion(), version);
 }
 
 TEST_CASE("A copy of a growing segment has the same shard and index type") {

@@ -546,11 +546,14 @@ func (x *RebalanceShardsResponse) GetMessage() string {
 }
 
 type SegmentInfo struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SegmentId     uint64                 `protobuf:"varint,1,opt,name=segment_id,json=segmentId,proto3" json:"segment_id,omitempty"`
-	CollectionId  uint32                 `protobuf:"varint,2,opt,name=collection_id,json=collectionId,proto3" json:"collection_id,omitempty"`
-	ShardId       uint32                 `protobuf:"varint,3,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
-	VectorCount   uint64                 `protobuf:"varint,4,opt,name=vector_count,json=vectorCount,proto3" json:"vector_count,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	SegmentId    uint64                 `protobuf:"varint,1,opt,name=segment_id,json=segmentId,proto3" json:"segment_id,omitempty"`
+	CollectionId uint32                 `protobuf:"varint,2,opt,name=collection_id,json=collectionId,proto3" json:"collection_id,omitempty"`
+	ShardId      uint32                 `protobuf:"varint,3,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
+	VectorCount  uint64                 `protobuf:"varint,4,opt,name=vector_count,json=vectorCount,proto3" json:"vector_count,omitempty"`
+	// Each change of the content gives the segment a new random version, and a
+	// copy has the version of its source. 0 means that there was no change yet.
+	Version       uint64 `protobuf:"varint,9,opt,name=version,proto3" json:"version,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -609,6 +612,13 @@ func (x *SegmentInfo) GetShardId() uint32 {
 func (x *SegmentInfo) GetVectorCount() uint64 {
 	if x != nil {
 		return x.VectorCount
+	}
+	return 0
+}
+
+func (x *SegmentInfo) GetVersion() uint64 {
+	if x != nil {
+		return x.Version
 	}
 	return 0
 }
@@ -772,9 +782,10 @@ func (x *GetSegmentRequest) GetSegmentId() uint64 {
 }
 
 type ListSegmentsRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	CollectionId  uint32                 `protobuf:"varint,1,opt,name=collection_id,json=collectionId,proto3" json:"collection_id,omitempty"` // 0 means all collections
-	ShardId       uint32                 `protobuf:"varint,2,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`                // 0 means all shards
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	CollectionId uint32                 `protobuf:"varint,1,opt,name=collection_id,json=collectionId,proto3" json:"collection_id,omitempty"` // 0 means all collections
+	// The shard of the collection, as in SegmentInfo. Without it, all shards.
+	ShardId       *uint32 `protobuf:"varint,2,opt,name=shard_id,json=shardId,proto3,oneof" json:"shard_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -817,8 +828,8 @@ func (x *ListSegmentsRequest) GetCollectionId() uint32 {
 }
 
 func (x *ListSegmentsRequest) GetShardId() uint32 {
-	if x != nil {
-		return x.ShardId
+	if x != nil && x.ShardId != nil {
+		return *x.ShardId
 	}
 	return 0
 }
@@ -3514,13 +3525,14 @@ const file_internal_proto_rawDesc = "" +
 	"\rcollection_id\x18\x01 \x01(\rR\fcollectionId\"V\n" +
 	"\x17RebalanceShardsResponse\x12!\n" +
 	"\fshards_moved\x18\x01 \x01(\rR\vshardsMoved\x12\x18\n" +
-	"\amessage\x18\x02 \x01(\tR\amessage\"\xc3\x01\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\"\xdd\x01\n" +
 	"\vSegmentInfo\x12\x1d\n" +
 	"\n" +
 	"segment_id\x18\x01 \x01(\x04R\tsegmentId\x12#\n" +
 	"\rcollection_id\x18\x02 \x01(\rR\fcollectionId\x12\x19\n" +
 	"\bshard_id\x18\x03 \x01(\rR\ashardId\x12!\n" +
-	"\fvector_count\x18\x04 \x01(\x04R\vvectorCountJ\x04\b\x05\x10\tR\n" +
+	"\fvector_count\x18\x04 \x01(\x04R\vvectorCount\x12\x18\n" +
+	"\aversion\x18\t \x01(\x04R\aversionJ\x04\b\x05\x10\tR\n" +
 	"size_bytesR\tis_sealedR\n" +
 	"created_atR\tsealed_at\"\x87\x01\n" +
 	"\vSegmentPart\x12C\n" +
@@ -3533,10 +3545,11 @@ const file_internal_proto_rawDesc = "" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"2\n" +
 	"\x11GetSegmentRequest\x12\x1d\n" +
 	"\n" +
-	"segment_id\x18\x01 \x01(\x04R\tsegmentId\"U\n" +
+	"segment_id\x18\x01 \x01(\x04R\tsegmentId\"g\n" +
 	"\x13ListSegmentsRequest\x12#\n" +
-	"\rcollection_id\x18\x01 \x01(\rR\fcollectionId\x12\x19\n" +
-	"\bshard_id\x18\x02 \x01(\rR\ashardId\"T\n" +
+	"\rcollection_id\x18\x01 \x01(\rR\fcollectionId\x12\x1e\n" +
+	"\bshard_id\x18\x02 \x01(\rH\x00R\ashardId\x88\x01\x01B\v\n" +
+	"\t_shard_id\"T\n" +
 	"\x14ListSegmentsResponse\x12<\n" +
 	"\bsegments\x18\x01 \x03(\v2 .gvdb.proto.internal.SegmentInfoR\bsegments\"K\n" +
 	"\x14DeleteSegmentRequest\x12\x1d\n" +
@@ -3919,6 +3932,7 @@ func file_internal_proto_init() {
 		return
 	}
 	file_vectordb_proto_init()
+	file_internal_proto_msgTypes[11].OneofWrappers = []any{}
 	file_internal_proto_msgTypes[18].OneofWrappers = []any{
 		(*GetCollectionMetadataRequest_CollectionId)(nil),
 		(*GetCollectionMetadataRequest_CollectionName)(nil),

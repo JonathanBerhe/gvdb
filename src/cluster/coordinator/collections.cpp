@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <mutex>
+#include <optional>
 #include <ranges>
 #include <set>
 #include <unordered_map>
@@ -198,7 +199,7 @@ absl::Status Coordinator::DeleteCollectionSegments(const meta::CollectionMetadat
 
   absl::Status result = absl::OkStatus();
   for (const auto& node_id : nodes) {
-    auto status = DeleteCollectionSegmentsOnNode(metadata.collection_id, node_id);
+    auto status = DeleteSegmentsOnNode(metadata.collection_id, std::nullopt, node_id);
     if (status.ok()) continue;
     result.Update(absl::Status(
         status.code(),
@@ -208,22 +209,31 @@ absl::Status Coordinator::DeleteCollectionSegments(const meta::CollectionMetadat
   return result;
 }
 
-absl::Status Coordinator::DeleteCollectionSegmentsOnNode(core::CollectionId collection_id,
-                                                         core::NodeId node_id) {
+absl::StatusOr<proto::internal::ListSegmentsResponse> Coordinator::ListSegmentsOnNode(
+    core::CollectionId collection_id, std::optional<uint32_t> shard_index, core::NodeId node_id) {
   auto* client = GetOrCreateDataNodeClient(node_id);
   if (!client) return absl::UnavailableError("no connection");
 
+  proto::internal::ListSegmentsRequest request;
+  request.set_collection_id(core::ToUInt32(collection_id));
+  if (shard_index) request.set_shard_id(*shard_index);
+  proto::internal::ListSegmentsResponse response;
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + kSegmentRpcTimeout);
+  RETURN_IF_ERROR(rpc::FromGrpcStatus(client->ListSegments(&context, request, &response)));
+  return response;
+}
+
+absl::Status Coordinator::DeleteSegmentsOnNode(core::CollectionId collection_id,
+                                               std::optional<uint32_t> shard_index,
+                                               core::NodeId node_id) {
   // The node also holds segments that the coordinator does not know: the ones
   // that replaced a full segment, and the copies of a replica.
-  proto::internal::ListSegmentsRequest list_request;
-  list_request.set_collection_id(core::ToUInt32(collection_id));
-  proto::internal::ListSegmentsResponse list_response;
-  grpc::ClientContext list_context;
-  list_context.set_deadline(std::chrono::system_clock::now() + kSegmentRpcTimeout);
-  RETURN_IF_ERROR(
-      rpc::FromGrpcStatus(client->ListSegments(&list_context, list_request, &list_response)));
+  ASSIGN_OR_RETURN(const auto segments, ListSegmentsOnNode(collection_id, shard_index, node_id));
+  auto* client = GetOrCreateDataNodeClient(node_id);
+  if (!client) return absl::UnavailableError("no connection");
 
-  for (const auto& segment : list_response.segments()) {
+  for (const auto& segment : segments.segments()) {
     proto::internal::DeleteSegmentRequest request;
     request.set_segment_id(segment.segment_id());
     request.set_force(true);

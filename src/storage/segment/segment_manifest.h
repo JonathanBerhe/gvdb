@@ -20,6 +20,7 @@ struct ManifestEntry {
   int32_t metric = 0;      // MetricType as int
   int32_t index_type = 0;  // IndexType as int
   uint64_t vector_count = 0;
+  uint64_t version = 0;  // Segment::GetVersion
   uint64_t size_bytes = 0;
   std::string uploaded_at;  // ISO 8601
 };

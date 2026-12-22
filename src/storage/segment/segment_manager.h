@@ -84,6 +84,9 @@ class SegmentManager : public ISegmentStore {
 
   [[nodiscard]] absl::Status AddReplicatedSegment(std::unique_ptr<Segment> segment) override;
 
+  [[nodiscard]] absl::Status ReplaceSegment(std::unique_ptr<Segment> segment,
+                                            absl::FunctionRef<absl::Status()> check) override;
+
   [[nodiscard]] core::SegmentId NewSegmentId() override;
 
   // ========== Data Operations ==========
@@ -121,7 +124,7 @@ class SegmentManager : public ISegmentStore {
   [[nodiscard]] std::vector<core::SegmentId> GetShardSegments(core::CollectionId collection_id,
                                                               uint32_t shard_index) const override;
 
-  [[nodiscard]] std::vector<SegmentVectorCount> CountVectors() const override;
+  [[nodiscard]] std::vector<SegmentSummary> ListSegments() const override;
 
   [[nodiscard]] size_t GetSegmentCount() const override;
 
@@ -147,7 +150,13 @@ class SegmentManager : public ISegmentStore {
   // Gives a growing segment its log, before the segment takes its first
   // change in this store. Does nothing for a segment in another state, or
   // when the store forgets growing segments.
+  //
+  // WriteLog writes the log under a temporary name, and ActivateLog gives it
+  // the name that a load reads. Between the two, the log of an older segment
+  // with the same id is still there. StartLog does both.
   [[nodiscard]] absl::Status StartLog(Segment& segment);
+  [[nodiscard]] absl::Status WriteLog(Segment& segment);
+  [[nodiscard]] absl::Status ActivateLog(Segment& segment);
 
   // Puts the changes of all growing segments on the disk.
   void SyncLogs();
@@ -167,6 +176,9 @@ class SegmentManager : public ISegmentStore {
 
   // Thread safety
   mutable std::shared_mutex mutex_;
+  // One segment is installed at a time, because two copies of a segment write
+  // the same temporary log. Taken before mutex_.
+  std::mutex install_mutex_;
 
   // The id of the next segment that this store makes itself.
   uint32_t next_segment_id_;

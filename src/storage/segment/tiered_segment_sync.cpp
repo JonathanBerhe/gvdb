@@ -28,14 +28,13 @@ constexpr auto kMaxRetryDelay = std::chrono::minutes(5);
 // than Warn so operators notice segments that are not reaching the cold tier.
 constexpr uint32_t kUploadErrorThreshold = 5;
 
-// True when the entry describes this segment. An uploaded segment is sealed,
-// so its vectors do not change after the upload.
+// True when the entry describes this segment.
 bool DescribesSegment(const ManifestEntry& entry, const Segment& segment) {
   return entry.collection_id == core::ToUInt32(segment.GetCollectionId()) &&
          entry.shard_index == segment.GetShardIndex() &&
          static_cast<core::Dimension>(entry.dimension) == segment.GetDimension() &&
          static_cast<core::MetricType>(entry.metric) == segment.GetMetric() &&
-         entry.vector_count == segment.GetVectorCount();
+         entry.version == segment.GetVersion();
 }
 
 }  // namespace
@@ -95,6 +94,7 @@ absl::Status TieredSegmentManager::UploadSegmentToS3(core::SegmentId id) {
   entry.metric = static_cast<int32_t>(seg->GetMetric());
   entry.index_type = static_cast<int32_t>(seg->GetIndexType());
   entry.vector_count = seg->GetVectorCount();
+  entry.version = seg->GetVersion();
   // Approximate size
   entry.size_bytes = seg->GetVectorCount() * seg->GetDimension() * sizeof(float);
 
@@ -111,8 +111,8 @@ absl::Status TieredSegmentManager::UploadSegmentToS3(core::SegmentId id) {
   {
     std::unique_lock lock(remote_mutex_);
     remote_segments_[seg_key] = RemoteSegmentInfo{
-        seg->GetCollectionId(), seg->GetShardIndex(),  seg->GetDimension(), seg->GetMetric(),
-        seg->GetIndexType(),    seg->GetVectorCount(), entry.size_bytes};
+        seg->GetCollectionId(), seg->GetShardIndex(), seg->GetDimension(), seg->GetMetric(),
+        seg->GetIndexType(),    entry.vector_count,   entry.version,       entry.size_bytes};
   }
 
   // Segment uploaded successfully
@@ -342,6 +342,7 @@ absl::Status TieredSegmentManager::LoadManifestLocked() {
                           static_cast<core::MetricType>(e.metric),
                           static_cast<core::IndexType>(e.index_type),
                           e.vector_count,
+                          e.version,
                           e.size_bytes};
   }
   manifest_json_ = std::move(*manifest);

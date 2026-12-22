@@ -13,7 +13,7 @@ proto::internal::VectorCounts CountPrimaryVectors(const storage::ISegmentStore& 
                                                   const PrimaryTermTracker& tracker) {
   proto::internal::VectorCounts counts;
   auto& by_collection = *counts.mutable_by_collection();
-  for (const auto& segment : store.CountVectors()) {
+  for (const auto& segment : store.ListSegments()) {
     if (!tracker.Get(segment.shard_index).is_primary) continue;
     by_collection[core::ToUInt32(segment.collection_id)] += segment.vectors;
   }

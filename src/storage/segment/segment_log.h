@@ -46,6 +46,8 @@ struct SegmentChange {
   // By vector id. Null means that there are none.
   const SparseVectorMap* sparse = nullptr;
   const ExpiryMap* expiry = nullptr;
+  // The version of the segment after the change, see Segment::GetVersion.
+  uint64_t version = 0;
 };
 
 // What a log says about its segment.
@@ -56,6 +58,8 @@ struct SegmentLogHeader {
   core::Dimension dimension = 0;
   core::MetricType metric = core::MetricType::L2;
   core::IndexType index_type = core::IndexType::FLAT;
+  // The version of the segment that the log starts with.
+  uint64_t version = 0;
 };
 
 // ============================================================================
@@ -112,6 +116,11 @@ class SegmentLog {
   // records replace or remove older ones. The owner then makes a new log from
   // the segment. The size doubles between two calls that return true.
   [[nodiscard]] bool NeedsRewrite() const;
+
+  // Gives the file another name in the same folder, and replaces a file that
+  // has the name. The name is safe from a power loss after the next Sync. No
+  // other thread can use the log during the call.
+  [[nodiscard]] absl::Status Rename(const std::string& path);
 
   // Waits until the log doubles again, after a rewrite that failed.
   void PostponeRewrite() { base_size_ = size_; }

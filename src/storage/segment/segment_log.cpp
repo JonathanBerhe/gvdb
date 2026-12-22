@@ -29,7 +29,7 @@ namespace gvdb::storage {
 namespace {
 
 // The last character is the version of the format.
-constexpr std::string_view kMark = "GVDBLOG2";
+constexpr std::string_view kMark = "GVDBLOG3";
 constexpr size_t kFrameBytes = sizeof(uint64_t) + sizeof(uint32_t);
 
 absl::Status FileError(std::string_view what, const std::string& path) {
@@ -71,6 +71,7 @@ std::string EncodeHeader(const SegmentLogHeader& header) {
   Write(out, header.dimension);
   Write(out, header.metric);
   Write(out, header.index_type);
+  Write(out, header.version);
   return std::move(out).str();
 }
 
@@ -83,6 +84,7 @@ absl::StatusOr<SegmentLogHeader> DecodeHeader(std::string payload) {
   header.dimension = Read<core::Dimension>(in);
   header.metric = Read<core::MetricType>(in);
   header.index_type = Read<core::IndexType>(in);
+  header.version = Read<uint64_t>(in);
   if (!in || header.dimension == 0) return absl::DataLossError("the header is not valid");
   return header;
 }
@@ -90,6 +92,7 @@ absl::StatusOr<SegmentLogHeader> DecodeHeader(std::string payload) {
 std::string EncodeChange(const SegmentChange& change) {
   std::ostringstream out;
   Write(out, change.kind);
+  Write(out, change.version);
   Write(out, uint64_t{change.ids.size()});
   out.write(reinterpret_cast<const char*>(change.ids.data()),
             static_cast<std::streamsize>(change.ids.size_bytes()));
@@ -128,6 +131,7 @@ std::string EncodeChange(const SegmentChange& change) {
 // The data of a change that comes from a log.
 struct DecodedChange {
   SegmentChangeKind kind = SegmentChangeKind::kAdd;
+  uint64_t version = 0;
   std::vector<core::VectorId> ids;
   std::vector<core::Vector> vectors;
   std::vector<core::Metadata> metadata;
@@ -140,6 +144,7 @@ absl::StatusOr<DecodedChange> DecodeChange(std::string payload, core::Dimension 
   std::istringstream in(std::move(payload));
   DecodedChange change;
   const auto kind = Read<uint8_t>(in);
+  change.version = Read<uint64_t>(in);
 
   change.ids.resize(ReadCount(in, payload_bytes, sizeof(core::VectorId)));
   in.read(reinterpret_cast<char*>(change.ids.data()),
@@ -302,7 +307,8 @@ absl::StatusOr<std::shared_ptr<SegmentLog>> SegmentLog::Open(
                  .vectors = change.vectors,
                  .metadata = change.metadata,
                  .sparse = &change.sparse,
-                 .expiry = &change.expiry});
+                 .expiry = &change.expiry,
+                 .version = change.version});
     }
   }
 
@@ -368,6 +374,18 @@ absl::Status SegmentLog::Sync() {
     dirty_ = true;
     return FileError("Cannot sync", path_);
   }
+  return absl::OkStatus();
+}
+
+absl::Status SegmentLog::Rename(const std::string& path) {
+  std::error_code ec;
+  std::filesystem::rename(path_, path, ec);
+  if (ec) {
+    return absl::InternalError(
+        absl::StrCat("Cannot rename ", path_, " to ", path, ": ", ec.message()));
+  }
+  path_ = path;
+  name_dirty_ = true;
   return absl::OkStatus();
 }
 

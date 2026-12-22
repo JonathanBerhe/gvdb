@@ -11,6 +11,7 @@
 #include <initializer_list>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/coordinator/internal_client.h"
@@ -554,6 +555,61 @@ TEST_CASE_FIXTURE(DistributedDataNodeTest, "ReplicateSegmentBetweenNodes") {
   INFO("Replicated segment not found on node 2");
   REQUIRE_NE(replicated_segment, nullptr);
   CHECK_EQ(replicated_segment->GetVectorCount(), 3);
+}
+
+TEST_CASE_FIXTURE(DistributedDataNodeTest, "Only a replica takes a new copy of a segment") {
+  proto::internal::NodeInfo node;
+  node.set_node_id(200);
+  node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+  node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
+  node.set_grpc_address(StartSecondDataNode(&dn2_tracker_));
+  node_registry_->UpdateNode(node);
+
+  // Both nodes have the segment, with other vectors.
+  const auto id = core::ShardSegmentId(core::MakeCollectionId(7), 0);
+  for (const auto& [store, count] : {std::pair(dn_segment_store_, 5), {dn2_segment_store_, 3}}) {
+    REQUIRE(store
+                ->CreateSegmentWithId(id, core::MakeCollectionId(7), 4, core::MetricType::L2,
+                                      core::IndexType::FLAT)
+                .ok());
+    REQUIRE(store->WriteVectors(id, RandomVectors(count, 4), SequentialIds(count)).ok());
+  }
+  const auto copy_segment = [&] {
+    return coordinator_->ReplicateSegmentData(id, core::MakeNodeId(100), core::MakeNodeId(200));
+  };
+
+  // A failover made the second node the primary while the copy was on its way.
+  REQUIRE(dn2_tracker_.RecordPrimary(0, 1));
+  const auto refused = copy_segment();
+  CHECK(refused.message().contains("this node is the primary of shard 0"));
+  CHECK_EQ(dn2_segment_store_->GetSegment(id)->GetVectorCount(), 3);
+
+  REQUIRE(dn2_tracker_.RecordNotPrimary(0, 2));
+  bool sealed = false;
+  SUBCASE("a growing segment") {}
+  SUBCASE("a sealed segment") {
+    sealed = true;
+    core::IndexConfig config;
+    config.index_type = core::IndexType::FLAT;
+    config.dimension = 4;
+    config.metric_type = core::MetricType::L2;
+    REQUIRE(dn_segment_store_->SealSegment(id, config).ok());
+  }
+  const auto status = copy_segment();
+  INFO(status.message());
+  REQUIRE(status.ok());
+
+  // The copy is on the disk of the second node too.
+  storage::SegmentManager restarted((dir_ / "data_node_2").string(), index_factory_.get());
+  REQUIRE(restarted.LoadAllSegments().ok());
+  for (storage::ISegmentStore* store :
+       {dn2_segment_store_.get(), static_cast<storage::ISegmentStore*>(&restarted)}) {
+    const auto copy = store->GetSegment(id);
+    REQUIRE_NE(copy, nullptr);
+    CHECK_EQ(copy->GetVectorCount(), 5);
+    CHECK_EQ(copy->GetVersion(), dn_segment_store_->GetSegment(id)->GetVersion());
+    CHECK_EQ(copy->HasIndex(), sealed);
+  }
 }
 
 TEST_CASE_FIXTURE(DistributedDataNodeTest, "A segment of several megabytes moves between nodes") {

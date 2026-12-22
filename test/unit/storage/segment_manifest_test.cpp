@@ -5,6 +5,9 @@
 
 #include <doctest/doctest.h>
 
+#include <cstdint>
+#include <limits>
+
 namespace gvdb::storage {
 namespace {
 
@@ -32,10 +35,14 @@ TEST_CASE("SerializeAndDeserialize") {
       MakeEntry(3, 200, 500),
   };
 
+  // A version uses all 64 bits.
+  entries[0].version = std::numeric_limits<uint64_t>::max();
+
   auto json = SegmentManifest::Serialize(entries);
   auto result = SegmentManifest::Deserialize(json);
   REQUIRE(result.ok());
   REQUIRE_EQ(result->size(), 3);
+  CHECK_EQ((*result)[0].version, std::numeric_limits<uint64_t>::max());
 
   CHECK_EQ((*result)[0].segment_id, 1);
   CHECK_EQ((*result)[0].collection_id, 100);
