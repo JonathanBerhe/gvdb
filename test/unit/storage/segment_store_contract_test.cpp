@@ -106,7 +106,7 @@ TEST_CASE_TEMPLATE("SegmentStore contract: CreateSegment adds a growing segment"
   REQUIRE(segment_id.ok());
   CHECK_EQ(f.store().GetSegmentCount(), 1);
 
-  auto* segment = f.store().GetSegment(*segment_id);
+  auto segment = f.store().GetSegment(*segment_id);
   REQUIRE_NE(segment, nullptr);
   CHECK_EQ(segment->GetState(), core::SegmentState::GROWING);
 }
@@ -119,7 +119,7 @@ TEST_CASE_TEMPLATE("SegmentStore contract: WriteVectors then ReadVectors", F,
   auto ids = test::SequentialIds(50);
   REQUIRE(f.store().WriteVectors(segment_id, vectors, ids).ok());
 
-  auto* segment = f.store().GetSegment(segment_id);
+  auto segment = f.store().GetSegment(segment_id);
   REQUIRE_NE(segment, nullptr);
   auto read =
       segment->ReadVectors({core::MakeVectorId(1), core::MakeVectorId(25), core::MakeVectorId(50)});
@@ -135,7 +135,7 @@ TEST_CASE_TEMPLATE("SegmentStore contract: SealSegment makes the segment sealed 
   REQUIRE(f.store().WriteVectors(segment_id, vectors, test::SequentialIds(100)).ok());
   REQUIRE(f.store().SealSegment(segment_id, FlatIndexConfig()).ok());
 
-  auto* segment = f.store().GetSegment(segment_id);
+  auto segment = f.store().GetSegment(segment_id);
   REQUIRE_NE(segment, nullptr);
   CHECK_EQ(segment->GetState(), core::SegmentState::SEALED);
 
@@ -182,6 +182,39 @@ TEST_CASE_TEMPLATE("SegmentStore contract: DropSegment removes the segment", F,
   REQUIRE(f.store().DropSegment(segment_id).ok());
   CHECK_EQ(f.store().GetSegmentCount(), 0);
   CHECK_EQ(f.store().GetSegment(segment_id), nullptr);
+}
+
+// A request uses a segment without the lock of the store, and a drop of the
+// collection can come at the same time.
+TEST_CASE_TEMPLATE("SegmentStore contract: a dropped segment stays valid for its reader", F,
+                   SEGMENT_STORE_FIXTURES) {
+  F f;
+  const auto segment_id = *f.store().CreateSegment(kCollection, kDimension, kMetric);
+  const auto vectors = test::RandomVectors(100, kDimension, 42);
+  REQUIRE(f.store().WriteVectors(segment_id, vectors, test::SequentialIds(100)).ok());
+
+  std::shared_ptr<Segment> segment;
+  SUBCASE("from GetSegment") { segment = f.store().GetSegment(segment_id); }
+  SUBCASE("from GetWritableSegment") {
+    segment = f.store().GetWritableSegment(kCollection, /*shard_index=*/0, /*required_bytes=*/0);
+  }
+  REQUIRE_NE(segment, nullptr);
+  REQUIRE(f.store().DropSegment(segment_id, /*delete_files=*/true).ok());
+  CHECK_EQ(f.store().GetSegment(segment_id), nullptr);
+
+  CHECK_EQ(segment->GetVectorCount(), 100);
+  auto found = segment->Search(vectors[7], 1);
+  REQUIRE(found.ok());
+  REQUIRE_EQ(found->entries.size(), 1);
+  CHECK_EQ(core::ToUInt64(found->entries[0].id), 8);
+
+  // A write that comes after the drop leaves nothing on the disk.
+  CHECK(
+      segment->AddVectors(test::RandomVectors(1, kDimension, 43), {core::MakeVectorId(101)}).ok());
+  segment.reset();
+  f.Reopen();
+  REQUIRE(f.store().LoadAllSegments().ok());
+  CHECK_EQ(f.store().GetSegmentCount(), 0);
 }
 
 TEST_CASE_TEMPLATE("SegmentStore contract: CountVectors counts each segment", F,
@@ -238,7 +271,7 @@ TEST_CASE_TEMPLATE("SegmentStore contract: LoadAllSegments recovers a flushed se
   REQUIRE(f.store().LoadAllSegments().ok());
   CHECK_EQ(f.store().GetSegmentCount(), 1);
 
-  auto* segment = f.store().GetSegment(segment_id);
+  auto segment = f.store().GetSegment(segment_id);
   REQUIRE_NE(segment, nullptr);
   CHECK_EQ(segment->GetVectorCount(), 3);
   CHECK_EQ(segment->GetVectors(ids, false).found_ids.size(), 3);

@@ -163,7 +163,7 @@ absl::Status RestoreManager::RunShardRestore(const BackupTarget& source,
     // The first segment takes the place of the empty segment that
     // CreateCollection made for the shard. The others get a new id.
     core::SegmentId installed_id = shard_segment_id;
-    const auto* shard_segment = segment_store->GetSegment(shard_segment_id);
+    const auto shard_segment = segment_store->GetSegment(shard_segment_id);
     if (shard_segment == nullptr || shard_segment->GetVectorCount() == 0) {
       (void)segment_store->DropSegment(shard_segment_id, /*delete_files=*/false);
     } else {
@@ -179,7 +179,7 @@ absl::Status RestoreManager::RunShardRestore(const BackupTarget& source,
 
     // A sealed segment becomes a growing one when its index cannot be built,
     // so the state is read after the install.
-    const auto* installed = segment_store->GetSegment(installed_id);
+    const auto installed = segment_store->GetSegment(installed_id);
     const bool installed_growing =
         installed != nullptr && installed->GetState() == core::SegmentState::GROWING;
 

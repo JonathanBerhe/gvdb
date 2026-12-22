@@ -28,7 +28,7 @@ QueryNode::QueryNode(std::shared_ptr<storage::ISegmentStore> segment_store,
 
 absl::Status QueryNode::LoadSegment(core::SegmentId segment_id) {
   // Get segment from storage manager
-  auto* segment = segment_store_->GetSegment(segment_id);
+  auto segment = segment_store_->GetSegment(segment_id);
   if (!segment) {
     return absl::NotFoundError(absl::StrCat("Segment not found: ", core::ToUInt32(segment_id)));
   }
@@ -46,9 +46,7 @@ absl::Status QueryNode::LoadSegment(core::SegmentId segment_id) {
         absl::StrCat("Segment already loaded: ", core::ToUInt32(segment_id)));
   }
 
-  // Load segment (shared_ptr to segment)
-  loaded_segments_[segment_id] = std::shared_ptr<storage::Segment>(
-      segment, [](storage::Segment*) {});  // Non-owning shared_ptr
+  loaded_segments_[segment_id] = std::move(segment);
   memory_used_bytes_ += segment_size;
 
   common::Logger::Instance().Info("Loaded segment {}, memory usage: {} MB / {} MB",

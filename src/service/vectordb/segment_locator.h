@@ -29,18 +29,18 @@ class SegmentLocator {
   // the store tracks for the collection, without duplicates and with the
   // shard primaries first. NotFound when this node has no shard-primary
   // segment of the collection.
-  absl::StatusOr<std::vector<storage::Segment*>> CollectionSegments(
+  absl::StatusOr<std::vector<std::shared_ptr<storage::Segment>>> CollectionSegments(
       const std::string& collection_name);
 
   // Every segment of the collection in the local store, with the rotated
   // ones.
-  [[nodiscard]] std::vector<storage::Segment*> LocalCollectionSegments(
+  [[nodiscard]] std::vector<std::shared_ptr<storage::Segment>> LocalCollectionSegments(
       core::CollectionId collection_id) const;
 
   // The metadata of `id` from the first segment in `segments` that has it,
   // or nullopt when no segment has it.
   [[nodiscard]] static std::optional<core::Metadata> FindMetadata(
-      core::VectorId id, const std::vector<storage::Segment*>& segments);
+      core::VectorId id, const std::vector<std::shared_ptr<storage::Segment>>& segments);
 
  private:
   std::shared_ptr<storage::ISegmentStore> segment_store_;

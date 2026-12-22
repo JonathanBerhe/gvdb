@@ -105,7 +105,7 @@ grpc::Status InternalService::GetSegment(grpc::ServerContext* /*context*/,
       return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Invalid segment_id");
     }
 
-    auto* segment = segment_store_->GetSegment(static_cast<core::SegmentId>(segment_id));
+    auto segment = segment_store_->GetSegment(static_cast<core::SegmentId>(segment_id));
     if (!segment) {
       common::Logger::Instance().Debug("GetSegment: segment={} not found", segment_id);
       return grpc::Status(grpc::StatusCode::NOT_FOUND,
@@ -169,7 +169,7 @@ grpc::Status InternalService::ListSegments(grpc::ServerContext* /*context*/,
     }
 
     for (const auto& seg_id : segment_ids) {
-      auto* segment = segment_store_->GetSegment(seg_id);
+      auto segment = segment_store_->GetSegment(seg_id);
       if (!segment) continue;
 
       auto* info = response->add_segments();
@@ -331,10 +331,10 @@ grpc::Status InternalService::ExecuteShardQuery(
     const uint32_t shard_id = request->shard_id();
 
     // A shard has more than one segment after its first one was full.
-    std::vector<storage::Segment*> segments;
+    std::vector<std::shared_ptr<const storage::Segment>> segments;
     for (const auto& segment_id :
          segment_store_->GetShardSegments(core::MakeCollectionId(collection_id), shard_id)) {
-      if (auto* segment = segment_store_->GetSegment(segment_id)) segments.push_back(segment);
+      if (auto segment = segment_store_->GetSegment(segment_id)) segments.push_back(segment);
     }
     if (segments.empty()) {
       return grpc::Status(grpc::StatusCode::NOT_FOUND,
@@ -351,7 +351,7 @@ grpc::Status InternalService::ExecuteShardQuery(
     core::Vector query(query_data);
 
     // Validate dimension
-    const auto* first = segments.front();
+    const auto& first = segments.front();
     if (query.dimension() != first->GetDimension()) {
       return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
                           absl::StrCat("Query dimension mismatch: expected ", first->GetDimension(),
@@ -379,14 +379,14 @@ grpc::Status InternalService::ExecuteShardQuery(
       const storage::Segment* segment;
     };
     std::vector<Hit> hits;
-    for (const auto* segment : segments) {
+    for (const auto& segment : segments) {
       auto search_result =
           filter ? segment->SearchWithFilter(query, top_k, *filter) : segment->Search(query, top_k);
       if (!search_result.ok()) {
         return grpc::Status(grpc::StatusCode::INTERNAL,
                             std::string(search_result.status().message()));
       }
-      for (const auto& entry : search_result->entries) hits.push_back({entry, segment});
+      for (const auto& entry : search_result->entries) hits.push_back({entry, segment.get()});
     }
     std::ranges::stable_sort(
         hits, [](const Hit& a, const Hit& b) { return a.entry.distance < b.entry.distance; });

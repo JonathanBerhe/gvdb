@@ -66,7 +66,7 @@ absl::Status TieredSegmentManager::UploadSegmentToS3(core::SegmentId id) {
     return absl::AbortedError(absl::StrCat("Segment ", seg_key, " is dropped; upload stopped"));
   };
   if (IsDropping(seg_key)) return dropped();
-  auto* seg = local_->GetSegment(id);
+  auto seg = local_->GetSegment(id);
   if (seg == nullptr) {
     return absl::NotFoundError(absl::StrCat("Segment not found for upload: ", seg_key));
   }
@@ -229,7 +229,7 @@ void TieredSegmentManager::RedriveUnuploadedSegments() {
     std::shared_lock rlock(remote_mutex_);
     for (auto id : local_ids) {
       if (remote_segments_.contains(core::ToUInt32(id))) continue;
-      auto* seg = local_->GetSegment(id);
+      auto seg = local_->GetSegment(id);
       if (seg == nullptr) continue;
       auto state = seg->GetState();
       if (state != core::SegmentState::FLUSHED && state != core::SegmentState::SEALED) {
@@ -329,7 +329,7 @@ absl::Status TieredSegmentManager::LoadManifestLocked() {
     const auto segment_id = static_cast<core::SegmentId>(e.segment_id);
     // A new segment with this id would replace the uploaded one.
     local_->ReserveSegmentId(segment_id);
-    if (const auto* segment = local_->GetSegment(segment_id)) {
+    if (const auto segment = local_->GetSegment(segment_id)) {
       // A segment that differs from its entry needs a new upload, so it
       // does not count as remote.
       if (!DescribesSegment(e, *segment)) continue;

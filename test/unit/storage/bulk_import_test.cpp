@@ -221,7 +221,7 @@ TEST_SUITE("BulkImporter") {
       auto store = segment_store;
       segment_store->SetSealCallback(
           [store](gvdb::core::SegmentId sid, gvdb::core::IndexType idx_type) {
-            auto* seg = store->GetSegment(sid);
+            auto seg = store->GetSegment(sid);
             if (!seg) return;
             auto config = gvdb::core::ResolveAutoIndexConfig(idx_type, seg->GetVectorCount(),
                                                              seg->GetDimension(), seg->GetMetric());

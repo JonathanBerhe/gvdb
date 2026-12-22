@@ -131,6 +131,15 @@ TEST_CASE_FIXTURE(QueryNodeTest, "UnloadSegment succeeds") {
   CHECK_FALSE(query_node_->IsSegmentLoaded(segment_id));
 }
 
+TEST_CASE_FIXTURE(QueryNodeTest, "UnloadSegment succeeds after the store dropped the segment") {
+  const auto segment_id = CreatePopulatedSegment(10);
+  REQUIRE(query_node_->LoadSegment(segment_id).ok());
+  REQUIRE(segment_store_->DropSegment(segment_id, true).ok());
+
+  CHECK(query_node_->UnloadSegment(segment_id).ok());
+  CHECK_EQ(query_node_->GetMemoryUsage(), 0);
+}
+
 TEST_CASE_FIXTURE(QueryNodeTest, "UnloadSegment fails for not-loaded segment") {
   auto fake_id = core::MakeSegmentId(9999);
 
@@ -168,7 +177,7 @@ TEST_CASE_FIXTURE(QueryNodeTest, "Memory tracking increases on load") {
   CHECK_EQ(query_node_->GetMemoryUsage(), 0);
 
   auto segment_id = CreatePopulatedSegment(10);
-  auto* segment = segment_store_->GetSegment(segment_id);
+  auto segment = segment_store_->GetSegment(segment_id);
   REQUIRE(segment != nullptr);
   size_t expected_usage = segment->GetMemoryUsage();
 
@@ -212,7 +221,7 @@ TEST_CASE_FIXTURE(QueryNodeTest, "Eviction when memory limit reached") {
   CHECK(absl::IsResourceExhausted(status1));
 
   // Now use a limit that can fit one segment but not two
-  auto* seg_ptr = segment_store_->GetSegment(seg1);
+  auto seg_ptr = segment_store_->GetSegment(seg1);
   REQUIRE(seg_ptr != nullptr);
   size_t one_seg_size = seg_ptr->GetMemoryUsage();
 

@@ -214,7 +214,7 @@ TEST_CASE_FIXTURE(DistributedDataNodeTest, "CoordinatorCreatesSegmentOnDataNode"
 
   // Verify segment was created on data node (shard 0)
   auto segment_id = core::ShardSegmentId(core::CollectionId(collection_id), 0);
-  auto* segment = dn_segment_store_->GetSegment(segment_id);
+  auto segment = dn_segment_store_->GetSegment(segment_id);
   INFO("Segment not found on data node after CreateCollection");
   REQUIRE_NE(segment, nullptr);
   CHECK_EQ(segment->GetDimension(), 128);
@@ -239,7 +239,7 @@ TEST_CASE_FIXTURE(DistributedDataNodeTest, "CoordinatorCreatesIvfPqAfterFlatDrop
   REQUIRE(flat_status.ok());
 
   auto flat_segment_id = core::ShardSegmentId(core::CollectionId(flat_resp.collection_id()), 0);
-  auto* flat_segment = dn_segment_store_->GetSegment(flat_segment_id);
+  auto flat_segment = dn_segment_store_->GetSegment(flat_segment_id);
   REQUIRE_NE(flat_segment, nullptr);
   CHECK_EQ(flat_segment->GetDimension(), 384);
   CHECK_EQ(flat_segment->GetIndexType(), core::IndexType::FLAT);
@@ -271,7 +271,7 @@ TEST_CASE_FIXTURE(DistributedDataNodeTest, "CoordinatorCreatesIvfPqAfterFlatDrop
   CHECK_NE(ivf_resp.collection_id(), flat_resp.collection_id());
 
   auto ivf_segment_id = core::ShardSegmentId(core::CollectionId(ivf_resp.collection_id()), 0);
-  auto* ivf_segment = dn_segment_store_->GetSegment(ivf_segment_id);
+  auto ivf_segment = dn_segment_store_->GetSegment(ivf_segment_id);
   INFO("IVF_PQ segment not found on data node after CreateCollection");
   REQUIRE_NE(ivf_segment, nullptr);
   CHECK_EQ(ivf_segment->GetDimension(), 384);
@@ -550,7 +550,7 @@ TEST_CASE_FIXTURE(DistributedDataNodeTest, "ReplicateSegmentBetweenNodes") {
   REQUIRE(status.ok());
 
   // Verify data node 2 now has the segment with vectors
-  auto* replicated_segment = dn2_segment_store_->GetSegment(seg_id);
+  auto replicated_segment = dn2_segment_store_->GetSegment(seg_id);
   INFO("Replicated segment not found on node 2");
   REQUIRE_NE(replicated_segment, nullptr);
   CHECK_EQ(replicated_segment->GetVectorCount(), 3);
@@ -579,7 +579,7 @@ TEST_CASE_FIXTURE(DistributedDataNodeTest, "A segment of several megabytes moves
       coordinator_->ReplicateSegmentData(segment_id, core::MakeNodeId(100), core::MakeNodeId(200));
   INFO(status.message());
   REQUIRE(status.ok());
-  const auto* copy = dn2_segment_store_->GetSegment(segment_id);
+  const auto copy = dn2_segment_store_->GetSegment(segment_id);
   REQUIRE_NE(copy, nullptr);
   CHECK_EQ(copy->GetVectorCount(), kVectors);
   auto copied = copy->ReadVectors(SequentialIds(kVectors));
@@ -625,7 +625,7 @@ TEST_CASE_FIXTURE(DistributedDataNodeTest, "The copy of a shard has the vectors 
                                                      core::MakeNodeId(200));
     INFO(status.message());
     REQUIRE(status.ok());
-    const auto* copy = dn2_segment_store_->GetSegment(segment_id);
+    const auto copy = dn2_segment_store_->GetSegment(segment_id);
     REQUIRE_NE(copy, nullptr);
     CHECK_EQ(copy->HeldIds({1, 2, 3, 4, 5, 6}).size(), 3);
     for (const auto id : copy->HeldIds({1, 2, 3, 4, 5, 6})) {

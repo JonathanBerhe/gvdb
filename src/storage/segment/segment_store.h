@@ -53,9 +53,11 @@ class ISegmentStore {
                                                          core::MetricType metric,
                                                          core::IndexType index_type) = 0;
 
-  // Get a segment by ID (returns nullptr if not found)
-  [[nodiscard]] virtual Segment* GetSegment(core::SegmentId id) = 0;
-  [[nodiscard]] virtual const Segment* GetSegment(core::SegmentId id) const = 0;
+  // Get a segment by ID (returns nullptr if not found). The caller shares the
+  // segment with the store, so the segment stays valid when the store drops
+  // it in the meantime.
+  [[nodiscard]] virtual std::shared_ptr<Segment> GetSegment(core::SegmentId id) = 0;
+  [[nodiscard]] virtual std::shared_ptr<const Segment> GetSegment(core::SegmentId id) const = 0;
 
   // Seal a segment (build index, make immutable)
   [[nodiscard]] virtual absl::Status SealSegment(core::SegmentId id,
@@ -99,9 +101,8 @@ class ISegmentStore {
   // moves and deletes the segments of a shard together.
   // If the active segment is full, rotates: creates a new segment,
   // invokes the seal callback for the old one, and returns the new one.
-  [[nodiscard]] virtual Segment* GetWritableSegment(core::CollectionId collection_id,
-                                                    uint32_t shard_index,
-                                                    size_t required_bytes) = 0;
+  [[nodiscard]] virtual std::shared_ptr<Segment> GetWritableSegment(
+      core::CollectionId collection_id, uint32_t shard_index, size_t required_bytes) = 0;
 
   // Run TTL sweep loop: blocks until shutdown. Sweeps expired vectors from
   // GROWING segments at periodic interval.

@@ -87,7 +87,7 @@ class LogFixture {
     return std::make_unique<SegmentManager>(path, &index_factory_, max_segment_size_);
   }
   static Segment& Find(SegmentManager& store) {
-    auto* segment = store.GetSegment(kSegment);
+    auto segment = store.GetSegment(kSegment);
     REQUIRE_NE(segment, nullptr);
     return *segment;
   }
@@ -253,7 +253,7 @@ TEST_CASE("An empty segment and a rotated segment come back") {
   CHECK_EQ(f.Restart().GetVectorCount(), 0);
 
   for (uint64_t id = 1; id <= 4; ++id) Add(f.segment(), id);
-  auto* second = f.store().GetWritableSegment(kCollection, 0, kVectorBytes);
+  auto second = f.store().GetWritableSegment(kCollection, 0, kVectorBytes);
   REQUIRE_NE(second, nullptr);
   const auto second_id = second->GetId();
   REQUIRE(second_id != kSegment);
@@ -404,7 +404,7 @@ TEST_CASE("A dropped growing segment does not come back") {
 
 TEST_CASE("A copy of a growing segment has the same shard and index type") {
   LogFixture f;
-  const auto* source = f.store().GetWritableSegment(kCollection, 2, 0);
+  const auto source = f.store().GetWritableSegment(kCollection, 2, 0);
   REQUIRE_NE(source, nullptr);
   const auto bytes = source->SerializeToBytes();
   REQUIRE(bytes.ok());
@@ -454,7 +454,7 @@ TEST_CASE("A copy of a growing segment is on disk before its first change") {
   }
   store = open();
   REQUIRE(store->LoadAllSegments().ok());
-  const auto* loaded = store->GetSegment(core::MakeSegmentId(5));
+  const auto loaded = store->GetSegment(core::MakeSegmentId(5));
   REQUIRE_NE(loaded, nullptr);
   CHECK_EQ(loaded->GetVectorCount(), 3001);
   CHECK_EQ(Values(*loaded, {1, 1024, 1025, 3000, 4000}),
@@ -537,7 +537,7 @@ TEST_CASE("A log does not grow without limit when the same vectors change") {
 
   store = std::make_unique<SegmentManager>(dir.path().string(), &index_factory);
   REQUIRE(store->LoadAllSegments().ok());
-  const auto* loaded = store->GetSegment(kSegment);
+  const auto loaded = store->GetSegment(kSegment);
   REQUIRE_NE(loaded, nullptr);
   CHECK_EQ(loaded->GetVectorCount(), kVectors);
   CHECK_EQ(Values(*loaded, {1, kVectors}), std::vector<float>{kRounds, kRounds});

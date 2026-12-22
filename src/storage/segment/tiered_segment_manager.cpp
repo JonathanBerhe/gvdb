@@ -63,9 +63,9 @@ absl::Status TieredSegmentManager::CreateSegmentWithId(core::SegmentId segment_i
   return local_->CreateSegmentWithId(segment_id, collection_id, dimension, metric, index_type);
 }
 
-Segment* TieredSegmentManager::GetSegment(core::SegmentId id) {
+std::shared_ptr<Segment> TieredSegmentManager::GetSegment(core::SegmentId id) {
   // Try local first
-  auto* seg = local_->GetSegment(id);
+  auto seg = local_->GetSegment(id);
   if (seg != nullptr) return seg;
 
   // Try lazy load from S3
@@ -75,8 +75,8 @@ Segment* TieredSegmentManager::GetSegment(core::SegmentId id) {
   return local_->GetSegment(id);
 }
 
-const Segment* TieredSegmentManager::GetSegment(core::SegmentId id) const {
-  const auto* seg = local_->GetSegment(id);
+std::shared_ptr<const Segment> TieredSegmentManager::GetSegment(core::SegmentId id) const {
+  const auto seg = local_->GetSegment(id);
   if (seg != nullptr) return seg;
 
   auto status = EnsureSegmentLoaded(id);
@@ -125,7 +125,7 @@ absl::Status TieredSegmentManager::DropSegment(core::SegmentId id, bool delete_f
   // can leave some files of a segment that is not tracked as remote, so the
   // local segment gives the collection too.
   std::optional<core::CollectionId> collection_id;
-  if (const auto* local = local_->GetSegment(id)) collection_id = local->GetCollectionId();
+  if (const auto local = local_->GetSegment(id)) collection_id = local->GetCollectionId();
 
   auto status = local_->DropSegment(id, delete_files);
 
@@ -217,8 +217,9 @@ void TieredSegmentManager::SetSealCallback(SealCallback callback) {
   local_->SetSealCallback(std::move(callback));
 }
 
-Segment* TieredSegmentManager::GetWritableSegment(core::CollectionId collection_id,
-                                                  uint32_t shard_index, size_t required_bytes) {
+std::shared_ptr<Segment> TieredSegmentManager::GetWritableSegment(core::CollectionId collection_id,
+                                                                  uint32_t shard_index,
+                                                                  size_t required_bytes) {
   return local_->GetWritableSegment(collection_id, shard_index, required_bytes);
 }
 
