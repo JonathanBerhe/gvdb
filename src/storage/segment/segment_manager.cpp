@@ -576,12 +576,11 @@ absl::StatusOr<core::SearchResult> SegmentManager::SearchCollection(
       continue;
     }
 
-    auto search_result = it->second->Search(query, k);
-    if (search_result.ok()) {
-      all_results.insert(all_results.end(), search_result.value().entries.begin(),
-                         search_result.value().entries.end());
-      result.ExpireAt(search_result->expires_at);
-    }
+    // A result without the vectors of this segment would look complete.
+    ASSIGN_OR_RETURN(const auto search_result, it->second->Search(query, k));
+    all_results.insert(all_results.end(), search_result.entries.begin(),
+                       search_result.entries.end());
+    result.ExpireAt(search_result.expires_at);
   }
 
   // Sort by distance and take top k

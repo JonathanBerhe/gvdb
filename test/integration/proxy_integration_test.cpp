@@ -531,14 +531,12 @@ class ShardedProxyTest : public ProxyIntegrationTest {
   static constexpr uint32_t kShards = 4;
   static constexpr uint64_t kVectors = 40;
 
-  ShardedProxyTest() : ProxyIntegrationTest(2) {
-    proto::CreateCollectionRequest create;
-    create.set_collection_name("sharded");
-    create.set_dimension(4);
-    create.set_num_shards(kShards);
-    proto::CreateCollectionResponse created;
-    grpc::ClientContext create_context;
-    REQUIRE(client_->CreateCollection(&create_context, create, &created).ok());
+  explicit ShardedProxyTest(size_t replication_factor = 1) : ProxyIntegrationTest(2) {
+    // A client cannot set the replication factor.
+    const auto created = coordinator_->CreateCollection(
+        "sharded", 4, core::MetricType::L2, core::IndexType::FLAT, replication_factor, kShards);
+    INFO(created.status().message());
+    REQUIRE(created.ok());
     // Each node has some of the shards, so no node has every vector.
     for (const auto& node : data_nodes_) {
       const auto segments = node->segment_store->ListSegments().size();
@@ -598,6 +596,45 @@ class ShardedProxyTest : public ProxyIntegrationTest {
     REQUIRE(status.ok());
     return response;
   }
+
+  // The vectors with a distance of at most `radius` to (first, 0, 0, 0).
+  proto::RangeSearchRequest RangeRequest(float first, float radius) {
+    proto::RangeSearchRequest request;
+    request.set_collection_name("sharded");
+    *request.mutable_query_vector() = MakeVector(first);
+    request.set_radius(radius);
+    request.set_return_metadata(true);
+    return request;
+  }
+
+  // The ids of the results, nearest first. Each result has the text of its
+  // vector.
+  std::vector<uint64_t> RangeSearch(const proto::RangeSearchRequest& request) {
+    proto::RangeSearchResponse response;
+    grpc::ClientContext context;
+    const auto status = client_->RangeSearch(&context, request, &response);
+    INFO(status.error_message());
+    REQUIRE(status.ok());
+    std::vector<uint64_t> ids;
+    for (const auto& result : response.results()) {
+      ids.push_back(result.id());
+      CHECK_EQ(result.metadata().fields().at("text").string_value(),
+               "word" + std::to_string(result.id()));
+    }
+    return ids;
+  }
+};
+
+// The collection of ShardedProxyTest with a copy of each shard on the other
+// data node, so each node has every vector.
+class ReplicatedProxyTest : public ShardedProxyTest {
+ public:
+  ReplicatedProxyTest() : ShardedProxyTest(2) {
+    coordinator_->RunConsistencyCheck();
+    for (const auto& node : data_nodes_) {
+      REQUIRE_EQ(node->segment_store->ListSegments().size(), kShards);
+    }
+  }
 };
 
 TEST_CASE_FIXTURE(ShardedProxyTest, "Get returns the vectors of every shard in the asked order") {
@@ -635,6 +672,27 @@ TEST_CASE_FIXTURE(ShardedProxyTest, "A list pages through every shard") {
   CHECK_EQ(after.vectors_size(), 0);
   CHECK_EQ(after.total_count(), kVectors);
   CHECK_FALSE(after.has_more());
+}
+
+TEST_CASE_FIXTURE(ShardedProxyTest, "A range search finds the vectors of every shard") {
+  auto request = RangeRequest(20.2F, 2.5F);
+  CHECK_EQ(RangeSearch(request), std::vector<uint64_t>{20, 21, 19, 22, 18});
+  request.set_max_results(2);
+  CHECK_EQ(RangeSearch(request), std::vector<uint64_t>{20, 21});
+  request.set_filter("text = 'word18'");
+  CHECK_EQ(RangeSearch(request), std::vector<uint64_t>{18});
+}
+
+TEST_CASE_FIXTURE(ReplicatedProxyTest, "A range search returns each vector once") {
+  auto request = RangeRequest(20.2F, 2.5F);
+  CHECK_EQ(RangeSearch(request), std::vector<uint64_t>{20, 21, 19, 22, 18});
+  request.set_max_results(3);
+  CHECK_EQ(RangeSearch(request), std::vector<uint64_t>{20, 21, 19});
+}
+
+TEST_CASE_FIXTURE(ReplicatedProxyTest, "A range search uses a replica of a node that is down") {
+  data_nodes_.front()->server->Shutdown(std::chrono::system_clock::now());
+  CHECK_EQ(RangeSearch(RangeRequest(20.2F, 2.5F)), std::vector<uint64_t>{20, 21, 19, 22, 18});
 }
 
 TEST_CASE_FIXTURE(ShardedProxyTest, "A hybrid search finds the vectors of every shard") {

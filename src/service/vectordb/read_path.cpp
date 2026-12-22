@@ -30,6 +30,9 @@ namespace gvdb::service {
 
 namespace {
 
+// The results of a range search without max_results.
+constexpr size_t kDefaultRangeResults = 1000;
+
 // A vector resolved by the fan-out lookup below.
 struct FoundVector {
   core::Vector vector;
@@ -245,7 +248,8 @@ grpc::Status ReadPath::Search(const proto::SearchRequest& request,
 }
 
 grpc::Status ReadPath::RangeSearch(const proto::RangeSearchRequest& request,
-                                   proto::RangeSearchResponse* response) {
+                                   proto::RangeSearchResponse* response,
+                                   std::optional<uint32_t> shard_index) {
   common::Timer timer;
   const auto targets = RouteFanOut(request.collection_name());
 
@@ -270,9 +274,12 @@ grpc::Status ReadPath::RangeSearch(const proto::RangeSearchRequest& request,
     return rpc::ToGrpcStatus(radius.status());
   }
 
+  const size_t max_results =
+      request.max_results() > 0 ? request.max_results() : kDefaultRangeResults;
+
   auto segment_ids_result = resolver_.GetSegmentIds(request.collection_name());
   if (const auto* shard_targets = FansOut(segment_ids_result, targets)) {
-    return RangeSearchDistributed(&request, response, *shard_targets);
+    return RangeSearchDistributed(request, max_results, *shard_targets, response);
   }
   if (!segment_ids_result.ok()) {
     return rpc::ToGrpcStatus(segment_ids_result.status());
@@ -280,34 +287,24 @@ grpc::Status ReadPath::RangeSearch(const proto::RangeSearchRequest& request,
 
   // Every segment of the collection, with the ones that replaced a full
   // shard segment.
-  auto segments = locator_.CollectionSegments(request.collection_name());
+  auto segments = locator_.CollectionSegments(request.collection_name(), shard_index);
   if (!segments.ok()) {
     return rpc::ToGrpcStatus(segments.status());
   }
 
-  int max_results = request.max_results() > 0 ? request.max_results() : 1000;
-
   // Search each segment and merge results
   std::vector<core::SearchResultEntry> all_results;
   for (const auto& segment : *segments) {
-    absl::StatusOr<core::SearchResult> seg_result;
-    if (!*filter) {
-      seg_result = segment->SearchRange(*query_result, *radius, max_results);
-    } else {
-      seg_result = segment->SearchRangeWithFilter(*query_result, *radius, **filter, max_results);
-    }
-
-    if (seg_result.ok()) {
-      all_results.insert(all_results.end(), seg_result->entries.begin(), seg_result->entries.end());
-    }
+    const auto seg_result =
+        *filter ? segment->SearchRangeWithFilter(*query_result, *radius, **filter, max_results)
+                : segment->SearchRange(*query_result, *radius, max_results);
+    if (!seg_result.ok()) return rpc::ToGrpcStatus(seg_result.status());
+    all_results.insert(all_results.end(), seg_result->entries.begin(), seg_result->entries.end());
   }
 
   // Sort by distance and limit
-  std::ranges::sort(all_results,
-                    [](const auto& a, const auto& b) { return a.distance < b.distance; });
-  if (static_cast<int>(all_results.size()) > max_results) {
-    all_results.resize(max_results);
-  }
+  std::ranges::sort(all_results, {}, &core::SearchResultEntry::distance);
+  if (all_results.size() > max_results) all_results.resize(max_results);
 
   // Build response
   for (const auto& entry : all_results) {

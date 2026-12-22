@@ -28,7 +28,9 @@ grpc::Status VectorDBService::RangeSearch(grpc::ServerContext* context,
   if (!request->has_query_vector()) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Query vector is required");
   }
-  return read_path_.RangeSearch(*request, response);
+  const auto shard_index = rpc::ReadShardIndexHeader(context);
+  if (!shard_index.ok()) return rpc::ToGrpcStatus(shard_index.status());
+  return read_path_.RangeSearch(*request, response, *shard_index);
 }
 
 grpc::Status VectorDBService::Search(grpc::ServerContext* context,

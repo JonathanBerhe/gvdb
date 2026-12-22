@@ -50,14 +50,15 @@ class ReadPath {
 
   [[nodiscard]] grpc::Status Search(const proto::SearchRequest& request,
                                     proto::SearchResponse* response);
-  [[nodiscard]] grpc::Status RangeSearch(const proto::RangeSearchRequest& request,
-                                         proto::RangeSearchResponse* response);
 
   [[nodiscard]] grpc::Status HybridSearch(const proto::HybridSearchRequest& request,
                                           proto::HybridSearchResponse* response);
 
-  // With a `shard_index`, these two read only that shard of the collection.
+  // With a `shard_index`, these three read only that shard of the collection.
   // Otherwise they read every shard that this node holds.
+  [[nodiscard]] grpc::Status RangeSearch(const proto::RangeSearchRequest& request,
+                                         proto::RangeSearchResponse* response,
+                                         std::optional<uint32_t> shard_index = std::nullopt);
   [[nodiscard]] grpc::Status Get(const proto::GetRequest& request, proto::GetResponse* response,
                                  std::optional<uint32_t> shard_index = std::nullopt);
   [[nodiscard]] grpc::Status ListVectors(const proto::ListVectorsRequest& request,
@@ -101,10 +102,11 @@ class ReadPath {
                                        const std::vector<ShardTarget>& targets,
                                        proto::HybridSearchResponse* response);
 
-  // Fan out range search to the data nodes of `targets`, which is not empty.
-  grpc::Status RangeSearchDistributed(const proto::RangeSearchRequest* request,
-                                      proto::RangeSearchResponse* response,
-                                      const std::vector<ShardTarget>& targets);
+  // Merges the nearest `max_results` of every shard in `targets`, which is
+  // not empty.
+  grpc::Status RangeSearchDistributed(const proto::RangeSearchRequest& request, size_t max_results,
+                                      const std::vector<ShardTarget>& targets,
+                                      proto::RangeSearchResponse* response);
 
   // The vector space of the collection when the query fits it. Otherwise
   // InvalidArgument: the query has another dimension, or the metric cannot

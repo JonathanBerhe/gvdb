@@ -129,15 +129,16 @@ class Segment {
       const std::unordered_map<uint64_t, core::SparseVector>& sparse = {},
       const std::unordered_map<uint64_t, int64_t>& expiry_entries = {});
 
-  // Range search: find all vectors within distance radius
+  // Range search: the vectors within distance radius, nearest first. Keeps the
+  // nearest max_results of them, or all of them when max_results is 0.
   [[nodiscard]] absl::StatusOr<core::SearchResult> SearchRange(const core::Vector& query,
                                                                float radius,
-                                                               int max_results = 1000) const;
+                                                               size_t max_results = 1000) const;
 
   // Range search with metadata filter, parsed by the caller
   [[nodiscard]] absl::StatusOr<core::SearchResult> SearchRangeWithFilter(
       const core::Vector& query, float radius, const core::FilterNode& filter,
-      int max_results = 1000) const;
+      size_t max_results = 1000) const;
 
   // Get metadata for a vector. NotFound for an expired vector.
   [[nodiscard]] absl::StatusOr<core::Metadata> GetMetadata(core::VectorId id) const;

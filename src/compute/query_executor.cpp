@@ -84,10 +84,8 @@ absl::StatusOr<core::SearchResult> QueryExecutor::Search(core::CollectionId coll
     for (const auto& seg_id : seg_ids) {
       auto segment = segment_store_->GetSegment(seg_id);
       if (!segment) continue;
-      auto seg_result = segment->SearchWithFilter(query, top_k, *parsed_filter);
-      if (seg_result.ok()) {
-        partial_results.push_back(std::move(*seg_result));
-      }
+      ASSIGN_OR_RETURN(auto seg_result, segment->SearchWithFilter(query, top_k, *parsed_filter));
+      partial_results.push_back(std::move(seg_result));
     }
     if (partial_results.empty()) {
       result = core::SearchResult{};
