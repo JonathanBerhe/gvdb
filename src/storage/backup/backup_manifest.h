@@ -56,9 +56,6 @@ struct BackupManifestV1 {
   uint64_t vector_count = 0;
   uint64_t size_bytes = 0;
   std::vector<BackupShardRef> shards;
-  // Empty for a full backup. The current implementation always produces
-  // full backups; this field is reserved for a future incremental.
-  std::string incremental_from;
   std::string gvdb_version;
 };
 

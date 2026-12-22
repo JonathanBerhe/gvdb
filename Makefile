@@ -86,10 +86,13 @@ format:
 check-format:
 	@$(FORMAT_FILES) | xargs -0 $(CLANG_FORMAT) --dry-run --Werror
 
-# Runs the checks in .clang-tidy on every source file in src/ and test/ of
-# the PRESET build, which must exist. Any hit fails. CI runs it.
+# Runs the checks in .clang-tidy on the source files of the PRESET build,
+# which must exist. Any hit fails. CI runs it. TIDY_FILES is a regular
+# expression for the files, relative to the repository.
+TIDY_FILES      ?= (src|test)/
+
 tidy:
-	@$(RUN_CLANG_TIDY) -p $(BUILD_DIR) -quiet -j $(NPROC) '$(CURDIR)/(src|test)/'
+	@$(RUN_CLANG_TIDY) -p $(BUILD_DIR) -quiet -j $(NPROC) '$(CURDIR)/$(TIDY_FILES)'
 
 # Line coverage of src/ per file, from the unit and integration
 # tests. The report lands in build/coverage/coverage.
