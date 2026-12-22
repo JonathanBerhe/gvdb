@@ -14,6 +14,14 @@
 
 namespace gvdb::cluster {
 
+namespace {
+
+// The time for the copy of one segment between two nodes. A node that hangs
+// must not stop the health checks of the coordinator for ever.
+constexpr std::chrono::minutes kSegmentCopyDeadline{10};
+
+}  // namespace
+
 // ============================================================================
 // Read Repair: Consistency Checking
 // ============================================================================
@@ -143,54 +151,69 @@ absl::Status Coordinator::ReplicateSegmentData(core::SegmentId segment_id, core:
     return absl::FailedPreconditionError("Distributed mode not enabled");
   }
 
-  // Step 1: Get segment from source node
   auto* source_client = GetOrCreateDataNodeClient(source_node);
   if (!source_client) {
     return absl::UnavailableError(
         absl::StrCat("Cannot reach source node ", core::ToUInt32(source_node)));
   }
-
-  proto::internal::GetSegmentRequest get_req;
-  get_req.set_segment_id(static_cast<uint64_t>(core::ToUInt32(segment_id)));
-  proto::internal::GetSegmentResponse get_resp;
-  grpc::ClientContext get_ctx;
-
-  auto get_status = source_client->GetSegment(&get_ctx, get_req, &get_resp);
-  if (!get_status.ok()) {
-    return absl::InternalError(absl::StrCat("GetSegment from node ", core::ToUInt32(source_node),
-                                            " failed: ", get_status.error_message()));
-  }
-
-  if (get_resp.segment_data().empty()) {
-    return absl::NotFoundError("Segment data is empty on source node");
-  }
-
-  // Step 2: Send segment to target node
   auto* target_client = GetOrCreateDataNodeClient(target_node);
   if (!target_client) {
     return absl::UnavailableError(
         absl::StrCat("Cannot reach target node ", core::ToUInt32(target_node)));
   }
 
-  proto::internal::ReplicateSegmentRequest rep_req;
-  auto* seg_info = rep_req.mutable_segment_info();
-  if (get_resp.has_segment_info()) {
-    *seg_info = get_resp.segment_info();
+  const auto deadline = std::chrono::system_clock::now() + kSegmentCopyDeadline;
+  const auto source_error = [&](const grpc::Status& status) {
+    return absl::InternalError(absl::StrCat("GetSegment from node ", core::ToUInt32(source_node),
+                                            " failed: ", status.error_message()));
+  };
+
+  proto::internal::GetSegmentRequest request;
+  request.set_segment_id(static_cast<uint64_t>(core::ToUInt32(segment_id)));
+  grpc::ClientContext source_context;
+  source_context.set_deadline(deadline);
+  auto source = source_client->GetSegment(&source_context, request);
+
+  // The call to the target starts when the source has the segment.
+  proto::internal::SegmentPart part;
+  if (!source->Read(&part)) {
+    auto status = source->Finish();
+    if (!status.ok()) return source_error(status);
+    return absl::NotFoundError("Segment data is empty on source node");
   }
-  rep_req.set_segment_data(get_resp.segment_data());
 
-  proto::internal::ReplicateSegmentResponse rep_resp;
-  grpc::ClientContext rep_ctx;
+  proto::internal::ReplicateSegmentResponse response;
+  grpc::ClientContext target_context;
+  target_context.set_deadline(deadline);
+  auto target = target_client->ReplicateSegment(&target_context, &response);
 
-  auto rep_status = target_client->ReplicateSegment(&rep_ctx, rep_req, &rep_resp);
-  if (!rep_status.ok()) {
+  // The coordinator holds one part at a time.
+  bool target_open = true;
+  do {
+    target_open = target->Write(part);
+  } while (target_open && source->Read(&part));
+
+  if (target_open) {
+    if (auto status = source->Finish(); !status.ok()) {
+      // The target must not take the parts so far for the whole segment.
+      target_context.TryCancel();
+      (void)target->Finish();
+      return source_error(status);
+    }
+    target->WritesDone();
+  } else {
+    // The target ended the call before the last part. Its status says why.
+    source_context.TryCancel();
+    (void)source->Finish();
+  }
+
+  if (auto status = target->Finish(); !status.ok()) {
     return absl::InternalError(absl::StrCat("ReplicateSegment to node ",
                                             core::ToUInt32(target_node),
-                                            " failed: ", rep_status.error_message()));
+                                            " failed: ", status.error_message()));
   }
-
-  if (!rep_resp.success()) {
-    return absl::InternalError(rep_resp.message());
+  if (!response.success()) {
+    return absl::InternalError(response.message());
   }
 
   common::Logger::Instance().Info("Replicated segment {} from node {} to node {}",

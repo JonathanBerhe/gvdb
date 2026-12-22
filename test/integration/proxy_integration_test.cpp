@@ -456,6 +456,46 @@ TEST_CASE_FIXTURE(ProxyIntegrationTest, "A server-side bulk import works through
   }
 }
 
+TEST_CASE_FIXTURE(ProxyIntegrationTest, "The proxy passes on a reply of several megabytes") {
+  // 6 MB of vectors. The gRPC default allows 4 MB in one message.
+  constexpr int kDimension = 1024;
+  constexpr int kVectors = 1500;
+  {
+    proto::CreateCollectionRequest req;
+    req.set_collection_name("large_reply");
+    req.set_dimension(kDimension);
+    req.set_metric(proto::CreateCollectionRequest::L2);
+    req.set_index_type(proto::CreateCollectionRequest::FLAT);
+    proto::CreateCollectionResponse resp;
+    grpc::ClientContext ctx;
+    REQUIRE(client_->CreateCollection(&ctx, req, &resp).ok());
+  }
+  proto::GetRequest get;
+  get.set_collection_name("large_reply");
+  {
+    proto::InsertRequest req;
+    req.set_collection_name("large_reply");
+    for (int id = 1; id <= kVectors; ++id) {
+      auto* vector = req.add_vectors();
+      vector->set_id(id);
+      vector->mutable_vector()->set_dimension(kDimension);
+      vector->mutable_vector()->mutable_values()->Resize(kDimension, static_cast<float>(id));
+      get.add_ids(id);
+    }
+    proto::InsertResponse resp;
+    grpc::ClientContext ctx;
+    auto status = client_->Insert(&ctx, req, &resp);
+    INFO("Insert: " << status.error_message());
+    REQUIRE(status.ok());
+  }
+  proto::GetResponse resp;
+  grpc::ClientContext ctx;
+  auto status = client_->Get(&ctx, get, &resp);
+  INFO("Get: " << status.error_message());
+  REQUIRE(status.ok());
+  CHECK_EQ(resp.vectors_size(), kVectors);
+}
+
 TEST_CASE_FIXTURE(ProxyIntegrationTest, "HealthCheckThroughProxy") {
   proto::HealthCheckRequest req;
   proto::HealthCheckResponse resp;

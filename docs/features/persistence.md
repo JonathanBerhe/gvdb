@@ -47,7 +47,8 @@ A crash can cut the last record of a write-ahead log. The node then uses all rec
 
 ## Replication
 
-- Data nodes replicate segments over gRPC (`ReplicateSegment` RPC).
+- The coordinator copies a segment from one data node to another one over gRPC (`GetSegment` and `ReplicateSegment` RPCs). The segment travels in parts of 1 MB, so its size has no limit from gRPC, and the coordinator holds one part at a time.
+- If a copy stops before the last part, the target node discards the parts that it received. The coordinator stops a copy after 10 minutes.
 - The coordinator auto-replicates under-replicated shards.
 - Read repair runs in the background to fix divergence after failures.
 

@@ -13,9 +13,12 @@
 #include "cluster/shard_manager.h"
 #include "index/index_factory.h"
 #include "internal.grpc.pb.h"
+#include "rpc/message_limits.h"
 #include "service/internal/internal_service.h"
 #include "storage/segment/segment_manager.h"
+#include "support/grpc_server.h"
 #include "support/temp_dir.h"
+#include "support/vectors.h"
 
 namespace {
 
@@ -65,6 +68,43 @@ class InternalServiceRpcTest {
     service_.reset();
     segment_store_.reset();
     index_factory_.reset();
+  }
+
+  struct Fetched {
+    grpc::Status status;
+    std::vector<proto::internal::SegmentPart> parts;
+  };
+
+  // Calls GetSegment. The handler streams its reply, so the call needs a
+  // server.
+  Fetched FetchSegment(uint64_t segment_id) {
+    gvdb::test::TestGrpcServer server({service_.get()});
+    REQUIRE(server.ok());
+    auto stub = proto::internal::InternalService::NewStub(server.NewChannel());
+    grpc::ClientContext ctx;
+    proto::internal::GetSegmentRequest request;
+    request.set_segment_id(segment_id);
+    auto reader = stub->GetSegment(&ctx, request);
+    Fetched fetched;
+    proto::internal::SegmentPart part;
+    while (reader->Read(&part)) fetched.parts.push_back(part);
+    fetched.status = reader->Finish();
+    return fetched;
+  }
+
+  // Calls ReplicateSegment with the given parts.
+  grpc::Status SendSegment(const std::vector<proto::internal::SegmentPart>& parts,
+                           proto::internal::ReplicateSegmentResponse* response) {
+    gvdb::test::TestGrpcServer server({service_.get()});
+    REQUIRE(server.ok());
+    auto stub = proto::internal::InternalService::NewStub(server.NewChannel());
+    grpc::ClientContext ctx;
+    auto writer = stub->ReplicateSegment(&ctx, response);
+    for (const auto& part : parts) {
+      if (!writer->Write(part)) break;
+    }
+    writer->WritesDone();
+    return writer->Finish();
   }
 
  protected:
@@ -286,27 +326,69 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "DeleteSegment_Nonexistent") {
 }
 
 TEST_CASE_FIXTURE(InternalServiceRpcTest, "GetSegment_InvalidId") {
-  grpc::ServerContext ctx;
-  proto::internal::GetSegmentRequest request;
-  request.set_segment_id(0);  // Invalid
-  proto::internal::GetSegmentResponse response;
-
-  auto status = service_->GetSegment(&ctx, &request, &response);
+  auto status = FetchSegment(0).status;
 
   CHECK_FALSE(status.ok());
   CHECK_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
 }
 
 TEST_CASE_FIXTURE(InternalServiceRpcTest, "GetSegment_Nonexistent") {
-  grpc::ServerContext ctx;
-  proto::internal::GetSegmentRequest request;
-  request.set_segment_id(888888);
-  proto::internal::GetSegmentResponse response;
-
-  auto status = service_->GetSegment(&ctx, &request, &response);
+  auto status = FetchSegment(888888).status;
 
   CHECK_FALSE(status.ok());
   CHECK_EQ(status.error_code(), grpc::StatusCode::NOT_FOUND);
+}
+
+TEST_CASE_FIXTURE(InternalServiceRpcTest, "A segment travels in parts") {
+  // 3.2 MB of vectors.
+  constexpr core::Dimension kDimension = 1024;
+  constexpr size_t kVectors = 800;
+  const auto segment_id = core::MakeSegmentId(900);
+  REQUIRE(segment_store_
+              ->CreateSegmentWithId(segment_id, core::MakeCollectionId(4), kDimension,
+                                    core::MetricType::L2, core::IndexType::FLAT)
+              .ok());
+  REQUIRE(segment_store_
+              ->WriteVectors(segment_id, gvdb::test::RandomVectors(kVectors, kDimension, 1),
+                             gvdb::test::SequentialIds(kVectors))
+              .ok());
+
+  auto fetched = FetchSegment(900);
+  INFO(fetched.status.error_message());
+  REQUIRE(fetched.status.ok());
+  auto& parts = fetched.parts;
+  REQUIRE_EQ(parts.size(), 4);
+  CHECK_EQ(parts[0].segment_info().segment_id(), 900);
+  CHECK_EQ(parts[0].segment_info().collection_id(), 4);
+  CHECK_EQ(parts[0].segment_info().vector_count(), kVectors);
+  size_t bytes = 0;
+  for (const auto& part : parts) {
+    CHECK_LE(part.data().size(), rpc::kSegmentPartBytes);
+    bytes += part.data().size();
+  }
+  CHECK_EQ(parts[0].total_bytes(), bytes);
+
+  // The node lost the segment and gets it back.
+  REQUIRE(segment_store_->DropSegment(segment_id, false).ok());
+  proto::internal::ReplicateSegmentResponse response;
+
+  SUBCASE("All parts give the segment") {
+    REQUIRE(SendSegment(parts, &response).ok());
+    INFO(response.message());
+    CHECK(response.success());
+    const auto* segment = segment_store_->GetSegment(segment_id);
+    REQUIRE_NE(segment, nullptr);
+    CHECK_EQ(segment->GetVectorCount(), kVectors);
+  }
+  SUBCASE("A copy with wrong parts is refused") {
+    SUBCASE("The last part is missing") { parts.pop_back(); }
+    SUBCASE("A part came twice") { parts.push_back(parts.back()); }
+    SUBCASE("The first part has no size") { parts[0].clear_total_bytes(); }
+    SUBCASE("The first part has no segment id") { parts[0].clear_segment_info(); }
+    SUBCASE("There are no parts") { parts.clear(); }
+    CHECK_EQ(SendSegment(parts, &response).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+    CHECK_EQ(segment_store_->GetSegment(segment_id), nullptr);
+  }
 }
 
 // ============================================================================
@@ -947,15 +1029,12 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "CreateSegment_ThenGetSegment_RoundTri
 
   // Get the segment and verify fields match
   {
-    grpc::ServerContext ctx;
-    proto::internal::GetSegmentRequest req;
-    req.set_segment_id(600);
-    proto::internal::GetSegmentResponse resp;
-    auto s = service_->GetSegment(&ctx, &req, &resp);
-    CHECK(s.ok());
-    CHECK_EQ(resp.segment_info().segment_id(), 600);
-    CHECK_EQ(resp.segment_info().collection_id(), 3);
-    CHECK_EQ(resp.segment_info().vector_count(), 0);
+    auto [status, parts] = FetchSegment(600);
+    CHECK(status.ok());
+    REQUIRE_EQ(parts.size(), 1);
+    CHECK_EQ(parts[0].segment_info().segment_id(), 600);
+    CHECK_EQ(parts[0].segment_info().collection_id(), 3);
+    CHECK_EQ(parts[0].segment_info().vector_count(), 0);
   }
 }
 
@@ -989,11 +1068,7 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "CreateSegment_ThenDelete_ThenGetFails
 
   // Get should now fail
   {
-    grpc::ServerContext ctx;
-    proto::internal::GetSegmentRequest req;
-    req.set_segment_id(700);
-    proto::internal::GetSegmentResponse resp;
-    auto s = service_->GetSegment(&ctx, &req, &resp);
+    auto s = FetchSegment(700).status;
     CHECK_FALSE(s.ok());
     CHECK_EQ(s.error_code(), grpc::StatusCode::NOT_FOUND);
   }
