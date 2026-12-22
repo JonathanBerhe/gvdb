@@ -7,6 +7,7 @@ gvdb_add_test(storage_tests DISCOVER
     storage_test.cpp
     object_store_test.cpp
     segment_cache_test.cpp
+    segment_log_test.cpp
     tiered_segment_manager_test.cpp
     segment_store_contract_test.cpp
     segment_manifest_test.cpp

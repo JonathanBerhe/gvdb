@@ -134,8 +134,9 @@ absl::Status Run(const Args& args) {
   // The coordinator keeps no data, but its services need a segment store
   // and a query executor.
   auto index_factory = std::make_unique<index::IndexFactory>();
-  auto segment_manager =
-      std::make_shared<storage::SegmentManager>(args.data_dir + "/segments", index_factory.get());
+  auto segment_manager = std::make_shared<storage::SegmentManager>(
+      args.data_dir + "/segments", index_factory.get(), storage::Segment::kMaxSegmentSize,
+      storage::SegmentManager::GrowingSegments::kForget);
   auto query_executor = std::make_shared<compute::QueryExecutor>(*segment_manager);
 
   // The service shares the Raft node without owning it. raft_node outlives

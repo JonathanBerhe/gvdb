@@ -44,8 +44,9 @@ absl::Status Run(const Args& args) {
   ASSIGN_OR_RETURN(auto internal_tls, server::LoadInternalTls(config.cluster.internal_tls));
 
   auto index_factory = std::make_unique<index::IndexFactory>();
-  auto segment_manager =
-      std::make_shared<storage::SegmentManager>(args.data_dir + "/cache", index_factory.get());
+  auto segment_manager = std::make_shared<storage::SegmentManager>(
+      args.data_dir + "/cache", index_factory.get(), storage::Segment::kMaxSegmentSize,
+      storage::SegmentManager::GrowingSegments::kForget);
   auto query_executor = std::make_shared<compute::QueryExecutor>(*segment_manager);
 
   auto resolver =

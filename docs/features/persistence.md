@@ -1,6 +1,6 @@
 # Persistence
 
-GVDB survives restarts without data loss. Every insert is journaled, segments flush to disk, and a restart loads the saved vectors and indexes.
+GVDB survives restarts without data loss. Each write is in a log on disk before the server confirms it, full segments flush to disk, and a restart loads both.
 
 ## Segment lifecycle
 
@@ -10,7 +10,7 @@ GROWING  →  SEALING  →  SEALED  →  FLUSHED
 
 | State | Description |
 |-------|-------------|
-| `GROWING` | Accepts inserts. Backed by a memtable and WAL. |
+| `GROWING` | Accepts writes. In memory, with a write-ahead log on disk. |
 | `SEALING` | No more inserts; index build is in progress. |
 | `SEALED` | Index built, in memory. Queryable. |
 | `FLUSHED` | Persisted to disk (and optionally [tiered storage](tiered-storage.md)). |
@@ -23,34 +23,33 @@ Only a `GROWING` segment can change. An upsert, a delete or a metadata update of
 
 ## Write-ahead log
 
-- **16 MB buffer**, fsync every **1 s** by default.
-- Every insert, upsert, update, delete, and TTL assignment is written to the WAL before returning.
-- On startup, the WAL is replayed into the memtable before the node accepts traffic.
+Each growing segment has a log file, `<data-dir>/segments/segment_<id>/wal.log`. It holds every change of the segment: inserts, upserts, metadata updates, deletes, expiry times, and the deletes of the TTL sweep.
+
+- The server writes a change to the log before it changes the segment and before it confirms the write. If the log cannot take the change, for example because the disk is full, the request fails and nothing changes.
+- The end of the process loses no confirmed write, also when the process ends with `SIGKILL`.
+- The server syncs the logs to the disk every second. A power loss or a crash of the machine can lose the confirmed writes of the last second.
+- If the same vectors change many times, the log becomes larger than the segment. When a log is larger than 64 MB and doubled in size, the server writes it again from the current content of the segment.
+- A flush saves the segment and then deletes its log.
+
+The log is on the local disk only, also with [tiered storage](tiered-storage.md). A node that loses its local disk loses its growing segments.
 
 ## Recovery on startup
 
-1. Load the segment manifest (local or from object storage).
-2. For each sealed segment: load the vectors and the saved index (`index.faiss`).
-3. Replay the WAL into the growing segment's memtable.
-4. Announce readiness.
+A single node or a data node does these steps before it accepts traffic:
 
-If the index file is missing, is damaged or does not fit the vectors, the node builds the index again from the vectors. If a file exists but the node cannot use it, the log has a warning with the reason.
+1. For each flushed segment, load the vectors and the saved index (`index.faiss`).
+2. For each growing segment, make the segment again from its log. The segment then accepts writes again.
+3. With tiered storage, read the manifest of the segments in object storage.
+
+If the index file is missing, is damaged or does not fit the vectors, the node builds the index again from the vectors. If a file exists but the node cannot use it, the log of the server has a warning with the reason.
+
+A crash can cut the last record of a write-ahead log. The node then uses all records before it, writes a warning, and moves the rest of the file to `wal.log.cut`.
 
 ## Replication
 
 - Data nodes replicate segments over gRPC (`ReplicateSegment` RPC).
 - The coordinator auto-replicates under-replicated shards.
 - Read repair runs in the background to fix divergence after failures.
-
-## Flushing manually
-
-In the rare cases where you want to force a flush:
-
-```python
-client.flush("my_collection")
-```
-
-This seals the current growing segment and blocks until it reaches `FLUSHED`.
 
 ## Further reading
 
