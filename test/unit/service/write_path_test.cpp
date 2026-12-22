@@ -10,6 +10,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <thread>
@@ -25,21 +26,41 @@
 #include "service/vectordb/segment_locator.h"
 #include "service/vectordb/write_path.h"
 #include "storage/segment/segment_manager.h"
+#include "support/file_size_limit.h"
 #include "support/temp_dir.h"
 #include "support/unloadable_segment_store.h"
+#include "support/vectors.h"
 #include "support/wait.h"
 
 namespace {
 
 using namespace gvdb;
 
+// Calls `after_choice` with each segment that a write gets, before the write
+// uses it.
+class RacingSegmentStore : public test::UnloadableSegmentStore {
+ public:
+  using UnloadableSegmentStore::UnloadableSegmentStore;
+
+  std::function<void(storage::Segment&)> after_choice;
+
+  std::shared_ptr<storage::Segment> GetWritableSegment(core::CollectionId collection_id,
+                                                       uint32_t shard_index,
+                                                       size_t required_bytes) override {
+    auto segment =
+        UnloadableSegmentStore::GetWritableSegment(collection_id, shard_index, required_bytes);
+    if (segment != nullptr && after_choice) after_choice(*segment);
+    return segment;
+  }
+};
+
 // A single-node store with one collection of one shard, so every vector id
 // maps to shard 0.
 struct WritePathFixture {
-  WritePathFixture() {
+  explicit WritePathFixture(size_t max_segment_size = storage::Segment::kMaxSegmentSize) {
     index_factory_ = std::make_unique<index::IndexFactory>();
-    segment_store_ =
-        std::make_shared<test::UnloadableSegmentStore>(temp_dir_.str(), index_factory_.get());
+    segment_store_ = std::make_shared<RacingSegmentStore>(temp_dir_.str(), index_factory_.get(),
+                                                          max_segment_size);
     query_executor_ = std::make_shared<compute::QueryExecutor>(*segment_store_);
     resolver_ = service::MakeLocalResolver(segment_store_);
     REQUIRE(resolver_->CreateCollection("c", 4, core::MetricType::L2, core::IndexType::FLAT).ok());
@@ -53,7 +74,7 @@ struct WritePathFixture {
 
   test::ScopedTempDir temp_dir_{"gvdb_write_path_test"};
   std::unique_ptr<index::IndexFactory> index_factory_;
-  std::shared_ptr<test::UnloadableSegmentStore> segment_store_;
+  std::shared_ptr<RacingSegmentStore> segment_store_;
   std::shared_ptr<compute::QueryExecutor> query_executor_;
   std::unique_ptr<service::ICollectionResolver> resolver_;
   std::unique_ptr<service::SegmentLocator> locator_;
@@ -167,6 +188,107 @@ TEST_CASE_FIXTURE(WritePathFixture, "A write fails when a segment does not load"
   remove.add_ids(1);
   service::WritePath::DeleteOutcome outcome;
   CHECK_EQ(write_path.Delete(remove, &outcome).error_code(), grpc::StatusCode::UNAVAILABLE);
+}
+
+// Another request can use the segment between the choice of the segment and
+// the write. The write then goes to the next segment.
+TEST_CASE("A write works when its segment fills up or gets sealed") {
+  struct Row {
+    bool seals;
+    bool upserts;
+  };
+  for (const auto& [seals, upserts] :
+       {Row{false, false}, Row{false, true}, Row{true, false}, Row{true, true}}) {
+    CAPTURE(seals);
+    CAPTURE(upserts);
+    constexpr size_t kPerSegment = 4;
+    WritePathFixture f(kPerSegment * 4 * sizeof(float));
+    constexpr size_t kRaces = 3;
+    size_t races = 0;
+    f.segment_store_->after_choice = [&](storage::Segment& segment) {
+      if (races == kRaces) return;
+      const std::vector<core::Vector> vectors(kPerSegment,
+                                              core::Vector(std::vector<float>(4, 1.0F)));
+      const auto ids = test::SequentialIds(kPerSegment, 1000 + kPerSegment * races);
+      REQUIRE(segment.AddVectors(vectors, ids).ok());
+      ++races;
+      if (!seals) return;
+      core::IndexConfig config;
+      config.index_type = core::IndexType::FLAT;
+      config.dimension = 4;
+      config.metric_type = core::MetricType::L2;
+      REQUIRE(f.segment_store_->SealSegment(segment.GetId(), config).ok());
+    };
+
+    auto write_path = f.MakeWritePath(nullptr, nullptr);
+    const auto fill = [](auto& request) {
+      request.set_collection_name("c");
+      for (uint64_t id = 1; id <= 2; ++id) {
+        auto* vector = request.add_vectors();
+        vector->set_id(id);
+        vector->mutable_vector()->set_dimension(4);
+        for (int d = 0; d < 4; ++d) vector->mutable_vector()->add_values(1);
+      }
+    };
+    grpc::Status status;
+    size_t written = 0;
+    if (upserts) {
+      proto::UpsertRequest request;
+      fill(request);
+      storage::Segment::UpsertResult upserted{0, 0};
+      status = write_path.Upsert(request, &upserted);
+      written = upserted.inserted_count;
+    } else {
+      proto::InsertRequest request;
+      fill(request);
+      status = write_path.Insert({}, request, &written);
+    }
+    CAPTURE(status.error_message());
+    CHECK(status.ok());
+    CHECK_EQ(written, 2);
+
+    size_t vectors = 0;
+    size_t copies = 0;
+    for (const auto& summary : f.segment_store_->ListSegments()) {
+      vectors += summary.vectors;
+      const auto segment = f.segment_store_->GetSegment(summary.segment_id);
+      REQUIRE(segment.ok());
+      copies += (*segment)->HeldIds({1, 2}).size();
+    }
+    CHECK_EQ(copies, 2);
+    CHECK_EQ(vectors, kPerSegment * races + 2);
+  }
+}
+
+// Another segment gives the same error, so the write must not go on with one.
+TEST_CASE_FIXTURE(WritePathFixture, "A write to a full disk uses one segment only") {
+  int choices = 0;
+  segment_store_->after_choice = [&](storage::Segment&) { REQUIRE_LT(++choices, 5); };
+  auto write_path = MakeWritePath(nullptr, nullptr);
+  const auto fill = [](auto& request) {
+    request.set_collection_name("c");
+    auto* vector = request.add_vectors();
+    vector->set_id(1);
+    vector->mutable_vector()->set_dimension(4);
+    for (int d = 0; d < 4; ++d) vector->mutable_vector()->add_values(1);
+  };
+  proto::InsertRequest insert;
+  fill(insert);
+  proto::UpsertRequest upsert;
+  fill(upsert);
+
+  size_t inserted = 0;
+  storage::Segment::UpsertResult upserted{0, 0};
+  grpc::Status insert_status;
+  grpc::Status upsert_status;
+  {
+    const test::FileSizeLimit limit(1);
+    insert_status = write_path.Insert({}, insert, &inserted);
+    upsert_status = write_path.Upsert(upsert, &upserted);
+  }
+  CHECK_EQ(insert_status.error_code(), grpc::StatusCode::INTERNAL);
+  CHECK_EQ(upsert_status.error_code(), grpc::StatusCode::INTERNAL);
+  CHECK_EQ(choices, 2);
 }
 
 // A primary swap copies the shard after the pause. An insert that passed the

@@ -13,8 +13,10 @@
 #include <string>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "cluster/datanode/primary_term_tracker.h"
 #include "compute/query_executor.h"
+#include "core/status.h"
 #include "core/types.h"
 #include "rpc/primary_term_header.h"
 #include "service/vectordb/collection_resolver.h"
@@ -119,6 +121,13 @@ class WritePath {
  private:
   [[nodiscard]] grpc::Status BeginWriteToShard(const rpc::PrimaryTermFromHeader& header,
                                                uint32_t shard_id, RunningWrites* running) const;
+
+  // Calls `write` with a growing segment of the shard that has room for
+  // `bytes`. Another request can fill or seal that segment before `write` uses
+  // it. `write` fails then, and runs again with the next segment.
+  [[nodiscard]] absl::Status WriteToShard(core::CollectionId collection_id, uint32_t shard_index,
+                                          size_t bytes,
+                                          absl::FunctionRef<absl::Status(storage::Segment&)> write);
 
   // Drops the cached query results of the collection.
   void InvalidateCache(core::CollectionId collection_id) const;

@@ -38,6 +38,7 @@ gvdb_add_library(service
     gvdb::compute
     gvdb::cluster
     gvdb::proto
+    absl::function_ref
   PRIVATE_DEPS
     gvdb::common
     gvdb::index

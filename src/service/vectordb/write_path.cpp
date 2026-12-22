@@ -21,7 +21,6 @@
 #include "cluster/datanode/shard_write_gate.h"
 #include "common/logger.h"
 #include "common/metrics.h"
-#include "core/status.h"
 #include "core/vector.h"
 #include "rpc/proto_conversions.h"
 #include "service/vectordb/request_checks.h"
@@ -296,15 +295,7 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
       const auto& range_sparse = single_range ? batch.sparse_map : sliced_sparse;
       const auto& range_expiry = single_range ? batch.expiry_entries : sliced_expiry;
 
-      // Get a writable segment that can fit this range
-      const auto shard_index = static_cast<uint32_t>(i);
-      auto segment = segment_store_->GetWritableSegment(collection_id, shard_index, range_bytes);
-      if (!segment) {
-        common::MetricsRegistry::Instance().RecordInsert(request.collection_name(), false, 0);
-        return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "No writable segment available");
-      }
-
-      auto write_range = [&](storage::Segment& seg) {
+      const auto status = WriteToShard(collection_id, i, range_bytes, [&](storage::Segment& seg) {
         if (batch.has_sparse) {
           return seg.AddVectorsWithSparse(range_vectors, range_ids, range_metadata, range_sparse,
                                           range_expiry);
@@ -313,18 +304,7 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
           return seg.AddVectorsWithMetadata(range_vectors, range_ids, range_metadata, range_expiry);
         }
         return seg.AddVectors(range_vectors, range_ids, range_expiry);
-      };
-
-      absl::Status status = write_range(*segment);
-
-      // Safety net: if segment is full despite hint, rotate and retry once
-      if (absl::IsResourceExhausted(status)) {
-        segment = segment_store_->GetWritableSegment(collection_id, shard_index, range_bytes);
-        if (segment) {
-          status = write_range(*segment);
-        }
-      }
-
+      });
       if (!status.ok()) {
         common::MetricsRegistry::Instance().RecordInsert(request.collection_name(), false, 0);
         return rpc::ToGrpcStatus(status);
@@ -509,14 +489,10 @@ grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
   for (const auto& new_batch : new_batches) {
     Batch batch;
     for (const size_t i : new_batch.entries) add_entry(i, batch);
-    auto segment =
-        segment_store_->GetWritableSegment(collection_id, new_batch.shard_index, new_batch.bytes);
-    if (!segment) {
-      return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "No writable segment available");
-    }
-    if (auto status = write_batch(*segment, batch); !status.ok()) {
-      return rpc::ToGrpcStatus(status);
-    }
+    const auto status =
+        WriteToShard(collection_id, new_batch.shard_index, new_batch.bytes,
+                     [&](storage::Segment& segment) { return write_batch(segment, batch); });
+    if (!status.ok()) return rpc::ToGrpcStatus(status);
   }
 
   *result = written;
@@ -624,6 +600,19 @@ grpc::Status WritePath::UpdateMetadata(const proto::UpdateMetadataRequest& reque
   }
   InvalidateCache(owner->GetCollectionId());
   return grpc::Status::OK;
+}
+
+absl::Status WritePath::WriteToShard(core::CollectionId collection_id, uint32_t shard_index,
+                                     size_t bytes,
+                                     absl::FunctionRef<absl::Status(storage::Segment&)> write) {
+  while (true) {
+    const auto segment = segment_store_->GetWritableSegment(collection_id, shard_index, bytes);
+    if (segment == nullptr) return absl::ResourceExhaustedError("No writable segment available");
+    auto status = write(*segment);
+    // The segment had room before. If it still has, the error has another
+    // cause, and a second try does not help.
+    if (status.ok() || segment->CanFit(bytes)) return status;
+  }
 }
 
 void WritePath::InvalidateCache(core::CollectionId collection_id) const {
