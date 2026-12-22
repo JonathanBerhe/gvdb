@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0
 
 #include <doctest/doctest.h>
+#include <faiss/IndexIVF.h>
 
 #include <algorithm>
 #include <cmath>
@@ -21,6 +22,7 @@
 #include "core/type_names.h"
 #include "core/vector.h"
 #include "index/bm25_index.h"
+#include "index/faiss/faiss_ivf.h"
 #include "index/index_factory.h"
 #include "support/temp_dir.h"
 #include "support/vectors.h"
@@ -979,5 +981,19 @@ TEST_CASE("IndexFactory - rejects AUTO index type") {
   CHECK_FALSE(result.ok());
 }
 
+// The IVF index owns its coarse quantizer, so the quantizer goes away with
+// the index. Before the fix, every IVF index leaked it.
+TEST_CASE("Every IVF index owns its coarse quantizer") {
+  for (auto quantization :
+       {IVFQuantizationType::NONE, IVFQuantizationType::SQ, IVFQuantizationType::PQ}) {
+    CAPTURE(static_cast<int>(quantization));
+    auto ivf = MakeIVFIndex(16, core::MetricType::L2, 4, quantization, 4, 8);
+    REQUIRE(ivf != nullptr);
+    CHECK(ivf->own_fields);
+    CHECK(ivf->quantizer != nullptr);
+  }
+}
+
 }  // namespace
+
 }  // namespace gvdb::index
