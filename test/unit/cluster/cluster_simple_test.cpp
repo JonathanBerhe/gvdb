@@ -1502,6 +1502,7 @@ class LostNodeTest {
   std::vector<uint32_t> Replicas() const {
     const auto nodes = shard_manager_->GetReplicaNodes(core::MakeShardId(0)).value();
     std::vector<uint32_t> ids;
+    ids.reserve(nodes.size());
     for (const auto node : nodes) {
       ids.push_back(core::ToUInt32(node));
     }
