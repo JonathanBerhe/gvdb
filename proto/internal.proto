@@ -502,14 +502,13 @@ message PreparePromoteResponse {
 // retries on transient RPC failure are safe.
 
 message BackupShardRequest {
+  reserved 5;
+  reserved "parent_segment_ids";
+
   string backup_id = 1;
   uint32 collection_id = 2;
   uint32 shard_id = 3;
   gvdb.proto.BackupTarget target = 4;
-  // For incremental backup: list of segment_ids already captured by the
-  // parent backup. The current implementation leaves this empty (full
-  // backup every time); see BackupCollectionRequest.incremental_from.
-  repeated uint64 parent_segment_ids = 5;
 }
 
 message ShardBackupSegmentEntry {
