@@ -4,14 +4,19 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
+
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "consensus/raft_config.h"
 #include "consensus/raft_peer_client.h"
+#include "consensus/replicated_document.h"
 #include "consensus/timestamp_oracle.h"
 #include "core/status.h"
 
@@ -20,7 +25,6 @@ namespace nuraft {
 // NOLINTBEGIN(readability-identifier-naming): NuRaft names.
 class raft_launcher;
 class raft_server;
-class state_machine;
 class logger;
 // NOLINTEND(readability-identifier-naming)
 }  // namespace nuraft
@@ -44,43 +48,26 @@ struct RaftPeerSpec {
 // its port separator. Tolerant of leading/trailing whitespace.
 absl::StatusOr<RaftPeerSpec> ParseRaftPeerSpec(const std::string& spec);
 
-// Result of preparing a declared peer list for NuRaft bootstrap.
-// Callers inspect `needs_seed` to decide whether to replace the current
-// cluster_config. `peers` contains all declared peers (including self).
-struct PeerListPlan {
-  std::vector<RaftPeerSpec> peers;
-  bool needs_seed = false;
-};
+// Parses the declared peers of the node `self_id`. InvalidArgument when an
+// entry does not parse, when two entries have the same id, or when a list that
+// is not empty does not have `self_id`.
+absl::StatusOr<std::vector<RaftPeerSpec>> ParseRaftPeers(int self_id,
+                                                         const std::vector<std::string>& peers);
 
-// Validate + prepare a peer list for cluster_config seeding:
-//   * every entry parses
-//   * peer ids are unique
-//   * `self_id` is present as one of the entries (prevents a rogue member
-//     voting only for itself when the chart emits a wrong --node-id)
-//   * returns needs_seed=true when the current persisted cluster_config
-//     holds <= 1 server (fresh boot or single-member upgrade to HA): the
-//     caller should replace the config with these peers. Otherwise trust
-//     the persisted multi-member config and leave it alone so runtime
-//     add_srv / remove_srv changes aren't clobbered on restart.
-absl::StatusOr<PeerListPlan> PrepareRaftPeerList(int self_id,
-                                                 const std::vector<std::string>& declared_peers,
-                                                 size_t persisted_cluster_size);
-
-// Raft node for distributed consensus
-// Supports both single-node mode (for development) and multi-node mode (using NuRaft)
+// One node of the Raft group of the coordinators, over NuRaft. The group keeps
+// one document (see IReplicatedDocument). A group can have only one node.
 //
 // Thread-safe: All public methods are thread-safe
-class RaftNode {
+class RaftNode : public IReplicatedDocument {
  public:
-  // Creates a node. InvalidArgument when `config` is invalid, or when a
-  // multi-node config has no `tls`: Raft traffic uses only mutual TLS.
-  // `peer_client` makes the startup peer probe and the join request. A
-  // multi-node config with coordinator_grpc_peers needs it: Start() fails
-  // without it. A single node needs neither.
+  // Creates a node. InvalidArgument when the node id is not positive, or when
+  // `tls` is empty: Raft traffic uses only mutual TLS. `peer_client` asks the
+  // other coordinators for the group that runs and sends the join request. A
+  // config with coordinator_grpc_peers needs it: Start() fails without it.
   static absl::StatusOr<std::unique_ptr<RaftNode>> Create(
-      const RaftConfig& config, std::shared_ptr<IRaftPeerClient> peer_client = nullptr,
-      RaftTls tls = {});
-  ~RaftNode();
+      const RaftConfig& config, RaftTls tls,
+      std::shared_ptr<IRaftPeerClient> peer_client = nullptr);
+  ~RaftNode() override;
 
   // Disable copy and move
   RaftNode(const RaftNode&) = delete;
@@ -91,13 +78,18 @@ class RaftNode {
   absl::Status Shutdown();
   bool IsRunning() const;
 
-  // Leadership (in single-node mode, always true after Start())
+  // Leadership
   bool IsLeader() const;
   int GetLeaderId() const;
   // Current Raft term as observed by this server. Returns 0 before NuRaft
-  // has started or in single-node mode. Exposed so operators can detect
-  // term stability across reconciles.
+  // has started. Exposed so operators can detect term stability across
+  // reconciles.
   uint64_t GetCurrentTerm() const;
+
+  // IReplicatedDocument
+  [[nodiscard]] std::optional<uint64_t> LeaderTerm() const override;
+  absl::StatusOr<std::string> Read(uint64_t term) override;
+  absl::Status Write(uint64_t term, const std::string& document) override;
 
   // Raft membership changes. Both methods are leader-only;
   // they return FailedPreconditionError when called on a follower, carrying
@@ -105,15 +97,16 @@ class RaftNode {
   //
   // AddPeer wraps NuRaft raft_server::add_srv. Used by the leader handler
   // of the JoinCluster RPC when a new coordinator pod announces itself.
-  // On success, NuRaft replicates the cluster_config change via Raft log
-  // and the joining pod is caught up via snapshot transfer.
+  // Returns when NuRaft sent the invitation to the pod. Then the pod gets the
+  // log or a snapshot, and NuRaft replicates the cluster_config change.
   absl::Status AddPeer(int32_t node_id, const std::string& raft_endpoint);
 
   // RemovePeer wraps NuRaft raft_server::remove_srv. Used by the leader
   // handler of the RemovePeer RPC, typically invoked by a coordinator pod
   // self-removing during graceful shutdown. Cannot remove the current
-  // leader (NuRaft rejects with CANNOT_REMOVE_LEADER); caller must either
-  // transfer leadership first or let NuRaft re-elect after the pod exits.
+  // leader (NuRaft rejects with CANNOT_REMOVE_LEADER); caller must transfer
+  // the leadership first. Returns when the group does not have the pod any
+  // more, or DeadlineExceeded after 2 seconds.
   absl::Status RemovePeer(int32_t node_id);
 
   // Raft scale reconciliation. Unlike Add/Remove above,
@@ -131,6 +124,10 @@ class RaftNode {
   // server's current view of cluster_config. Thread-safe: NuRaft's
   // get_config() returns an immutable snapshot.
   std::vector<RaftMemberInfo> GetClusterMembership() const;
+  // Whether the group has the node `node_id` in that view.
+  bool HasMember(int32_t node_id) const;
+  // The gRPC addresses of the other members, from coordinator_grpc_peers.
+  std::vector<std::string> OtherMemberAddresses() const;
 
   // Leader-only. Wraps NuRaft raft_server::yield_leadership with a
   // specific successor. Unlike add_srv/remove_srv, yield_leadership
@@ -145,50 +142,68 @@ class RaftNode {
   TimestampOracle* GetTimestampOracle() { return &tso_; }
 
  private:
-  RaftNode(RaftConfig config, std::shared_ptr<IRaftPeerClient> peer_client, RaftTls tls);
+  RaftNode(RaftConfig config, RaftTls tls, std::shared_ptr<IRaftPeerClient> peer_client);
 
   RaftConfig config_;
-  std::shared_ptr<IRaftPeerClient> peer_client_;
   RaftTls tls_;
+  std::shared_ptr<IRaftPeerClient> peer_client_;
   std::atomic<bool> running_{false};
-  std::atomic<bool> is_leader_{false};
 
   // Core components
   TimestampOracle tso_;
 
-  // NuRaft components (for multi-node mode)
-  std::shared_ptr<MetadataStateMachine> state_machine_;
+  // Start() and Shutdown() run one at a time.
+  std::mutex mutex_;
+
+  // NuRaft components
   std::shared_ptr<GvdbStateManager> state_mgr_;
   std::shared_ptr<nuraft::raft_launcher> launcher_;
-  std::shared_ptr<nuraft::raft_server> raft_server_;
   std::shared_ptr<nuraft::logger> nuraft_logger_;
 
-  // Synchronization
-  mutable std::mutex mutex_;
+  // The other methods run while Start() and Shutdown() change these two.
+  mutable std::mutex server_mutex_;
+  std::shared_ptr<MetadataStateMachine> state_machine_;
+  std::shared_ptr<nuraft::raft_server> raft_server_;
 
-  // Set by InitializeNuRaft when the peer probe found a live leader on
-  // startup. Non-empty value triggers a JoinCluster RPC after NuRaft is
-  // up. Cleared once the join has been announced.
+  // The gRPC address of the leader of a group that runs without this node.
+  // Start() then joins that group. PrepareGroup sets it.
   std::string joining_peer_;
 
-  // Result of the startup peer probe, when a peer reported a live leader.
-  struct LeaderProbeResult {
-    int32_t leader_id = 0;
-    // The peer that answered: the leader itself, or a follower that knows
-    // the leader id. AnnounceJoinToCluster calls JoinCluster on it.
-    std::string responding_peer;
+  // A Raft group with a leader.
+  struct RunningGroup {
+    // The gRPC address of the leader.
+    std::string leader;
+    bool has_this_node = false;
   };
 
-  // Helpers
+  // The Raft server, or null before Start() and after Shutdown().
+  std::shared_ptr<nuraft::raft_server> Server() const;
+  // Appends `document` to the log of the leader of `term` and waits until it
+  // commits.
+  absl::Status Append(uint64_t term, const std::string& document);
+
+  // Opens the log, the group and the snapshot in the data folder.
+  absl::Status OpenState();
+  // Closes and deletes them.
+  absl::Status DeleteState();
+  // Decides which group this node belongs to: the saved one, a group that
+  // runs without this node (sets joining_peer_), or a new one of the declared
+  // peers.
+  absl::Status PrepareGroup();
   absl::Status InitializeNuRaft();
-  // Asks each coordinator in coordinator_grpc_peers, in order, for the
-  // current leader. Returns the first answer with a leader, or nullopt.
-  std::optional<LeaderProbeResult> ProbePeersForLeader() const;
-  // Announce our join to the Raft leader via JoinCluster RPC. Called from
-  // Start() after InitializeNuRaft returns when joining_peer_ is set.
-  // Retries on NOT_LEADER by following the current_leader_id. Bounded
-  // retry budget; returns error if no leader accepts our join.
+  // The gRPC address of the coordinator `node_id`, or empty.
+  std::string GrpcAddress(int32_t node_id) const;
+  // Asks the other coordinators for a group with a leader. The answer comes
+  // from the leader, because a follower can know an old list of members.
+  std::optional<RunningGroup> FindRunningGroup() const;
+  // Announce our join to the Raft leader via JoinCluster RPC, and wait until
+  // this node is a member. Called from Start() after InitializeNuRaft returns
+  // when joining_peer_ is set. Retries on NOT_LEADER by following the
+  // current_leader_id. Bounded retry budget; returns error if no leader
+  // accepts our join.
   absl::Status AnnounceJoinToCluster();
+  // Waits until the group of this node has other members too.
+  bool WaitForMembership(std::chrono::steady_clock::time_point deadline) const;
 };
 
 }  // namespace gvdb::consensus

@@ -8,23 +8,41 @@
 #include "cluster/datanode/primary_term_tracker.h"
 #include "cluster/datanode/vector_counts.h"
 #include "common/logger.h"
+#include "rpc/leader_channel.h"
 
 namespace gvdb::cluster {
 
-HeartbeatSender::HeartbeatSender(std::string coordinator_address,
+namespace {
+
+// A heartbeat waits for the next leader during an election.
+constexpr std::chrono::seconds kLeaderTimeout{5};
+// For a coordinator that can be down. It gets the next heartbeat too.
+constexpr std::chrono::seconds kOtherTimeout{1};
+
+// The time between two heartbeats. A coordinator that just started knows no
+// node for this time, and it can already be the leader.
+constexpr std::chrono::seconds kInterval{2};
+constexpr std::chrono::milliseconds kSleepStep{100};
+
+}  // namespace
+
+HeartbeatSender::HeartbeatSender(std::string coordinators,
                                  std::shared_ptr<const rpc::InternalTls> tls, int node_id,
                                  std::string grpc_address, proto::internal::NodeType node_type,
                                  std::atomic<bool>& shutdown_flag,
                                  PrimaryTermTracker* primary_term_tracker,
                                  std::shared_ptr<const storage::ISegmentStore> segment_store)
-    : coordinator_address_(std::move(coordinator_address)),
+    : coordinators_(std::move(coordinators)),
       tls_(std::move(tls)),
       node_id_(node_id),
       grpc_address_(std::move(grpc_address)),
       node_type_(node_type),
       shutdown_flag_(shutdown_flag),
       primary_term_tracker_(primary_term_tracker),
-      segment_store_(std::move(segment_store)) {}
+      segment_store_(std::move(segment_store)),
+      leader_(
+          proto::internal::InternalService::NewStub(rpc::MakeLeaderChannel(*tls_, coordinators_))) {
+}
 
 HeartbeatSender::~HeartbeatSender() { Stop(); }
 
@@ -39,30 +57,81 @@ void HeartbeatSender::Stop() {
   }
 }
 
-bool HeartbeatSender::SendDrainHeartbeatOnce() {
-  auto channel = tls_->MakeChannel(coordinator_address_);
-  auto stub = proto::internal::InternalService::NewStub(channel);
-
+bool HeartbeatSender::SendHeartbeat(proto::internal::NodeStatus status) {
   proto::internal::HeartbeatRequest request;
   auto* node_info = request.mutable_node_info();
   node_info->set_node_id(node_id_);
   node_info->set_node_type(node_type_);
-  node_info->set_status(proto::internal::NodeStatus::NODE_STATUS_DRAINING);
+  node_info->set_status(status);
   node_info->set_grpc_address(grpc_address_);
-
-  grpc::ClientContext context;
-  context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(2));
-
-  proto::internal::HeartbeatResponse response;
-  auto status = stub->Heartbeat(&context, request, &response);
-
-  if (status.ok() && response.acknowledged()) {
-    common::Logger::Instance().Info("Drain heartbeat acknowledged (node_id={})", node_id_);
-    return true;
+  if (segment_store_ && primary_term_tracker_ != nullptr) {
+    *node_info->mutable_vector_counts() =
+        CountPrimaryVectors(*segment_store_, *primary_term_tracker_);
   }
-  common::Logger::Instance().Warn("Drain heartbeat failed (node_id={}): {}", node_id_,
-                                  status.error_message());
-  return false;
+  const bool acknowledged = SendToLeader(request);
+  SendToOthers(request);
+  return acknowledged;
+}
+
+bool HeartbeatSender::SendToLeader(const proto::internal::HeartbeatRequest& request) {
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + kLeaderTimeout);
+  proto::internal::HeartbeatResponse response;
+  const auto status = leader_->Heartbeat(&context, request, &response);
+  if (!status.ok() || !response.acknowledged()) {
+    common::Logger::Instance().Warn("Heartbeat failed: {}", status.error_message());
+    return false;
+  }
+  common::Logger::Instance().Debug("Heartbeat acknowledged by the leader of the coordinators");
+
+  std::map<std::string, std::unique_ptr<Stub>> others;
+  for (const auto& address : response.other_coordinators()) {
+    auto known = others_.extract(address);
+    others[address] = known ? std::move(known.mapped())
+                            : proto::internal::InternalService::NewStub(tls_->MakeChannel(address));
+  }
+  others_ = std::move(others);
+
+  // Sync the local primary-term view from the coordinator's
+  // authoritative shard_primaries list. Coordinator pushes one
+  // entry per shard this node is involved with (primary or
+  // replica). The tracker gates writes against this view; out-of-
+  // sync state defaults to "no entry" → write rejected with
+  // FAILED_PRECONDITION rather than silently committing to a node
+  // that's no longer primary.
+  if (primary_term_tracker_ == nullptr) return true;
+  for (const auto& sp : response.shard_primaries()) {
+    const bool is_primary_here = static_cast<int>(sp.primary_node_id()) == node_id_;
+    const bool ok = is_primary_here
+                        ? primary_term_tracker_->RecordPrimary(sp.shard_id(), sp.term())
+                        : primary_term_tracker_->RecordNotPrimary(sp.shard_id(), sp.term());
+    // A false return means a term regression: the heartbeat
+    // tried to walk the term backwards, which is contractually
+    // impossible (terms are monotonic per shard). Likely cause:
+    // a stale gRPC response landing after a fresher one. Logged
+    // at warn so a persistent stream surfaces in operator dashboards
+    // without dropping the steady-state debug log spam threshold.
+    if (!ok) {
+      common::Logger::Instance().Warn(
+          "Heartbeat: rejected term regression for shard {} "
+          "(received {}, role primary={})",
+          sp.shard_id(), sp.term(), is_primary_here);
+    }
+  }
+  return true;
+}
+
+void HeartbeatSender::SendToOthers(const proto::internal::HeartbeatRequest& request) {
+  for (const auto& [address, stub] : others_) {
+    grpc::ClientContext context;
+    context.set_deadline(std::chrono::system_clock::now() + kOtherTimeout);
+    // Only the answer of the leader counts.
+    proto::internal::HeartbeatResponse response;
+    if (const auto status = stub->Heartbeat(&context, request, &response); !status.ok()) {
+      common::Logger::Instance().Debug("Heartbeat to the coordinator {} failed: {}", address,
+                                       status.error_message());
+    }
+  }
 }
 
 bool HeartbeatSender::DrainAndStop() {
@@ -71,79 +140,35 @@ bool HeartbeatSender::DrainAndStop() {
   // has already been set by the caller (SIGTERM handler).
   Stop();
 
-  if (SendDrainHeartbeatOnce()) return true;
-
   // One fast retry: drain is best-effort but worth a second try if the
   // first RPC raced a transient coordinator hiccup.
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
-  return SendDrainHeartbeatOnce();
+  bool acknowledged = SendHeartbeat(proto::internal::NodeStatus::NODE_STATUS_DRAINING);
+  if (!acknowledged) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    acknowledged = SendHeartbeat(proto::internal::NodeStatus::NODE_STATUS_DRAINING);
+  }
+  if (acknowledged) {
+    common::Logger::Instance().Info("Drain heartbeat acknowledged (node_id={})", node_id_);
+  } else {
+    common::Logger::Instance().Warn("Drain heartbeat failed (node_id={})", node_id_);
+  }
+  return acknowledged;
 }
 
 void HeartbeatSender::SendLoop() {
-  auto channel = tls_->MakeChannel(coordinator_address_);
-  auto stub = proto::internal::InternalService::NewStub(channel);
-
-  common::Logger::Instance().Info("Heartbeat sender started (coordinator={})",
-                                  coordinator_address_);
+  common::Logger::Instance().Info("Heartbeat sender started (coordinators={})", coordinators_);
 
   while (!shutdown_flag_.load()) {
     try {
-      proto::internal::HeartbeatRequest request;
-      auto* node_info = request.mutable_node_info();
-      node_info->set_node_id(node_id_);
-      node_info->set_node_type(node_type_);
-      node_info->set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
-      node_info->set_grpc_address(grpc_address_);
-      if (segment_store_ && primary_term_tracker_ != nullptr) {
-        *node_info->mutable_vector_counts() =
-            CountPrimaryVectors(*segment_store_, *primary_term_tracker_);
-      }
-
-      grpc::ClientContext context;
-      context.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(5));
-
-      proto::internal::HeartbeatResponse response;
-      auto status = stub->Heartbeat(&context, request, &response);
-
-      if (status.ok() && response.acknowledged()) {
-        common::Logger::Instance().Debug("Heartbeat acknowledged by coordinator");
-        // Sync the local primary-term view from the coordinator's
-        // authoritative shard_primaries list. Coordinator pushes one
-        // entry per shard this node is involved with (primary or
-        // replica). The tracker gates writes against this view; out-of-
-        // sync state defaults to "no entry" → write rejected with
-        // FAILED_PRECONDITION rather than silently committing to a node
-        // that's no longer primary.
-        if (primary_term_tracker_ != nullptr) {
-          for (const auto& sp : response.shard_primaries()) {
-            const bool is_primary_here = static_cast<int>(sp.primary_node_id()) == node_id_;
-            const bool ok = is_primary_here
-                                ? primary_term_tracker_->RecordPrimary(sp.shard_id(), sp.term())
-                                : primary_term_tracker_->RecordNotPrimary(sp.shard_id(), sp.term());
-            // A false return means a term regression: the heartbeat
-            // tried to walk the term backwards, which is contractually
-            // impossible (terms are monotonic per shard). Likely cause:
-            // a stale gRPC response landing after a fresher one. Logged
-            // at warn so a persistent stream surfaces in operator dashboards
-            // without dropping the steady-state debug log spam threshold.
-            if (!ok) {
-              common::Logger::Instance().Warn(
-                  "Heartbeat: rejected term regression for shard {} "
-                  "(received {}, role primary={})",
-                  sp.shard_id(), sp.term(), is_primary_here);
-            }
-          }
-        }
-      } else {
-        common::Logger::Instance().Warn("Heartbeat failed: {}", status.error_message());
-      }
+      SendHeartbeat(proto::internal::NodeStatus::NODE_STATUS_READY);
     } catch (const std::exception& e) {
       common::Logger::Instance().Error("Heartbeat error: {}", e.what());
     }
 
-    // Wait 10 seconds (100ms intervals for fast shutdown)
-    for (int i = 0; i < 100 && !shutdown_flag_.load(); ++i) {
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    // Short steps, so that a shutdown does not wait.
+    const auto end = std::chrono::steady_clock::now() + kInterval;
+    while (std::chrono::steady_clock::now() < end && !shutdown_flag_.load()) {
+      std::this_thread::sleep_for(kSleepStep);
     }
   }
 

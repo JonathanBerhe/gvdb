@@ -36,6 +36,7 @@ absl::StatusOr<core::CollectionId> Coordinator::CreateCollection(
     const std::string& name, core::Dimension dimension, core::MetricType metric_type,
     core::IndexType index_type, size_t replication_factor, size_t num_shards) {
   RETURN_IF_ERROR(core::CheckCollectionName(name));
+  RETURN_IF_ERROR(CheckLeader());
   std::unique_lock lock(collection_mutex_);
 
   if (num_shards == 0) num_shards = 1;
@@ -44,13 +45,14 @@ absl::StatusOr<core::CollectionId> Coordinator::CreateCollection(
     return absl::AlreadyExistsError(absl::StrCat("Collection already exists: ", name));
   }
 
-  auto shard_ids = AssignShards(num_shards, replication_factor);
+  Registry registry = CopyRegistryLocked();
+  auto shard_ids = AssignShards(num_shards, replication_factor, registry.shards);
   if (!shard_ids.ok()) {
     return shard_ids.status();
   }
 
   meta::CollectionMetadata metadata;
-  metadata.collection_id = AllocateCollectionId();
+  metadata.collection_id = core::MakeCollectionId(registry.next_collection_id++);
   metadata.collection_name = name;
   metadata.dimension = dimension;
   metadata.metric_type = metric_type;
@@ -62,9 +64,10 @@ absl::StatusOr<core::CollectionId> Coordinator::CreateCollection(
   metadata.updated_at = metadata.created_at;
 
   if (client_factory_) {
-    // The data nodes see the collection id from here on. Save that it is
-    // taken, so that a coordinator that restarts does not use it again.
-    PersistRegistryLocked();
+    // The data nodes see the collection ID and the new primaries from here on.
+    // The registry gets both first, so that a new leader does not use the ID
+    // again.
+    RETURN_IF_ERROR(CommitRegistryLocked(registry));
     for (uint32_t i = 0; i < metadata.shard_ids.size(); ++i) {
       auto status = CreateShardSegment(metadata, i);
       if (status.ok()) continue;
@@ -73,15 +76,23 @@ absl::StatusOr<core::CollectionId> Coordinator::CreateCollection(
         common::Logger::Instance().Warn("Collection '{}' can leave segments on a data node: {}",
                                         name, cleanup.message());
       }
-      ReleaseShards(metadata);
-      PersistRegistryLocked();
+      ReleaseShards(metadata, registry.shards);
+      // The shards of a failed release have a primary and no collection. The
+      // next collection that uses them gives them a new one.
+      CommitRegistryLocked(std::move(registry)).IgnoreError();
       return status;
     }
   }
 
-  collections_[metadata.collection_id] = metadata;
-  collection_name_to_id_[name] = metadata.collection_id;
-  PersistRegistryLocked();
+  registry.collections[metadata.collection_id] = metadata;
+  if (auto status = CommitRegistryLocked(std::move(registry)); !status.ok()) {
+    // Unavailable means that the collection is in no registry, so nobody drops
+    // it later.
+    if (client_factory_ && absl::IsUnavailable(status)) {
+      DeleteCollectionSegments(metadata).IgnoreError();
+    }
+    return status;
+  }
 
   common::Logger::Instance().Info(
       "Created collection '{}' ID={} (dim={}, shards={}, replication={})", name,
@@ -137,6 +148,7 @@ absl::Status Coordinator::CreateShardSegment(const meta::CollectionMetadata& met
 }
 
 absl::Status Coordinator::DropCollection(const std::string& name) {
+  RETURN_IF_ERROR(CheckLeader());
   std::unique_lock lock(collection_mutex_);
 
   auto name_it = collection_name_to_id_.find(name);
@@ -157,11 +169,11 @@ absl::Status Coordinator::DropCollection(const std::string& name) {
     }
   }
 
-  collections_.erase(coll_it);
-  collection_name_to_id_.erase(name_it);
-  dropped_collections_.insert(metadata.collection_id);
-  ReleaseShards(metadata);
-  PersistRegistryLocked();
+  Registry registry = CopyRegistryLocked();
+  registry.collections.erase(metadata.collection_id);
+  registry.dropped_collections.insert(metadata.collection_id);
+  ReleaseShards(metadata, registry.shards);
+  RETURN_IF_ERROR(CommitRegistryLocked(std::move(registry)));
 
   common::Logger::Instance().Info("Dropped collection '{}' (ID: {})", name,
                                   core::ToUInt32(metadata.collection_id));
@@ -231,8 +243,11 @@ absl::Status Coordinator::DeleteSegmentOnNode(uint64_t segment_id, core::NodeId 
   return RpcResult(client->DeleteSegment(&context, request, &response), response);
 }
 
-bool Coordinator::IsShardInUse(core::ShardId shard_id) const {
-  return !CollectionsOnShardLocked(shard_id).empty();
+bool Coordinator::IsShardInUse(core::ShardId shard_id, core::CollectionId except) const {
+  return std::ranges::any_of(collections_, [&](const auto& collection) {
+    return collection.first != except &&
+           std::ranges::contains(collection.second.shard_ids, shard_id);
+  });
 }
 
 std::map<core::CollectionId, uint32_t> Coordinator::CollectionsOnShardLocked(
@@ -246,18 +261,18 @@ std::map<core::CollectionId, uint32_t> Coordinator::CollectionsOnShardLocked(
   return result;
 }
 
-void Coordinator::ReleaseShards(const meta::CollectionMetadata& metadata) {
+void Coordinator::ReleaseShards(const meta::CollectionMetadata& metadata,
+                                ShardManager& shards) const {
   for (const auto& shard_id : metadata.shard_ids) {
-    if (IsShardInUse(shard_id)) continue;
-    if (auto status = shard_manager_->SetPrimaryNode(shard_id, core::kInvalidNodeId);
-        !status.ok()) {
+    if (IsShardInUse(shard_id, metadata.collection_id)) continue;
+    if (auto status = shards.SetPrimaryNode(shard_id, core::kInvalidNodeId); !status.ok()) {
       common::Logger::Instance().Warn("Failed to clear primary for shard {}: {}",
                                       core::ToUInt16(shard_id), status.message());
     }
-    auto replicas = shard_manager_->GetReplicaNodes(shard_id);
+    auto replicas = shards.GetReplicaNodes(shard_id);
     if (!replicas.ok()) continue;
     for (const auto& replica : *replicas) {
-      if (auto status = shard_manager_->RemoveReplica(shard_id, replica); !status.ok()) {
+      if (auto status = shards.RemoveReplica(shard_id, replica); !status.ok()) {
         common::Logger::Instance().Warn("Failed to remove replica {} from shard {}: {}",
                                         core::ToUInt32(replica), core::ToUInt16(shard_id),
                                         status.message());
@@ -313,7 +328,8 @@ std::vector<meta::CollectionMetadata> Coordinator::ListCollections() const {
 }
 
 absl::StatusOr<std::vector<core::ShardId>> Coordinator::AssignShards(size_t num_shards,
-                                                                     size_t replication_factor) {
+                                                                     size_t replication_factor,
+                                                                     ShardManager& shards) const {
   auto data_nodes = GetHealthyNodes(meta::NodeType::DATA_NODE);
   if (data_nodes.empty()) {
     return absl::FailedPreconditionError("No healthy data nodes available");
@@ -328,7 +344,7 @@ absl::StatusOr<std::vector<core::ShardId>> Coordinator::AssignShards(size_t num_
   // Shard i of a collection is shard i of the cluster. ShardManager creates
   // the shards 0..GetTotalShards()-1. A hash (AssignShard) is not usable
   // here: it can give two shards of one collection the same cluster shard.
-  const size_t cluster_shards = shard_manager_->GetTotalShards();
+  const size_t cluster_shards = shards.GetTotalShards();
   if (num_shards > cluster_shards) {
     return absl::FailedPreconditionError(
         absl::StrCat("Collection requested ", num_shards,
@@ -346,20 +362,20 @@ absl::StatusOr<std::vector<core::ShardId>> Coordinator::AssignShards(size_t num_
     // Other collections can use this shard already. Their segments are on its
     // primary, so the primary must stay. GetPrimaryNode gives an error for a
     // shard that has none.
-    const auto current = shard_manager_->GetPrimaryNode(shard_id);
+    const auto current = shards.GetPrimaryNode(shard_id);
     core::NodeId primary = data_nodes[i % data_nodes.size()].node_id;
-    if (current.ok() && IsShardInUse(shard_id)) {
+    if (current.ok() && IsShardInUse(shard_id, core::kInvalidCollectionId)) {
       primary = *current;
     } else {
-      RETURN_IF_ERROR(shard_manager_->SetPrimaryNode(shard_id, primary));
+      RETURN_IF_ERROR(shards.SetPrimaryNode(shard_id, primary));
     }
 
     // Add replicas until the shard has enough of them.
-    ASSIGN_OR_RETURN(auto replicas, shard_manager_->GetReplicaNodes(shard_id));
+    ASSIGN_OR_RETURN(auto replicas, shards.GetReplicaNodes(shard_id));
     for (size_t r = 1; r <= data_nodes.size() && replicas.size() + 1 < replication_factor; ++r) {
       const core::NodeId replica = data_nodes[(i + r) % data_nodes.size()].node_id;
       if (replica == primary || std::ranges::contains(replicas, replica)) continue;
-      RETURN_IF_ERROR(shard_manager_->AddReplica(shard_id, replica));
+      RETURN_IF_ERROR(shards.AddReplica(shard_id, replica));
       replicas.push_back(replica);
     }
   }

@@ -8,5 +8,6 @@ gvdb_add_test(rpc_tests DISCOVER
     audit_interceptor_test.cpp
     internal_tls_test.cpp
     routing_headers_test.cpp
+    leader_channel_test.cpp
   DEPS gvdb::test_cluster_tls gvdb::rpc gvdb::service gvdb::config gvdb::auth gvdb::compute gvdb::storage gvdb::index gvdb::common gvdb::core gvdb::proto OpenSSL::SSL
   TIMEOUT 60 LABELS unit)

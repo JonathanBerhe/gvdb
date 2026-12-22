@@ -106,8 +106,8 @@ func InternalCertificates(cluster *gvdbv1alpha1.GVDBCluster) []client.Object {
 }
 
 // internalDNSNames returns the SANs of the internal certificate. A process
-// connects to a coordinator or a data node by the DNS name of its pod, and
-// to the query nodes by the name of their Service.
+// connects to a data node by the DNS name of its pod, to the query nodes by the
+// name of their Service, and to the coordinators by both.
 func internalDNSNames(cluster *gvdbv1alpha1.GVDBCluster) []any {
 	domain := ClusterDomain(cluster)
 	var names []any

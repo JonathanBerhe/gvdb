@@ -224,8 +224,7 @@ type LeaderInfo struct {
 	// current leader (useful for debugging, not used by the state machine).
 	IsLeaderSelf bool
 	// CurrentTerm is the Raft term the responding coordinator believes is
-	// current. 0 when the coordinator hasn't exposed it (single-node mode
-	// or pre-start). The rollout state machine records this in a STS
+	// current. 0 before the start of Raft. The rollout state machine records this in a STS
 	// annotation and refuses to advance partition when the term has
 	// changed since the previous reconcile — the belt-and-braces check
 	// that complements the mere "leader present" gate.

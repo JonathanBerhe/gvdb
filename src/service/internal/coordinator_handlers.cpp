@@ -12,11 +12,25 @@
 #include "cluster/coordinator/node_registry.h"
 #include "common/logger.h"
 #include "consensus/raft_node.h"
+#include "core/status.h"
 #include "core/type_names.h"
 #include "core/types.h"
+#include "rpc/proto_conversions.h"
 #include "service/internal/internal_service.h"
 
 namespace gvdb::service {
+
+namespace {
+
+grpc::Status NotACoordinator() {
+  return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION, "This node is not a coordinator");
+}
+
+}  // namespace
+
+grpc::Status InternalService::CheckLeader() const {
+  return coordinator_ ? rpc::ToGrpcStatus(coordinator_->CheckLeader()) : grpc::Status::OK;
+}
 
 // =============================================================================
 // Shard Management
@@ -26,6 +40,7 @@ grpc::Status InternalService::GetShardAssignments(
     grpc::ServerContext* /*context*/, const proto::internal::GetShardAssignmentsRequest* request,
     proto::internal::GetShardAssignmentsResponse* response) {
   try {
+    RETURN_IF_ERROR(CheckLeader());
     uint32_t collection_id = request->collection_id();
 
     common::Logger::Instance().Debug("GetShardAssignments: collection={}", collection_id);
@@ -64,6 +79,7 @@ grpc::Status InternalService::GetCollectionMetadata(
       response->set_found(false);
       return grpc::Status::OK;
     }
+    RETURN_IF_ERROR(CheckLeader());
 
     // Get collection metadata from coordinator
     absl::StatusOr<meta::CollectionMetadata> metadata_result;
@@ -133,6 +149,7 @@ grpc::Status InternalService::RouteQuery(grpc::ServerContext* /*context*/,
       return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
                           "RouteQuery requires coordinator (only available on coordinator nodes)");
     }
+    RETURN_IF_ERROR(CheckLeader());
 
     // Get collection metadata to find shard assignments
     auto metadata_result = coordinator_->GetCollectionMetadata(collection_name);
@@ -186,11 +203,8 @@ grpc::Status InternalService::RouteQuery(grpc::ServerContext* /*context*/,
       // Resolve a node-id to (address, routable) using the registry.
       auto resolve = [&](core::NodeId nid) -> std::pair<std::string, bool> {
         if (!node_registry_) return {std::string{}, true};
-        cluster::RegisteredNode node;
-        if (!node_registry_->GetNode(core::ToUInt32(nid), &node)) {
-          return {std::string{}, false};
-        }
-        return {node.info.grpc_address(), node_registry_->IsNodeRoutable(core::ToUInt32(nid))};
+        return {node_registry_->AddressOf(core::ToUInt32(nid)),
+                node_registry_->IsNodeRoutable(core::ToUInt32(nid))};
       };
 
       auto [primary_address, primary_routable] = resolve(primary_id);
@@ -285,6 +299,13 @@ grpc::Status InternalService::Heartbeat(grpc::ServerContext* /*context*/,
     }
 
     response->set_acknowledged(true);
+    // The other coordinators only learn about the node.
+    if (!CheckLeader().ok()) return grpc::Status::OK;
+    if (raft_node_) {
+      for (auto& address : raft_node_->OtherMemberAddresses()) {
+        response->add_other_coordinators(std::move(address));
+      }
+    }
 
     // Send the authoritative per-shard primary view back to the node so
     // the data-node's PrimaryTermTracker can gate writes against term
@@ -324,6 +345,7 @@ grpc::Status InternalService::GetClusterHealth(
     proto::internal::GetClusterHealthResponse* response) {
   try {
     common::Logger::Instance().Debug("GetClusterHealth");
+    RETURN_IF_ERROR(CheckLeader());
 
     // Get cluster stats from node registry
     if (node_registry_) {
@@ -348,7 +370,7 @@ grpc::Status InternalService::GetClusterHealth(
         response->set_cluster_status("critical");
       }
     } else {
-      // No node registry - single-node mode
+      // This node is not a coordinator.
       response->set_cluster_status("healthy");
     }
 
@@ -373,13 +395,7 @@ grpc::Status InternalService::GetLeaderInfo(
   // NetworkPolicy-ed pods in a hardened install), but this surface should
   // gain a token or mTLS check.
 
-  if (!raft_node_) {
-    // Single-node coordinator: no Raft, so self is the "leader" by fiat.
-    response->set_leader_id(1);
-    response->set_is_leader_self(true);
-    response->set_current_term(0);
-    return grpc::Status::OK;
-  }
+  if (!raft_node_) return NotACoordinator();
 
   int leader_id = raft_node_->GetLeaderId();
   response->set_leader_id(leader_id);
@@ -403,17 +419,11 @@ grpc::Status InternalService::GetLeaderInfo(
 // These two RPCs let coordinator pods add/remove themselves from Raft
 // membership at runtime. They are leader-only; a non-leader response
 // populates current_leader_id so the caller retries against the leader.
-// Single-node coordinators respond with success=false because there is
-// no Raft cluster to join.
 
 grpc::Status InternalService::JoinCluster(grpc::ServerContext* /*context*/,
                                           const proto::internal::JoinClusterRequest* request,
                                           proto::internal::JoinClusterResponse* response) {
-  if (!raft_node_) {
-    response->set_success(false);
-    response->set_message("single-node mode; no Raft cluster to join");
-    return grpc::Status::OK;
-  }
+  if (!raft_node_) return NotACoordinator();
 
   if (!raft_node_->IsLeader()) {
     response->set_success(false);
@@ -437,11 +447,7 @@ grpc::Status InternalService::JoinCluster(grpc::ServerContext* /*context*/,
 grpc::Status InternalService::RemovePeer(grpc::ServerContext* /*context*/,
                                          const proto::internal::RemovePeerRequest* request,
                                          proto::internal::RemovePeerResponse* response) {
-  if (!raft_node_) {
-    response->set_success(false);
-    response->set_message("single-node mode; no Raft cluster to modify");
-    return grpc::Status::OK;
-  }
+  if (!raft_node_) return NotACoordinator();
 
   if (!raft_node_->IsLeader()) {
     response->set_success(false);
@@ -473,17 +479,7 @@ grpc::Status InternalService::RemovePeer(grpc::ServerContext* /*context*/,
 grpc::Status InternalService::GetRaftMembership(
     grpc::ServerContext* /*context*/, const proto::internal::GetRaftMembershipRequest* /*request*/,
     proto::internal::GetRaftMembershipResponse* response) {
-  if (!raft_node_) {
-    // Single-node mode: the "cluster" is just self. Report node_id=1
-    // (coordinator convention) so the operator's scale logic treats this
-    // as a single-member cluster rather than an empty one.
-    auto* m = response->add_members();
-    m->set_node_id(1);
-    m->set_raft_endpoint("");
-    m->set_is_learner(false);
-    response->set_current_leader_id(1);
-    return grpc::Status::OK;
-  }
+  if (!raft_node_) return NotACoordinator();
 
   for (const auto& m : raft_node_->GetClusterMembership()) {
     auto* out = response->add_members();
@@ -498,11 +494,7 @@ grpc::Status InternalService::GetRaftMembership(
 grpc::Status InternalService::TransferLeadership(
     grpc::ServerContext* /*context*/, const proto::internal::TransferLeadershipRequest* request,
     proto::internal::TransferLeadershipResponse* response) {
-  if (!raft_node_) {
-    response->set_success(false);
-    response->set_message("single-node mode; no Raft leader to transfer");
-    return grpc::Status::OK;
-  }
+  if (!raft_node_) return NotACoordinator();
   if (!raft_node_->IsLeader()) {
     response->set_success(false);
     response->set_current_leader_id(raft_node_->GetLeaderId());

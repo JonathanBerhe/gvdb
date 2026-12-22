@@ -2,20 +2,35 @@
 // Licensed under the Apache License, Version 2.0
 //
 // Joining a Raft group: the --raft-peers parsing, the startup probe for a
-// live leader, and the join request to that leader.
+// group that runs, and the join request to its leader.
 
 #include "consensus/raft_node.h"
 
+#include <libnuraft/nuraft.hxx>
+
+#include <algorithm>
 #include <chrono>
 #include <optional>
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "absl/strings/str_cat.h"
 #include "common/logger.h"
+#include "consensus/gvdb_state_manager.h"
+#include "core/status.h"
 
 namespace gvdb::consensus {
+
+namespace {
+
+// How long a node that left its group waits for the group at its start. After
+// a restart of the whole cluster, the other coordinators need some time.
+constexpr std::chrono::seconds kGroupWait{60};
+
+}  // namespace
 
 absl::StatusOr<RaftPeerSpec> ParseRaftPeerSpec(const std::string& spec) {
   // Be tolerant of whitespace introduced by hand-edited YAML / env vars:
@@ -58,78 +73,123 @@ absl::StatusOr<RaftPeerSpec> ParseRaftPeerSpec(const std::string& spec) {
   return out;
 }
 
-absl::StatusOr<PeerListPlan> PrepareRaftPeerList(int self_id,
-                                                 const std::vector<std::string>& declared_peers,
-                                                 size_t persisted_cluster_size) {
-  PeerListPlan plan;
+absl::StatusOr<std::vector<RaftPeerSpec>> ParseRaftPeers(int self_id,
+                                                         const std::vector<std::string>& peers) {
+  std::vector<RaftPeerSpec> parsed;
+  parsed.reserve(peers.size());
   std::set<int> seen_ids;
-  bool self_found = false;
-
-  for (const auto& raw : declared_peers) {
-    auto parsed = ParseRaftPeerSpec(raw);
-    if (!parsed.ok()) return parsed.status();
-
-    if (!seen_ids.insert(parsed->id).second) {
+  for (const auto& peer : peers) {
+    ASSIGN_OR_RETURN(parsed.emplace_back(), ParseRaftPeerSpec(peer));
+    if (!seen_ids.insert(parsed.back().id).second) {
       return absl::InvalidArgumentError(
-          absl::StrCat("Duplicate Raft peer id ", parsed->id, " in --raft-peers"));
+          absl::StrCat("Duplicate Raft peer id ", parsed.back().id, " in --raft-peers"));
     }
-    if (parsed->id == self_id) self_found = true;
-    plan.peers.push_back(*parsed);
   }
-
-  if (!plan.peers.empty() && !self_found) {
+  if (!parsed.empty() && !seen_ids.contains(self_id)) {
     return absl::InvalidArgumentError(absl::StrCat("--node-id ", self_id,
                                                    " does not appear in --raft-peers, the declared "
                                                    "peer list must include this node"));
   }
-
-  // Seed when the persisted config is fresh or single-self; trust otherwise.
-  // size==0 covers partial-write / corruption (GvdbStateManager normally
-  // leaves at least self, but we still want to recover cleanly).
-  plan.needs_seed = persisted_cluster_size <= 1;
-  return plan;
+  return parsed;
 }
 
-// Probes each peer endpoint for a live Raft leader via GetLeaderInfo. Used
-// on fresh-PVC startup (persisted_cluster_size <= 1) to distinguish
-// "initial bootstrap" from "runtime scale-up": if any peer reports
-// leader_id > 0 we're joining an existing cluster and must NOT seed our
-// own cluster_config.
-//
-// Each RPC is bounded at 1.5s (matches the operator's existing pattern
-// in operator/internal/gvdbclient/client.go:230-243). The probe is
-// INTENTIONALLY serial: on runtime scale-up the first peer (lowest
-// ordinal) is almost always the leader or a live follower that knows the
-// leader, so the common-case latency is one round-trip. The pathological
-// bootstrap case (N peers × 1.5s, all timing out because no leader has
-// been elected yet) is acceptable because it only happens once per pod
-// lifetime. Parallel probes would cut that to 1.5s flat but at the cost
-// of more connections + complexity for a rarely-hit path.
-std::optional<RaftNode::LeaderProbeResult> RaftNode::ProbePeersForLeader() const {
-  for (const auto& target : config_.coordinator_grpc_peers) {
-    if (target.empty()) continue;
-    auto info = peer_client_->GetLeaderInfo(target, std::chrono::milliseconds(1500));
-    if (!info.ok()) {
-      common::Logger::Instance().Debug("Peer probe: {} unreachable ({})", target,
-                                       info.status().message());
-      continue;
+std::string RaftNode::GrpcAddress(int32_t node_id) const {
+  // Node ids start at 1, and the addresses are in the order of the ids.
+  const auto index = static_cast<size_t>(node_id) - 1;
+  const auto& addresses = config_.coordinator_grpc_peers;
+  return index < addresses.size() ? addresses[index] : "";
+}
+
+std::optional<RaftNode::RunningGroup> RaftNode::FindRunningGroup() const {
+  // One call after the other: when the group runs, the first coordinator
+  // almost always answers. Only the first start of a cluster asks all of them
+  // for nothing.
+  constexpr std::chrono::milliseconds kTimeout{1500};
+  const std::string self = GrpcAddress(config_.node_id);
+  for (const auto& peer : config_.coordinator_grpc_peers) {
+    if (peer.empty() || peer == self) continue;
+    auto group = peer_client_->GetGroup(peer, kTimeout);
+    const std::string leader = group.ok() ? GrpcAddress(group->leader_id) : "";
+    if (!leader.empty() && leader != self) {
+      if (leader != peer) group = peer_client_->GetGroup(leader, kTimeout);
+      if (group.ok() && GrpcAddress(group->leader_id) == leader) {
+        common::Logger::Instance().Info("Found a Raft group of {} with leader {} ({})",
+                                        group->member_ids.size(), group->leader_id, leader);
+        return RunningGroup{
+            .leader = leader,
+            .has_this_node = std::ranges::contains(group->member_ids, config_.node_id)};
+      }
     }
-    if (info->leader_id > 0) {
-      common::Logger::Instance().Info("Peer probe: {} reports leader_id={} (term={})", target,
-                                      info->leader_id, info->current_term);
-      return LeaderProbeResult{info->leader_id, target};
-    }
-    common::Logger::Instance().Debug("Peer probe: {} has no leader yet (term={})", target,
-                                     info->current_term);
+    common::Logger::Instance().Debug(
+        "No Raft leader through {} ({})", peer,
+        group.ok() ? "it knows no leader" : std::string(group.status().message()));
   }
   return std::nullopt;
 }
 
+absl::Status RaftNode::PrepareGroup() {
+  ASSIGN_OR_RETURN(const auto peers, ParseRaftPeers(config_.node_id, config_.peers));
+  const auto saved = state_mgr_->load_config();
+  // A node that shuts down leaves its group. It can only join again, because
+  // the group goes on without it.
+  const bool left_group = saved->get_server(config_.node_id) == nullptr;
+  const bool has_data =
+      saved->get_servers().size() > 1 || state_mgr_->load_log_store()->next_slot() > 1;
+
+  auto running = FindRunningGroup();
+  const auto deadline = std::chrono::steady_clock::now() + kGroupWait;
+  while (left_group && !running && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::seconds(1));
+    running = FindRunningGroup();
+  }
+
+  if (left_group && !running) {
+    return absl::UnavailableError(
+        "This coordinator left its Raft group, and no other coordinator answers with a leader");
+  }
+  if (left_group || (running && !running->has_this_node)) {
+    // NuRaft adds only a node that is in no other group. The group has all
+    // the data, so the old data of this node can go.
+    if (has_data || left_group) {
+      common::Logger::Instance().Info("The Raft group does not have this node: it joins as new");
+      RETURN_IF_ERROR(DeleteState());
+      RETURN_IF_ERROR(OpenState());
+    }
+    joining_peer_ = running->leader;
+    return absl::OkStatus();
+  }
+  if (has_data) {
+    // Members can join and leave while the group runs, so the saved group
+    // counts and not the declared one.
+    common::Logger::Instance().Info("Using the saved Raft group with {} member(s)",
+                                    saved->get_servers().size());
+    return absl::OkStatus();
+  }
+
+  for (const auto& peer : peers) {
+    if (peer.id == config_.node_id) continue;  // self already in config
+    saved->get_servers().push_back(nuraft::cs_new<nuraft::srv_config>(peer.id, peer.endpoint));
+  }
+  state_mgr_->save_config(*saved);
+  common::Logger::Instance().Info("New Raft group with {} member(s)", saved->get_servers().size());
+  return absl::OkStatus();
+}
+
+bool RaftNode::WaitForMembership(std::chrono::steady_clock::time_point deadline) const {
+  while (true) {
+    // Before the join, the list has only this node. The leader then sends its
+    // list without this node, and at last the list with all the members.
+    if (GetClusterMembership().size() > 1 && HasMember(config_.node_id)) return true;
+    if (std::chrono::steady_clock::now() >= deadline) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+}
+
 absl::Status RaftNode::AnnounceJoinToCluster() {
   // Called from Start() after InitializeNuRaft returns, only when
-  // joining_peer_ was set by the peer probe. Calls JoinCluster on the
-  // responding peer; if that peer is a follower, it returns NOT_LEADER
-  // with current_leader_id, and we retry against the leader.
+  // PrepareGroup set joining_peer_. Calls JoinCluster on the leader. If the
+  // leader changed, the answer has the current_leader_id, and we retry
+  // against that one.
   //
   // Retry strategy: exponential backoff (250ms → 500ms → 1s → 2s → 4s,
   // capped) bounded by an absolute wall-clock deadline of kTotalBudget.
@@ -145,21 +205,10 @@ absl::Status RaftNode::AnnounceJoinToCluster() {
   const std::string self_endpoint =
       config_.advertise_address.empty() ? config_.listen_address : config_.advertise_address;
 
-  // Relies on the render-layer invariant that coordinator_grpc_peers
-  // iterates ordinals 0..N-1 in the same order as --raft-peers. Validated
-  // at coordinator startup (ValidatePeerListLengths in raft_node.cpp).
-  // Index by (node_id - 1) since node_ids start at 1.
-  auto resolve_leader_target = [&](int32_t leader_id) -> std::string {
-    auto idx = static_cast<size_t>(leader_id - 1);
-    if (idx < config_.coordinator_grpc_peers.size()) {
-      return config_.coordinator_grpc_peers[idx];
-    }
-    return "";
-  };
-
   constexpr auto kTotalBudget = std::chrono::seconds(20);
   constexpr auto kInitialBackoff = std::chrono::milliseconds(250);
   constexpr auto kMaxBackoff = std::chrono::seconds(4);
+  constexpr auto kJoinWait = std::chrono::seconds(5);
   const auto deadline = std::chrono::steady_clock::now() + kTotalBudget;
 
   std::string target = joining_peer_;
@@ -173,14 +222,19 @@ absl::Status RaftNode::AnnounceJoinToCluster() {
       common::Logger::Instance().Warn("JoinCluster attempt {} to {} transport failure: {}", attempt,
                                       target, reply.status().message());
     } else if (reply->success) {
-      common::Logger::Instance().Info("JoinCluster succeeded on attempt {} via {}: {}", attempt,
+      common::Logger::Instance().Info("JoinCluster accepted on attempt {} via {}: {}", attempt,
                                       target, reply->message);
-      joining_peer_.clear();
-      return absl::OkStatus();
+      // The leader answers before the group changes. When this node has the
+      // new list of members, it also has the log up to that change.
+      if (WaitForMembership(std::min(deadline, std::chrono::steady_clock::now() + kJoinWait))) {
+        joining_peer_.clear();
+        return absl::OkStatus();
+      }
+      common::Logger::Instance().Warn("This node is not a member after the join, trying again");
     } else if (reply->current_leader_id > 0) {
       // Non-leader redirect: follow the returned leader id without
       // consuming extra backoff (the target was simply wrong).
-      std::string new_target = resolve_leader_target(reply->current_leader_id);
+      std::string new_target = GrpcAddress(reply->current_leader_id);
       if (!new_target.empty() && new_target != target) {
         common::Logger::Instance().Info("JoinCluster redirected to leader_id={} ({})",
                                         reply->current_leader_id, new_target);

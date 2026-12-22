@@ -18,7 +18,7 @@ namespace gvdb::cluster {
 struct ShardInfo {
   core::ShardId shard_id{core::kInvalidShardId};
   core::NodeId primary_node{core::kInvalidNodeId};
-  std::vector<core::NodeId> replica_nodes;
+  std::vector<core::NodeId> replica_nodes{};
 
   // Monotonic generation number, bumped on every primary change. Anchors
   // write linearizability across primary swaps: the proxy stamps
@@ -29,14 +29,14 @@ struct ShardInfo {
   // out of consensus.
   uint64_t primary_term{0};
 
+  // The highest term that a data node can know for this shard, at least
+  // primary_term. It is higher during a primary swap (see ReserveTerm).
+  uint64_t max_term{0};
+
   // Range: which vectors belong to this shard
   // For simple hash-based sharding, this can be empty
   // For range-based sharding, stores [start, end) ranges
-  std::vector<std::pair<uint64_t, uint64_t>> key_ranges;
-
-  ShardInfo()
-
-      = default;
+  std::vector<std::pair<uint64_t, uint64_t>> key_ranges{};
 };
 
 // Shard assignment strategy
@@ -50,7 +50,13 @@ enum class ShardingStrategy {
 class ShardManager {
  public:
   ShardManager(size_t num_shards, ShardingStrategy strategy);
+  // A copy lets the coordinator prepare a change that nobody sees yet.
+  ShardManager(const ShardManager& other);
+  ShardManager& operator=(const ShardManager&) = delete;
   ~ShardManager() = default;
+
+  // Replaces all assignments. A shard that is not in the list has none.
+  void SetShards(const std::vector<ShardInfo>& shards);
 
   // Shard assignment
   core::ShardId AssignShard(core::VectorId vector_id) const;
@@ -83,9 +89,19 @@ class ShardManager {
   // term on its own and wants the term written exactly. Both forms
   // reject term regressions (writing a term ≤ existing primary_term)
   // because primary_term is monotonic by contract. Both take the node out of
-  // the replicas of the shard.
+  // the replicas of the shard. The first form also skips the reserved terms.
   absl::Status SetPrimaryNode(core::ShardId shard_id, core::NodeId node_id);
   absl::Status SetPrimaryNode(core::ShardId shard_id, core::NodeId node_id, uint64_t primary_term);
+
+  // Takes the next term of a shard for a primary swap, before a data node
+  // hears of it. The primary and its term stay. A coordinator that does not
+  // finish the swap leaves data nodes that know the term, so nobody can use it
+  // again.
+  absl::StatusOr<uint64_t> ReserveTerm(core::ShardId shard_id);
+
+  // Ends the swaps that another coordinator did not finish: their shards stay
+  // on their primary, at a term that is new for every data node.
+  void EndUnfinishedSwaps();
 
   // Fails when the node is the primary or already a replica of the shard.
   absl::Status AddReplica(core::ShardId shard_id, core::NodeId node_id);

@@ -307,7 +307,12 @@ message HeartbeatResponse {
   // node touches (either as primary or as replica). Steady-state
   // sync channel for the data-node's PrimaryTermTracker. Backward-
   // compatible: pre-1.x data-nodes ignore this field.
+  // Only the leader of the coordinators fills this field.
   repeated ShardPrimaryAssignment shard_primaries = 5;
+
+  // The gRPC addresses of the other coordinators, from the leader. The node
+  // sends its heartbeats to them too. So a new leader knows the nodes at once.
+  repeated string other_coordinators = 6;
 
   reserved 2 to 4;
   reserved "timestamp", "assigned_shards", "should_rebalance";

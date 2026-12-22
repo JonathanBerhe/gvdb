@@ -14,12 +14,13 @@
 #include <vector>
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/coordinator/node_registry.h"
+#include "cluster/coordinator/registry.h"
 #include "cluster/shard_manager.h"
 #include "core/types.h"
 #include "internal.grpc.pb.h"
 #include "support/fake_streams.h"
 #include "support/node_info.h"
-#include "support/temp_dir.h"
+#include "support/shared_document.h"
 #include "support/wait.h"
 
 namespace {
@@ -569,64 +570,6 @@ TEST_CASE_FIXTURE(CoordinatorTest, "CreateCollectionReplicationFactorExceedsNode
   CHECK(absl::IsFailedPrecondition(result.status()));
 }
 
-TEST_CASE_FIXTURE(CoordinatorTest, "RegistryPersistsAcrossRestart") {
-  gvdb::test::ScopedTempDir tmp("gvdb_coordinator_registry_test");
-  const std::string reg_dir = tmp.str();
-  // A coordinator that persists its registry in reg_dir.
-  coordinator_ =
-      std::make_unique<Coordinator>(std::make_shared<ShardManager>(16, ShardingStrategy::HASH),
-                                    node_registry_, CoordinatorOptions{.registry_dir = reg_dir});
-
-  node_registry_->UpdateNode(test::DataNodeInfo(1, "localhost:50051"));
-
-  // First boot: no file yet is not an error.
-  REQUIRE(coordinator_->LoadRegistry().ok());
-
-  auto id1 = coordinator_->CreateCollection("persist_a", 128, core::MetricType::L2,
-                                            core::IndexType::FLAT, 1, 2);
-  REQUIRE(id1.ok());
-  auto id2 = coordinator_->CreateCollection("persist_b", 64, core::MetricType::COSINE,
-                                            core::IndexType::HNSW, 1);
-  REQUIRE(id2.ok());
-  REQUIRE(coordinator_->DropCollection("persist_b").ok());
-
-  // "Restart": a fresh coordinator over fresh in-memory state, pointed at
-  // the same registry dir.
-  auto shard_manager2 = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
-  auto node_registry2 = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
-  Coordinator restarted(shard_manager2, node_registry2,
-                        CoordinatorOptions{.registry_dir = reg_dir});
-  REQUIRE(restarted.LoadRegistry().ok());
-
-  // The surviving collection is fully restored.
-  auto meta = restarted.GetCollectionMetadata("persist_a");
-  REQUIRE(meta.ok());
-  CHECK_EQ(meta->collection_id, *id1);
-  CHECK_EQ(meta->dimension, 128);
-  CHECK_EQ(meta->metric_type, core::MetricType::L2);
-  CHECK_EQ(meta->index_type, core::IndexType::FLAT);
-  CHECK_EQ(meta->num_shards, 2);
-  CHECK_EQ(meta->shard_ids.size(), 2);
-
-  // The dropped one stays dropped.
-  CHECK_FALSE(restarted.GetCollectionMetadata("persist_b").ok());
-
-  // Shard assignments came back: shard 0 has the original primary with a
-  // non-zero monotonic term.
-  auto restored_view = shard_manager2->GetPrimaryNodeAndTerm(core::MakeShardId(0));
-  REQUIRE(restored_view.ok());
-  CHECK_EQ(restored_view->node_id, core::MakeNodeId(1));
-  CHECK_GT(restored_view->term, 0);
-
-  // New collections must not collide with restored ids.
-  node_registry2->UpdateNode(test::DataNodeInfo(1, "localhost:50051"));
-  auto id3 =
-      restarted.CreateCollection("persist_c", 32, core::MetricType::L2, core::IndexType::FLAT, 1);
-  REQUIRE(id3.ok());
-  CHECK_NE(*id3, *id1);
-  CHECK_NE(*id3, *id2);
-}
-
 // ============================================================================
 // Read Repair Tests
 // ============================================================================
@@ -649,12 +592,13 @@ class MockClient : public IInternalServiceClient {
   };
   // The factory hands out copies of a mock, and the coordinator keeps the
   // copy that it got first. The members below are shared, so they reach the
-  // test through every copy. The hooks run inside ReplicateSegment and
-  // PausePrimary, as a change that happens during a shard move.
+  // test through every copy. The hooks run inside CreateSegment,
+  // ReplicateSegment and PausePrimary, as a change that happens at that time.
   std::shared_ptr<std::vector<Copy>> copies = std::make_shared<std::vector<Copy>>();
   // The IDs that GetSegment got.
   std::shared_ptr<std::vector<uint64_t>> sent = std::make_shared<std::vector<uint64_t>>();
   std::shared_ptr<std::atomic<int>> delete_segment_calls = std::make_shared<std::atomic<int>>(0);
+  std::shared_ptr<std::function<void()>> on_create = std::make_shared<std::function<void()>>();
   std::shared_ptr<std::function<void()>> on_replicate = std::make_shared<std::function<void()>>();
   std::shared_ptr<std::function<void()>> on_pause = std::make_shared<std::function<void()>>();
   std::shared_ptr<bool> list_fails = std::make_shared<bool>(false);
@@ -681,6 +625,7 @@ class MockClient : public IInternalServiceClient {
 
   grpc::Status CreateSegment(grpc::ClientContext*, const proto::internal::CreateSegmentRequest& req,
                              proto::internal::CreateSegmentResponse* resp) override {
+    if (*on_create) (*on_create)();
     if (!create_status->ok()) return *create_status;
     (*stored)[req.segment_id()] = req.collection_id();
     resp->set_success(true);
@@ -953,8 +898,10 @@ class CollectionSegmentsTest {
     shard_manager_ = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
     node_registry_ = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
     factory_ = std::make_shared<MockClientFactory>();
-    coordinator_ = std::make_unique<Coordinator>(shard_manager_, node_registry_,
-                                                 CoordinatorOptions{.client_factory = factory_});
+    coordinator_ = std::make_unique<Coordinator>(
+        shard_manager_, node_registry_,
+        CoordinatorOptions{.client_factory = factory_, .document = document_});
+    group_.Elect(document_);
     for (uint32_t id = 1; id <= 2; ++id) {
       const auto info = test::DataNodeInfo(id, "node" + std::to_string(id) + ":50051");
       nodes_[id - 1].list_stored = true;
@@ -980,6 +927,8 @@ class CollectionSegmentsTest {
   }
 
   const grpc::Status down_{grpc::StatusCode::UNAVAILABLE, "node down"};
+  test::SharedDocument group_;
+  std::shared_ptr<test::SharedDocument::Member> document_ = group_.AddMember();
   std::shared_ptr<ShardManager> shard_manager_;
   std::shared_ptr<NodeRegistry> node_registry_;
   std::shared_ptr<MockClientFactory> factory_;
@@ -1001,6 +950,27 @@ TEST_CASE_FIXTURE(CollectionSegmentsTest,
   INFO(status.message());
   CHECK(status.ok());
   CHECK_EQ(StoredSegments(), 2);
+}
+
+TEST_CASE_FIXTURE(CollectionSegmentsTest, "A create that the other coordinators do not take") {
+  SUBCASE("before the segments exist") {
+    group_.SetNextWrite(test::SharedDocument::NextWrite::kRefused);
+    CHECK_EQ(Create("docs").code(), absl::StatusCode::kUnavailable);
+  }
+  SUBCASE("after the segments exist") {
+    // The first write takes the collection ID, and the second one the
+    // collection.
+    *nodes_[0].on_create = *nodes_[1].on_create = [&] {
+      group_.SetNextWrite(test::SharedDocument::NextWrite::kRefused);
+    };
+    CHECK_EQ(Create("docs").code(), absl::StatusCode::kUnavailable);
+    *nodes_[0].on_create = *nodes_[1].on_create = nullptr;
+  }
+  CHECK_EQ(StoredSegments(), 0);
+  CHECK_FALSE(coordinator_->GetCollectionMetadata("docs").ok());
+  const auto status = Create("docs");
+  INFO(status.message());
+  CHECK(status.ok());
 }
 
 TEST_CASE_FIXTURE(CollectionSegmentsTest, "A drop fails when a data node cannot delete a segment") {
@@ -1164,6 +1134,45 @@ TEST_CASE_FIXTURE(PrimarySwapTest, "A swap that fails leaves the shard on its pr
   CHECK_EQ(Term(), new_->promoted_terms->back());
 }
 
+TEST_CASE_FIXTURE(PrimarySwapTest, "A new leader goes on after a swap that did not end") {
+  *old_->on_pause = [&] { group_.StepDown(); };
+  coordinator_->HandleDrainingNode(old_id_);
+  // The new node got the promotion, but the registry does not name it.
+  REQUIRE_EQ(new_->promoted_terms->size(), 1);
+  CHECK(old_->promoted_terms->empty());
+
+  const auto shards = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
+  const auto document = group_.AddMember();
+  Coordinator next(shards, node_registry_,
+                   CoordinatorOptions{.client_factory = factory_, .document = document});
+  group_.Elect(document);
+  REQUIRE(next.CheckLeader().ok());
+  const auto view = shards->GetPrimaryNodeAndTerm(core::MakeShardId(0));
+  REQUIRE(view.ok());
+  CHECK_EQ(view->node_id, old_id_);
+  CHECK_GT(view->term, new_->promoted_terms->back());
+}
+
+TEST_CASE_FIXTURE(PrimarySwapTest, "A swap without an answer follows the registry of the group") {
+  const uint64_t term = Term();
+  SUBCASE("the group names the new primary") {
+    *old_->on_pause = [&] { group_.SetNextWrite(test::SharedDocument::NextWrite::kUnanswered); };
+    coordinator_->HandleDrainingNode(old_id_);
+    CHECK_NE(PrimaryOf(0), old_id_);
+    CHECK_EQ(Term(), term + 1);
+    CHECK(old_->promoted_terms->empty());
+  }
+  SUBCASE("the group names the old primary") {
+    *old_->on_pause = [&] { group_.SetNextWrite(test::SharedDocument::NextWrite::kLost); };
+    coordinator_->HandleDrainingNode(old_id_);
+    CHECK_EQ(PrimaryOf(0), old_id_);
+    CHECK_EQ(Term(), term + 2);
+    // Higher than the term that the new node got.
+    CHECK_EQ(*new_->promoted_terms, std::vector<uint64_t>{term + 1});
+    CHECK_EQ(*old_->promoted_terms, std::vector<uint64_t>{term + 2});
+  }
+}
+
 // Three data nodes and a collection of one shard with two copies. Each node
 // sends a heartbeat until the test stops it.
 class LostNodeTest {
@@ -1194,12 +1203,12 @@ class LostNodeTest {
     shard_manager_ = std::make_shared<ShardManager>(1, ShardingStrategy::HASH);
     node_registry_ =
         std::make_shared<NodeRegistry>(std::chrono::seconds(30), [this] { return now_; });
-    coordinator_ =
-        std::make_unique<Coordinator>(shard_manager_, node_registry_,
-                                      CoordinatorOptions{.client_factory = factory_,
-                                                         .registry_dir = dir_.str(),
-                                                         .leftover_time = leftover_time_});
-    REQUIRE(coordinator_->LoadRegistry().ok());
+    coordinator_ = std::make_unique<Coordinator>(
+        shard_manager_, node_registry_,
+        CoordinatorOptions{
+            .client_factory = factory_, .document = document_, .leftover_time = leftover_time_});
+    group_.Elect(document_);
+    REQUIRE(coordinator_->CheckLeader().ok());
   }
 
   static std::string Address(uint32_t id) { return "node" + std::to_string(id) + ":50051"; }
@@ -1208,6 +1217,7 @@ class LostNodeTest {
   void Pass() {
     now_ += std::chrono::minutes(1);
     SendHeartbeats();
+    REQUIRE(coordinator_->CheckLeader().ok());
     coordinator_->RunHealthCheckCycle();
   }
 
@@ -1250,7 +1260,8 @@ class LostNodeTest {
     return ids;
   }
 
-  test::ScopedTempDir dir_{"gvdb_lost_node_test"};
+  test::SharedDocument group_;
+  std::shared_ptr<test::SharedDocument::Member> document_ = group_.AddMember();
   std::chrono::steady_clock::time_point now_{std::chrono::hours(1)};
   std::chrono::milliseconds leftover_time_{0};
   std::set<uint32_t> down_;
@@ -1287,6 +1298,17 @@ TEST_CASE_FIXTURE(LostNodeTest, "A failover that fails is tried again") {
   Pass();
   CHECK_EQ(Primary(), primary_);
   promote_status = grpc::Status::OK;
+  Pass();
+  CHECK_EQ(Primary(), replica_);
+}
+
+TEST_CASE_FIXTURE(LostNodeTest,
+                  "A failover that the other coordinators do not take is tried again") {
+  down_ = {primary_};
+  group_.SetNextWrite(test::SharedDocument::NextWrite::kRefused);
+  Pass();
+  CHECK_EQ(Primary(), primary_);
+  CHECK(nodes_[replica_ - 1].promoted_terms->empty());
   Pass();
   CHECK_EQ(Primary(), replica_);
 }
@@ -1583,17 +1605,19 @@ TEST_CASE_FIXTURE(RebalanceTest, "A rebalance goes on after a move that fails") 
 }
 
 TEST_CASE_FIXTURE(RebalanceTest, "The leader rebalances without a request") {
-  std::atomic<bool> leader{false};
-  Restart({.is_leader = [&leader] { return leader.load(); },
-           .rebalance_interval = std::chrono::milliseconds(1)});
+  test::SharedDocument group;
+  const auto document = group.AddMember();
+  group.Elect(document);
+  Restart({.document = document, .rebalance_interval = std::chrono::milliseconds(1)});
   Join(1);
   Create("vectors", 1, 8);
   Join(2);
+  group.StepDown();
   REQUIRE(coordinator_->Start("localhost:0").ok());
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
   CHECK_EQ(Primaries(), std::vector<size_t>{8, 0, 0});
 
-  leader = true;
+  group.Resume(document);
   CHECK(test::WaitFor([&] { return Primaries() == std::vector<size_t>{4, 4, 0}; }));
   CHECK(coordinator_->Shutdown().ok());
 }
@@ -1742,10 +1766,11 @@ TEST_CASE("Coordinator health-check loop acts only on the Raft leader") {
     return registered.missed_heartbeats;
   };
 
-  std::atomic<bool> leader{false};
+  test::SharedDocument group;
+  const auto document = group.AddMember();
   Coordinator coordinator(
       std::make_shared<ShardManager>(4, ShardingStrategy::HASH), registry,
-      CoordinatorOptions{.is_leader = [&leader] { return leader.load(); },
+      CoordinatorOptions{.document = document,
                          .health_check_interval = std::chrono::milliseconds(10)});
   REQUIRE(coordinator.Start("localhost:0").ok());
 
@@ -1754,7 +1779,7 @@ TEST_CASE("Coordinator health-check loop acts only on the Raft leader") {
   CHECK_EQ(missed(), 0);
 
   // The leader runs a pass every interval.
-  leader = true;
+  group.Elect(document);
   CHECK(test::WaitFor([&] { return missed() >= 2; }));
 
   // Shutdown waits at most one sleep step of the loop, not a whole interval.
@@ -1782,16 +1807,24 @@ TEST_CASE("Coordinator handles each failure of a node once") {
   for (uint32_t id : {1U, 2U, 3U}) {
     heartbeat(id);
   }
-  const core::ShardId first = core::MakeShardId(0);
-  const core::ShardId second = core::MakeShardId(1);
-  REQUIRE(shards->SetPrimaryNode(first, core::MakeNodeId(1)).ok());
-  REQUIRE(shards->AddReplica(first, core::MakeNodeId(2)).ok());
-
-  std::atomic<bool> leader{false};
+  test::SharedDocument group;
+  const auto document = group.AddMember();
   Coordinator coordinator(
       shards, registry,
-      CoordinatorOptions{.is_leader = [&leader] { return leader.load(); },
+      CoordinatorOptions{.document = document,
                          .health_check_interval = std::chrono::milliseconds(10)});
+  // Makes node 1 the primary of the only shard with a node.
+  auto assign_to_node_1 = [&](core::ShardId shard, uint32_t replica) {
+    Registry assigned{.shards = ShardManager(4, ShardingStrategy::HASH)};
+    REQUIRE(assigned.shards.SetPrimaryNode(shard, core::MakeNodeId(1)).ok());
+    REQUIRE(assigned.shards.AddReplica(shard, core::MakeNodeId(replica)).ok());
+    group.set_document(ToJson(assigned));
+    group.Elect(document);
+    REQUIRE(coordinator.CheckLeader().ok());
+  };
+  const core::ShardId first = core::MakeShardId(0);
+  const core::ShardId second = core::MakeShardId(1);
+  assign_to_node_1(first, 2);
   REQUIRE(coordinator.Start("localhost:0").ok());
   auto primary = [&](core::ShardId shard) {
     auto node = shards->GetPrimaryNode(shard);
@@ -1800,23 +1833,22 @@ TEST_CASE("Coordinator handles each failure of a node once") {
   // While the coordinator follows, node 1 falls silent and nodes 2 and 3 send
   // a heartbeat. The leader then finds only node 1 stale.
   auto fail_node_1 = [&] {
-    leader = false;
+    group.StepDown();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     offset_ms += 2000;
     heartbeat(2);
     heartbeat(3);
-    leader = true;
+    group.Resume(document);
   };
 
   fail_node_1();
   REQUIRE(test::WaitFor([&] { return primary(first) == 2; }));
 
   // Node 1 comes back and becomes the primary of a second shard.
-  leader = false;
+  group.StepDown();
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
   heartbeat(1);
-  REQUIRE(shards->SetPrimaryNode(second, core::MakeNodeId(1)).ok());
-  REQUIRE(shards->AddReplica(second, core::MakeNodeId(3)).ok());
+  assign_to_node_1(second, 3);
 
   fail_node_1();
   CHECK(test::WaitFor([&] { return primary(second) == 3; }));

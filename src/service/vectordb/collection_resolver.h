@@ -121,10 +121,11 @@ std::unique_ptr<ICollectionResolver> MakeLocalResolver(
 std::unique_ptr<ICollectionResolver> MakeCoordinatorResolver(
     std::shared_ptr<cluster::Coordinator> coordinator);
 
-// Reads the registry of the coordinator at `coordinator_address` over the
-// mutual TLS of `tls`, and caches it.
-std::unique_ptr<ICollectionResolver> MakeCachedCoordinatorResolver(
-    const std::string& coordinator_address, const rpc::InternalTls& tls);
+// Reads the registry from the leader of the coordinators over the mutual TLS
+// of `tls`, and caches it. `coordinators` is the target of
+// rpc::MakeLeaderChannel.
+std::unique_ptr<ICollectionResolver> MakeCachedCoordinatorResolver(const std::string& coordinators,
+                                                                   const rpc::InternalTls& tls);
 
 }  // namespace service
 }  // namespace gvdb

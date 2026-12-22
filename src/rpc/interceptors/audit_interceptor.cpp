@@ -21,7 +21,8 @@ bool EndsWith(const std::string& str, const std::string& suffix) {
 }
 
 bool IsPublicMethod(const std::string& method) {
-  return EndsWith(method, "/HealthCheck") || EndsWith(method, "/GetStats");
+  return EndsWith(method, "/HealthCheck") || EndsWith(method, "/GetStats") ||
+         method.starts_with("/grpc.health.v1.Health/");
 }
 
 // Extract method name from full gRPC method string.

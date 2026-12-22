@@ -3,86 +3,70 @@
 
 #pragma once
 
-#include "core/status.h"
-
 #include <libnuraft/nuraft.hxx>
+
+#include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
+
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
 
 namespace gvdb::consensus {
 
-// Import NuRaft types
-using nuraft::ulong;
-
-// NuRaft state machine implementation for metadata operations
-// Implements the nuraft::state_machine interface
+// The Raft state machine of the coordinators. Its state is one document: the
+// log entry that commits last replaces it. A snapshot is a file with the
+// document and the log index that it belongs to, so a node starts from the
+// snapshot after Raft deleted the older log entries.
 //
-// Thread-safe: NuRaft guarantees single-threaded access to commit()
+// Thread-safe.
 class MetadataStateMachine : public nuraft::state_machine {
  public:
-  MetadataStateMachine();
-  ~MetadataStateMachine() override = default;
+  // Reads the snapshot at `snapshot_path`. Without the file, the state is
+  // empty. DataLoss when the file is not a snapshot.
+  static absl::StatusOr<std::shared_ptr<MetadataStateMachine>> Create(std::string snapshot_path);
 
-  // ============================================================================
-  // nuraft::state_machine interface
-  // ============================================================================
+  // The log entry that replaces the document. An entry with an empty document
+  // changes nothing.
+  static nuraft::ptr<nuraft::buffer> MakeEntry(const std::string& document);
 
-  // Apply a log entry to the state machine
-  // Called by NuRaft when a log entry is committed
-  // Single-threaded: NuRaft guarantees only one thread calls this at a time
-  nuraft::ptr<nuraft::buffer> commit(const ulong log_idx, nuraft::buffer& data) override;
+  // The document of the last committed entry. Empty before the first one.
+  [[nodiscard]] std::string Document() const;
 
-  // Pre-commit hook (optional, we don't use it)
-  nuraft::ptr<nuraft::buffer> pre_commit(const ulong /*log_idx*/,
-                                         nuraft::buffer& /*data*/) override {
-    return nullptr;  // Not used
-  }
+  // The nuraft::state_machine interface. Raft calls these functions.
+  nuraft::ptr<nuraft::buffer> commit(nuraft::ulong log_idx, nuraft::buffer& data) override;
+  void commit_config(nuraft::ulong log_idx, nuraft::ptr<nuraft::cluster_config>& new_conf) override;
+  nuraft::ulong last_commit_index() override;
 
-  // Rollback a pre-committed entry (not used since we don't use pre_commit)
-  void rollback(const ulong /*log_idx*/, nuraft::buffer& /*data*/) override {
-    // Not used
-  }
-
-  // Read the committed index
-  // This tells NuRaft which log entries have been applied
-  ulong last_commit_index() override {
-    std::scoped_lock lock(mutex_);
-    return last_committed_idx_;
-  }
-
-  // Create a snapshot of the current state
-  // Called periodically by NuRaft to compact the log
-  void create_snapshot(nuraft::snapshot& s,
+  void create_snapshot(nuraft::snapshot& snapshot,
                        nuraft::async_result<bool>::handler_type& when_done) override;
+  nuraft::ptr<nuraft::snapshot> last_snapshot() override;
 
-  // Apply a snapshot to the state machine
-  // Called when a follower needs to catch up from a snapshot
-  bool apply_snapshot(nuraft::snapshot& s) override;
-
-  // Read the last snapshot metadata
-  nuraft::ptr<nuraft::snapshot> last_snapshot() override {
-    std::scoped_lock lock(mutex_);
-    return last_snapshot_;
-  }
-
-  // Get the logical snapshot object
-  int read_logical_snp_obj(nuraft::snapshot& s, void*& user_snp_ctx, ulong obj_id,
+  // The transfer of a snapshot to another node: one object with the document.
+  int read_logical_snp_obj(nuraft::snapshot& snapshot, void*& user_snp_ctx, nuraft::ulong obj_id,
                            nuraft::ptr<nuraft::buffer>& data_out, bool& is_last_obj) override;
-
-  // Save a logical snapshot object
-  void save_logical_snp_obj(nuraft::snapshot& s, ulong& obj_id, nuraft::buffer& data,
+  void save_logical_snp_obj(nuraft::snapshot& snapshot, nuraft::ulong& obj_id, nuraft::buffer& data,
                             bool is_first_obj, bool is_last_obj) override;
-
-  // Free user snapshot context
-  void free_user_snp_ctx(void*& /*user_snp_ctx*/) override {
-    // Not used - we handle cleanup automatically
-  }
+  bool apply_snapshot(nuraft::snapshot& snapshot) override;
 
  private:
-  // Snapshot management
+  explicit MetadataStateMachine(std::string snapshot_path);
+
+  // Reads snapshot_path_.
+  absl::Status LoadSnapshot();
+  // Writes the snapshot file, and then makes it the last snapshot.
+  absl::Status SaveSnapshot(nuraft::snapshot& snapshot, const std::string& document);
+
+  const std::string snapshot_path_;
   mutable std::mutex mutex_;
-  uint64_t last_committed_idx_ = 0;
+  std::string document_;
+  nuraft::ulong last_committed_idx_ = 0;
   nuraft::ptr<nuraft::snapshot> last_snapshot_;
+  // The document at the index of last_snapshot_.
+  std::string snapshot_document_;
+  // The document of a snapshot that comes from the leader.
+  std::string received_document_;
 };
 
 }  // namespace gvdb::consensus

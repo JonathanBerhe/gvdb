@@ -6,31 +6,32 @@
 #include <chrono>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "absl/status/statusor.h"
 
 namespace gvdb::consensus {
 
 // The calls that a Raft node makes to the other coordinators while it
-// starts: the leader probe and the join request. The cluster module
+// starts: the probe for a running group and the join request. The cluster module
 // implements it over the internal gRPC API, so that consensus does not
 // depend on gRPC or on the protos.
 class IRaftPeerClient {
  public:
   virtual ~IRaftPeerClient() = default;
 
-  struct LeaderInfo {
+  struct GroupInfo {
     // The id of the leader that the peer knows, or 0 or less when it knows
     // no leader.
     int32_t leader_id = 0;
-    uint64_t current_term = 0;
+    std::vector<int32_t> member_ids;
   };
 
-  // Asks the coordinator at `address` which node leads the Raft group. An
-  // error status means that the call failed, for example because the
-  // coordinator is not reachable within `timeout`.
-  virtual absl::StatusOr<LeaderInfo> GetLeaderInfo(const std::string& address,
-                                                   std::chrono::milliseconds timeout) = 0;
+  // Asks the coordinator at `address` for the leader and the members of its
+  // Raft group. An error status means that the call failed, for example
+  // because the coordinator is not reachable within `timeout`.
+  virtual absl::StatusOr<GroupInfo> GetGroup(const std::string& address,
+                                             std::chrono::milliseconds timeout) = 0;
 
   struct JoinReply {
     bool success = false;

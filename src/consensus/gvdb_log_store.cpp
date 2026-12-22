@@ -224,6 +224,11 @@ bool GvdbLogStore::compact(ulong last_log_index) {
   // Update and persist start_idx
   ulong new_start = last_log_index + 1;
   start_idx_.store(new_start, std::memory_order_release);
+  // The log of a node that got a snapshot from the leader can end before the
+  // index of the snapshot. The next entry comes after the snapshot.
+  if (next_idx_.load(std::memory_order_acquire) < new_start) {
+    next_idx_.store(new_start, std::memory_order_release);
+  }
 
   // Write start_idx to DB metadata
   std::string start_idx_key = "start_idx";

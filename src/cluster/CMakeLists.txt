@@ -1,6 +1,7 @@
 # Cluster module: the cluster roles.
 #   coordinator/  the Coordinator (one source per responsibility), the node
-#                 registry, the client that calls the data nodes and the
+#                 registry, the client that calls the data nodes, the
+#                 registry that the coordinators share through Raft and the
 #                 gRPC client that Raft uses to reach the other coordinators
 #   datanode/     the index build queue, the heartbeat, the primary-term
 #                 tracker and the backup write fence of a data node
@@ -17,7 +18,8 @@ gvdb_add_library(cluster
     coordinator/rebalance.cpp
     coordinator/primary_swap.cpp
     coordinator/backup_orchestration.cpp
-    coordinator/registry_persistence.cpp
+    coordinator/registry.cpp
+    coordinator/shared_registry.cpp
     coordinator/node_registry.cpp
     coordinator/internal_client.cpp
     coordinator/raft_peer_client.cpp

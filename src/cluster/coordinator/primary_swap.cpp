@@ -50,15 +50,22 @@ absl::Status Coordinator::TransferPrimary(core::ShardId shard_id, core::NodeId o
 
   // Nobody can give the data of the shard to the new node: the old primary
   // failed, or the cluster has no data nodes to call.
-  const auto view = shard_manager_->GetPrimaryNodeAndTerm(shard_id);
-  // A shard without a primary starts at term 1.
-  const uint64_t new_term = view.ok() ? view->term + 1 : 1;
+  ASSIGN_OR_RETURN(const uint64_t new_term, ReserveTerm(shard_id));
   RETURN_IF_ERROR(PromoteOnNode(shard_id, new_node, new_term));
-  RETURN_IF_ERROR(shard_manager_->SetPrimaryNode(shard_id, new_node, new_term));
-  PersistRegistry();
+  RETURN_IF_ERROR(ChangeShards(
+      [&](ShardManager& shards) { return shards.SetPrimaryNode(shard_id, new_node, new_term); }));
   common::Logger::Instance().Info("TransferPrimary: shard={} new_node={} new_term={}",
                                   core::ToUInt16(shard_id), core::ToUInt32(new_node), new_term);
   return absl::OkStatus();
+}
+
+absl::StatusOr<uint64_t> Coordinator::ReserveTerm(core::ShardId shard_id) {
+  uint64_t term = 0;
+  RETURN_IF_ERROR(ChangeShards([&](ShardManager& shards) -> absl::Status {
+    ASSIGN_OR_RETURN(term, shards.ReserveTerm(shard_id));
+    return absl::OkStatus();
+  }));
+  return term;
 }
 
 absl::Status Coordinator::SwapPrimary(core::ShardId shard_id, core::NodeId old_node,
@@ -70,7 +77,6 @@ absl::Status Coordinator::SwapPrimary(core::ShardId shard_id, core::NodeId old_n
                                                       " is not the primary of shard ",
                                                       core::ToUInt16(shard_id), " any more"));
   }
-  const uint64_t new_term = view.term + 1;
 
   // Most of the data goes to the new node while the old one still takes
   // writes.
@@ -81,6 +87,7 @@ absl::Status Coordinator::SwapPrimary(core::ShardId shard_id, core::NodeId old_n
   }
   RETURN_IF_ERROR(CopyShards(collections, old_node, new_node, std::nullopt));
 
+  ASSIGN_OR_RETURN(const uint64_t new_term, ReserveTerm(shard_id));
   auto status = PauseOnNode(shard_id, old_node, new_node, new_term);
   if (status.ok()) status = CopyAndPromote(shard_id, old_node, new_node, new_term);
   if (!status.ok()) {
@@ -98,7 +105,7 @@ absl::Status Coordinator::CopyAndPromote(core::ShardId shard_id, core::NodeId ol
   const auto end = std::chrono::system_clock::now() + kPausedCopyTime;
   std::map<core::CollectionId, uint32_t> copied;
   while (true) {
-    std::shared_lock lock(collection_mutex_);
+    std::unique_lock lock(collection_mutex_);
     auto collections = CollectionsOnShardLocked(shard_id);
     std::erase_if(collections,
                   [&](const auto& collection) { return copied.contains(collection.first); });
@@ -106,9 +113,9 @@ absl::Status Coordinator::CopyAndPromote(core::ShardId shard_id, core::NodeId ol
       // A create holds the mutex until its collection is in the registry, so
       // no collection comes between the last look and the new shard map.
       RETURN_IF_ERROR(PromoteOnNode(shard_id, new_node, new_term));
-      RETURN_IF_ERROR(shard_manager_->SetPrimaryNode(shard_id, new_node, new_term));
-      PersistRegistryLocked();
-      return absl::OkStatus();
+      Registry registry = CopyRegistryLocked();
+      RETURN_IF_ERROR(registry.shards.SetPrimaryNode(shard_id, new_node, new_term));
+      return CommitRegistryLocked(std::move(registry));
     }
     lock.unlock();
     RETURN_IF_ERROR(CopyShards(collections, old_node, new_node, end));
@@ -133,27 +140,41 @@ absl::Status Coordinator::CopyShards(const std::map<core::CollectionId, uint32_t
 
 void Coordinator::ResumePrimary(core::ShardId shard_id, core::NodeId old_node,
                                 core::NodeId new_node, uint64_t new_term) {
-  // The old node refuses the term that it had before the pause. The shard map
-  // refuses the new term when a failover used it in the meantime.
-  if (const auto status = shard_manager_->SetPrimaryNode(shard_id, old_node, new_term);
-      !status.ok()) {
+  // The old node refuses the term that it had before the pause, so it goes on
+  // at the new one. After a commit without an answer, the registry of the group
+  // counts: it can name the new node already. A new leader goes on without this
+  // one.
+  auto status = CheckLeader();
+  if (status.ok()) {
+    status = ChangeShards([&](ShardManager& shards) -> absl::Status {
+      ASSIGN_OR_RETURN(const auto view, shards.GetPrimaryNodeAndTerm(shard_id));
+      if (view.node_id != old_node) {
+        return absl::FailedPreconditionError(
+            absl::StrCat("node ", core::ToUInt32(view.node_id), " is its primary now"));
+      }
+      // The load of the registry gives the old node a new term too.
+      if (view.term < new_term) return shards.SetPrimaryNode(shard_id, old_node, new_term);
+      new_term = view.term;
+      return absl::OkStatus();
+    });
+  }
+  if (!status.ok()) {
     common::Logger::Instance().Warn("Shard {} does not go back to node {}: {}",
                                     core::ToUInt16(shard_id), core::ToUInt32(old_node),
                                     status.message());
     return;
   }
-  PersistRegistry();
-  if (const auto status = PromoteOnNode(shard_id, old_node, new_term); !status.ok()) {
+  if (const auto promoted = PromoteOnNode(shard_id, old_node, new_term); !promoted.ok()) {
     // The next heartbeat of the node also gives it the term.
     common::Logger::Instance().Warn("Shard {} takes no writes on node {} yet: {}",
                                     core::ToUInt16(shard_id), core::ToUInt32(old_node),
-                                    status.message());
+                                    promoted.message());
   }
   // The new node has the promotion when only its answer was lost.
-  if (const auto status = PauseOnNode(shard_id, new_node, old_node, new_term + 1); !status.ok()) {
+  if (const auto paused = PauseOnNode(shard_id, new_node, old_node, new_term + 1); !paused.ok()) {
     common::Logger::Instance().Debug("Node {} is not told about the primary of shard {}: {}",
                                      core::ToUInt32(new_node), core::ToUInt16(shard_id),
-                                     status.message());
+                                     paused.message());
   }
 }
 

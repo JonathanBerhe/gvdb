@@ -192,8 +192,9 @@ collection.
   is 60 s by default. If the coordinator crashes mid-backup, the
   data-node releases the fence on its own and writes resume.
 - **Crash-safety across coordinator restart is best-effort.** The
-  multi-shard job state lives in the coordinator's memory; if the
-  coordinator restarts mid-backup, the operator marks the CR
+  multi-shard job state lives in the memory of the leading coordinator; if
+  it stops, or if another coordinator becomes the leader mid-backup, the
+  operator marks the CR
   `Failed` (status RPC returns NotFound) and the backup is retried.
   Partial uploads under the target prefix are cleaned up on failure.
 

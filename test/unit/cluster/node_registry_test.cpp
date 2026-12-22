@@ -485,9 +485,13 @@ TEST_CASE_FIXTURE(NodeRegistryTest, "GetDrainingNodesExcludesStaleDraining") {
 
 TEST_CASE_FIXTURE(NodeRegistryTest, "ExpectNode reports a node that sends no heartbeat") {
   registry_.UpdateNode(MakeNodeInfo(1, proto::internal::NODE_TYPE_DATA_NODE));
-  for (const uint32_t id : {1U, 2U, 3U}) registry_.ExpectNode(id, 40ms);
-  // Only the first heartbeat registers a node.
+  for (const uint32_t id : {1U, 2U, 3U})
+    registry_.ExpectNode(id, "host" + std::to_string(id), 40ms);
+  // Only the first heartbeat registers a node, but its address is known.
   CHECK_EQ(registry_.GetAllNodes().size(), 1);
+  CHECK_FALSE(registry_.IsNodeRoutable(3));
+  CHECK_EQ(registry_.AddressOf(3), "host3");
+  CHECK_EQ(registry_.AddressOf(4), "");
   Advance(39ms);
   CHECK(registry_.DetectFailedNodes().empty());
 
@@ -502,6 +506,20 @@ TEST_CASE_FIXTURE(NodeRegistryTest, "ExpectNode reports a node that sends no hea
 
   registry_.UpdateNode(MakeNodeInfo(3, proto::internal::NODE_TYPE_DATA_NODE));
   CHECK(registry_.DetectFailedNodes().empty());
+}
+
+TEST_CASE_FIXTURE(NodeRegistryTest, "ExpectNode gives a node with an old heartbeat new time") {
+  registry_.UpdateNode(MakeNodeInfo(1, proto::internal::NODE_TYPE_DATA_NODE));
+  registry_.UpdateNode(MakeNodeInfo(2, proto::internal::NODE_TYPE_DATA_NODE));
+  Advance(100ms);
+  REQUIRE_EQ(registry_.DetectFailedNodes().size(), 2);
+  registry_.ExpectNode(1, "host1:1", 40ms);
+  Advance(39ms);
+  auto failed = registry_.DetectFailedNodes();
+  REQUIRE_EQ(failed.size(), 1);
+  CHECK_EQ(failed[0].node_id, 2U);
+  Advance(1ms);
+  CHECK_EQ(registry_.DetectFailedNodes().size(), 2);
 }
 
 // A heartbeat ends a failure, so the count of missed passes starts again.

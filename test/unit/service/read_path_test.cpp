@@ -449,6 +449,7 @@ class ShardTargetResolver final : public service::ICollectionResolver {
   absl::StatusOr<std::vector<service::ShardTarget>> GetShardTargets(
       const std::string& name) override {
     routed_ = true;
+    RETURN_IF_ERROR(route_error);
     ASSIGN_OR_RETURN(const auto collection_id, local_->GetCollectionId(name));
     return std::vector<service::ShardTarget>{
         {.shard_id = 0,
@@ -464,6 +465,9 @@ class ShardTargetResolver final : public service::ICollectionResolver {
     recreated_dimension_ = dimension;
     routed_ = false;
   }
+
+  // When it is not OK, GetShardTargets returns it.
+  absl::Status route_error{};
 
  private:
   std::unique_ptr<service::ICollectionResolver> local_;
@@ -541,6 +545,20 @@ struct NoLocalSegmentFixture {
   std::unique_ptr<ShardTargetResolver> resolver_;
   std::unique_ptr<service::SegmentLocator> locator_;
 };
+
+TEST_CASE_FIXTURE(NoLocalSegmentFixture, "A search says why it has no data node for a shard") {
+  const auto read_path = MakeReadPath(test::ClusterTls());
+  resolver_->route_error = absl::UnavailableError("no leader");
+  proto::SearchResponse search;
+  proto::RangeSearchResponse range;
+  proto::HybridSearchResponse hybrid;
+  for (const auto& status : {read_path->Search(SearchRequest(), &search),
+                             read_path->RangeSearch(RangeSearchRequest(), &range),
+                             read_path->HybridSearch(HybridSearchRequest(), &hybrid)}) {
+    CHECK_EQ(status.error_code(), grpc::StatusCode::UNAVAILABLE);
+    CHECK_EQ(status.error_message(), "no leader");
+  }
+}
 
 // A data node gets no fan-out TLS. When it has lost the segment of its
 // shard, a range search sent it to the data node of the shard, which was the

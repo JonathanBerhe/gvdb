@@ -282,7 +282,8 @@ TEST_CASE_FIXTURE(VectorDBServiceDistributedTest, "CoordinatorLookupErrorIsNotCa
     CHECK_NE(status.error_code(), grpc::StatusCode::NOT_FOUND);
     CHECK_EQ(response.results_size(), 0);
   }
-  CHECK_EQ(mock_coordinator_->get_collection_metadata_calls.load(), 1);
+  const int failed_calls = mock_coordinator_->get_collection_metadata_calls;
+  CHECK_GE(failed_calls, 1);
 
   // Once the coordinator answers again, the next search asks it again and
   // succeeds: the failed lookup was not cached.
@@ -295,7 +296,7 @@ TEST_CASE_FIXTURE(VectorDBServiceDistributedTest, "CoordinatorLookupErrorIsNotCa
     REQUIRE_EQ(response.results_size(), 1);
     CHECK_EQ(response.results(0).id(), 1);
   }
-  CHECK_EQ(mock_coordinator_->get_collection_metadata_calls.load(), 2);
+  CHECK_EQ(mock_coordinator_->get_collection_metadata_calls.load(), failed_calls + 1);
 }
 
 // ============================================================================

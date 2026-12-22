@@ -84,15 +84,12 @@ IInternalServiceClient* Coordinator::GetOrCreateDataNodeClient(core::NodeId node
     return it->second.get();
   }
 
-  // Get node info from NodeRegistry
-  RegisteredNode node;
-  if (!node_registry_->GetNode(core::ToUInt32(node_id), &node)) {
+  const std::string address = node_registry_->AddressOf(core::ToUInt32(node_id));
+  if (address.empty()) {
     common::Logger::Instance().Error("Cannot create client for unknown node {}",
                                      core::ToUInt32(node_id));
     return nullptr;
   }
-
-  const std::string& address = node.info.grpc_address();
 
   // Use factory to create client
   auto client = client_factory_->CreateClient(node_id, address);

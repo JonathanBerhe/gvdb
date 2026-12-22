@@ -68,7 +68,7 @@ spec:
           args:
             - |
               echo "Waiting for coordinator..."
-              until nc -z {{ include "gvdb.coordinator.address" . | replace ":50051" "" }} 50051; do
+              until nc -z {{ include "gvdb.coordinator.host" . }} 50051; do
                 sleep 2
               done
               echo "Coordinator is ready"
@@ -91,7 +91,7 @@ spec:
                 --bind-address 0.0.0.0:50060 \
                 --advertise-address $ADVERTISE \
                 --data-dir /data/gvdb/data_node \
-                --coordinator {{ include "gvdb.coordinator.address" . }} \
+                --coordinator {{ include "gvdb.coordinator.dnsUri" . }} \
                 --config /etc/gvdb/config.yaml
           ports:
             - containerPort: 50060

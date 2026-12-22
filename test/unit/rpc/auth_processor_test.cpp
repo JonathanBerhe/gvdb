@@ -285,8 +285,7 @@ class ProxyAuthTest {
     auto rbac_store = auth::RbacStore::Create(config);
     REQUIRE(rbac_store.ok());
     std::shared_ptr<auth::RbacStore> store = std::move(*rbac_store);
-    service_ = std::make_unique<service::ProxyService>(std::vector<std::string>{}, "",
-                                                       test::ClusterTls(), store);
+    service_ = std::make_unique<service::ProxyService>("", "", test::ClusterTls(), store);
 
     std::vector<std::unique_ptr<grpc::experimental::ServerInterceptorFactoryInterface>> creators;
     creators.push_back(std::make_unique<rpc::ApiKeyAuthInterceptorFactory>(store));

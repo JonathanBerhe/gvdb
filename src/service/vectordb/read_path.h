@@ -84,9 +84,10 @@ class ReadPath {
   [[nodiscard]] FanOutTargets RouteFanOut(const std::string& collection_name);
 
   // The shard targets to fan the read out to, when this node has none of
-  // the segments of the collection and `targets` holds at least one.
-  // Otherwise null, and the read runs on the local segments.
-  [[nodiscard]] const std::vector<ShardTarget>* FansOut(
+  // the segments of the collection and `targets` holds at least one. The error
+  // of `targets` when this node has no segment and no target. Otherwise null,
+  // and the read runs on the local segments.
+  [[nodiscard]] absl::StatusOr<const std::vector<ShardTarget>*> FansOut(
       const absl::StatusOr<std::vector<core::SegmentId>>& segment_ids,
       const FanOutTargets& targets);
 

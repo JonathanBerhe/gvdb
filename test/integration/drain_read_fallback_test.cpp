@@ -124,7 +124,7 @@ class DrainReadFallbackTest {
 
     // Proxy (the system under test).
     proxy_ = std::make_unique<service::ProxyService>(
-        std::vector<std::string>{coord_server_->address()},
+        coord_server_->address(),
         // The proxy's query-node URI is irrelevant for Get (proxy routes
         // Get via RouteQuery) but the constructor requires a value.
         mock1_server_->address(), gvdb::test::ClusterTls());

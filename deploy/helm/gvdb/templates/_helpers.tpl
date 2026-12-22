@@ -107,15 +107,19 @@ Query node headless service FQDN
 {{- end }}
 
 {{/*
-Generate coordinator address for pod 0. Other pods discover the cluster via
-the Raft peer list (see gvdb.coordinator.raftPeers); clients and data-nodes
-use this single-pod address because today there is only one coordinator
-address for RouteQuery/Heartbeat RPCs. When replicas > 1, pod-0 still boots
-and becomes reachable; leader election may move elsewhere but the gRPC
-service is fronted by the headless service.
+DNS name of the headless service of the coordinators. It resolves to all
+coordinator pods.
 */}}
-{{- define "gvdb.coordinator.address" -}}
-{{ include "gvdb.fullname" . }}-coordinator-0.{{ include "gvdb.coordinator.serviceName" . }}.{{ .Release.Namespace }}.svc.{{ include "gvdb.clusterDomain" . }}:50051
+{{- define "gvdb.coordinator.host" -}}
+{{ include "gvdb.coordinator.serviceName" . }}.{{ .Release.Namespace }}.svc.{{ include "gvdb.clusterDomain" . }}
+{{- end }}
+
+{{/*
+The gRPC target for the coordinators. The other processes connect to every
+coordinator behind it and call the one that leads.
+*/}}
+{{- define "gvdb.coordinator.dnsUri" -}}
+dns:///{{ include "gvdb.coordinator.host" . }}:50051
 {{- end }}
 
 {{/*
@@ -261,6 +265,20 @@ to enable HA Raft quorum.
 {{- range $i := until $replicas -}}
 {{- if $i }},{{ end -}}
 {{ add $i 1 }}:{{ $fullname }}-coordinator-{{ $i }}.{{ $serviceName }}.{{ $namespace }}.svc.{{ $clusterDomain }}:8300
+{{- end -}}
+{{- end }}
+
+{{/*
+The gRPC addresses of the coordinators, in the order of the Raft peer list. A
+coordinator uses them to join and to leave the Raft group.
+*/}}
+{{- define "gvdb.coordinator.grpcPeers" -}}
+{{- $fullname := include "gvdb.fullname" . -}}
+{{- $host := include "gvdb.coordinator.host" . -}}
+{{- $replicas := int .Values.coordinator.replicas -}}
+{{- range $i := until $replicas -}}
+{{- if $i }},{{ end -}}
+{{ $fullname }}-coordinator-{{ $i }}.{{ $host }}:50051
 {{- end -}}
 {{- end }}
 

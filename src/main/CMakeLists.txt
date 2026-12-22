@@ -7,7 +7,6 @@ gvdb_add_executable(gvdb-single-node
     gvdb::server
     gvdb::service
     gvdb::cluster
-    gvdb::consensus
     gvdb::compute
     gvdb::config
     gvdb::common

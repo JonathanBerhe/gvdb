@@ -38,7 +38,8 @@ struct Args {
   std::string advertise_address;
   std::string data_dir = "/tmp/gvdb/data_node";
   std::string config_file;
-  std::vector<std::string> coordinator_addresses;
+  // One target for all coordinators. See rpc::MakeLeaderChannel.
+  std::string coordinators;
   // How long shutdown waits for the coordinator to move the shards off this
   // node. In Kubernetes, terminationGracePeriodSeconds bounds it.
   int drain_wait_seconds = 15;
@@ -53,7 +54,7 @@ absl::Status Run(const Args& args) {
 
   ASSIGN_OR_RETURN(const config::GVDBConfig config, server::LoadConfig(args.config_file));
   ASSIGN_OR_RETURN(auto internal_tls, server::LoadInternalTls(config.cluster.internal_tls));
-  const bool in_cluster = !args.coordinator_addresses.empty();
+  const bool in_cluster = !args.coordinators.empty();
 
   ASSIGN_OR_RETURN(server::SegmentStoreParts storage,
                    server::BuildSegmentStore(config.storage, args.data_dir,
@@ -89,9 +90,9 @@ absl::Status Run(const Args& args) {
                                       .primary_term_tracker = tracker,
                                       .shard_write_gate = &shard_write_gate});
 
-  auto resolver = in_cluster ? service::MakeCachedCoordinatorResolver(args.coordinator_addresses[0],
-                                                                      *internal_tls)
-                             : service::MakeLocalResolver(segment_store, args.data_dir);
+  auto resolver = in_cluster
+                      ? service::MakeCachedCoordinatorResolver(args.coordinators, *internal_tls)
+                      : service::MakeLocalResolver(segment_store, args.data_dir);
   auto vectordb_service = std::make_unique<service::VectorDBService>(
       segment_store, query_executor, std::move(resolver),
       service::VectorDBServiceOptions{.bulk_importer = std::move(bulk_importer),
@@ -119,10 +120,9 @@ absl::Status Run(const Args& args) {
                           "Data Directory: " + args.data_dir,
                       });
 
-  auto heartbeat = server::StartHeartbeat(args.coordinator_addresses, internal_tls, args.node_id,
-                                          args.bind_address, args.advertise_address,
-                                          proto::internal::NodeType::NODE_TYPE_DATA_NODE,
-                                          &primary_term_tracker, segment_store);
+  auto heartbeat = server::StartHeartbeat(
+      args.coordinators, internal_tls, args.node_id, args.bind_address, args.advertise_address,
+      proto::internal::NodeType::NODE_TYPE_DATA_NODE, &primary_term_tracker, segment_store);
   server::WaitForShutdown();
 
   // Tell the coordinator that this node drains, so it stops routing new
@@ -136,7 +136,7 @@ absl::Status Run(const Args& args) {
   // other data nodes still pull segments from it to promote replicas. After
   // the timeout the coordinator evicts the node when its heartbeat times out.
   if (in_cluster) {
-    server::WaitForDrainCompletion(args.coordinator_addresses[0], args.node_id,
+    server::WaitForDrainCompletion(args.coordinators, args.node_id,
                                    std::chrono::seconds(args.drain_wait_seconds), *internal_tls);
   }
   server::StopServing(*grpc_server);
@@ -157,8 +157,11 @@ int main(int argc, char** argv) {
                   &args.advertise_address, "GVDB_ADVERTISE_ADDRESS");
   flags.AddString("--data-dir", "PATH", "Data directory (default: /tmp/gvdb/data_node)",
                   &args.data_dir, "GVDB_DATA_DIR");
-  flags.AddList("--coordinator", "ADDR", "Coordinator addresses (comma-separated)",
-                &args.coordinator_addresses);
+  flags.AddString("--coordinator", "TARGET",
+                  "One gRPC target for all coordinators: host:port,\n"
+                  "dns:///svc:port (one address for each coordinator) or\n"
+                  "ipv4:IP1:port,IP2:port. Calls go to the leader.",
+                  &args.coordinators);
   flags.AddString("--config", "FILE", "YAML config file (for S3/MinIO settings)",
                   &args.config_file);
   flags.AddInt("--drain-wait-seconds", "SEC",

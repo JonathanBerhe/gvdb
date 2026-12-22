@@ -206,6 +206,10 @@ class InternalService final : public proto::internal::InternalService::Service {
   // this node is the primary of the shard.
   absl::Status InstallCopy(std::unique_ptr<storage::Segment> segment);
 
+  // UNAVAILABLE on a coordinator that is not the leader, because its registry
+  // can be old. Every coordinator RPC that reads the registry calls it.
+  grpc::Status CheckLeader() const;
+
   std::shared_ptr<cluster::ShardManager> shard_manager_;
   std::shared_ptr<storage::ISegmentStore> segment_store_;
   std::shared_ptr<compute::QueryExecutor> query_executor_;

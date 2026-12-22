@@ -6,7 +6,6 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -17,12 +16,15 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "cluster/coordinator/internal_client.h"
 #include "cluster/coordinator/node_registry.h"
+#include "cluster/coordinator/registry.h"
 #include "cluster/rebalance_plan.h"
 #include "cluster/shard_manager.h"
+#include "consensus/replicated_document.h"
 #include "core/types.h"
 #include "meta/collection_metadata.h"
 #include "meta/node_info.h"
@@ -46,15 +48,11 @@ struct CoordinatorOptions {
   // UNIMPLEMENTED.
   std::shared_ptr<storage::BackupManager> backup_manager = nullptr;
   std::shared_ptr<storage::RestoreManager> restore_manager = nullptr;
-  // The folder of the persisted registry. When it is set, every registry
-  // change rewrites <registry_dir>/registry.json, and LoadRegistry reads it.
-  // Empty keeps the registry in memory only.
-  std::string registry_dir{};
-  // Whether this coordinator is the Raft leader. The health-check loop that
-  // Start() runs acts only on the leader, so the followers of a Raft group
-  // do not detect failures, promote replicas or rebalance at the same time.
-  // Null counts as the leader (a single coordinator, tests).
-  std::function<bool()> is_leader = nullptr;
+  // Keeps the registry for all the coordinators. Only its leader changes the
+  // registry, detects failures, promotes replicas and rebalances. Null keeps
+  // the registry in memory only, and this coordinator is then always the leader
+  // (tests).
+  std::shared_ptr<consensus::IReplicatedDocument> document = nullptr;
   // The time between two passes of the health-check loop.
   std::chrono::milliseconds health_check_interval{5000};
   // After this time, a consistency check starts no repair of another shard.
@@ -81,9 +79,18 @@ class Coordinator {
   absl::Status Start(const std::string& bind_address);
   absl::Status Shutdown();
 
+  // OK when this coordinator is the leader and has the registry. Otherwise its
+  // registry can be old, so it must not answer a question about it. The first
+  // call of a new leader loads the registry.
+  absl::Status CheckLeader();
+
   std::vector<meta::NodeInfo> GetHealthyNodes(meta::NodeType type) const;
 
   // Collection management
+
+  // The changes of the registry fail with Unavailable when this coordinator is
+  // not the leader. DeadlineExceeded means that the other coordinators did not
+  // confirm the change in time. It can still take effect.
 
   // Creates one segment for each shard on its primary data node. When a node
   // does not create its segment, the call fails and removes the collection
@@ -157,19 +164,6 @@ class Coordinator {
   // =========================================================================
   // Backup / Restore orchestration
   // =========================================================================
-  //
-  // Registry persistence. The collection registry (metadata, name map, id
-  // counter) and the cluster shard assignments (primary, replicas,
-  // primary_term) live only in memory; without persistence a coordinator
-  // restart orphans every collection even though the segment data is intact
-  // on the data nodes and in object storage.
-  //
-  // CoordinatorOptions::registry_dir enables persistence: after every
-  // registry mutation the full state is atomically rewritten to
-  // <dir>/registry.json. LoadRegistry restores it on startup (a missing
-  // file is not an error: first boot). Call LoadRegistry before serving
-  // traffic.
-  absl::Status LoadRegistry();
 
   // Start a distributed backup of the collection. Returns the backup_id
   // immediately; the multi-shard fan-out runs asynchronously and is
@@ -201,32 +195,47 @@ class Coordinator {
       const std::string& restore_id) const;
 
  private:
-  // Shard manager
+  // The shard map of the registry. Only InstallRegistryLocked changes it.
   std::shared_ptr<ShardManager> shard_manager_;
 
   // Node registry (single source of truth for node state)
   std::shared_ptr<NodeRegistry> node_registry_;
 
-  // Collection registry
+  // The rest of the registry
   mutable std::shared_mutex collection_mutex_;
+  uint32_t next_collection_id_ = 1;
   std::map<core::CollectionId, meta::CollectionMetadata> collections_;
   std::map<std::string, core::CollectionId> collection_name_to_id_;
   // A data node that was down during a drop can still have segments of these.
   std::set<core::CollectionId> dropped_collections_;
+  // The addresses that the other coordinators know (Registry::node_addresses).
+  std::map<core::NodeId, std::string> shared_addresses_;
 
-  // Registry persistence. Empty path disables it. PersistRegistryLocked
-  // requires collection_mutex_ held (shared or unique); PersistRegistry
-  // takes the shared lock itself, for callers that mutate only shard
-  // assignments.
-  const std::string registry_path_;
-  void PersistRegistryLocked() const;
-  void PersistRegistry() const;
-
-  // ID generation
-  std::atomic<uint32_t> next_collection_id_{1};
+  // The coordinators share the registry through this document. Every change
+  // starts from a copy. The group takes the copy first, and then this
+  // coordinator uses it. So no data node hears of a change that a new leader
+  // does not know.
+  std::shared_ptr<consensus::IReplicatedDocument> document_;
+  // The term of the leader that loaded the registry above. 0 when the registry
+  // can be old. Changes only with collection_mutex_ held.
+  std::atomic<uint64_t> loaded_term_{0};
+  // The last term with a load. It stays when loaded_term_ becomes 0.
+  uint64_t last_loaded_term_ = 0;
+  // The caller holds collection_mutex_, exclusively for the ones that change
+  // something.
+  absl::Status LoadRegistryLocked(uint64_t term);
+  void InstallRegistryLocked(Registry registry);
+  Registry CopyRegistryLocked() const;
+  absl::Status CommitRegistryLocked(Registry registry);
+  // The addresses of the nodes that have a shard in `shards`.
+  std::map<core::NodeId, std::string> AddressesOf(const ShardManager& shards) const;
+  // Commits the addresses that changed since the last commit.
+  void ShareNodeAddresses();
+  // Applies `change` to the shard map and commits it. When `change` fails,
+  // nothing changes.
+  absl::Status ChangeShards(absl::FunctionRef<absl::Status(ShardManager&)> change);
 
   // Health check
-  std::function<bool()> is_leader_;
   std::chrono::milliseconds health_check_interval_;
   std::chrono::milliseconds repair_time_;
   std::atomic<bool> running_{false};
@@ -235,7 +244,6 @@ class Coordinator {
   // step instead of a whole interval.
   static constexpr std::chrono::milliseconds kSleepStep{100};
   void HealthCheckLoop();
-  [[nodiscard]] bool IsLeader() const { return !is_leader_ || is_leader_(); }
   void DetectFailedNodes();
   void DetectDrainingNodes();
   void CheckReplication();
@@ -279,6 +287,8 @@ class Coordinator {
   // When a check saw a leftover segment first, by its node and its ID. Only the
   // health check uses it.
   std::map<std::pair<core::NodeId, uint64_t>, std::chrono::steady_clock::time_point> leftovers_;
+  // The loaded_term_ of these checks. Another leader can use a segment again.
+  uint64_t leftovers_term_ = 0;
 
   // Repair state
   static constexpr uint32_t kRepairIntervalCycles = 6;  // every ~30s
@@ -307,10 +317,12 @@ class Coordinator {
   // the new node, for every collection of the shard, also for the ones without
   // replicas:
   //   1. The new node gets a copy while the old node still takes writes.
-  //   2. PausePrimary: the old node refuses new writes and waits for the
+  //   2. The registry reserves the new term. If this coordinator stops in one
+  //      of the next steps, a new leader knows that data nodes can have it.
+  //   3. PausePrimary: the old node refuses new writes and waits for the
   //      running ones.
-  //   3. The new node gets what changed since the first copy.
-  //   4. PreparePromote: the new node takes writes at the new term. Then the
+  //   4. The new node gets what changed since the first copy.
+  //   5. PreparePromote: the new node takes writes at the new term. Then the
   //      shard map names it, and RouteQuery sends the writes to it.
   // When a step fails, the old node stays the primary and takes writes again,
   // and the caller can try again later.
@@ -321,12 +333,14 @@ class Coordinator {
                                core::NodeId new_node);
   // The swap from a primary that runs.
   absl::Status SwapPrimary(core::ShardId shard_id, core::NodeId old_node, core::NodeId new_node);
-  // The steps 3 and 4.
+  // The steps 4 and 5.
   absl::Status CopyAndPromote(core::ShardId shard_id, core::NodeId old_node, core::NodeId new_node,
                               uint64_t new_term);
   // Ends a swap that failed after the pause.
   void ResumePrimary(core::ShardId shard_id, core::NodeId old_node, core::NodeId new_node,
                      uint64_t new_term);
+  // Commits that the next term of the shard is taken, and returns the term.
+  absl::StatusOr<uint64_t> ReserveTerm(core::ShardId shard_id);
   // The two RPCs of a swap.
   absl::Status PauseOnNode(core::ShardId shard_id, core::NodeId node_id, core::NodeId new_primary,
                            uint64_t new_term);
@@ -350,7 +364,6 @@ class Coordinator {
   std::array<std::mutex, 64> copy_mutexes_;
 
   // Helper methods
-  core::CollectionId AllocateCollectionId();
   core::Timestamp GetCurrentTimestamp() const;
 
   // Client factory for distributed segment creation
@@ -366,11 +379,14 @@ class Coordinator {
   // Parts of CreateCollection and DropCollection. The caller holds
   // collection_mutex_. Collections share the shards of the cluster, so
   // AssignShards keeps the primary of a shard that another collection uses,
-  // and ReleaseShards does not touch such a shard.
+  // and ReleaseShards does not touch such a shard. Both change `shards`, a copy
+  // of the shard map.
   absl::StatusOr<std::vector<core::ShardId>> AssignShards(size_t num_shards,
-                                                          size_t replication_factor);
-  void ReleaseShards(const meta::CollectionMetadata& metadata);
-  bool IsShardInUse(core::ShardId shard_id) const;
+                                                          size_t replication_factor,
+                                                          ShardManager& shards) const;
+  void ReleaseShards(const meta::CollectionMetadata& metadata, ShardManager& shards) const;
+  // Whether a collection other than `except` uses the shard.
+  bool IsShardInUse(core::ShardId shard_id, core::CollectionId except) const;
   absl::Status CreateShardSegment(const meta::CollectionMetadata& metadata, uint32_t shard_index);
   absl::Status DeleteCollectionSegments(const meta::CollectionMetadata& metadata);
   // Without `shard_index`, every shard of the collection. Collection 0 stands

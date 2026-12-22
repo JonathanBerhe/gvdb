@@ -8,7 +8,7 @@ A distributed GVDB cluster has four roles:
 
 | Role | Purpose |
 |------|---------|
-| **Coordinator** | Cluster metadata via Raft consensus. Typically 3 replicas for quorum. |
+| **Coordinator** | Cluster metadata, replicated with Raft. Use 3 replicas, so that the cluster survives the loss of one. |
 | **Data node** | Sharded vector storage and indexing. Searches only its own segments. Scale horizontally for capacity. |
 | **Query node** | Distributed search with fan-out and result merging. Scale for QPS. |
 | **Proxy** | Client entry point, request routing, load balancing. |
@@ -29,6 +29,7 @@ Then install the chart:
 ```bash
 helm install gvdb oci://ghcr.io/jonathanberhe/charts/gvdb \
   --namespace gvdb --create-namespace \
+  --set coordinator.replicas=3 \
   --set dataNode.replicas=3 \
   --set queryNode.replicas=2 \
   --set proxy.service.type=LoadBalancer
@@ -104,6 +105,17 @@ Every 60 seconds, the coordinator compares the data nodes and moves shards from 
 - If a shard has fewer replicas than its collection asks for, the coordinator copies the shard to another healthy data node.
 - When a data node comes back and other nodes have its shards now, the coordinator deletes the old segments on that node. See [Leftover segments](../features/persistence.md#leftover-segments).
 - When a data node shuts down, the coordinator first gives each of its primary shards to a replica. The shard takes no writes while the replica gets the last changes. The proxy tries a write again for a short time, and then it returns an error, so your client must be able to repeat a write.
+
+### Coordinators
+
+The coordinators keep the collections and the shard assignments in one Raft group. One coordinator is the leader. It alone changes this metadata and answers requests, and it writes each change to the group before it uses it.
+
+- If the leader stops, the other coordinators elect a new one. A coordinator that shuts down gives the leadership away first. After a crash, the election usually takes less than one second. In rare cases, it takes 2 to 3 seconds.
+- The group needs a majority: 2 of 3 coordinators, or 3 of 5. Without a majority, there is no leader, and every request that needs the leader fails.
+- Requests wait for the next leader. A search or a write waits up to 3 seconds and then fails with `UNAVAILABLE`. A request that creates or drops a collection waits until its own deadline.
+- If the leader stops while it creates or drops a collection, the request fails and the change is or is not done. List the collections before you send the request again.
+- Each data node sends a heartbeat to all coordinators every 2 seconds. A coordinator that just started can become the leader before it gets them. Then it refuses a new collection with `No healthy data nodes available` until the next heartbeats arrive. Searches and writes work in that time.
+- The status of a running backup or restore is only in the memory of the leader. It is lost when another coordinator becomes the leader.
 
 ## Persistence and tiered storage
 

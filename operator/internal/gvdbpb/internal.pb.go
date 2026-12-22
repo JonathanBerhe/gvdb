@@ -1941,9 +1941,13 @@ type HeartbeatResponse struct {
 	// node touches (either as primary or as replica). Steady-state
 	// sync channel for the data-node's PrimaryTermTracker. Backward-
 	// compatible: pre-1.x data-nodes ignore this field.
+	// Only the leader of the coordinators fills this field.
 	ShardPrimaries []*ShardPrimaryAssignment `protobuf:"bytes,5,rep,name=shard_primaries,json=shardPrimaries,proto3" json:"shard_primaries,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// The gRPC addresses of the other coordinators, from the leader. The node
+	// sends its heartbeats to them too. So a new leader knows the nodes at once.
+	OtherCoordinators []string `protobuf:"bytes,6,rep,name=other_coordinators,json=otherCoordinators,proto3" json:"other_coordinators,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *HeartbeatResponse) Reset() {
@@ -1986,6 +1990,13 @@ func (x *HeartbeatResponse) GetAcknowledged() bool {
 func (x *HeartbeatResponse) GetShardPrimaries() []*ShardPrimaryAssignment {
 	if x != nil {
 		return x.ShardPrimaries
+	}
+	return nil
+}
+
+func (x *HeartbeatResponse) GetOtherCoordinators() []string {
+	if x != nil {
+		return x.OtherCoordinators
 	}
 	return nil
 }
@@ -3671,10 +3682,11 @@ const file_internal_proto_rawDesc = "" +
 	"\x16ShardPrimaryAssignment\x12\x19\n" +
 	"\bshard_id\x18\x01 \x01(\rR\ashardId\x12&\n" +
 	"\x0fprimary_node_id\x18\x02 \x01(\rR\rprimaryNodeId\x12\x12\n" +
-	"\x04term\x18\x03 \x01(\x04R\x04term\"\xc1\x01\n" +
+	"\x04term\x18\x03 \x01(\x04R\x04term\"\xf0\x01\n" +
 	"\x11HeartbeatResponse\x12\"\n" +
 	"\facknowledged\x18\x01 \x01(\bR\facknowledged\x12T\n" +
-	"\x0fshard_primaries\x18\x05 \x03(\v2+.gvdb.proto.internal.ShardPrimaryAssignmentR\x0eshardPrimariesJ\x04\b\x02\x10\x05R\ttimestampR\x0fassigned_shardsR\x10should_rebalance\"\x19\n" +
+	"\x0fshard_primaries\x18\x05 \x03(\v2+.gvdb.proto.internal.ShardPrimaryAssignmentR\x0eshardPrimaries\x12-\n" +
+	"\x12other_coordinators\x18\x06 \x03(\tR\x11otherCoordinatorsJ\x04\b\x02\x10\x05R\ttimestampR\x0fassigned_shardsR\x10should_rebalance\"\x19\n" +
 	"\x17GetClusterHealthRequest\"\x8c\x02\n" +
 	"\x18GetClusterHealthResponse\x123\n" +
 	"\x05nodes\x18\x01 \x03(\v2\x1d.gvdb.proto.internal.NodeInfoR\x05nodes\x12!\n" +

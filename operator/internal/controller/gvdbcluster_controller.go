@@ -1238,15 +1238,55 @@ func (r *GVDBClusterReconciler) refreshStats(
 	})
 }
 
-// refreshCoordinatorStatus asks any live coordinator pod for leader info
-// + last-rebalance timestamp and populates the corresponding CR status
-// fields. Fall-through dial across pod-0, pod-1, ... so the reconciler
-// keeps working while an individual coordinator pod is being rolled
-// (roadmap 0b.6.D + 0b.6.E).
+// coordinatorStatusClient is the part of the coordinator client that
+// fetchCoordinatorStatus needs.
+type coordinatorStatusClient interface {
+	FetchLeaderInfo(ctx context.Context) (gvdbclient.LeaderInfo, error)
+	FetchClusterHealth(ctx context.Context) (gvdbclient.ClusterHealth, error)
+}
+
+// fetchCoordinatorStatus asks the coordinators for the leader info and the
+// cluster health. It goes on to the next target until it has both, so the
+// reconciler keeps working while an individual coordinator pod is being
+// rolled. Every coordinator knows the leader, but only the leader knows the
+// cluster health. A nil result means that no coordinator answered.
+func fetchCoordinatorStatus(
+	ctx context.Context, targets []string,
+	dial func(target string) (coordinatorStatusClient, error),
+) (*gvdbclient.LeaderInfo, *gvdbclient.ClusterHealth) {
+	log := logf.FromContext(ctx)
+
+	var leader *gvdbclient.LeaderInfo
+	var health *gvdbclient.ClusterHealth
+	for _, target := range targets {
+		cc, err := dial(target)
+		if err != nil {
+			log.V(1).Info("coordinator dial failed; trying next", "target", target, "err", err)
+			continue
+		}
+		if leader == nil {
+			if l, err := cc.FetchLeaderInfo(ctx); err == nil {
+				leader = &l
+			}
+		}
+		if health == nil {
+			if h, err := cc.FetchClusterHealth(ctx); err == nil {
+				health = &h
+			}
+		}
+		if leader != nil && health != nil {
+			break
+		}
+	}
+	return leader, health
+}
+
+// refreshCoordinatorStatus populates the CR status fields that come from the
+// coordinators: the leader and the last rebalance.
 //
-// Returns the LeaderInfo observed from whichever coordinator answered
-// first (zero value if no pod responded). Callers — specifically the
-// rollout state machine — use this for the quorum-aware advance gate.
+// Returns a zero value for what no pod answered. Callers — specifically the
+// rollout state machine — use the leader info for the quorum-aware advance
+// gate.
 //
 // Note: we trust the first-responding coordinator's view of the leader.
 // Under a fresh partition, coordinators could disagree; Raft guarantees
@@ -1256,51 +1296,31 @@ func (r *GVDBClusterReconciler) refreshStats(
 func (r *GVDBClusterReconciler) refreshCoordinatorStatus(
 	ctx context.Context, cluster *gvdbv1alpha1.GVDBCluster,
 ) (gvdbclient.LeaderInfo, gvdbclient.ClusterHealth) {
-	log := logf.FromContext(ctx)
-
-	for _, target := range render.CoordinatorPodAddresses(cluster) {
-		cc, err := r.coordinatorClient(ctx, cluster, target)
-		if err != nil {
-			log.V(1).Info("coordinator dial failed; trying next", "target", target, "err", err)
-			continue
+	var leader gvdbclient.LeaderInfo
+	var health gvdbclient.ClusterHealth
+	l, h := fetchCoordinatorStatus(ctx, render.CoordinatorPodAddresses(cluster),
+		func(target string) (coordinatorStatusClient, error) {
+			return r.coordinatorClient(ctx, cluster, target)
+		})
+	if l != nil {
+		leader = *l
+		// Prefer server-resolved name; fall back to ordinal convention.
+		name := leader.LeaderAddress
+		if name == "" {
+			name = render.CoordinatorPodName(cluster, leader.LeaderID)
 		}
-
-		// Leader info is the must-have; we surface it even if health fails.
-		leader, lErr := cc.FetchLeaderInfo(ctx)
-		if lErr == nil {
-			if leader.HasLeader() {
-				// Prefer server-resolved name; fall back to ordinal convention.
-				name := leader.LeaderAddress
-				if name == "" {
-					name = render.CoordinatorPodName(cluster, leader.LeaderID)
-				}
-				cluster.Status.CoordinatorLeader = name
-			} else {
-				cluster.Status.CoordinatorLeader = ""
-			}
-		}
-
-		// Cluster health carries the last-rebalance timestamp PLUS the
-		// per-node status used by the data-node rollout's replica-safety
-		// gate. Return it alongside the leader so the caller doesn't need
-		// to re-dial.
-		var health gvdbclient.ClusterHealth
-		if h, hErr := cc.FetchClusterHealth(ctx); hErr == nil {
-			health = h
-			if h.LastRebalanceUnixMs > 0 {
-				t := metav1.NewTime(time.UnixMilli(h.LastRebalanceUnixMs))
-				cluster.Status.LastRebalance = &t
-			}
-		}
-
-		// Stop on first pod that answered leader info successfully — any
-		// one coordinator knows the current leader.
-		if lErr == nil {
-			return leader, health
+		cluster.Status.CoordinatorLeader = name
+	} else {
+		logf.FromContext(ctx).V(1).Info("no coordinator pod answered; leader status unchanged")
+	}
+	if h != nil {
+		health = *h
+		if health.LastRebalanceUnixMs > 0 {
+			t := metav1.NewTime(time.UnixMilli(health.LastRebalanceUnixMs))
+			cluster.Status.LastRebalance = &t
 		}
 	}
-	log.V(1).Info("all coordinator pods unreachable; leader status unchanged")
-	return gvdbclient.LeaderInfo{}, gvdbclient.ClusterHealth{}
+	return leader, health
 }
 
 // fetchShardAssignments dials coordinator pods in ordinal order until one

@@ -18,6 +18,7 @@
 #include "core/status.h"
 #include "core/type_names.h"
 #include "internal.grpc.pb.h"
+#include "rpc/leader_channel.h"
 #include "rpc/proto_conversions.h"
 #include "service/vectordb/collection_metadata_cache.h"
 #include "storage/segment/segment_store.h"
@@ -322,12 +323,11 @@ class CoordinatorCollectionResolver : public ICollectionResolver {
 
 class CachedCoordinatorResolver : public ICollectionResolver {
  public:
-  CachedCoordinatorResolver(const std::string& coordinator_address, const rpc::InternalTls& tls)
+  CachedCoordinatorResolver(const std::string& coordinators, const rpc::InternalTls& tls)
       : cache_(std::make_unique<CollectionMetadataCache>()) {
-    auto channel = tls.MakeChannel(coordinator_address);
+    auto channel = rpc::MakeLeaderChannel(tls, coordinators);
     stub_ = proto::internal::InternalService::NewStub(channel);
-    common::Logger::Instance().Info("CachedCoordinatorResolver connected to {}",
-                                    coordinator_address);
+    common::Logger::Instance().Info("CachedCoordinatorResolver connected to {}", coordinators);
   }
 
   absl::StatusOr<core::CollectionId> GetCollectionId(const std::string& name) override {
@@ -384,7 +384,6 @@ class CachedCoordinatorResolver : public ICollectionResolver {
 
   absl::StatusOr<std::vector<ShardTarget>> GetShardTargets(
       const std::string& collection_name) override {
-    grpc::ClientContext context;
     proto::internal::RouteQueryRequest request;
     request.set_collection_name(collection_name);
     // GetShardTargets is only invoked from read-paths today
@@ -394,7 +393,8 @@ class CachedCoordinatorResolver : public ICollectionResolver {
     request.set_prefer_routable_replica(true);
     proto::internal::RouteQueryResponse response;
 
-    auto status = stub_->RouteQuery(&context, request, &response);
+    auto status = rpc::LookUpAtLeader(*stub_, &proto::internal::InternalService::Stub::RouteQuery,
+                                      request, &response);
     if (!status.ok()) {
       // The collection was dropped: a later create of the name is another
       // collection.
@@ -454,12 +454,12 @@ class CachedCoordinatorResolver : public ICollectionResolver {
   }
 
   absl::StatusOr<core::CollectionId> FetchFromCoordinator(const std::string& name) {
-    grpc::ClientContext context;
     proto::internal::GetCollectionMetadataRequest request;
     request.set_collection_name(name);
     proto::internal::GetCollectionMetadataResponse response;
 
-    auto status = stub_->GetCollectionMetadata(&context, request, &response);
+    auto status = rpc::LookUpAtLeader(
+        *stub_, &proto::internal::InternalService::Stub::GetCollectionMetadata, request, &response);
     if (!status.ok()) {
       return rpc::FromGrpcStatus(status);
     }
@@ -506,9 +506,9 @@ std::unique_ptr<ICollectionResolver> MakeCoordinatorResolver(
   return std::make_unique<CoordinatorCollectionResolver>(std::move(coordinator));
 }
 
-std::unique_ptr<ICollectionResolver> MakeCachedCoordinatorResolver(
-    const std::string& coordinator_address, const rpc::InternalTls& tls) {
-  return std::make_unique<CachedCoordinatorResolver>(coordinator_address, tls);
+std::unique_ptr<ICollectionResolver> MakeCachedCoordinatorResolver(const std::string& coordinators,
+                                                                   const rpc::InternalTls& tls) {
+  return std::make_unique<CachedCoordinatorResolver>(coordinators, tls);
 }
 
 }  // namespace gvdb::service
