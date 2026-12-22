@@ -55,7 +55,7 @@ Four binaries stay outside this scheme, because they need special hardware or a 
 | Binary | File | Runs when |
 |--------|------|-----------|
 | `cuda_smoke_tests` | `index/cuda_smoke_test.cpp` | The build has CUDA (label `gpu`) |
-| `metal_distance_tests` | `index/metal_distance_test.cpp` | The build has Metal (label `gpu`) |
+| `metal_distance_tests` | `index/metal_distance_test.cpp` | The build has Metal (label `gpu`). Without a Metal device the test is skipped, or fails if `GVDB_TEST_REQUIRE_METAL` is set |
 | `object_store_s3_tests` | `storage/object_store_s3_test.cpp` | `GVDB_TEST_S3_ENDPOINT` is set, see `make test-s3` |
 | `object_store_gcs_tests` | `storage/object_store_gcs_test.cpp` | `GVDB_TEST_GCS_ENDPOINT` is set |
 
