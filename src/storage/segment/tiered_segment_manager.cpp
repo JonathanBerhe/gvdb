@@ -218,8 +218,8 @@ void TieredSegmentManager::SetSealCallback(SealCallback callback) {
 }
 
 Segment* TieredSegmentManager::GetWritableSegment(core::CollectionId collection_id,
-                                                  size_t required_bytes) {
-  return local_->GetWritableSegment(collection_id, required_bytes);
+                                                  uint32_t shard_index, size_t required_bytes) {
+  return local_->GetWritableSegment(collection_id, shard_index, required_bytes);
 }
 
 void TieredSegmentManager::RunTTLSweepLoop(const std::atomic<bool>& shutdown) {
@@ -252,20 +252,30 @@ absl::Status TieredSegmentManager::LoadAllSegments() {
 
 std::vector<core::SegmentId> TieredSegmentManager::GetCollectionSegments(
     core::CollectionId collection_id) const {
-  auto local_segs = local_->GetCollectionSegments(collection_id);
+  return WithRemoteSegments(
+      local_->GetCollectionSegments(collection_id),
+      [&](const RemoteSegmentInfo& info) { return info.collection_id == collection_id; });
+}
 
-  // Add remote segments for this collection (O(1) lookup via set)
-  absl::flat_hash_set<uint32_t> local_set;
-  local_set.reserve(local_segs.size());
-  for (auto id : local_segs) local_set.insert(core::ToUInt32(id));
+std::vector<core::SegmentId> TieredSegmentManager::GetShardSegments(
+    core::CollectionId collection_id, uint32_t shard_index) const {
+  return WithRemoteSegments(
+      local_->GetShardSegments(collection_id, shard_index), [&](const RemoteSegmentInfo& info) {
+        return info.collection_id == collection_id && info.shard_index == shard_index;
+      });
+}
+
+std::vector<core::SegmentId> TieredSegmentManager::WithRemoteSegments(
+    std::vector<core::SegmentId> ids,
+    absl::FunctionRef<bool(const RemoteSegmentInfo&)> matches) const {
+  const absl::flat_hash_set<core::SegmentId> local_ids(ids.begin(), ids.end());
 
   std::shared_lock lock(remote_mutex_);
   for (const auto& [seg_key, info] : remote_segments_) {
-    if (info.collection_id == collection_id && !local_set.contains(seg_key)) {
-      local_segs.push_back(static_cast<core::SegmentId>(seg_key));
-    }
+    const auto id = core::MakeSegmentId(seg_key);
+    if (matches(info) && !local_ids.contains(id)) ids.push_back(id);
   }
-  return local_segs;
+  return ids;
 }
 
 std::vector<ISegmentStore::SegmentVectorCount> TieredSegmentManager::CountVectors() const {
@@ -279,6 +289,7 @@ std::vector<ISegmentStore::SegmentVectorCount> TieredSegmentManager::CountVector
     if (local_ids.contains(id)) continue;
     counts.push_back({.segment_id = core::MakeSegmentId(id),
                       .collection_id = info.collection_id,
+                      .shard_index = info.shard_index,
                       .vectors = info.vector_count});
   }
   return counts;

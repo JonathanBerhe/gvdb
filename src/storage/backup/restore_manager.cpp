@@ -1,7 +1,7 @@
 // Copyright 2026 jonathanberhe
 // Licensed under the Apache License, Version 2.0
 //
-// RestoreManager: single-shard and distributed restores.
+// RestoreManager: restores to this process and distributed restores.
 
 #include "storage/backup/restore_manager.h"
 #include <algorithm>
@@ -100,8 +100,6 @@ absl::Status RestoreManager::RunShardRestore(const BackupTarget& source,
   if (!segment_store) {
     return absl::InvalidArgumentError("segment_store is null");
   }
-  ASSIGN_OR_RETURN(const auto manifest, ReadManifest(source, backup_id));
-  const uint32_t num_shards = std::max<uint32_t>(manifest.collection.num_shards, 1);
 
   auto rt_or = ResolveTarget(source);
   if (!rt_or.ok()) return rt_or.status();
@@ -136,11 +134,6 @@ absl::Status RestoreManager::RunShardRestore(const BackupTarget& source,
     std::filesystem::remove_all(staging_root, rec);
   };
 
-  // A node keeps the vectors of a shard in any segment of the collection, so
-  // the backup of a shard holds every segment that the node had. The restore
-  // keeps only the vectors of the shard: the others come back with their own
-  // shard.
-  const core::ShardScope shard{core::ToUInt16(shard_id), num_shards};
   const auto shard_segment_id =
       core::ShardSegmentId(target_collection_id, core::ToUInt16(shard_id));
 
@@ -165,7 +158,6 @@ absl::Status RestoreManager::RunShardRestore(const BackupTarget& source,
     }
 
     (*seg_or)->SetCollectionIdForRestore(target_collection_id);
-    (*seg_or)->KeepShardForRestore(shard);
     if ((*seg_or)->GetVectorCount() == 0) continue;
 
     // The first segment takes the place of the empty segment that
@@ -185,8 +177,8 @@ absl::Status RestoreManager::RunShardRestore(const BackupTarget& source,
       return add_status;
     }
 
-    // A sealed segment with too few vectors left to train its index becomes a
-    // growing one, so the state is read after the install.
+    // A sealed segment becomes a growing one when its index cannot be built,
+    // so the state is read after the install.
     const auto* installed = segment_store->GetSegment(installed_id);
     const bool installed_growing =
         installed != nullptr && installed->GetState() == core::SegmentState::GROWING;

@@ -3,12 +3,16 @@
 
 #include "service/vectordb/write_path.h"
 
+#include <cstdint>
 #include <functional>
+#include <numeric>
 #include <ranges>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_cat.h"
@@ -170,8 +174,13 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
   const auto& segment_ids = *segment_ids_result;
   size_t num_shards = segment_ids.size();
 
-  // The first segment gives the dimension and the metric of the collection.
-  auto* first_segment = segment_store_->GetSegment(segment_ids[0]);
+  // Any segment gives the dimension and the metric of the collection. A data
+  // node has only the segments of its own shards.
+  const storage::Segment* first_segment = nullptr;
+  for (const auto& id : segment_ids) {
+    first_segment = segment_store_->GetSegment(id);
+    if (first_segment != nullptr) break;
+  }
   if (!first_segment) {
     return rpc::ToGrpcStatus(absl::NotFoundError("Segment not found"));
   }
@@ -293,10 +302,8 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
       const auto& range_expiry = single_range ? batch.expiry_entries : sliced_expiry;
 
       // Get a writable segment that can fit this range
-      auto* segment = segment_store_->GetWritableSegment(collection_id, range_bytes);
-      if (!segment) {
-        segment = segment_store_->GetSegment(segment_ids[i]);
-      }
+      const auto shard_index = static_cast<uint32_t>(i);
+      auto* segment = segment_store_->GetWritableSegment(collection_id, shard_index, range_bytes);
       if (!segment) {
         common::MetricsRegistry::Instance().RecordInsert(request.collection_name(), false, 0);
         return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "No writable segment available");
@@ -318,7 +325,7 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
 
       // Safety net: if segment is full despite hint, rotate and retry once
       if (absl::IsResourceExhausted(status)) {
-        segment = segment_store_->GetWritableSegment(collection_id, range_bytes);
+        segment = segment_store_->GetWritableSegment(collection_id, shard_index, range_bytes);
         if (segment) {
           status = write_range(segment);
         }
@@ -388,6 +395,10 @@ grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
     return rpc::ToGrpcStatus(segments_result.status());
   }
   const auto& segments = *segments_result;
+  const auto shard_segment_ids = resolver_.GetSegmentIds(request.collection_name());
+  if (!shard_segment_ids.ok()) {
+    return rpc::ToGrpcStatus(shard_segment_ids.status());
+  }
   if (auto status = CheckVectors(*segments.front(), vectors); !status.ok()) {
     return rpc::ToGrpcStatus(status);
   }
@@ -425,7 +436,8 @@ grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
     std::unordered_map<uint64_t, int64_t> expiry_entries;
   };
   std::vector<Batch> updates(segments.size());
-  std::vector<size_t> new_entries;
+  // The new entries of each shard. A segment holds the vectors of one shard.
+  std::vector<std::vector<size_t>> new_entries(shard_segment_ids->size());
   storage::Segment::UpsertResult written{0, 0};
 
   auto add_entry = [&](size_t i, Batch& batch) {
@@ -448,19 +460,35 @@ grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
     } else if (auto owner = owners.find(id); owner != owners.end()) {
       add_entry(i, updates[owner->second]);
     } else {
-      new_entries.push_back(i);
+      new_entries[core::ShardIndexForVector(id, static_cast<uint32_t>(new_entries.size()))]
+          .push_back(i);
     }
   }
 
   // UpsertVectors counts the bytes of the vector and of the sparse vector
   // against the size cap of the segment, but not the metadata.
-  const auto new_costs = new_entries | std::views::transform([&](size_t i) {
-                           return vectors[i].byte_size() + sparse[i].byte_size();
-                         }) |
-                         std::ranges::to<std::vector>();
-  auto ranges = storage::SplitBatchBySize(new_costs, segment_store_->GetMaxSegmentSize());
-  if (!ranges.ok()) {
-    return rpc::ToGrpcStatus(ranges.status());
+  struct NewBatch {
+    uint32_t shard_index;
+    std::span<const size_t> entries;
+    size_t bytes;
+  };
+  std::vector<NewBatch> new_batches;
+  for (uint32_t shard_index = 0; shard_index < new_entries.size(); ++shard_index) {
+    const std::span<const size_t> entries = new_entries[shard_index];
+    const auto costs = entries | std::views::transform([&](size_t i) {
+                         return vectors[i].byte_size() + sparse[i].byte_size();
+                       }) |
+                       std::ranges::to<std::vector>();
+    auto ranges = storage::SplitBatchBySize(costs, segment_store_->GetMaxSegmentSize());
+    if (!ranges.ok()) {
+      return rpc::ToGrpcStatus(ranges.status());
+    }
+    for (const auto& [begin, end] : *ranges) {
+      new_batches.push_back(
+          {.shard_index = shard_index,
+           .entries = entries.subspan(begin, end - begin),
+           .bytes = std::accumulate(costs.begin() + begin, costs.begin() + end, size_t{0})});
+    }
   }
 
   // A batch can fail after other batches were written, so every return from
@@ -484,14 +512,11 @@ grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
       return rpc::ToGrpcStatus(status);
     }
   }
-  for (const auto& [begin, end] : *ranges) {
+  for (const auto& new_batch : new_batches) {
     Batch batch;
-    size_t bytes = 0;
-    for (size_t j = begin; j < end; ++j) {
-      bytes += new_costs[j];
-      add_entry(new_entries[j], batch);
-    }
-    auto* segment = segment_store_->GetWritableSegment(collection_id, bytes);
+    for (const size_t i : new_batch.entries) add_entry(i, batch);
+    auto* segment =
+        segment_store_->GetWritableSegment(collection_id, new_batch.shard_index, new_batch.bytes);
     if (!segment) {
       return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "No writable segment available");
     }

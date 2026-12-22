@@ -99,8 +99,8 @@ class SegmentManager : public ISegmentStore {
 
   void SetSealCallback(SealCallback callback) override;
 
-  [[nodiscard]] Segment* GetWritableSegment(core::CollectionId collection_id,
-                                            size_t required_bytes = 0) override;
+  [[nodiscard]] Segment* GetWritableSegment(core::CollectionId collection_id, uint32_t shard_index,
+                                            size_t required_bytes) override;
 
   [[nodiscard]] std::vector<core::SegmentId> GetAllSegmentIds() const;
 
@@ -116,6 +116,9 @@ class SegmentManager : public ISegmentStore {
 
   [[nodiscard]] std::vector<core::SegmentId> GetCollectionSegments(
       core::CollectionId collection_id) const override;
+
+  [[nodiscard]] std::vector<core::SegmentId> GetShardSegments(core::CollectionId collection_id,
+                                                              uint32_t shard_index) const override;
 
   [[nodiscard]] std::vector<SegmentVectorCount> CountVectors() const override;
 
@@ -185,6 +188,10 @@ class SegmentManager : public ISegmentStore {
   [[nodiscard]] core::SegmentId AllocateSegmentId();
   void ReserveSegmentIdLocked(core::SegmentId id);
   [[nodiscard]] std::string GetSegmentPath(core::SegmentId id) const;
+
+  // The segments of one shard, oldest first. Needs the lock.
+  [[nodiscard]] std::vector<core::SegmentId> ShardSegmentsLocked(core::CollectionId collection_id,
+                                                                 uint32_t shard_index) const;
 };
 
 }  // namespace gvdb::storage

@@ -114,8 +114,7 @@ class RestoreManager {
 
   [[nodiscard]] absl::StatusOr<RestoreJobStatus> GetStatus(const std::string& restore_id) const;
 
-  // Restores one shard and waits for the end. Only the vectors of the shard
-  // are restored, also when the backup of the shard holds more.
+  // Restores one shard and waits for the end.
   [[nodiscard]] absl::Status RunShardRestore(const BackupTarget& source,
                                              const std::string& backup_id,
                                              core::CollectionId target_collection_id,

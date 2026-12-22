@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include "absl/strings/str_cat.h"
@@ -16,6 +17,14 @@
 #include "storage/segment/segment.h"
 
 namespace gvdb::storage {
+
+namespace {
+
+// The start of the byte format of a segment. Change it when the format
+// changes, so that no file or copy is read with the wrong layout.
+constexpr std::string_view kBytesMagic = "GVDBSEG2";
+
+}  // namespace
 
 absl::Status Segment::Flush(const std::string& base_path) {
   std::shared_lock lock(mutex_);
@@ -58,6 +67,7 @@ absl::Status Segment::Flush(const std::string& base_path) {
       absl::StrCat(segment_path, "/metadata.txt"),
       absl::StrCat("segment_id=", core::ToUInt32(id_), "\n",                //
                    "collection_id=", core::ToUInt32(collection_id_), "\n",  //
+                   "shard_index=", shard_index_, "\n",                      //
                    "dimension=", dimension_, "\n",                          //
                    "metric=", std::to_underlying(metric_), "\n",            //
                    "vector_count=", index_->GetVectorCount(), "\n",         //
@@ -87,6 +97,7 @@ absl::StatusOr<std::shared_ptr<SegmentLog>> Segment::WriteLogUnlocked(
 
   const SegmentLogHeader header{.segment_id = id_,
                                 .collection_id = collection_id_,
+                                .shard_index = shard_index_,
                                 .dimension = dimension_,
                                 .metric = metric_,
                                 .index_type = index_type_};
@@ -138,6 +149,7 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::LoadFromLog(const std::string&
                          segment =
                              std::make_unique<Segment>(id, header.collection_id, header.dimension,
                                                        header.metric, max_segment_size);
+                         segment->shard_index_ = header.shard_index;
                          segment->index_type_ = header.index_type;
                          return absl::OkStatus();
                        },
@@ -175,6 +187,7 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::Load(const std::string& base_p
 
   // Parse metadata
   uint32_t collection_id_raw = 0;
+  uint32_t shard_index = 0;
   core::Dimension dimension = 0;
   int metric_raw = 0;
   int index_type_raw = 0;
@@ -189,6 +202,8 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::Load(const std::string& base_p
 
     if (key == "collection_id") {
       collection_id_raw = std::stoul(value);
+    } else if (key == "shard_index") {
+      shard_index = std::stoul(value);
     } else if (key == "dimension") {
       dimension = std::stoul(value);
     } else if (key == "metric") {
@@ -213,6 +228,7 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::Load(const std::string& base_p
     segment = std::make_unique<Segment>(id, core::MakeCollectionId(collection_id_raw), dimension,
                                         static_cast<core::MetricType>(metric_raw));
   }
+  segment->shard_index_ = shard_index;
   segment->index_type_ = static_cast<core::IndexType>(index_type_raw);
   segment->state_ = core::SegmentState::FLUSHED;
 
@@ -223,19 +239,24 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::Load(const std::string& base_p
 
 void Segment::WriteBytes(std::ostream& ss) const {
   // Simple binary format for segment data
-  // Format: [header][vector_count][vectors_data][ids_data][metadata_data]
+  // Format: [magic][header][vector_count][vectors_data][ids_data][metadata_data]
 
-  // Header: segment_id, collection_id, dimension, metric, state
+  // Header: segment_id, collection_id, shard_index, dimension, metric,
+  // index_type, state
   uint32_t seg_id = core::ToUInt32(id_);
   uint32_t coll_id = core::ToUInt32(collection_id_);
   uint32_t dim = dimension_;
   auto metric = static_cast<int32_t>(metric_);
+  auto index_type = static_cast<int32_t>(index_type_);
   auto state = static_cast<int32_t>(state_);
 
+  ss << kBytesMagic;
   ss.write(reinterpret_cast<const char*>(&seg_id), sizeof(seg_id));
   ss.write(reinterpret_cast<const char*>(&coll_id), sizeof(coll_id));
+  ss.write(reinterpret_cast<const char*>(&shard_index_), sizeof(shard_index_));
   ss.write(reinterpret_cast<const char*>(&dim), sizeof(dim));
   ss.write(reinterpret_cast<const char*>(&metric), sizeof(metric));
+  ss.write(reinterpret_cast<const char*>(&index_type), sizeof(index_type));
   ss.write(reinterpret_cast<const char*>(&state), sizeof(state));
 
   // Vector count
@@ -301,23 +322,24 @@ absl::StatusOr<std::string> Segment::SerializeToBytes() const {
 
 absl::StatusOr<std::unique_ptr<Segment>> Segment::DeserializeFromBytes(
     const std::string& bytes_data) {
-  // Check minimum size for header
-  const size_t kMinHeaderSize = sizeof(uint32_t) * 3 + sizeof(int32_t) * 2 + sizeof(uint64_t);
-  if (bytes_data.size() < kMinHeaderSize) {
+  if (!bytes_data.starts_with(kBytesMagic)) {
     return absl::InvalidArgumentError(
-        absl::StrCat("Invalid segment data: too small (", bytes_data.size(), " bytes)"));
+        "Not segment data, or segment data of another version of GVDB");
   }
 
   std::stringstream ss(bytes_data);
+  ss.seekg(kBytesMagic.size());
 
   // Read header
-  uint32_t seg_id, coll_id, dim;
-  int32_t metric, state;
+  uint32_t seg_id, coll_id, shard_index, dim;
+  int32_t metric, index_type, state;
 
   ss.read(reinterpret_cast<char*>(&seg_id), sizeof(seg_id));
   ss.read(reinterpret_cast<char*>(&coll_id), sizeof(coll_id));
+  ss.read(reinterpret_cast<char*>(&shard_index), sizeof(shard_index));
   ss.read(reinterpret_cast<char*>(&dim), sizeof(dim));
   ss.read(reinterpret_cast<char*>(&metric), sizeof(metric));
+  ss.read(reinterpret_cast<char*>(&index_type), sizeof(index_type));
   ss.read(reinterpret_cast<char*>(&state), sizeof(state));
 
   if (ss.fail()) {
@@ -334,6 +356,8 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::DeserializeFromBytes(
       std::make_unique<Segment>(core::MakeSegmentId(seg_id), core::MakeCollectionId(coll_id), dim,
                                 static_cast<core::MetricType>(metric));
 
+  segment->shard_index_ = shard_index;
+  segment->index_type_ = static_cast<core::IndexType>(index_type);
   segment->state_ = static_cast<core::SegmentState>(state);
 
   // Read vector count

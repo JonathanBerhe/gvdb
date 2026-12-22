@@ -40,6 +40,12 @@ grpc::Status CollectionAdmin::CreateCollection(const proto::CreateCollectionRequ
   if (!index_type_result.ok()) return rpc::ToGrpcStatus(index_type_result.status());
 
   size_t num_shards = request.num_shards() > 0 ? request.num_shards() : 1;
+  if (num_shards > core::kMaxShardsPerCollection) {
+    return grpc::Status(
+        grpc::StatusCode::INVALID_ARGUMENT,
+        absl::StrCat("num_shards is ", num_shards, ", but a collection has at most ",
+                     core::kMaxShardsPerCollection, " shards"));
+  }
   auto collection_id_result =
       resolver_.CreateCollection(request.collection_name(), request.dimension(), *metric_result,
                                  *index_type_result, num_shards);

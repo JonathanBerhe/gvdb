@@ -52,6 +52,7 @@ struct SegmentChange {
 struct SegmentLogHeader {
   core::SegmentId segment_id{};
   core::CollectionId collection_id{};
+  uint32_t shard_index = 0;
   core::Dimension dimension = 0;
   core::MetricType metric = core::MetricType::L2;
   core::IndexType index_type = core::IndexType::FLAT;

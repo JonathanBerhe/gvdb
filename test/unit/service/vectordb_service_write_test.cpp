@@ -693,6 +693,54 @@ TEST_CASE_FIXTURE(SmallSegmentUpsertTest, "An upsert continues in new segments")
   }
 }
 
+TEST_CASE_FIXTURE(SmallSegmentUpsertTest, "Each segment has the vectors of one shard") {
+  constexpr uint32_t kShards = 3;
+  CreateCollection("sharded", kDim, proto::CreateCollectionRequest::L2, kShards);
+  std::vector<proto::VectorWithId> vectors;
+  for (uint64_t id = 1; id <= 30; ++id) {
+    vectors.push_back(MakeVector(id, {static_cast<float>(id), 0, 0, 0}));
+  }
+  SUBCASE("insert") { InsertOk("sharded", vectors); }
+  SUBCASE("upsert") {
+    proto::UpsertResponse response;
+    REQUIRE(Upsert("sharded", vectors, &response).ok());
+    CHECK_EQ(response.inserted_count(), 30);
+  }
+
+  // Each shard has 10 vectors, and a segment has room for four.
+  const auto collection = core::MakeCollectionId(1);
+  for (uint32_t shard = 0; shard < kShards; ++shard) {
+    CAPTURE(shard);
+    const auto segments = segment_store_->GetShardSegments(collection, shard);
+    CHECK_EQ(segments.size(), 3);
+    size_t count = 0;
+    for (const auto segment : segments) {
+      for (const auto id : segment_store_->GetSegment(segment)->GetAllVectorIds()) {
+        CHECK_EQ(core::ShardIndexForVector(core::ToUInt64(id), kShards), shard);
+        ++count;
+      }
+    }
+    CHECK_EQ(count, 10);
+  }
+}
+
+TEST_CASE_FIXTURE(ServiceWriteTest, "A collection has at most 1000 shards") {
+  const auto create = [&](const std::string& name, uint32_t num_shards) {
+    grpc::ServerContext context;
+    proto::CreateCollectionRequest request;
+    request.set_collection_name(name);
+    request.set_dimension(kDim);
+    request.set_metric(proto::CreateCollectionRequest::L2);
+    request.set_num_shards(num_shards);
+    proto::CreateCollectionResponse response;
+    return service_->CreateCollection(&context, &request, &response).error_code();
+  };
+  CHECK_EQ(create("too_many", 1001), grpc::StatusCode::INVALID_ARGUMENT);
+  CHECK_EQ(create("most", 1000), grpc::StatusCode::OK);
+  // The segment IDs of the next collection start after the last shard.
+  CHECK_EQ(create("next", 1), grpc::StatusCode::OK);
+}
+
 TEST_CASE_FIXTURE(SmallSegmentUpsertTest, "The last entry of an id wins in an upsert") {
   CreateCollection("upsert_twice");
   // The two entries of id 1 are too far apart to go to one segment.

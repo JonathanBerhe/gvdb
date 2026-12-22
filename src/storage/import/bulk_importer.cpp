@@ -9,9 +9,12 @@
 #include <random>
 #include <ranges>
 #include <utility>
+#include <vector>
 
 #include "absl/strings/str_cat.h"
 #include "common/logger.h"
+#include "core/status.h"
+#include "core/types.h"
 #include "storage/import/import_id.h"
 #include "storage/import/npy_reader.h"
 #include "storage/segment/batch_splitter.h"
@@ -36,6 +39,7 @@ BulkImporter::BulkImporter(std::shared_ptr<ISegmentStore> segment_store, IObject
 absl::StatusOr<std::string> BulkImporter::StartImport(const std::string& collection_name,
                                                       core::CollectionId collection_id,
                                                       core::Dimension dimension,
+                                                      uint32_t num_shards,
                                                       const std::string& source_uri) {
   if (!object_store_) {
     return absl::FailedPreconditionError(
@@ -99,8 +103,9 @@ absl::StatusOr<std::string> BulkImporter::StartImport(const std::string& collect
                                   collection_name, source_uri);
 
   // Submit to thread pool
-  import_pool_->Enqueue(
-      [this, job, collection_id, dimension]() { ExecuteImport(job, collection_id, dimension); });
+  import_pool_->Enqueue([this, job, collection_id, dimension, num_shards]() {
+    ExecuteImport(job, collection_id, dimension, num_shards);
+  });
 
   return job->id;
 }
@@ -158,7 +163,8 @@ absl::Status BulkImporter::CancelImport(const std::string& import_id) {
 // ============================================================================
 
 void BulkImporter::ExecuteImport(const std::shared_ptr<ImportJob>& job,
-                                 core::CollectionId collection_id, core::Dimension dimension) {
+                                 core::CollectionId collection_id, core::Dimension dimension,
+                                 uint32_t num_shards) {
   // active_imports_ already incremented in StartImport
   job->state.store(ImportState::RUNNING);
 
@@ -191,7 +197,7 @@ void BulkImporter::ExecuteImport(const std::shared_ptr<ImportJob>& job,
     return;
   }
 
-  status = ImportNpy(job, temp_path, collection_id, dimension);
+  status = ImportNpy(job, temp_path, collection_id, dimension, num_shards);
 
   // Clean up temp file
   std::error_code ec;
@@ -216,8 +222,8 @@ void BulkImporter::ExecuteImport(const std::shared_ptr<ImportJob>& job,
 
 absl::Status BulkImporter::ImportNpy(const std::shared_ptr<ImportJob>& job,
                                      const std::string& local_path,
-                                     core::CollectionId collection_id,
-                                     core::Dimension expected_dim) {
+                                     core::CollectionId collection_id, core::Dimension expected_dim,
+                                     uint32_t num_shards) {
   // Parse header
   auto header_result = NpyReader::ReadHeader(local_path);
   if (!header_result.ok()) {
@@ -258,66 +264,20 @@ absl::Status BulkImporter::ImportNpy(const std::shared_ptr<ImportJob>& job,
 
     if (chunk.empty()) break;
 
-    // Separate IDs and vectors for AddVectors
-    std::vector<core::VectorId> ids;
-    std::vector<core::Vector> vectors;
-    ids.reserve(chunk.size());
-    vectors.reserve(chunk.size());
+    // A segment holds the vectors of one shard.
+    struct ShardRows {
+      std::vector<core::VectorId> ids;
+      std::vector<core::Vector> vectors;
+    };
+    std::vector<ShardRows> shards(num_shards);
     for (auto& [id, vec] : chunk) {
-      ids.push_back(id);
-      vectors.push_back(std::move(vec));
+      auto& rows = shards[core::ShardIndexForVector(core::ToUInt64(id), num_shards)];
+      rows.ids.push_back(id);
+      rows.vectors.push_back(std::move(vec));
     }
-
-    // Split the chunk so every range fits an empty segment; a chunk larger
-    // than the segment size cap can never fit no matter how often the store
-    // rotates.
-    const auto item_costs =
-        vectors | std::views::transform(&core::Vector::byte_size) | std::ranges::to<std::vector>();
-    auto ranges_or = SplitBatchBySize(item_costs, segment_store_->GetMaxSegmentSize());
-    if (!ranges_or.ok()) {
-      return ranges_or.status();
-    }
-
-    const bool single_range = ranges_or->size() == 1;
-    for (const auto& [begin, end] : *ranges_or) {
-      size_t range_bytes = 0;
-      for (size_t j = begin; j < end; ++j) range_bytes += item_costs[j];
-      // Only materialize slices when the chunk actually split; the common
-      // case writes the whole chunk without copying.
-      std::vector<core::Vector> sliced_vectors;
-      std::vector<core::VectorId> sliced_ids;
-      if (!single_range) {
-        sliced_vectors.assign(vectors.begin() + begin, vectors.begin() + end);
-        sliced_ids.assign(ids.begin() + begin, ids.begin() + end);
-      }
-      const auto& range_vectors = single_range ? vectors : sliced_vectors;
-      const auto& range_ids = single_range ? ids : sliced_ids;
-
-      // Get writable segment (auto-rotates when full)
-      auto* segment = segment_store_->GetWritableSegment(collection_id, range_bytes);
-      if (!segment) {
-        return absl::InternalError("Failed to get writable segment for collection");
-      }
-
-      // Track new segments
-      auto seg_id = segment->GetId();
-      job->AddSegment(seg_id);
-
-      // Add vectors to segment
-      auto add_status = segment->AddVectors(range_vectors, range_ids);
-      if (!add_status.ok()) {
-        // Segment might have filled up concurrently: rotate and retry once
-        segment = segment_store_->GetWritableSegment(collection_id, range_bytes);
-        if (!segment) {
-          return absl::InternalError("Failed to get writable segment after rotation");
-        }
-        seg_id = segment->GetId();
-        job->AddSegment(seg_id);
-        add_status = segment->AddVectors(range_vectors, range_ids);
-        if (!add_status.ok()) {
-          return add_status;
-        }
-      }
+    for (uint32_t shard_index = 0; shard_index < num_shards; ++shard_index) {
+      const auto& rows = shards[shard_index];
+      RETURN_IF_ERROR(WriteShard(job, collection_id, shard_index, rows.vectors, rows.ids));
     }
 
     job->imported_vectors.fetch_add(chunk.size());
@@ -325,6 +285,51 @@ absl::Status BulkImporter::ImportNpy(const std::shared_ptr<ImportJob>& job,
     next_id += chunk.size();
   }
 
+  return absl::OkStatus();
+}
+
+absl::Status BulkImporter::WriteShard(const std::shared_ptr<ImportJob>& job,
+                                      core::CollectionId collection_id, uint32_t shard_index,
+                                      const std::vector<core::Vector>& vectors,
+                                      const std::vector<core::VectorId>& ids) {
+  // Split the rows so every range fits an empty segment; a batch larger than
+  // the segment size cap can never fit no matter how often the store rotates.
+  const auto item_costs =
+      vectors | std::views::transform(&core::Vector::byte_size) | std::ranges::to<std::vector>();
+  ASSIGN_OR_RETURN(const auto ranges,
+                   SplitBatchBySize(item_costs, segment_store_->GetMaxSegmentSize()));
+
+  const bool single_range = ranges.size() == 1;
+  for (const auto& [begin, end] : ranges) {
+    size_t range_bytes = 0;
+    for (size_t j = begin; j < end; ++j) range_bytes += item_costs[j];
+    // Only materialize slices when the rows actually split; the common case
+    // writes them without copying.
+    std::vector<core::Vector> sliced_vectors;
+    std::vector<core::VectorId> sliced_ids;
+    if (!single_range) {
+      sliced_vectors.assign(vectors.begin() + begin, vectors.begin() + end);
+      sliced_ids.assign(ids.begin() + begin, ids.begin() + end);
+    }
+    const auto& range_vectors = single_range ? vectors : sliced_vectors;
+    const auto& range_ids = single_range ? ids : sliced_ids;
+
+    // Get writable segment (auto-rotates when full)
+    auto* segment = segment_store_->GetWritableSegment(collection_id, shard_index, range_bytes);
+    if (!segment) {
+      return absl::InternalError("Failed to get writable segment for collection");
+    }
+    job->AddSegment(segment->GetId());
+
+    if (segment->AddVectors(range_vectors, range_ids).ok()) continue;
+    // Segment might have filled up concurrently: rotate and retry once
+    segment = segment_store_->GetWritableSegment(collection_id, shard_index, range_bytes);
+    if (!segment) {
+      return absl::InternalError("Failed to get writable segment after rotation");
+    }
+    job->AddSegment(segment->GetId());
+    RETURN_IF_ERROR(segment->AddVectors(range_vectors, range_ids));
+  }
   return absl::OkStatus();
 }
 

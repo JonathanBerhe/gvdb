@@ -96,17 +96,13 @@ class Segment {
   [[nodiscard]] absl::Status UpdateMetadata(core::VectorId id, const core::Metadata& metadata,
                                             bool merge);
 
-  // Search for nearest neighbors (requires index to be built). A non-null
-  // `shard` keeps only the vectors of that shard.
-  [[nodiscard]] absl::StatusOr<core::SearchResult> Search(
-      const core::Vector& query, int k, const core::ShardScope* shard = nullptr) const;
+  // Search for nearest neighbors (requires index to be built)
+  [[nodiscard]] absl::StatusOr<core::SearchResult> Search(const core::Vector& query, int k) const;
 
   // Search with metadata filtering (requires index to be built). The caller
-  // parses the filter once per request (core::FilterParser::parse). A
-  // non-null `shard` keeps only the vectors of that shard.
+  // parses the filter once per request (core::FilterParser::parse).
   [[nodiscard]] absl::StatusOr<core::SearchResult> SearchWithFilter(
-      const core::Vector& query, int k, const core::FilterNode& filter,
-      const core::ShardScope* shard = nullptr) const;
+      const core::Vector& query, int k, const core::FilterNode& filter) const;
 
   // Hybrid search combining vector similarity and BM25 text relevance
   // Uses Reciprocal Rank Fusion to combine ranked results. Expired vectors
@@ -205,11 +201,6 @@ class Segment {
   // can occupy the original id space).
   void SetSegmentIdForRestore(core::SegmentId segment_id);
 
-  // Remove every vector that is not in `shard`. Same restore-only contract as
-  // SetCollectionIdForRestore. A segment that loses vectors also loses its
-  // indexes, and AddReplicatedSegment builds the vector index again.
-  void KeepShardForRestore(const core::ShardScope& shard);
-
   // Get all vector IDs in this segment
   [[nodiscard]] std::vector<core::VectorId> GetAllVectorIds() const;
 
@@ -217,6 +208,8 @@ class Segment {
 
   [[nodiscard]] core::SegmentId GetId() const { return id_; }
   [[nodiscard]] core::CollectionId GetCollectionId() const { return collection_id_; }
+  // The shard of the collection that all vectors of the segment belong to.
+  [[nodiscard]] uint32_t GetShardIndex() const { return shard_index_; }
   [[nodiscard]] core::SegmentState GetState() const;
   [[nodiscard]] core::Dimension GetDimension() const { return dimension_; }
   [[nodiscard]] core::MetricType GetMetric() const { return metric_; }
@@ -275,6 +268,7 @@ class Segment {
   // Segment identification
   core::SegmentId id_;
   core::CollectionId collection_id_;
+  uint32_t shard_index_;
   core::Dimension dimension_;
   core::MetricType metric_;
   core::IndexType index_type_ = core::IndexType::FLAT;
@@ -361,10 +355,9 @@ class Segment {
   // Compute distance between two vectors using the segment's metric
   [[nodiscard]] float ComputeDistance(const core::Vector& a, const core::Vector& b) const;
 
-  // Brute-force search over in-memory vectors. Caller must hold the lock. A
-  // non-null `shard` keeps only the vectors of that shard.
+  // Brute-force search over in-memory vectors. Caller must hold the lock.
   [[nodiscard]] absl::StatusOr<core::SearchResult> BruteForceSearchUnlocked(
-      const core::Vector& query, int k, const core::ShardScope* shard = nullptr) const;
+      const core::Vector& query, int k) const;
 };
 
 }  // namespace gvdb::storage

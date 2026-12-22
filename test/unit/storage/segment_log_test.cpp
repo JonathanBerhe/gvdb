@@ -253,7 +253,7 @@ TEST_CASE("An empty segment and a rotated segment come back") {
   CHECK_EQ(f.Restart().GetVectorCount(), 0);
 
   for (uint64_t id = 1; id <= 4; ++id) Add(f.segment(), id);
-  auto* second = f.store().GetWritableSegment(kCollection, kVectorBytes);
+  auto* second = f.store().GetWritableSegment(kCollection, 0, kVectorBytes);
   REQUIRE_NE(second, nullptr);
   const auto second_id = second->GetId();
   REQUIRE(second_id != kSegment);
@@ -266,7 +266,7 @@ TEST_CASE("An empty segment and a rotated segment come back") {
   CHECK_EQ(Values(*second, {5}), std::vector<float>{5});
   // The limit of the size still counts what is in the segment.
   CHECK_FALSE(f.segment().CanFit(kVectorBytes));
-  CHECK(f.store().GetWritableSegment(kCollection, kVectorBytes) == second);
+  CHECK(f.store().GetWritableSegment(kCollection, 0, kVectorBytes) == second);
 }
 
 TEST_CASE("A log that a crash cut ends at its last complete record") {
@@ -400,6 +400,18 @@ TEST_CASE("A dropped growing segment does not come back") {
               .ok());
   Add(f.segment(), 2);
   CHECK_EQ(Values(f.Restart(), {1, 2}), std::vector<float>{0, 2});
+}
+
+TEST_CASE("A copy of a growing segment has the same shard and index type") {
+  LogFixture f;
+  const auto* source = f.store().GetWritableSegment(kCollection, 2, 0);
+  REQUIRE_NE(source, nullptr);
+  const auto bytes = source->SerializeToBytes();
+  REQUIRE(bytes.ok());
+  const auto copy = Segment::DeserializeFromBytes(*bytes);
+  REQUIRE(copy.ok());
+  CHECK_EQ((*copy)->GetShardIndex(), 2);
+  CHECK_EQ((*copy)->GetIndexType(), core::IndexType::HNSW);
 }
 
 TEST_CASE("A copy of a growing segment is on disk before its first change") {

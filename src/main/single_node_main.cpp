@@ -95,7 +95,7 @@ absl::Status Run(const Args& args) {
   ASSIGN_OR_RETURN(auto rbac_store, server::AddAuthInterceptor(config.server.auth, interceptors));
   server::AddAuditInterceptor(config.logging.audit, interceptors);
 
-  // Single node runs the single-shard backup against its own segment store.
+  // Single node backs up its own segment store.
   // S3 targets need the object store, local targets need local_backup_dir.
   auto backup = server::BuildBackupEngines(config.storage, {.object_store = storage.object_store,
                                                             .data_dir = data_dir,

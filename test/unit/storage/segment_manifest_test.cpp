@@ -11,6 +11,7 @@ namespace {
 ManifestEntry MakeEntry(uint32_t seg_id, uint32_t col_id, uint64_t count) {
   return ManifestEntry{.segment_id = seg_id,
                        .collection_id = col_id,
+                       .shard_index = seg_id * 10,
                        .dimension = 128,
                        .metric = 2,
                        .index_type = 1,
@@ -43,6 +44,7 @@ TEST_CASE("SerializeAndDeserialize") {
   CHECK_EQ((*result)[0].uploaded_at, "2026-04-10T12:00:00Z");
 
   CHECK_EQ((*result)[1].segment_id, 2);
+  CHECK_EQ((*result)[1].shard_index, 20);
   CHECK_EQ((*result)[1].vector_count, 2000);
 
   CHECK_EQ((*result)[2].segment_id, 3);

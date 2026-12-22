@@ -29,7 +29,7 @@ namespace gvdb::storage {
 namespace {
 
 // The last character is the version of the format.
-constexpr std::string_view kMark = "GVDBLOG1";
+constexpr std::string_view kMark = "GVDBLOG2";
 constexpr size_t kFrameBytes = sizeof(uint64_t) + sizeof(uint32_t);
 
 absl::Status FileError(std::string_view what, const std::string& path) {
@@ -67,6 +67,7 @@ std::string EncodeHeader(const SegmentLogHeader& header) {
   std::ostringstream out;
   Write(out, header.segment_id);
   Write(out, header.collection_id);
+  Write(out, header.shard_index);
   Write(out, header.dimension);
   Write(out, header.metric);
   Write(out, header.index_type);
@@ -78,6 +79,7 @@ absl::StatusOr<SegmentLogHeader> DecodeHeader(std::string payload) {
   SegmentLogHeader header;
   header.segment_id = Read<core::SegmentId>(in);
   header.collection_id = Read<core::CollectionId>(in);
+  header.shard_index = Read<uint32_t>(in);
   header.dimension = Read<core::Dimension>(in);
   header.metric = Read<core::MetricType>(in);
   header.index_type = Read<core::IndexType>(in);

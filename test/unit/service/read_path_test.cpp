@@ -151,7 +151,7 @@ TEST_CASE_FIXTURE(ReadPathFixture, "ReadPath searches the segment that replaced 
 
   auto collection_id = resolver_->GetCollectionId("c");
   REQUIRE(collection_id.ok());
-  auto* rotated = segment_store_->GetWritableSegment(*collection_id);
+  auto* rotated = segment_store_->GetWritableSegment(*collection_id, 0, 0);
   REQUIRE(rotated != nullptr);
   REQUIRE(rotated->GetId() != (*shard_segments)[0]);
 

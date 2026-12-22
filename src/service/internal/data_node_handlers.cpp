@@ -123,6 +123,7 @@ grpc::Status InternalService::GetSegment(grpc::ServerContext* /*context*/,
     auto* info = part.mutable_segment_info();
     info->set_segment_id(segment_id);
     info->set_collection_id(core::ToUInt32(segment->GetCollectionId()));
+    info->set_shard_id(segment->GetShardIndex());
     info->set_vector_count(segment->GetVectorCount());
     part.set_total_bytes(data->size());
     for (size_t offset = 0; offset < data->size(); offset += rpc::kSegmentPartBytes) {
@@ -174,6 +175,7 @@ grpc::Status InternalService::ListSegments(grpc::ServerContext* /*context*/,
       auto* info = response->add_segments();
       info->set_segment_id(static_cast<uint64_t>(core::ToUInt32(seg_id)));
       info->set_collection_id(collection_id);
+      info->set_shard_id(segment->GetShardIndex());
       info->set_vector_count(segment->GetVectorCount());
     }
 
@@ -327,26 +329,17 @@ grpc::Status InternalService::ExecuteShardQuery(
                                      top_k);
 
     const uint32_t shard_id = request->shard_id();
-    const uint32_t num_shards = request->num_shards();
-    if (shard_id >= num_shards) {
-      return grpc::Status(
-          grpc::StatusCode::INVALID_ARGUMENT,
-          absl::StrCat("shard_id ", shard_id, " must be less than num_shards ", num_shards));
-    }
-    const core::ShardScope shard{shard_id, num_shards};
 
-    // A write for the shard can land in any segment of the collection on this
-    // node: the shard segment, or a segment that replaced it when it was full.
-    // So search every segment of the collection, and keep the vectors of the
-    // shard.
+    // A shard has more than one segment after its first one was full.
     std::vector<storage::Segment*> segments;
     for (const auto& segment_id :
-         segment_store_->GetCollectionSegments(core::MakeCollectionId(collection_id))) {
+         segment_store_->GetShardSegments(core::MakeCollectionId(collection_id), shard_id)) {
       if (auto* segment = segment_store_->GetSegment(segment_id)) segments.push_back(segment);
     }
     if (segments.empty()) {
       return grpc::Status(grpc::StatusCode::NOT_FOUND,
-                          absl::StrCat("Segment not found for collection ", collection_id));
+                          absl::StrCat("This node has no segment for shard ", shard_id,
+                                       " of collection ", collection_id));
     }
 
     // Convert query vector from proto
@@ -378,17 +371,17 @@ grpc::Status InternalService::ExecuteShardQuery(
       filter = std::move(*parsed);
     }
 
-    // Each segment returns its top_k nearest vectors of the shard. The
-    // nearest top_k of all segments are the result. A vector id that two
-    // segments hold counts once, with its nearest distance.
+    // Each segment returns its top_k nearest vectors. The nearest top_k of all
+    // segments are the result. A vector id that two segments hold counts once,
+    // with its nearest distance.
     struct Hit {
       core::SearchResultEntry entry;
       const storage::Segment* segment;
     };
     std::vector<Hit> hits;
     for (const auto* segment : segments) {
-      auto search_result = filter ? segment->SearchWithFilter(query, top_k, *filter, &shard)
-                                  : segment->Search(query, top_k, &shard);
+      auto search_result =
+          filter ? segment->SearchWithFilter(query, top_k, *filter) : segment->Search(query, top_k);
       if (!search_result.ok()) {
         return grpc::Status(grpc::StatusCode::INTERNAL,
                             std::string(search_result.status().message()));
