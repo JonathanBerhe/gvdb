@@ -4,6 +4,7 @@ gvdb_add_library(storage
   SOURCES
     segment/batch_splitter.cpp
     segment/hybrid_indexes.cpp
+    segment/index_builder.cpp
     segment/segment.cpp
     segment/segment_search.cpp
     segment/segment_io.cpp

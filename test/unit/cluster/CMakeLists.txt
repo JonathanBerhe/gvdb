@@ -5,7 +5,6 @@ gvdb_add_test(cluster_tests DISCOVER
     cluster_simple_test.cpp
     primary_term_tracker_test.cpp
     internal_client_test.cpp
-    data_node_test.cpp
     node_registry_test.cpp
     rebalance_plan_test.cpp
     shared_registry_test.cpp

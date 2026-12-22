@@ -10,7 +10,6 @@
 #include <utility>
 #include <vector>
 
-#include "cluster/datanode/data_node.h"
 #include "cluster/datanode/primary_term_tracker.h"
 #include "cluster/shard_manager.h"
 #include "common/logger.h"
@@ -27,6 +26,7 @@
 #include "service/internal/internal_service.h"
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/vectordb_service.h"
+#include "storage/segment/index_builder.h"
 
 namespace gvdb {
 namespace {
@@ -61,7 +61,7 @@ absl::Status Run(const Args& args) {
                                              "node-" + std::to_string(args.node_id)));
   auto segment_store = storage.segment_store;
   auto bulk_importer = server::MakeBulkImporter(storage, args.data_dir);
-  auto data_node = cluster::DataNode::Create(segment_store);
+  const auto index_builder = storage::IndexBuilder::Create(segment_store);
   auto query_executor = std::make_shared<compute::QueryExecutor>(
       *segment_store, nullptr, std::make_shared<compute::QueryCache>(10000));
 
@@ -106,8 +106,8 @@ absl::Status Run(const Args& args) {
                               internal_tls->ServerCredentials(), std::move(interceptors)));
 
   server::BackgroundThreads background(server::ShutdownFlag());
-  background.Start([data_node] { data_node->RunBuildLoop(server::ShutdownFlag()); });
-  background.Start([data_node] { data_node->RunTTLSweepLoop(server::ShutdownFlag()); });
+  background.Start([index_builder] { index_builder->Run(server::ShutdownFlag()); });
+  background.Start([segment_store] { segment_store->RunTTLSweepLoop(server::ShutdownFlag()); });
 
   server::PrintBanner("GVDB Data Node",
                       {

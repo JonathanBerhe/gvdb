@@ -15,7 +15,11 @@ GROWING  →  SEALING  →  SEALED  →  FLUSHED
 | `SEALED` | Index built, in memory. Queryable. |
 | `FLUSHED` | Persisted to disk (and optionally [tiered storage](tiered-storage.md)). |
 
-Each segment holds the vectors of one shard. A shard has **one growing segment** at a time; auto-seal rotates it when the size threshold is hit.
+Each segment holds the vectors of one shard. A shard has **one growing segment** for its writes. When a write does not fit any more, the shard gets a new growing segment, and the full one waits for its index.
+
+The server builds one index at a time in the background, and writes do not wait for it. Until its index is ready, a full segment stays in memory and in its log, and searches scan its vectors. If writes come faster than the builds for a long time, more segments wait and searches become slower. The results are complete in any case.
+
+When the server stops, it ends the build that runs. The other full segments get their index after the next start.
 
 Search, range search and hybrid search look in every segment of the collection: the sealed segments and the growing segment that replaced them. On a data node, a shard query looks in every segment of its shard.
 
