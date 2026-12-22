@@ -92,8 +92,7 @@ spec:
                 --advertise-address $ADVERTISE \
                 --data-dir /data/gvdb/query_node \
                 --coordinator {{ include "gvdb.coordinator.address" . }} \
-                --config /etc/gvdb/config.yaml \
-                --memory-limit-gb {{ .Values.queryNode.memoryLimitGb }}
+                --config /etc/gvdb/config.yaml
           ports:
             - containerPort: 50070
               name: grpc

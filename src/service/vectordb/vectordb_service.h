@@ -40,7 +40,7 @@ struct VectorDBServiceOptions {
   std::shared_ptr<auth::RbacStore> rbac_store = nullptr;
   // Runs BulkImport. Null makes the import RPCs return UNIMPLEMENTED.
   std::shared_ptr<storage::BulkImporter> bulk_importer = nullptr;
-  // Run the single-shard backup and restore. Null makes these RPCs return
+  // Run the local backup and restore. Null makes these RPCs return
   // UNIMPLEMENTED.
   std::shared_ptr<storage::BackupManager> backup_manager = nullptr;
   std::shared_ptr<storage::RestoreManager> restore_manager = nullptr;

@@ -12,7 +12,7 @@ Index embeddings continuously as your producer creates them, for example from a 
 
 ## Upsert micro-batches
 
-`upsert` inserts new ids and replaces existing ones. A retried batch gives the same result, so a consumer can commit its offset after the call returns and retry the batch on an error.
+`upsert` inserts new ids and replaces existing ones. A retried batch gives the same result, so a consumer can commit its offset after the call returns and retry the batch on an error. Do not retry `FAILED_PRECONDITION`: a [sealed segment](../features/persistence.md#segment-lifecycle) holds one of the ids and cannot change.
 
 ```python
 from gvdb import GVDBClient

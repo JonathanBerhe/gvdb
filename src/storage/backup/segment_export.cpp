@@ -34,6 +34,7 @@ std::string RenderGrowingMetadata(const Segment& segment) {
   std::ostringstream ss;
   ss << "segment_id=" << core::ToUInt32(segment.GetId()) << "\n";
   ss << "collection_id=" << core::ToUInt32(segment.GetCollectionId()) << "\n";
+  ss << "shard_index=" << segment.GetShardIndex() << "\n";
   ss << "dimension=" << segment.GetDimension() << "\n";
   ss << "metric=" << std::to_underlying(segment.GetMetric()) << "\n";
   ss << "vector_count=" << segment.GetVectorCount() << "\n";

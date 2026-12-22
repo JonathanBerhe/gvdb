@@ -4,6 +4,7 @@
 #include <doctest/doctest.h>
 #include <grpcpp/grpcpp.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -11,6 +12,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "cluster/datanode/shard_write_gate.h"
@@ -50,6 +52,13 @@ proto::VectorWithId MakeVector(uint64_t id, const std::vector<float>& values,
     (*v.mutable_metadata()->mutable_fields())["name"].set_string_value(name);
   }
   if (ttl_seconds > 0) v.set_ttl_seconds(ttl_seconds);
+  return v;
+}
+
+// The same vector with a sparse vector that has the value 1 at `index`.
+proto::VectorWithId WithSparse(proto::VectorWithId v, uint32_t index) {
+  v.mutable_sparse_vector()->add_indices(index);
+  v.mutable_sparse_vector()->add_values(1.0F);
   return v;
 }
 
@@ -226,6 +235,27 @@ class ServiceWriteTest {
     return resp;
   }
 
+  // The ids that have a value at `index` in their sparse vector. A hybrid
+  // search fills up to top_k with vectors of score 0, so those do not count.
+  std::set<uint64_t> SparseSearch(const std::string& name, uint32_t index) {
+    grpc::ServerContext ctx;
+    proto::HybridSearchRequest req;
+    req.set_collection_name(name);
+    req.mutable_sparse_query()->add_indices(index);
+    req.mutable_sparse_query()->add_values(1.0F);
+    req.set_sparse_weight(1.0F);
+    req.set_top_k(10);
+    proto::HybridSearchResponse resp;
+    auto status = service_->HybridSearch(&ctx, &req, &resp);
+    INFO(status.error_message());
+    REQUIRE(status.ok());
+    std::set<uint64_t> ids;
+    for (const auto& r : resp.results()) {
+      if (r.distance() > 0) ids.insert(r.id());
+    }
+    return ids;
+  }
+
   uint64_t TotalCount(const std::string& name) {
     grpc::ServerContext ctx;
     proto::ListVectorsRequest req;
@@ -236,6 +266,34 @@ class ServiceWriteTest {
     INFO(status.error_message());
     REQUIRE(status.ok());
     return resp.total_count();
+  }
+
+  // The segment of the collection that holds the vector.
+  std::shared_ptr<storage::Segment> SegmentOf(const std::string& name, uint64_t id) {
+    grpc::ServerContext ctx;
+    proto::ListCollectionsRequest req;
+    proto::ListCollectionsResponse resp;
+    REQUIRE(service_->ListCollections(&ctx, &req, &resp).ok());
+    for (const auto& c : resp.collections()) {
+      if (c.collection_name() != name) continue;
+      for (const auto& segment_id :
+           segment_store_->GetCollectionSegments(core::MakeCollectionId(c.collection_id()))) {
+        auto segment = segment_store_->GetSegment(segment_id);
+        REQUIRE(segment != nullptr);
+        if (!segment->HeldIds({id}).empty()) return segment;
+      }
+    }
+    FAIL("no segment of '" << name << "' holds vector " << id);
+    return nullptr;
+  }
+
+  // Seals the segment of the collection that holds the vector.
+  void SealSegmentOf(const std::string& name, uint64_t id) {
+    core::IndexConfig flat;
+    flat.index_type = core::IndexType::FLAT;
+    flat.dimension = kDim;
+    flat.metric_type = core::MetricType::L2;
+    REQUIRE(segment_store_->SealSegment(SegmentOf(name, id)->GetId(), flat).ok());
   }
 
   test::ScopedTempDir test_dir_{"gvdb_service_write_test"};
@@ -473,6 +531,22 @@ TEST_CASE_FIXTURE(ServiceWriteTest, "UpsertRejectsInvalidRequests") {
     CHECK_EQ(TotalCount("upsert_invalid"), 1);
   }
 
+  SUBCASE("metadata key or sparse vector that is not valid") {
+    // Vector 1 is valid. Vector 2 is not, so nothing may be written.
+    auto bad_key = MakeVector(2, {1, 2, 3, 4});
+    (*bad_key.mutable_metadata()->mutable_fields())["not-a-key"].set_int_value(1);
+    auto bad_sparse = MakeVector(2, {1, 2, 3, 4});
+    bad_sparse.mutable_sparse_vector()->add_indices(3);  // an index without a value
+    for (const auto& bad : {bad_key, bad_sparse}) {
+      proto::UpsertResponse resp;
+      auto status =
+          Upsert("upsert_invalid", {MakeVector(1, {0, 0, 0, 9}, "changed_1"), bad}, &resp);
+      CHECK_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+      CHECK_EQ(TotalCount("upsert_invalid"), 1);
+      CHECK_EQ(NameOf(GetOne("upsert_invalid", 1)), "original_1");
+    }
+  }
+
   SUBCASE("empty vector list") {
     proto::UpsertResponse resp;
     auto status = Upsert("upsert_invalid", {}, &resp);
@@ -493,6 +567,217 @@ TEST_CASE_FIXTURE(ServiceWriteTest, "UpsertRejectsInvalidRequests") {
     CHECK_FALSE(status.ok());
     CHECK_EQ(status.error_code(), grpc::StatusCode::NOT_FOUND);
   }
+}
+
+TEST_CASE_FIXTURE(ServiceWriteTest, "An upsert replaces a vector in the segment that holds it") {
+  // Each shard has its own segment, and an insert writes to the newest one.
+  CreateCollection("upsert_shards", kDim, proto::CreateCollectionRequest::L2, 3);
+  InsertOk("upsert_shards",
+           {MakeVector(1, {1, 0, 0, 0}, "old"), MakeVector(2, {0, 1, 0, 0}, "old")});
+
+  proto::UpsertResponse resp;
+  auto status = Upsert("upsert_shards", {MakeVector(1, {0, 0, 1, 0}, "new")}, &resp);
+  INFO(status.error_message());
+  REQUIRE(status.ok());
+  CHECK_EQ(resp.updated_count(), 1);
+  CHECK_EQ(resp.inserted_count(), 0);
+  CHECK_EQ(TotalCount("upsert_shards"), 2);
+
+  auto one = GetOne("upsert_shards", 1);
+  CheckValues(one.vector(), {0, 0, 1, 0});
+  CHECK_EQ(NameOf(one), "new");
+  CHECK_EQ(RangeSearch("upsert_shards", {0, 0, 0, 0}, 100.0f).results_size(), 2);
+}
+
+TEST_CASE_FIXTURE(ServiceWriteTest, "An upsert writes the sparse vectors of the request") {
+  CreateCollection("upsert_sparse");
+  InsertOk("upsert_sparse", {WithSparse(MakeVector(1, {1, 0, 0, 0}), 3)});
+  REQUIRE_EQ(SparseSearch("upsert_sparse", 3), std::set<uint64_t>{1});
+
+  // Vector 1 gets another sparse vector, and vector 2 is new.
+  proto::UpsertResponse resp;
+  auto status = Upsert(
+      "upsert_sparse",
+      {WithSparse(MakeVector(1, {1, 0, 0, 0}), 5), WithSparse(MakeVector(2, {0, 1, 0, 0}), 5)},
+      &resp);
+  INFO(status.error_message());
+  REQUIRE(status.ok());
+  CHECK_EQ(SparseSearch("upsert_sparse", 5), std::set<uint64_t>{1, 2});
+  CHECK_EQ(SparseSearch("upsert_sparse", 3), std::set<uint64_t>{});
+
+  // An upsert replaces the whole vector, so without a sparse vector in the
+  // request the old one goes away.
+  status = Upsert("upsert_sparse", {MakeVector(1, {1, 0, 0, 0})}, &resp);
+  INFO(status.error_message());
+  REQUIRE(status.ok());
+  CHECK_EQ(SparseSearch("upsert_sparse", 5), std::set<uint64_t>{2});
+}
+
+TEST_CASE_FIXTURE(ServiceWriteTest, "An upsert of a vector in a sealed segment writes nothing") {
+  CreateCollection("upsert_sealed");
+  InsertOk("upsert_sealed", {MakeVector(1, {1, 0, 0, 0}, "old")});
+  SealSegmentOf("upsert_sealed", 1);
+  InsertOk("upsert_sealed", {MakeVector(2, {0, 1, 0, 0}, "old")});
+
+  // Vector 2 is in a segment that accepts writes, and vector 3 is new.
+  proto::UpsertResponse resp;
+  auto upsert = [&] {
+    return Upsert("upsert_sealed",
+                  {MakeVector(2, {0, 0, 1, 0}, "new"), MakeVector(3, {0, 0, 0, 1}, "new"),
+                   MakeVector(1, {0, 0, 1, 1}, "new")},
+                  &resp);
+  };
+  CHECK_EQ(upsert().error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+  CHECK_EQ(IdsOf(Get("upsert_sealed", {1, 2, 3})), std::set<uint64_t>{1, 2});
+  CHECK_EQ(NameOf(GetOne("upsert_sealed", 1)), "old");
+  CHECK_EQ(NameOf(GetOne("upsert_sealed", 2)), "old");
+}
+
+// An expired vector does not exist for a client, so it does not stop an
+// upsert, and its old metadata does not come back.
+TEST_CASE_FIXTURE(ServiceWriteTest, "An upsert ignores an expired vector in a sealed segment") {
+  CreateCollection("upsert_expired");
+  InsertOk("upsert_expired", {MakeVector(2, {0, 1, 0, 0}, "old")});
+  REQUIRE(SegmentOf("upsert_expired", 2)
+              ->AddVectorsWithMetadata({core::Vector(std::vector<float>{1, 0, 0, 0})},
+                                       {core::MakeVectorId(1)},
+                                       {{{"name", core::MetadataValue(std::string("old"))}}},
+                                       /*expiry_entries=*/{{1, 1}})
+              .ok());
+  SealSegmentOf("upsert_expired", 2);
+
+  proto::UpsertResponse resp;
+  auto status = Upsert("upsert_expired", {MakeVector(1, {0, 0, 1, 1}, "new")}, &resp);
+  INFO(status.error_message());
+  REQUIRE(status.ok());
+  CHECK_EQ(resp.inserted_count(), 1);
+  CHECK_EQ(resp.updated_count(), 0);
+  auto range = RangeSearch("upsert_expired", {0, 0, 0, 0}, 100.0f);
+  CHECK_EQ(range.results_size(), 2);
+  CHECK_EQ(NameOf(GetOne("upsert_expired", 1)), "new");
+}
+
+// Segments of 64 bytes, for four vectors of dimension 4. A full segment stays
+// in the growing state, because this store has no seal callback.
+class SmallSegmentUpsertTest : public ServiceWriteTest {
+ public:
+  SmallSegmentUpsertTest() : ServiceWriteTest(64) {}
+};
+
+TEST_CASE_FIXTURE(SmallSegmentUpsertTest, "An upsert continues in new segments") {
+  CreateCollection("upsert_full");
+  std::vector<proto::VectorWithId> vectors;
+  for (uint64_t id = 1; id <= 10; ++id) {
+    vectors.push_back(MakeVector(id, {static_cast<float>(id), 0, 0, 0}));
+  }
+  proto::UpsertResponse resp;
+  auto status = Upsert("upsert_full", vectors, &resp);
+  INFO(status.error_message());
+  REQUIRE(status.ok());
+  CHECK_EQ(resp.inserted_count(), 10);
+  CHECK_EQ(resp.updated_count(), 0);
+  CHECK_EQ(TotalCount("upsert_full"), 10);
+  CHECK_EQ(segment_store_->GetSegmentCount(), 3);
+
+  // The same upsert again replaces each vector, also in the full segments.
+  for (auto& v : vectors) v.mutable_vector()->set_values(1, 5);
+  status = Upsert("upsert_full", vectors, &resp);
+  INFO(status.error_message());
+  REQUIRE(status.ok());
+  CHECK_EQ(resp.inserted_count(), 0);
+  CHECK_EQ(resp.updated_count(), 10);
+  CHECK_EQ(TotalCount("upsert_full"), 10);
+  CHECK_EQ(segment_store_->GetSegmentCount(), 3);
+  for (uint64_t id = 1; id <= 10; ++id) {
+    CheckValues(GetOne("upsert_full", id).vector(), {static_cast<float>(id), 5, 0, 0});
+  }
+}
+
+TEST_CASE_FIXTURE(SmallSegmentUpsertTest, "Each segment has the vectors of one shard") {
+  constexpr uint32_t kShards = 3;
+  CreateCollection("sharded", kDim, proto::CreateCollectionRequest::L2, kShards);
+  std::vector<proto::VectorWithId> vectors;
+  for (uint64_t id = 1; id <= 30; ++id) {
+    vectors.push_back(MakeVector(id, {static_cast<float>(id), 0, 0, 0}));
+  }
+  SUBCASE("insert") { InsertOk("sharded", vectors); }
+  SUBCASE("upsert") {
+    proto::UpsertResponse response;
+    REQUIRE(Upsert("sharded", vectors, &response).ok());
+    CHECK_EQ(response.inserted_count(), 30);
+  }
+
+  // Each shard has 10 vectors, and a segment has room for four.
+  const auto collection = core::MakeCollectionId(1);
+  for (uint32_t shard = 0; shard < kShards; ++shard) {
+    CAPTURE(shard);
+    const auto segments = segment_store_->GetShardSegments(collection, shard);
+    CHECK_EQ(segments.size(), 3);
+    size_t count = 0;
+    for (const auto segment : segments) {
+      for (const auto id : segment_store_->GetSegment(segment)->GetAllVectorIds()) {
+        CHECK_EQ(core::ShardIndexForVector(core::ToUInt64(id), kShards), shard);
+        ++count;
+      }
+    }
+    CHECK_EQ(count, 10);
+  }
+}
+
+TEST_CASE_FIXTURE(ServiceWriteTest, "A collection has at most 1000 shards") {
+  const auto create = [&](const std::string& name, uint32_t num_shards) {
+    grpc::ServerContext context;
+    proto::CreateCollectionRequest request;
+    request.set_collection_name(name);
+    request.set_dimension(kDim);
+    request.set_metric(proto::CreateCollectionRequest::L2);
+    request.set_num_shards(num_shards);
+    proto::CreateCollectionResponse response;
+    return service_->CreateCollection(&context, &request, &response).error_code();
+  };
+  CHECK_EQ(create("too_many", 1001), grpc::StatusCode::INVALID_ARGUMENT);
+  CHECK_EQ(create("most", 1000), grpc::StatusCode::OK);
+  // The segment IDs of the next collection start after the last shard.
+  CHECK_EQ(create("next", 1), grpc::StatusCode::OK);
+}
+
+TEST_CASE_FIXTURE(SmallSegmentUpsertTest, "The last entry of an id wins in an upsert") {
+  CreateCollection("upsert_twice");
+  // The two entries of id 1 are too far apart to go to one segment.
+  std::vector<proto::VectorWithId> vectors = {MakeVector(1, {1, 0, 0, 0}, "first", 3600)};
+  for (uint64_t id = 2; id <= 6; ++id) vectors.push_back(MakeVector(id, {0, 1, 0, 0}));
+  vectors.push_back(MakeVector(1, {0, 0, 0, 1}, "last"));
+
+  proto::UpsertResponse resp;
+  auto status = Upsert("upsert_twice", vectors, &resp);
+  INFO(status.error_message());
+  REQUIRE(status.ok());
+  CHECK_EQ(resp.upserted_count(), 7);
+  CHECK_EQ(resp.inserted_count(), 6);
+  CHECK_EQ(resp.updated_count(), 1);
+  CHECK_EQ(TotalCount("upsert_twice"), 6);
+  auto one = GetOne("upsert_twice", 1);
+  CheckValues(one.vector(), {0, 0, 0, 1});
+  CHECK_EQ(NameOf(one), "last");
+}
+
+TEST_CASE_FIXTURE(SmallSegmentUpsertTest, "Parallel upserts of the same ids add one copy") {
+  CreateCollection("upsert_parallel");
+  std::vector<proto::VectorWithId> vectors;
+  for (uint64_t id = 1; id <= 40; ++id) vectors.push_back(MakeVector(id, {1, 0, 0, 0}));
+
+  std::atomic<int> failed{0};
+  std::vector<std::thread> writers;
+  writers.reserve(8);
+  for (int i = 0; i < 8; ++i) {
+    writers.emplace_back([&] {
+      proto::UpsertResponse resp;
+      if (!Upsert("upsert_parallel", vectors, &resp).ok()) ++failed;
+    });
+  }
+  for (auto& writer : writers) writer.join();
+  CHECK_EQ(failed.load(), 0);
+  CHECK_EQ(TotalCount("upsert_parallel"), 40);
 }
 
 // ============================================================================
@@ -812,10 +1097,8 @@ TEST_CASE_FIXTURE(ServiceWriteTest, "An insert of sparse vectors needs no metada
   CreateCollection("sparse_no_metadata");
   std::vector<proto::VectorWithId> vectors;
   for (uint64_t id = 1; id <= 3; ++id) {
-    auto v = MakeVector(id, {static_cast<float>(id), 0, 0, 0});
-    v.mutable_sparse_vector()->add_indices(static_cast<uint32_t>(id));
-    v.mutable_sparse_vector()->add_values(1.0F);
-    vectors.push_back(v);
+    vectors.push_back(
+        WithSparse(MakeVector(id, {static_cast<float>(id), 0, 0, 0}), static_cast<uint32_t>(id)));
   }
   InsertOk("sparse_no_metadata", vectors);
   CHECK_EQ(TotalCount("sparse_no_metadata"), 3);
@@ -827,10 +1110,7 @@ TEST_CASE_FIXTURE(ServiceWriteServerTest, "StreamInsertWritesSparseVectorsAndTtl
 
   proto::InsertRequest message;
   message.set_collection_name(coll);
-  auto* with_extras = message.add_vectors();
-  *with_extras = MakeVector(1, {1, 0, 0, 0}, "one", 1);
-  with_extras->mutable_sparse_vector()->add_indices(3);
-  with_extras->mutable_sparse_vector()->add_values(1.0F);
+  *message.add_vectors() = WithSparse(MakeVector(1, {1, 0, 0, 0}, "one", 1), 3);
   *message.add_vectors() = MakeVector(2, {2, 0, 0, 0}, "two");
 
   proto::InsertResponse resp;
@@ -840,19 +1120,7 @@ TEST_CASE_FIXTURE(ServiceWriteServerTest, "StreamInsertWritesSparseVectorsAndTtl
   CHECK_EQ(resp.inserted_count(), 2);
 
   // A sparse-only hybrid search finds the vector by its sparse vector.
-  {
-    grpc::ServerContext ctx;
-    proto::HybridSearchRequest req;
-    req.set_collection_name(coll);
-    req.mutable_sparse_query()->add_indices(3);
-    req.mutable_sparse_query()->add_values(1.0F);
-    req.set_sparse_weight(1.0F);
-    req.set_top_k(1);
-    proto::HybridSearchResponse hybrid;
-    REQUIRE(service_->HybridSearch(&ctx, &req, &hybrid).ok());
-    REQUIRE_EQ(hybrid.results_size(), 1);
-    CHECK_EQ(hybrid.results(0).id(), 1);
-  }
+  CHECK_EQ(SparseSearch(coll, 3), std::set<uint64_t>{1});
 
   // Only the vector with ttl_seconds expires. A ttl of 1 second expires at
   // the next wall-clock second, so the wait is at most 2 seconds.
@@ -990,33 +1258,6 @@ class CachedWriteTest : public ServiceWriteServerTest {
     (*req.mutable_metadata()->mutable_fields())["name"].set_string_value(new_name);
     proto::UpdateMetadataResponse resp;
     return service_->UpdateMetadata(&ctx, &req, &resp);
-  }
-
-  // Seals the segment of the collection that holds the vector.
-  void SealSegmentOf(const std::string& name, uint64_t id) {
-    grpc::ServerContext ctx;
-    proto::ListCollectionsRequest req;
-    proto::ListCollectionsResponse resp;
-    REQUIRE(service_->ListCollections(&ctx, &req, &resp).ok());
-    std::optional<core::CollectionId> collection_id;
-    for (const auto& c : resp.collections()) {
-      if (c.collection_name() == name) collection_id = core::MakeCollectionId(c.collection_id());
-    }
-    REQUIRE(collection_id.has_value());
-
-    core::IndexConfig flat;
-    flat.index_type = core::IndexType::FLAT;
-    flat.dimension = kDim;
-    flat.metric_type = core::MetricType::L2;
-    for (const auto& segment_id : segment_store_->GetCollectionSegments(*collection_id)) {
-      auto* segment = segment_store_->GetSegment(segment_id);
-      REQUIRE(segment != nullptr);
-      if (!segment->GetVectors({core::MakeVectorId(id)}, false).found_ids.empty()) {
-        REQUIRE(segment_store_->SealSegment(segment_id, flat).ok());
-        return;
-      }
-    }
-    FAIL("no segment holds vector " << id);
   }
 
   static proto::InsertRequest Message(const std::string& name,

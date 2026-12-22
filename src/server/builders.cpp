@@ -5,6 +5,7 @@
 
 #include <utility>
 
+#include "absl/strings/str_cat.h"
 #include "common/logger.h"
 #include "core/config.h"
 #include "rpc/interceptors/audit_interceptor.h"
@@ -25,7 +26,8 @@ absl::StatusOr<config::GVDBConfig> LoadConfig(const std::string& path) {
 
 absl::StatusOr<SegmentStoreParts> BuildSegmentStore(const config::StorageConfig& storage,
                                                     const std::string& data_dir,
-                                                    ObjectStoreFailure on_failure) {
+                                                    ObjectStoreFailure on_failure,
+                                                    const std::string& node_folder) {
   SegmentStoreParts parts;
   parts.index_factory = std::make_unique<index::IndexFactory>();
 
@@ -52,7 +54,8 @@ absl::StatusOr<SegmentStoreParts> BuildSegmentStore(const config::StorageConfig&
   if (object_store.ok() && *object_store) {
     auto cache_size = static_cast<size_t>(storage.object_store_cache_size_mb) * 1024 * 1024;
     auto cache = std::make_unique<storage::SegmentCache>(data_dir + "/cache", cache_size);
-    auto prefix = storage.object_store.prefix.empty() ? "gvdb" : storage.object_store.prefix;
+    std::string prefix = storage.object_store.prefix.empty() ? "gvdb" : storage.object_store.prefix;
+    if (!node_folder.empty()) absl::StrAppend(&prefix, "/", node_folder);
     parts.object_store = object_store->get();
     parts.segment_store = std::make_shared<storage::TieredSegmentManager>(
         std::move(local_manager), std::move(*object_store), std::move(cache), prefix,
@@ -70,7 +73,7 @@ absl::StatusOr<SegmentStoreParts> BuildSegmentStore(const config::StorageConfig&
 
 void SealFullSegmentsInline(const std::shared_ptr<storage::ISegmentStore>& segment_store) {
   segment_store->SetSealCallback([segment_store](core::SegmentId sid, core::IndexType idx_type) {
-    auto* seg = segment_store->GetSegment(sid);
+    auto seg = segment_store->GetSegment(sid);
     if (!seg) return;
     auto config = core::ResolveAutoIndexConfig(idx_type, seg->GetVectorCount(), seg->GetDimension(),
                                                seg->GetMetric());

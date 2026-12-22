@@ -4,10 +4,12 @@
 // The health check loop: draining, new and failed data nodes, and the
 // replication check.
 
+#include <algorithm>
 #include <chrono>
 #include <mutex>
 #include <set>
 #include <thread>
+#include <vector>
 #include "cluster/coordinator/coordinator.h"
 #include "common/logger.h"
 #include "common/metrics.h"
@@ -79,7 +81,7 @@ void Coordinator::RunHealthCheckCycle() {
   CheckReplication();
 
   health_check_cycle_count_++;
-  if (health_check_cycle_count_ % kRepairIntervalCycles == 0) {
+  if (health_check_cycle_count_ % kRepairIntervalCycles == 0 || next_repair_) {
     CheckConsistency();
   }
 }
@@ -325,56 +327,35 @@ void Coordinator::CheckReplication() {
   if (!client_factory_) return;
   bool assignments_changed = false;
 
-  std::shared_lock lock(collection_mutex_);
-  for (const auto& [coll_id, metadata] : collections_) {
-    if (metadata.replication_factor <= 1) continue;
+  for (const auto& shard : ReplicatedShards()) {
+    auto primary_result = shard_manager_->GetPrimaryNode(shard.shard_id);
+    if (!primary_result.ok() || *primary_result == core::kInvalidNodeId) continue;
+    const core::NodeId primary = *primary_result;
+    const auto replicas =
+        shard_manager_->GetReplicaNodes(shard.shard_id).value_or(std::vector<core::NodeId>{});
+    // The primary counts too.
+    if (replicas.size() + 1 >= shard.replication_factor) continue;
 
-    for (uint32_t i = 0; i < metadata.shard_ids.size(); ++i) {
-      core::ShardId shard_id = metadata.shard_ids[i];
+    // Under-replicated: find a healthy node that does not have the shard.
+    const auto nodes = GetHealthyNodes(meta::NodeType::DATA_NODE);
+    const auto node = std::ranges::find_if(nodes, [&](const meta::NodeInfo& info) {
+      return info.node_id != primary && !std::ranges::contains(replicas, info.node_id);
+    });
+    if (node == nodes.end()) continue;
 
-      auto primary_result = shard_manager_->GetPrimaryNode(shard_id);
-      if (!primary_result.ok() || *primary_result == core::kInvalidNodeId) continue;
-
-      auto replicas_result = shard_manager_->GetReplicaNodes(shard_id);
-      size_t actual_replicas = 1;  // Primary counts as 1
-      if (replicas_result.ok()) {
-        actual_replicas += replicas_result->size();
-      }
-
-      if (actual_replicas < metadata.replication_factor) {
-        // Under-replicated: find a healthy node to replicate to
-        auto healthy_nodes = GetHealthyNodes(meta::NodeType::DATA_NODE);
-        for (const auto& node : healthy_nodes) {
-          if (node.node_id == *primary_result) continue;
-          bool already_replica = false;
-          if (replicas_result.ok()) {
-            for (const auto& r : *replicas_result) {
-              if (r == node.node_id) {
-                already_replica = true;
-                break;
-              }
-            }
-          }
-          if (already_replica) continue;
-
-          // Found a node that doesn't have this shard: replicate
-          core::SegmentId seg_id = core::ShardSegmentId(coll_id, i);
-          lock.unlock();  // Release lock during RPC
-          auto status = ReplicateSegmentData(seg_id, *primary_result, node.node_id);
-          lock.lock();  // Re-acquire (collections_ may have changed, but that's OK for a
-                        // best-effort check)
-
-          if (status.ok()) {
-            (void)shard_manager_->AddReplica(shard_id, node.node_id);
-            assignments_changed = true;
-            common::Logger::Instance().Info("Auto-replicated shard {} (segment {}) to node {}",
-                                            core::ToUInt16(shard_id), core::ToUInt32(seg_id),
-                                            core::ToUInt32(node.node_id));
-          }
-          break;  // One replication per check cycle per shard
-        }
-      }
+    // One new replica for each shard in one check.
+    const auto copied = CopyShard(shard.collection_id, shard.shard_index, primary, node->node_id);
+    if (!copied.ok()) {
+      common::Logger::Instance().Error("Cannot copy shard {} of collection {} to node {}: {}",
+                                       shard.shard_index, core::ToUInt32(shard.collection_id),
+                                       core::ToUInt32(node->node_id), copied.status().message());
+      continue;
     }
+    (void)shard_manager_->AddReplica(shard.shard_id, node->node_id);
+    assignments_changed = true;
+    common::Logger::Instance().Info("Auto-replicated shard {} of collection {} to node {}",
+                                    shard.shard_index, core::ToUInt32(shard.collection_id),
+                                    core::ToUInt32(node->node_id));
   }
   if (assignments_changed) PersistRegistry();
 }

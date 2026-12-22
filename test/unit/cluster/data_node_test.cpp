@@ -51,7 +51,7 @@ class DataNodeTest {
     auto ids = gvdb::test::SequentialIds(count, next_id_);
     next_id_ += count;
 
-    auto* segment = segment_store_->GetSegment(seg_id);
+    auto segment = segment_store_->GetSegment(seg_id);
     REQUIRE(segment->AddVectors(vectors, ids).ok());
     return seg_id;
   }
@@ -98,7 +98,7 @@ TEST_CASE_FIXTURE(DataNodeTest, "BuildTask priority ordering") {
 
 TEST_CASE_FIXTURE(DataNodeTest, "BuildIndex seals growing segment") {
   auto seg_id = CreateSegmentWithVectors(50);
-  auto* segment = segment_store_->GetSegment(seg_id);
+  auto segment = segment_store_->GetSegment(seg_id);
   CHECK_EQ(segment->GetState(), core::SegmentState::GROWING);
 
   auto status = data_node_->BuildIndex(seg_id, core::IndexType::FLAT);
@@ -115,7 +115,7 @@ TEST_CASE_FIXTURE(DataNodeTest, "BuildIndex with HNSW") {
   auto status = data_node_->BuildIndex(seg_id, core::IndexType::HNSW);
   REQUIRE(status.ok());
 
-  auto* segment = segment_store_->GetSegment(seg_id);
+  auto segment = segment_store_->GetSegment(seg_id);
   CHECK_EQ(segment->GetState(), core::SegmentState::SEALED);
 
   // Verify search works on sealed segment

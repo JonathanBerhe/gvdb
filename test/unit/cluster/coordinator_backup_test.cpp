@@ -26,6 +26,7 @@
 #include "storage/backup/backup_manager.h"
 #include "storage/backup/restore_manager.h"
 #include "storage/objstore/object_store.h"
+#include "support/fake_streams.h"
 #include "support/temp_dir.h"
 #include "support/wait.h"
 
@@ -76,15 +77,18 @@ class MockClient : public IInternalServiceClient {
     r->set_success(true);
     return grpc::Status::OK;
   }
-  grpc::Status ReplicateSegment(grpc::ClientContext*,
-                                const proto::internal::ReplicateSegmentRequest&,
-                                proto::internal::ReplicateSegmentResponse* r) override {
-    r->set_success(true);
-    return grpc::Status::OK;
+  std::unique_ptr<grpc::ClientWriterInterface<proto::internal::SegmentPart>> ReplicateSegment(
+      grpc::ClientContext*, proto::internal::ReplicateSegmentResponse* r) override {
+    return std::make_unique<test::FakeClientWriter<proto::internal::SegmentPart>>(
+        [r](const std::vector<proto::internal::SegmentPart>&, bool) {
+          r->set_success(true);
+          return grpc::Status::OK;
+        });
   }
-  grpc::Status GetSegment(grpc::ClientContext*, const proto::internal::GetSegmentRequest&,
-                          proto::internal::GetSegmentResponse* /*r*/) override {
-    return grpc::Status::OK;
+  std::unique_ptr<grpc::ClientReaderInterface<proto::internal::SegmentPart>> GetSegment(
+      grpc::ClientContext*, const proto::internal::GetSegmentRequest&) override {
+    return std::make_unique<test::FakeClientReader<proto::internal::SegmentPart>>(
+        std::vector<proto::internal::SegmentPart>());
   }
   grpc::Status ListSegments(grpc::ClientContext*, const proto::internal::ListSegmentsRequest&,
                             proto::internal::ListSegmentsResponse* /*r*/) override {

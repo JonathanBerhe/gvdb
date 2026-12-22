@@ -9,15 +9,20 @@
 
 #include <algorithm>
 #include <memory>
+#include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_format.h"
 #include "cluster/datanode/shard_write_gate.h"
 #include "common/logger.h"
 #include "core/filter.h"
+#include "core/status.h"
 #include "core/type_names.h"
 #include "core/types.h"
 #include "core/vector.h"
+#include "rpc/message_limits.h"
 #include "rpc/proto_conversions.h"
 #include "service/internal/internal_service.h"
 #include "storage/backup/backup_manager.h"
@@ -30,60 +35,60 @@ namespace gvdb::service {
 // =============================================================================
 
 grpc::Status InternalService::ReplicateSegment(
-    grpc::ServerContext* /*context*/, const proto::internal::ReplicateSegmentRequest* request,
+    grpc::ServerContext* context, grpc::ServerReader<proto::internal::SegmentPart>* reader,
     proto::internal::ReplicateSegmentResponse* response) {
   try {
-    const auto& segment_info = request->segment_info();
-    uint64_t segment_id = segment_info.segment_id();
-    uint32_t collection_id = segment_info.collection_id();
-    uint32_t shard_id = segment_info.shard_id();
-    const auto& segment_data = request->segment_data();
-
-    common::Logger::Instance().Info(
-        "ReplicateSegment: segment={}, collection={}, shard={}, data_size={}", segment_id,
-        collection_id, shard_id, segment_data.size());
-
-    // Validate segment info
+    proto::internal::SegmentPart part;
+    if (!reader->Read(&part)) {
+      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "The segment has no parts");
+    }
+    const uint64_t segment_id = part.segment_info().segment_id();
+    const uint64_t total_bytes = part.total_bytes();
+    common::Logger::Instance().Info("ReplicateSegment: segment={}, collection={}, data_size={}",
+                                    segment_id, part.segment_info().collection_id(), total_bytes);
     if (segment_id == 0) {
-      response->set_success(false);
-      response->set_message("Invalid segment_id");
       return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Invalid segment_id");
     }
-
-    if (segment_data.empty()) {
-      response->set_success(false);
-      response->set_message("Empty segment_data");
-      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Empty segment_data");
+    if (total_bytes == 0) {
+      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Empty segment data");
     }
 
-    // Deserialize segment from bytes
-    auto segment_result = storage::Segment::DeserializeFromBytes(segment_data);
-    if (!segment_result.ok()) {
+    std::string data;
+    data.reserve(total_bytes);
+    do {
+      data.append(part.data());
+    } while (data.size() <= total_bytes && reader->Read(&part));
+    // The stream also ends when the sender cancels the call.
+    if (context->IsCancelled()) {
+      return grpc::Status(grpc::StatusCode::CANCELLED, "The sender cancelled the copy");
+    }
+    if (data.size() != total_bytes) {
+      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                          absl::StrFormat("Segment %d has %d bytes, but its parts have %d",
+                                          segment_id, total_bytes, data.size()));
+    }
+
+    auto segment = storage::Segment::DeserializeFromBytes(data);
+    if (!segment.ok()) {
       response->set_success(false);
       response->set_message(
-          absl::StrFormat("Failed to deserialize segment: %s",
-                          std::string(segment_result.status().message()).c_str()));
-      common::Logger::Instance().Error("Deserialization failed: {}",
-                                       segment_result.status().message());
+          absl::StrCat("Failed to deserialize segment: ", segment.status().message()));
+      common::Logger::Instance().Error("Deserialization failed: {}", segment.status().message());
       return grpc::Status::OK;
     }
-
-    // Add to segment manager
-    auto add_status = segment_store_->AddReplicatedSegment(std::move(segment_result.value()));
-    if (!add_status.ok()) {
+    if (auto status = InstallCopy(std::move(*segment)); !status.ok()) {
       response->set_success(false);
-      response->set_message(
-          absl::StrFormat("Failed to add segment: %s", std::string(add_status.message()).c_str()));
-      common::Logger::Instance().Error("AddReplicatedSegment failed: {}", add_status.message());
+      response->set_message(absl::StrCat("Failed to install segment: ", status.message()));
+      common::Logger::Instance().Error("ReplicateSegment: cannot install segment {}: {}",
+                                       segment_id, status.message());
       return grpc::Status::OK;
     }
 
     response->set_success(true);
-    response->set_message(absl::StrFormat("Segment %lu replicated successfully (%lu bytes)",
-                                          segment_id, segment_data.size()));
-
+    response->set_message(
+        absl::StrFormat("Segment %d replicated successfully (%d bytes)", segment_id, total_bytes));
     common::Logger::Instance().Info("ReplicateSegment completed: segment={}, {} bytes", segment_id,
-                                    segment_data.size());
+                                    total_bytes);
     return grpc::Status::OK;
 
   } catch (const std::exception& e) {
@@ -92,52 +97,71 @@ grpc::Status InternalService::ReplicateSegment(
   }
 }
 
+absl::Status InternalService::InstallCopy(std::unique_ptr<storage::Segment> segment) {
+  const auto id = segment->GetId();
+  const auto collection_id = segment->GetCollectionId();
+  const uint32_t shard = segment->GetShardIndex();
+  RETURN_IF_ERROR(segment_store_->ReplaceSegment(std::move(segment), [&]() -> absl::Status {
+    // A primary can have writes that the sender of the copy does not have.
+    if (primary_term_tracker_ == nullptr || !primary_term_tracker_->Get(shard).is_primary) {
+      return absl::OkStatus();
+    }
+    return absl::FailedPreconditionError(
+        absl::StrCat("this node is the primary of shard ", shard, " and takes no copy of it"));
+  }));
+  if (auto* cache = query_executor_->GetCache()) {
+    cache->InvalidateCollection(core::ToUInt32(collection_id));
+  }
+
+  // A growing segment has its log on disk. A sealed one is in memory only
+  // until its flush.
+  const auto installed = segment_store_->GetSegment(id);
+  if (installed == nullptr || !installed->HasIndex()) return absl::OkStatus();
+  return segment_store_->FlushSegment(id);
+}
+
 grpc::Status InternalService::GetSegment(grpc::ServerContext* /*context*/,
                                          const proto::internal::GetSegmentRequest* request,
-                                         proto::internal::GetSegmentResponse* response) {
+                                         grpc::ServerWriter<proto::internal::SegmentPart>* writer) {
   try {
-    uint64_t segment_id = request->segment_id();
-
+    const uint64_t segment_id = request->segment_id();
     common::Logger::Instance().Debug("GetSegment: segment={}", segment_id);
-
-    // Validate segment_id
     if (segment_id == 0) {
       return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Invalid segment_id");
     }
 
-    // Try to get segment from SegmentManager
-    auto seg_id = static_cast<core::SegmentId>(segment_id);
-    auto segment = segment_store_->GetSegment(seg_id);
+    auto segment = segment_store_->GetSegment(static_cast<core::SegmentId>(segment_id));
     if (!segment) {
       common::Logger::Instance().Debug("GetSegment: segment={} not found", segment_id);
       return grpc::Status(grpc::StatusCode::NOT_FOUND,
-                          absl::StrFormat("Segment %lu not found", segment_id));
+                          absl::StrFormat("Segment %d not found", segment_id));
     }
-
-    // Fill response with segment info
-    auto* segment_info = response->mutable_segment_info();
-    segment_info->set_segment_id(static_cast<uint64_t>(segment->GetId()));
-    segment_info->set_collection_id(core::ToUInt32(segment->GetCollectionId()));
-    segment_info->set_shard_id(0);  // TODO: Track shard_id in segment metadata
-    segment_info->set_vector_count(segment->GetVectorCount());
-
-    // Serialize segment data
-    auto serialize_result = segment->SerializeToBytes();
-    if (!serialize_result.ok()) {
+    auto data = segment->SerializeToBytes();
+    if (!data.ok()) {
       common::Logger::Instance().Error("GetSegment: serialization failed: {}",
-                                       serialize_result.status().message());
-      return grpc::Status(
-          grpc::StatusCode::INTERNAL,
-          absl::StrFormat("Failed to serialize segment: %s",
-                          std::string(serialize_result.status().message()).c_str()));
+                                       data.status().message());
+      return grpc::Status(grpc::StatusCode::INTERNAL,
+                          absl::StrCat("Failed to serialize segment: ", data.status().message()));
     }
 
-    // Set segment data
-    const auto& data = serialize_result.value();
-    response->set_segment_data(data);
-
-    common::Logger::Instance().Debug("GetSegment: found segment={} with {} vectors ({} bytes)",
-                                     segment_id, segment->GetVectorCount(), data.size());
+    proto::internal::SegmentPart part;
+    auto* info = part.mutable_segment_info();
+    info->set_segment_id(segment_id);
+    info->set_collection_id(core::ToUInt32(segment->GetCollectionId()));
+    info->set_shard_id(segment->GetShardIndex());
+    info->set_vector_count(segment->GetVectorCount());
+    info->set_version(segment->GetVersion());
+    part.set_total_bytes(data->size());
+    for (size_t offset = 0; offset < data->size(); offset += rpc::kSegmentPartBytes) {
+      part.set_data(data->data() + offset, std::min(rpc::kSegmentPartBytes, data->size() - offset));
+      if (!writer->Write(part)) {
+        return grpc::Status(grpc::StatusCode::CANCELLED, "The reader ended the call");
+      }
+      // Only the first part has the info and the size.
+      part.Clear();
+    }
+    common::Logger::Instance().Debug("GetSegment: sent segment={} ({} bytes)", segment_id,
+                                     data->size());
     return grpc::Status::OK;
 
   } catch (const std::exception& e) {
@@ -150,34 +174,18 @@ grpc::Status InternalService::ListSegments(grpc::ServerContext* /*context*/,
                                            const proto::internal::ListSegmentsRequest* request,
                                            proto::internal::ListSegmentsResponse* response) {
   try {
-    uint32_t collection_id = request->collection_id();
-    uint32_t shard_id = request->shard_id();
+    const uint32_t collection_id = request->collection_id();
+    common::Logger::Instance().Debug("ListSegments: collection={}", collection_id);
 
-    common::Logger::Instance().Debug("ListSegments: collection={}, shard={}", collection_id,
-                                     shard_id);
-
-    // List segments, optionally filtered by collection_id
-    std::vector<core::SegmentId> segment_ids;
-
-    if (collection_id > 0) {
-      segment_ids = segment_store_->GetCollectionSegments(core::MakeCollectionId(collection_id));
-    } else {
-      // Get all segments by iterating all collections
-      // SegmentManager doesn't expose a GetAllSegments, so use GetSegment
-      // to check known IDs. For now, return segments for all known collections.
-      // This is a best-effort approach.
-      segment_ids = segment_store_->GetCollectionSegments(
-          core::MakeCollectionId(0));  // Will return empty if no collection 0
-    }
-
-    for (const auto& seg_id : segment_ids) {
-      auto* segment = segment_store_->GetSegment(seg_id);
-      if (!segment) continue;
-
+    for (const auto& segment : segment_store_->ListSegments()) {
+      if (collection_id != 0 && core::ToUInt32(segment.collection_id) != collection_id) continue;
+      if (request->has_shard_id() && segment.shard_index != request->shard_id()) continue;
       auto* info = response->add_segments();
-      info->set_segment_id(static_cast<uint64_t>(core::ToUInt32(seg_id)));
-      info->set_collection_id(collection_id);
-      info->set_vector_count(segment->GetVectorCount());
+      info->set_segment_id(core::ToUInt32(segment.segment_id));
+      info->set_collection_id(core::ToUInt32(segment.collection_id));
+      info->set_shard_id(segment.shard_index);
+      info->set_vector_count(segment.vectors);
+      info->set_version(segment.version);
     }
 
     return grpc::Status::OK;
@@ -330,26 +338,17 @@ grpc::Status InternalService::ExecuteShardQuery(
                                      top_k);
 
     const uint32_t shard_id = request->shard_id();
-    const uint32_t num_shards = request->num_shards();
-    if (shard_id >= num_shards) {
-      return grpc::Status(
-          grpc::StatusCode::INVALID_ARGUMENT,
-          absl::StrCat("shard_id ", shard_id, " must be less than num_shards ", num_shards));
-    }
-    const core::ShardScope shard{shard_id, num_shards};
 
-    // A write for the shard can land in any segment of the collection on this
-    // node: the shard segment, or a segment that replaced it when it was full.
-    // So search every segment of the collection, and keep the vectors of the
-    // shard.
-    std::vector<storage::Segment*> segments;
+    // A shard has more than one segment after its first one was full.
+    std::vector<std::shared_ptr<const storage::Segment>> segments;
     for (const auto& segment_id :
-         segment_store_->GetCollectionSegments(core::MakeCollectionId(collection_id))) {
-      if (auto* segment = segment_store_->GetSegment(segment_id)) segments.push_back(segment);
+         segment_store_->GetShardSegments(core::MakeCollectionId(collection_id), shard_id)) {
+      if (auto segment = segment_store_->GetSegment(segment_id)) segments.push_back(segment);
     }
     if (segments.empty()) {
       return grpc::Status(grpc::StatusCode::NOT_FOUND,
-                          absl::StrCat("Segment not found for collection ", collection_id));
+                          absl::StrCat("This node has no segment for shard ", shard_id,
+                                       " of collection ", collection_id));
     }
 
     // Convert query vector from proto
@@ -361,7 +360,7 @@ grpc::Status InternalService::ExecuteShardQuery(
     core::Vector query(query_data);
 
     // Validate dimension
-    const auto* first = segments.front();
+    const auto& first = segments.front();
     if (query.dimension() != first->GetDimension()) {
       return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
                           absl::StrCat("Query dimension mismatch: expected ", first->GetDimension(),
@@ -381,22 +380,22 @@ grpc::Status InternalService::ExecuteShardQuery(
       filter = std::move(*parsed);
     }
 
-    // Each segment returns its top_k nearest vectors of the shard. The
-    // nearest top_k of all segments are the result. A vector id that two
-    // segments hold counts once, with its nearest distance.
+    // Each segment returns its top_k nearest vectors. The nearest top_k of all
+    // segments are the result. A vector id that two segments hold counts once,
+    // with its nearest distance.
     struct Hit {
       core::SearchResultEntry entry;
       const storage::Segment* segment;
     };
     std::vector<Hit> hits;
-    for (const auto* segment : segments) {
-      auto search_result = filter ? segment->SearchWithFilter(query, top_k, *filter, &shard)
-                                  : segment->Search(query, top_k, &shard);
+    for (const auto& segment : segments) {
+      auto search_result =
+          filter ? segment->SearchWithFilter(query, top_k, *filter) : segment->Search(query, top_k);
       if (!search_result.ok()) {
         return grpc::Status(grpc::StatusCode::INTERNAL,
                             std::string(search_result.status().message()));
       }
-      for (const auto& entry : search_result->entries) hits.push_back({entry, segment});
+      for (const auto& entry : search_result->entries) hits.push_back({entry, segment.get()});
     }
     std::ranges::stable_sort(
         hits, [](const Hit& a, const Hit& b) { return a.entry.distance < b.entry.distance; });

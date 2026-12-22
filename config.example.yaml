@@ -49,7 +49,7 @@ storage:
     secret_key: ""              # S3 and MinIO only
     bucket: ""                  # for filesystem: the root directory
     region: "us-east-1"         # S3 only
-    prefix: "gvdb"              # the start of every object key
+    prefix: "gvdb"              # the start of every object key, a data node adds /node-<node id>
     use_ssl: true               # S3 and MinIO only
     project: ""                 # GCS only, usually from the default credentials
     credentials_path: ""        # GCS only, a service account file (JSON)

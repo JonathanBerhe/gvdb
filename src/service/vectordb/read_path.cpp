@@ -44,12 +44,12 @@ struct FoundVector {
 // metadata entry (possibly empty), so has_metadata tracks presence of that
 // slot rather than of any fields.
 std::unordered_map<uint64_t, FoundVector> FetchAcrossSegments(
-    const std::vector<storage::Segment*>& segments, const std::vector<core::VectorId>& ids,
-    bool include_metadata) {
+    const std::vector<std::shared_ptr<storage::Segment>>& segments,
+    const std::vector<core::VectorId>& ids, bool include_metadata) {
   std::unordered_map<uint64_t, FoundVector> found;
   std::vector<core::VectorId> remaining = ids;
 
-  for (auto* segment : segments) {
+  for (const auto& segment : segments) {
     if (remaining.empty()) break;
     auto result = segment->GetVectors(remaining, include_metadata);
     for (size_t i = 0; i < result.found_ids.size(); ++i) {
@@ -221,7 +221,7 @@ grpc::Status ReadPath::Search(const proto::SearchRequest& request,
   // metadata comes from the same segments.
   const auto searched_segments = request.return_metadata()
                                      ? locator_.LocalCollectionSegments(collection_id)
-                                     : std::vector<storage::Segment*>{};
+                                     : std::vector<std::shared_ptr<storage::Segment>>{};
 
   // Build response with optional metadata enrichment
   for (const auto& entry : search_result->entries) {
@@ -289,7 +289,7 @@ grpc::Status ReadPath::RangeSearch(const proto::RangeSearchRequest& request,
 
   // Search each segment and merge results
   std::vector<core::SearchResultEntry> all_results;
-  for (auto* segment : *segments) {
+  for (const auto& segment : *segments) {
     absl::StatusOr<core::SearchResult> seg_result;
     if (!*filter) {
       seg_result = segment->SearchRange(*query_result, *radius, max_results);
@@ -399,7 +399,7 @@ grpc::Status ReadPath::HybridSearch(const proto::HybridSearchRequest& request,
   // Build text index on-the-fly for segments that don't have one. A search
   // without the index would miss the matches of the segment, so a failed
   // build fails the request.
-  for (auto* segment : *segments) {
+  for (const auto& segment : *segments) {
     // Build text index from metadata if not already built
     auto bm25 = std::make_unique<index::BM25Index>();
     if (auto status = segment->BuildTextIndex(std::move(bm25), text_field); !status.ok()) {
@@ -417,7 +417,7 @@ grpc::Status ReadPath::HybridSearch(const proto::HybridSearchRequest& request,
 
   // Search each segment
   std::vector<core::SearchResultEntry> all_entries;
-  for (const auto* segment : *segments) {
+  for (const auto& segment : *segments) {
     const core::SparseVector* sq_ptr = sparse_query ? &*sparse_query : nullptr;
 
     // Any combination of vector, text and sparse, with RRF fusion. The
@@ -505,7 +505,7 @@ grpc::Status ReadPath::ListVectors(const proto::ListVectorsRequest& request,
   const auto& segments = *segments_result;
 
   std::vector<core::VectorId> all_ids;
-  for (auto* segment : segments) {
+  for (const auto& segment : segments) {
     auto seg_ids = segment->GetAllVectorIds();
     all_ids.insert(all_ids.end(), seg_ids.begin(), seg_ids.end());
   }

@@ -1,0 +1,23 @@
+// Copyright 2026 jonathanberhe
+// Licensed under the Apache License, Version 2.0
+
+#include "cluster/datanode/vector_counts.h"
+
+#include <cstdint>
+
+#include "core/types.h"
+
+namespace gvdb::cluster {
+
+proto::internal::VectorCounts CountPrimaryVectors(const storage::ISegmentStore& store,
+                                                  const PrimaryTermTracker& tracker) {
+  proto::internal::VectorCounts counts;
+  auto& by_collection = *counts.mutable_by_collection();
+  for (const auto& segment : store.ListSegments()) {
+    if (!tracker.Get(segment.shard_index).is_primary) continue;
+    by_collection[core::ToUInt32(segment.collection_id)] += segment.vectors;
+  }
+  return counts;
+}
+
+}  // namespace gvdb::cluster

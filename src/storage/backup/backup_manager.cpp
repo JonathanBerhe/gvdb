@@ -1,7 +1,7 @@
 // Copyright 2026 jonathanberhe
 // Licensed under the Apache License, Version 2.0
 //
-// BackupManager: single-shard and distributed backups.
+// BackupManager: backups of this process and distributed backups.
 
 #include "storage/backup/backup_manager.h"
 #include <algorithm>
@@ -86,8 +86,8 @@ absl::StatusOr<BackupManager::ResolvedTarget> BackupManager::ResolveTarget(
   return absl::InvalidArgumentError("Unknown BackupTarget variant");
 }
 
-// Per-shard executor: pure synchronous logic. Iterates the collection's
-// segments on this node, uploads each, and writes the per-shard manifest.
+// Per-shard executor: pure synchronous logic. Iterates the segments of the
+// shard on this node, uploads each, and writes the per-shard manifest.
 absl::StatusOr<ShardBackupResult> BackupManager::RunShardBackup(
     const std::string& backup_id, core::CollectionId collection_id, core::ShardId shard_id,
     uint64_t primary_term, const BackupTarget& target,
@@ -117,14 +117,14 @@ absl::StatusOr<ShardBackupResult> BackupManager::RunShardBackup(
   shard_manifest.node_id = opts_.node_id;
   shard_manifest.primary_term = primary_term;
 
-  auto segment_ids = segment_store->GetCollectionSegments(collection_id);
+  auto segment_ids = segment_store->GetShardSegments(collection_id, core::ToUInt16(shard_id));
   // Sort for deterministic manifest ordering: tests rely on it.
   std::ranges::sort(segment_ids, [](core::SegmentId a, core::SegmentId b) {
     return core::ToUInt32(a) < core::ToUInt32(b);
   });
 
   for (auto seg_id : segment_ids) {
-    Segment* seg = segment_store->GetSegment(seg_id);
+    const auto seg = segment_store->GetSegment(seg_id);
     if (seg == nullptr) continue;
 
     auto export_or = SegmentExporter::Export(*seg, opts_.flushed_segments_root, opts_.tmp_dir);
@@ -184,106 +184,31 @@ absl::StatusOr<ShardBackupResult> BackupManager::RunShardBackup(
   return result;
 }
 
-absl::StatusOr<std::string> BackupManager::StartBackupSingleShard(
+absl::StatusOr<std::string> BackupManager::StartBackupLocal(
     const std::string& collection_name, core::CollectionId collection_id, core::Dimension dimension,
     core::MetricType metric, core::IndexType index_type, uint32_t num_shards,
-    uint32_t replication_factor, core::ShardId shard_id, uint64_t primary_term,
     const BackupTarget& target, const std::shared_ptr<ISegmentStore>& segment_store,
     const std::string& requested_backup_id) {
-  if (collection_name.empty()) {
-    return absl::InvalidArgumentError("collection_name is required");
-  }
   if (!segment_store) {
     return absl::InvalidArgumentError("segment_store is null");
   }
-  // Pre-validate the target so the caller gets a synchronous error
-  // instead of having to poll for FAILED with a stale-target message.
-  auto rt = ResolveTarget(target);
-  if (!rt.ok()) return rt.status();
-
-  std::string id = requested_backup_id.empty() ? AllocateBackupId() : requested_backup_id;
-
-  {
-    std::scoped_lock lk(jobs_mutex_);
-    auto it = jobs_.find(id);
-    if (it != jobs_.end()) {
-      auto s = it->second->state.load();
-      if (s == BackupState::PENDING || s == BackupState::RUNNING || s == BackupState::COMPLETED) {
-        return id;  // idempotent: existing run wins
-      }
-      // FAILED or CANCELLED: overwrite.
-      jobs_.erase(it);
-    }
+  std::vector<core::ShardId> shard_ids;
+  shard_ids.reserve(num_shards);
+  for (uint32_t i = 0; i < num_shards; ++i) {
+    shard_ids.push_back(core::MakeShardId(static_cast<uint16_t>(i)));
   }
-
-  auto job = std::make_shared<BackupJob>();
-  job->id = id;
-  job->collection_name = collection_name;
-  job->collection_id = core::ToUInt32(collection_id);
-  job->target = target;
-  job->shards_total = 1;
-  job->start_time = std::chrono::steady_clock::now();
-
-  {
-    std::scoped_lock lk(jobs_mutex_);
-    jobs_[id] = job;
-  }
-
-  (void)pool_->Enqueue([this, job, dimension, metric, index_type, num_shards, replication_factor,
-                        shard_id, primary_term, segment_store]() {
-    ExecuteSingleShardJob(job, dimension, metric, index_type, num_shards, replication_factor,
-                          shard_id, primary_term, segment_store);
-  });
-
-  return id;
-}
-
-void BackupManager::ExecuteSingleShardJob(const std::shared_ptr<BackupJob>& job,
-                                          core::Dimension dimension, core::MetricType metric,
-                                          core::IndexType index_type, uint32_t num_shards,
-                                          uint32_t replication_factor, core::ShardId shard_id,
-                                          uint64_t primary_term,
-                                          const std::shared_ptr<ISegmentStore>& segment_store) {
-  job->state.store(BackupState::RUNNING);
-
-  if (job->cancelled.load()) {
-    job->state.store(BackupState::CANCELLED);
-    return;
-  }
-
-  auto rt_or = ResolveTarget(job->target);
-  if (!rt_or.ok()) {
-    job->SetError(std::string(rt_or.status().message()));
-    job->state.store(BackupState::FAILED);
-    return;
-  }
-  auto& rt = *rt_or;
-
-  auto shard_or = RunShardBackup(job->id, core::MakeCollectionId(job->collection_id), shard_id,
-                                 primary_term, job->target, segment_store);
-  if (!shard_or.ok()) {
-    job->SetError(std::string(shard_or.status().message()));
-    CleanupOnFailure(rt, job->id);
-    job->state.store(BackupState::FAILED);
-    return;
-  }
-  job->bytes_uploaded.fetch_add(shard_or->bytes_uploaded);
-
-  uint64_t vector_count = 0;
-  uint64_t size_bytes = 0;
-  for (const auto& seg : shard_or->segments) {
-    vector_count += seg.vector_count;
-    size_bytes += seg.size_bytes;
-  }
-  std::vector<BackupShardRef> shard_refs;
-  shard_refs.push_back(BackupShardRef{static_cast<uint32_t>(core::ToUInt16(shard_id)),
-                                      shard_or->shard_manifest_key});
-
-  auto final_status = FinalizeTopManifest(job, rt, dimension, metric, index_type, num_shards,
-                                          replication_factor, shard_refs, vector_count, size_bytes);
-  if (!final_status.ok()) return;  // FinalizeTopManifest already set FAILED.
-  job->shards_completed.store(1);
-  job->state.store(BackupState::COMPLETED);
+  // A single node has no primary terms.
+  const std::vector<uint64_t> primary_terms(num_shards, 0);
+  return StartBackupDistributed(
+      collection_name, collection_id, dimension, metric, index_type, /*replication_factor=*/1,
+      shard_ids, primary_terms, target,
+      [this, collection_id, segment_store](const std::string& backup_id, core::ShardId shard_id,
+                                           uint64_t primary_term,
+                                           const BackupTarget& shard_target) {
+        return RunShardBackup(backup_id, collection_id, shard_id, primary_term, shard_target,
+                              segment_store);
+      },
+      requested_backup_id);
 }
 
 absl::Status BackupManager::FinalizeTopManifest(const std::shared_ptr<BackupJob>& job,

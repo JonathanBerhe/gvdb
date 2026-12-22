@@ -67,7 +67,6 @@ gvdb-data-node \
 | `--data-dir PATH` | Data folder. Default `/tmp/gvdb/data_node`. |
 | `--coordinator LIST` | Coordinator addresses. The node sends its heartbeat to the first one. Without this flag, the node runs alone. |
 | `--config FILE` | YAML configuration file: the cluster certificate (`cluster.internal_tls`), the object store and the audit log. Required. |
-| `--memory-limit-gb SIZE` | Shown in the startup banner. The data node does not apply this limit. Default `8`. |
 | `--drain-wait-seconds SEC` | At shutdown, the longest time to wait for the coordinator to move the shards off the node. Default `15`. |
 | `--help`, `-h` | Show the usage text. |
 
@@ -89,7 +88,6 @@ gvdb-query-node \
 | `--data-dir PATH` | Cache folder. Default `/tmp/gvdb/query_node`. |
 | `--coordinator LIST` | Coordinator addresses. The node sends its heartbeat to the first one. |
 | `--config FILE` | YAML configuration file: the cluster certificate (`cluster.internal_tls`). Required. |
-| `--memory-limit-gb SIZE` | Shown in the startup banner. The query node does not apply this limit. Default `16`. |
 | `--help`, `-h` | Show the usage text. |
 
 ## `gvdb-proxy`

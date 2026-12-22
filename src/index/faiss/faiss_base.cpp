@@ -7,9 +7,11 @@
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
-#include <iterator>
+#include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 #include <faiss/impl/AuxIndexStructures.h>
@@ -30,6 +32,26 @@ namespace {
 
 // The first bytes of an index file that FaissIndexBase::Serialize writes.
 constexpr std::string_view kIndexFileMagic = "GVDBFAI1";
+
+// FAISS reads and writes an index through these, so no copy of the whole
+// file is in memory.
+struct StreamWriter : faiss::IOWriter {
+  explicit StreamWriter(std::ostream& stream) : out(stream) {}
+  size_t operator()(const void* data, size_t size, size_t items) override {
+    out.write(static_cast<const char*>(data), static_cast<std::streamsize>(size * items));
+    return out ? items : 0;
+  }
+  std::ostream& out;
+};
+
+struct StreamReader : faiss::IOReader {
+  explicit StreamReader(std::istream& stream) : in(stream) {}
+  size_t operator()(void* data, size_t size, size_t items) override {
+    in.read(static_cast<char*>(data), static_cast<std::streamsize>(size * items));
+    return size == 0 ? 0 : static_cast<size_t>(in.gcount()) / size;
+  }
+  std::istream& in;
+};
 
 }  // namespace
 
@@ -272,23 +294,6 @@ absl::Status FaissIndexBase::Serialize(const std::string& path) const {
   // SearchLock because index_gpu_to_cpu reads the GPU index's scratch state.
   SearchLock lock(mutex_);
 
-  // The FAISS bytes of the index. GPU faiss indices are not serializable
-  // directly, so a GPU index round-trips to a temporary CPU clone.
-  faiss::VectorIOWriter faiss_bytes;
-  auto status = ExecuteFaissOperation(
-      [&]() {
-#ifdef GVDB_HAS_CUDA
-        if (gpu_resident_) {
-          std::unique_ptr<faiss::Index> cpu(faiss::gpu::index_gpu_to_cpu(index_.get()));
-          faiss::write_index(cpu.get(), &faiss_bytes);
-          return;
-        }
-#endif
-        faiss::write_index(index_.get(), &faiss_bytes);
-      },
-      "Serialize");
-  if (!status.ok()) return status;
-
   // File layout: magic, row count, the GVDB id of each row, FAISS bytes.
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
   const uint64_t rows = row_ids_.size();
@@ -296,47 +301,63 @@ absl::Status FaissIndexBase::Serialize(const std::string& path) const {
   out.write(reinterpret_cast<const char*>(&rows), sizeof(rows));
   out.write(reinterpret_cast<const char*>(row_ids_.data()),
             static_cast<std::streamsize>(rows * sizeof(core::VectorId)));
-  out.write(reinterpret_cast<const char*>(faiss_bytes.data.data()),
-            static_cast<std::streamsize>(faiss_bytes.data.size()));
+
+  StreamWriter writer(out);
+  auto status = ExecuteFaissOperation(
+      [&]() {
+#ifdef GVDB_HAS_CUDA
+        // FAISS cannot write a GPU index, so a CPU copy of it goes to the file.
+        if (gpu_resident_) {
+          std::unique_ptr<faiss::Index> cpu(faiss::gpu::index_gpu_to_cpu(index_.get()));
+          faiss::write_index(cpu.get(), &writer);
+          return;
+        }
+#endif
+        faiss::write_index(index_.get(), &writer);
+      },
+      "Serialize");
+  out.flush();
   if (!out) {
     return absl::InternalError(absl::StrCat("Serialize: cannot write ", path));
   }
-  return absl::OkStatus();
+  return status;
 }
 
 absl::Status FaissIndexBase::Deserialize(const std::string& path) {
   std::unique_lock lock(mutex_);
 
+  std::error_code ec;
+  const uint64_t file_size = std::filesystem::file_size(path, ec);
   std::ifstream in(path, std::ios::binary);
-  std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  if (!in.eof() && in.fail()) {
+  if (ec || !in) {
     return absl::InternalError(absl::StrCat("Deserialize: cannot read ", path));
   }
 
   // Older builds wrote the FAISS bytes alone, with the GVDB ids as FAISS
   // labels. That cannot hold ids of 2^63 and above, so those files need a
   // rebuild.
-  const size_t header = kIndexFileMagic.size() + sizeof(uint64_t);
-  if (bytes.size() < header ||
-      !std::equal(kIndexFileMagic.begin(), kIndexFileMagic.end(), bytes.begin())) {
+  std::string magic(kIndexFileMagic.size(), '\0');
+  uint64_t rows = 0;
+  in.read(magic.data(), static_cast<std::streamsize>(magic.size()));
+  in.read(reinterpret_cast<char*>(&rows), sizeof(rows));
+  if (!in || magic != kIndexFileMagic) {
     return absl::FailedPreconditionError(
         absl::StrCat("Index at ", path, " is not a GVDB FAISS index file; rebuild it"));
   }
-  uint64_t rows = 0;
-  std::memcpy(&rows, bytes.data() + kIndexFileMagic.size(), sizeof(rows));
-  if (rows > (bytes.size() - header) / sizeof(core::VectorId)) {
+  if (rows > file_size / sizeof(core::VectorId)) {
     return absl::DataLossError(absl::StrCat("Index at ", path, " is truncated"));
   }
   std::vector<core::VectorId> row_ids(rows);
-  std::memcpy(row_ids.data(), bytes.data() + header, rows * sizeof(core::VectorId));
+  in.read(reinterpret_cast<char*>(row_ids.data()),
+          static_cast<std::streamsize>(rows * sizeof(core::VectorId)));
+  if (!in) {
+    return absl::DataLossError(absl::StrCat("Index at ", path, " is truncated"));
+  }
 
-  faiss::VectorIOReader faiss_bytes;
-  faiss_bytes.data.assign(
-      bytes.begin() + static_cast<std::ptrdiff_t>(header + (rows * sizeof(core::VectorId))),
-      bytes.end());
+  StreamReader reader(in);
   std::unique_ptr<faiss::Index> loaded;
-  auto status = ExecuteFaissOperation([&]() { loaded.reset(faiss::read_index(&faiss_bytes)); },
-                                      "Deserialize");
+  auto status =
+      ExecuteFaissOperation([&]() { loaded.reset(faiss::read_index(&reader)); }, "Deserialize");
   if (!status.ok()) {
     return status;
   }

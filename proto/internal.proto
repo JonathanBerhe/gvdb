@@ -41,6 +41,11 @@ enum NodeStatus {
   NODE_STATUS_DRAINING = 6;
 }
 
+// The vectors that a data node holds as the primary, by collection ID.
+message VectorCounts {
+  map<uint32, uint64> by_collection = 1;
+}
+
 message NodeInfo {
   uint32 node_id = 1;
   NodeType node_type = 2;
@@ -52,6 +57,10 @@ message NodeInfo {
   uint64 memory_total_bytes = 7;
   uint64 disk_used_bytes = 8;
   uint64 disk_total_bytes = 9;
+
+  // Only the regular heartbeat of a data node sets it. Without it, the
+  // coordinator keeps the counts of the last heartbeat.
+  VectorCounts vector_counts = 13;
 
   reserved 4, 10, 11, 12;
   reserved "raft_address", "total_requests", "avg_latency_ms", "error_count";
@@ -93,15 +102,20 @@ message SegmentInfo {
   uint32 collection_id = 2;
   uint32 shard_id = 3;
   uint64 vector_count = 4;
+  // Each change of the content gives the segment a new random version, and a
+  // copy has the version of its source. 0 means that there was no change yet.
+  uint64 version = 9;
 
   reserved 5 to 8;
   reserved "size_bytes", "is_sealed", "created_at", "sealed_at";
 }
 
-message ReplicateSegmentRequest {
-  SegmentInfo segment_info = 1;
-  uint32 target_node_id = 2;
-  bytes segment_data = 3;  // Serialized segment data
+// A piece of a serialized segment. A segment can be larger than the limit of
+// one gRPC message, so it travels as a stream of parts.
+message SegmentPart {
+  SegmentInfo segment_info = 1;  // Only in the first part
+  uint64 total_bytes = 2;        // The size of all data, only in the first part
+  bytes data = 3;                // The next bytes of the segment
 }
 
 message ReplicateSegmentResponse {
@@ -113,14 +127,10 @@ message GetSegmentRequest {
   uint64 segment_id = 1;
 }
 
-message GetSegmentResponse {
-  SegmentInfo segment_info = 1;
-  bytes segment_data = 2;
-}
-
 message ListSegmentsRequest {
   uint32 collection_id = 1;  // 0 means all collections
-  uint32 shard_id = 2;       // 0 means all shards
+  // The shard of the collection, as in SegmentInfo. Without it, all shards.
+  optional uint32 shard_id = 2;
 }
 
 message ListSegmentsResponse {
@@ -248,10 +258,9 @@ message ExecuteShardQueryRequest {
   uint32 top_k = 4;
   string filter = 5;
   bool return_metadata = 6;
-  // The shard count of the collection. The data node searches every segment
-  // of the collection and keeps the vectors that ShardIndexForVector maps to
-  // shard_id. Must be greater than shard_id.
-  uint32 num_shards = 7;
+
+  reserved 7;
+  reserved "num_shards";
 }
 
 message SearchResult {
@@ -505,14 +514,13 @@ message PreparePromoteResponse {
 // retries on transient RPC failure are safe.
 
 message BackupShardRequest {
+  reserved 5;
+  reserved "parent_segment_ids";
+
   string backup_id = 1;
   uint32 collection_id = 2;
   uint32 shard_id = 3;
   gvdb.proto.BackupTarget target = 4;
-  // For incremental backup: list of segment_ids already captured by the
-  // parent backup. The current implementation leaves this empty (full
-  // backup every time); see BackupCollectionRequest.incremental_from.
-  repeated uint64 parent_segment_ids = 5;
 }
 
 message ShardBackupSegmentEntry {
@@ -596,9 +604,10 @@ service InternalService {
   rpc GetShardAssignments(GetShardAssignmentsRequest) returns (GetShardAssignmentsResponse);
   rpc RebalanceShards(RebalanceShardsRequest) returns (RebalanceShardsResponse);
 
-  // Segment replication (Data Node → Data Node)
-  rpc ReplicateSegment(ReplicateSegmentRequest) returns (ReplicateSegmentResponse);
-  rpc GetSegment(GetSegmentRequest) returns (GetSegmentResponse);
+  // Segment replication (Coordinator → Data Nodes). The coordinator reads the
+  // parts of a segment from one data node and writes them to another one.
+  rpc ReplicateSegment(stream SegmentPart) returns (ReplicateSegmentResponse);
+  rpc GetSegment(GetSegmentRequest) returns (stream SegmentPart);
   rpc ListSegments(ListSegmentsRequest) returns (ListSegmentsResponse);
   rpc DeleteSegment(DeleteSegmentRequest) returns (DeleteSegmentResponse);
 

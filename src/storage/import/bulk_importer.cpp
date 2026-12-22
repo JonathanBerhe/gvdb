@@ -3,15 +3,23 @@
 
 #include "storage/import/bulk_importer.h"
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <iterator>
+#include <memory>
 #include <random>
 #include <ranges>
+#include <system_error>
 #include <utility>
+#include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_cat.h"
 #include "common/logger.h"
+#include "core/status.h"
+#include "core/types.h"
 #include "storage/import/import_id.h"
 #include "storage/import/npy_reader.h"
 #include "storage/segment/batch_splitter.h"
@@ -33,10 +41,9 @@ BulkImporter::BulkImporter(std::shared_ptr<ISegmentStore> segment_store, IObject
 // Public API
 // ============================================================================
 
-absl::StatusOr<std::string> BulkImporter::StartImport(const std::string& collection_name,
-                                                      core::CollectionId collection_id,
-                                                      core::Dimension dimension,
-                                                      const std::string& source_uri) {
+absl::StatusOr<std::string> BulkImporter::StartImport(
+    const std::string& collection_name, core::CollectionId collection_id, core::Dimension dimension,
+    uint32_t num_shards, const std::string& source_uri, std::function<void()> on_imported) {
   if (!object_store_) {
     return absl::FailedPreconditionError(
         "Bulk import requires object storage (S3/MinIO). "
@@ -87,6 +94,7 @@ absl::StatusOr<std::string> BulkImporter::StartImport(const std::string& collect
   job->collection_name = collection_name;
   job->source_uri = source_uri;
   job->fingerprint = fingerprint;
+  job->on_imported = std::move(on_imported);
   job->start_time = std::chrono::steady_clock::now();
 
   {
@@ -99,8 +107,9 @@ absl::StatusOr<std::string> BulkImporter::StartImport(const std::string& collect
                                   collection_name, source_uri);
 
   // Submit to thread pool
-  import_pool_->Enqueue(
-      [this, job, collection_id, dimension]() { ExecuteImport(job, collection_id, dimension); });
+  import_pool_->Enqueue([this, job, collection_id, dimension, num_shards]() {
+    ExecuteImport(job, collection_id, dimension, num_shards);
+  });
 
   return job->id;
 }
@@ -158,66 +167,56 @@ absl::Status BulkImporter::CancelImport(const std::string& import_id) {
 // ============================================================================
 
 void BulkImporter::ExecuteImport(const std::shared_ptr<ImportJob>& job,
-                                 core::CollectionId collection_id, core::Dimension dimension) {
+                                 core::CollectionId collection_id, core::Dimension dimension,
+                                 uint32_t num_shards) {
   // active_imports_ already incremented in StartImport
   job->state.store(ImportState::RUNNING);
 
-  std::string temp_path;
-  absl::Status status;
-
-  // Download file from S3
-  auto s3_key = ParseS3Uri(job->source_uri);
-  if (!s3_key.ok()) {
-    job->SetError(std::string(s3_key.status().message()));
-    job->state.store(ImportState::FAILED);
-    active_imports_.fetch_sub(1);
-    return;
-  }
-
-  auto download_result = DownloadToTemp(*s3_key, job->id);
-  if (!download_result.ok()) {
-    job->SetError(std::string(download_result.status().message()));
-    job->state.store(ImportState::FAILED);
-    active_imports_.fetch_sub(1);
-    return;
-  }
-  temp_path = *download_result;
-
-  // Check cancellation after download
-  if (job->cancelled.load()) {
-    CleanupOnFailure(job, temp_path);
-    job->state.store(ImportState::CANCELLED);
-    active_imports_.fetch_sub(1);
-    return;
-  }
-
-  status = ImportNpy(job, temp_path, collection_id, dimension);
-
-  // Clean up temp file
-  std::error_code ec;
-  std::filesystem::remove(temp_path, ec);
-
-  if (job->cancelled.load()) {
-    CleanupOnFailure(job, "");  // temp already removed
-    job->state.store(ImportState::CANCELLED);
-  } else if (!status.ok()) {
-    job->SetError(std::string(status.message()));
-    CleanupOnFailure(job, "");
-    job->state.store(ImportState::FAILED);
-  } else {
+  const auto status = DownloadAndImport(job, collection_id, dimension, num_shards);
+  if (status.ok()) {
     job->state.store(ImportState::COMPLETED);
     common::Logger::Instance().Info("Bulk import job {} completed: {} vectors in {} segments",
                                     job->id, job->imported_vectors.load(),
                                     job->segments_created.load());
+  } else {
+    job->imported_vectors.store(0);
+    job->segments_created.store(0);
+    if (absl::IsCancelled(status)) {
+      job->state.store(ImportState::CANCELLED);
+    } else {
+      job->SetError(std::string(status.message()));
+      job->state.store(ImportState::FAILED);
+    }
+    common::Logger::Instance().Warn("Bulk import job {} did not finish: {}", job->id,
+                                    status.message());
   }
 
+  job->on_imported = nullptr;
   active_imports_.fetch_sub(1);
+}
+
+absl::Status BulkImporter::DownloadAndImport(const std::shared_ptr<ImportJob>& job,
+                                             core::CollectionId collection_id,
+                                             core::Dimension dimension, uint32_t num_shards) {
+  ASSIGN_OR_RETURN(const auto s3_key, ParseS3Uri(job->source_uri));
+  // Job IDs are unique.
+  const std::string temp_path = temp_dir_ + "/import_" + job->id;
+  const absl::Cleanup remove_file = [&] {
+    std::error_code ec;
+    std::filesystem::remove(temp_path, ec);
+  };
+  if (const auto status = object_store_->GetObjectToFile(s3_key, temp_path); !status.ok()) {
+    return absl::InternalError(
+        absl::StrCat("Failed to download from S3 key '", s3_key, "': ", status.message()));
+  }
+  if (job->cancelled.load()) return absl::CancelledError("Import cancelled by user");
+  return ImportNpy(job, temp_path, collection_id, dimension, num_shards);
 }
 
 absl::Status BulkImporter::ImportNpy(const std::shared_ptr<ImportJob>& job,
                                      const std::string& local_path,
-                                     core::CollectionId collection_id,
-                                     core::Dimension expected_dim) {
+                                     core::CollectionId collection_id, core::Dimension expected_dim,
+                                     uint32_t num_shards) {
   // Parse header
   auto header_result = NpyReader::ReadHeader(local_path);
   if (!header_result.ok()) {
@@ -236,6 +235,7 @@ absl::Status BulkImporter::ImportNpy(const std::shared_ptr<ImportJob>& job,
   }
 
   job->total_vectors.store(header.num_vectors);
+  ShardSegments segments(num_shards);
 
   // Import in batches
   size_t start_row = 0;
@@ -258,73 +258,69 @@ absl::Status BulkImporter::ImportNpy(const std::shared_ptr<ImportJob>& job,
 
     if (chunk.empty()) break;
 
-    // Separate IDs and vectors for AddVectors
-    std::vector<core::VectorId> ids;
-    std::vector<core::Vector> vectors;
-    ids.reserve(chunk.size());
-    vectors.reserve(chunk.size());
+    // A segment holds the vectors of one shard.
+    struct ShardRows {
+      std::vector<core::VectorId> ids;
+      std::vector<core::Vector> vectors;
+    };
+    std::vector<ShardRows> shards(num_shards);
     for (auto& [id, vec] : chunk) {
-      ids.push_back(id);
-      vectors.push_back(std::move(vec));
+      auto& rows = shards[core::ShardIndexForVector(core::ToUInt64(id), num_shards)];
+      rows.ids.push_back(id);
+      rows.vectors.push_back(std::move(vec));
     }
-
-    // Split the chunk so every range fits an empty segment; a chunk larger
-    // than the segment size cap can never fit no matter how often the store
-    // rotates.
-    const auto item_costs =
-        vectors | std::views::transform(&core::Vector::byte_size) | std::ranges::to<std::vector>();
-    auto ranges_or = SplitBatchBySize(item_costs, segment_store_->GetMaxSegmentSize());
-    if (!ranges_or.ok()) {
-      return ranges_or.status();
-    }
-
-    const bool single_range = ranges_or->size() == 1;
-    for (const auto& [begin, end] : *ranges_or) {
-      size_t range_bytes = 0;
-      for (size_t j = begin; j < end; ++j) range_bytes += item_costs[j];
-      // Only materialize slices when the chunk actually split; the common
-      // case writes the whole chunk without copying.
-      std::vector<core::Vector> sliced_vectors;
-      std::vector<core::VectorId> sliced_ids;
-      if (!single_range) {
-        sliced_vectors.assign(vectors.begin() + begin, vectors.begin() + end);
-        sliced_ids.assign(ids.begin() + begin, ids.begin() + end);
-      }
-      const auto& range_vectors = single_range ? vectors : sliced_vectors;
-      const auto& range_ids = single_range ? ids : sliced_ids;
-
-      // Get writable segment (auto-rotates when full)
-      auto* segment = segment_store_->GetWritableSegment(collection_id, range_bytes);
-      if (!segment) {
-        return absl::InternalError("Failed to get writable segment for collection");
-      }
-
-      // Track new segments
-      auto seg_id = segment->GetId();
-      job->AddSegment(seg_id);
-
-      // Add vectors to segment
-      auto add_status = segment->AddVectors(range_vectors, range_ids);
-      if (!add_status.ok()) {
-        // Segment might have filled up concurrently: rotate and retry once
-        segment = segment_store_->GetWritableSegment(collection_id, range_bytes);
-        if (!segment) {
-          return absl::InternalError("Failed to get writable segment after rotation");
-        }
-        seg_id = segment->GetId();
-        job->AddSegment(seg_id);
-        add_status = segment->AddVectors(range_vectors, range_ids);
-        if (!add_status.ok()) {
-          return add_status;
-        }
-      }
+    for (uint32_t shard_index = 0; shard_index < num_shards; ++shard_index) {
+      const auto& rows = shards[shard_index];
+      RETURN_IF_ERROR(WriteShard(job, collection_id, shard_index, rows.vectors, rows.ids,
+                                 segments[shard_index]));
     }
 
     job->imported_vectors.fetch_add(chunk.size());
     start_row += chunk.size();
     next_id += chunk.size();
   }
+  if (job->cancelled.load()) return absl::CancelledError("Import cancelled by user");
 
+  std::vector<std::unique_ptr<Segment>> all;
+  for (auto& shard : segments) std::ranges::move(shard, std::back_inserter(all));
+  RETURN_IF_ERROR(segment_store_->AddSegments(std::move(all)));
+  if (job->on_imported) job->on_imported();
+  return absl::OkStatus();
+}
+
+absl::Status BulkImporter::WriteShard(const std::shared_ptr<ImportJob>& job,
+                                      core::CollectionId collection_id, uint32_t shard_index,
+                                      const std::vector<core::Vector>& vectors,
+                                      const std::vector<core::VectorId>& ids,
+                                      std::vector<std::unique_ptr<Segment>>& segments) {
+  // Split the rows so every range fits an empty segment.
+  const auto item_costs =
+      vectors | std::views::transform(&core::Vector::byte_size) | std::ranges::to<std::vector>();
+  ASSIGN_OR_RETURN(const auto ranges,
+                   SplitBatchBySize(item_costs, segment_store_->GetMaxSegmentSize()));
+
+  const bool single_range = ranges.size() == 1;
+  for (const auto& [begin, end] : ranges) {
+    size_t range_bytes = 0;
+    for (size_t j = begin; j < end; ++j) range_bytes += item_costs[j];
+    // Only materialize slices when the rows actually split; the common case
+    // writes them without copying.
+    std::vector<core::Vector> sliced_vectors;
+    std::vector<core::VectorId> sliced_ids;
+    if (!single_range) {
+      sliced_vectors.assign(vectors.begin() + begin, vectors.begin() + end);
+      sliced_ids.assign(ids.begin() + begin, ids.begin() + end);
+    }
+    const auto& range_vectors = single_range ? vectors : sliced_vectors;
+    const auto& range_ids = single_range ? ids : sliced_ids;
+
+    if (segments.empty() || !segments.back()->CanFit(range_bytes)) {
+      ASSIGN_OR_RETURN(auto segment, segment_store_->MakeSegment(collection_id, shard_index));
+      segments.push_back(std::move(segment));
+      job->segments_created.fetch_add(1);
+    }
+    RETURN_IF_ERROR(segments.back()->AddVectors(range_vectors, range_ids));
+  }
   return absl::OkStatus();
 }
 
@@ -353,20 +349,6 @@ absl::StatusOr<std::string> BulkImporter::ParseS3Uri(const std::string& uri) {
   return path.substr(slash_pos + 1);
 }
 
-absl::StatusOr<std::string> BulkImporter::DownloadToTemp(const std::string& s3_key,
-                                                         const std::string& job_id) {
-  // Use job_id for unique temp file path (job IDs are already unique)
-  auto temp_path = temp_dir_ + "/import_" + job_id;
-
-  auto status = object_store_->GetObjectToFile(s3_key, temp_path);
-  if (!status.ok()) {
-    return absl::InternalError(
-        absl::StrCat("Failed to download from S3 key '", s3_key, "': ", status.message()));
-  }
-
-  return temp_path;
-}
-
 std::string BulkImporter::GenerateImportId(const std::string& collection_name) {
   auto now = std::chrono::system_clock::now().time_since_epoch();
   auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now).count();
@@ -392,35 +374,6 @@ std::string BulkImporter::ComputeFingerprint(const std::string& source_uri,
   hash_bytes("|");
   hash_bytes(collection_name);
   return std::to_string(hash);
-}
-
-void BulkImporter::CleanupOnFailure(const std::shared_ptr<ImportJob>& job,
-                                    const std::string& temp_path) {
-  // Remove temp file
-  if (!temp_path.empty()) {
-    std::error_code ec;
-    std::filesystem::remove(temp_path, ec);
-  }
-
-  // Drop partially-created segments
-  std::vector<core::SegmentId> segments;
-  {
-    std::scoped_lock lock(job->segments_mutex);
-    segments = job->created_segment_ids;
-  }
-
-  for (auto seg_id : segments) {
-    auto status = segment_store_->DropSegment(seg_id, true);
-    if (!status.ok()) {
-      common::Logger::Instance().Warn("Failed to cleanup segment {} during import failure: {}",
-                                      core::ToUInt32(seg_id), status.message());
-    }
-  }
-
-  if (!segments.empty()) {
-    common::Logger::Instance().Info("Cleaned up {} segments for failed import job {}",
-                                    segments.size(), job->id);
-  }
 }
 
 }  // namespace gvdb::storage

@@ -21,6 +21,7 @@
 #include "auth/auth_context.h"
 #include "auth/rbac.h"
 #include "compute/query_executor.h"
+#include "core/types.h"
 #include "index/index_factory.h"
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/vectordb_service.h"
@@ -140,10 +141,11 @@ class BackupServiceFixtureBase {
     // test_dir_ is the first member, so it removes the folder last.
   }
 
-  void CreateCollection(const std::string& name) {
+  void CreateCollection(const std::string& name, uint32_t num_shards = 1) {
     grpc::ServerContext context;
     proto::CreateCollectionRequest request;
     request.set_collection_name(name);
+    request.set_num_shards(num_shards);
     request.set_dimension(kDim);
     request.set_metric(proto::CreateCollectionRequest::L2);
     request.set_index_type(proto::CreateCollectionRequest::FLAT);
@@ -414,6 +416,25 @@ TEST_CASE_FIXTURE(BackupServiceTest, "LocalTargetBackupDropRestoreAndSearch") {
       path + "/backups/" + backup.backup_id() + "/backup.manifest.json";
   CHECK_EQ(backup.manifest_uri(), "file://" + manifest_file);
   CHECK(fs::is_regular_file(manifest_file));
+}
+
+TEST_CASE_FIXTURE(BackupServiceTest, "A single node backs up and restores every shard") {
+  CreateCollection(kSource, /*num_shards=*/2);
+  InsertVectors(kSource);
+
+  proto::BackupCollectionResponse backup;
+  REQUIRE(Backup(kSource, S3Target(), &backup).ok());
+  const auto backed_up = WaitForBackup(backup.backup_id());
+  REQUIRE_EQ(backed_up.state(), proto::BACKUP_COMPLETED);
+  CHECK_EQ(backed_up.shards_completed(), 2);
+
+  proto::RestoreCollectionResponse restore;
+  REQUIRE(Restore(S3Target(), backup.backup_id(), kRestored, /*overwrite=*/false, &restore).ok());
+  const auto done = WaitForRestore(restore.restore_id());
+  INFO("restore error: " << done.error_message());
+  REQUIRE_EQ(done.state(), proto::BACKUP_COMPLETED);
+  CHECK_EQ(done.shards_completed(), 2);
+  CheckHoldsInsertedVectors(kRestored);
 }
 
 // ============================================================================

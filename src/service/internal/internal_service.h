@@ -82,16 +82,16 @@ class InternalService final : public proto::internal::InternalService::Service {
                                proto::internal::RebalanceShardsResponse* response) override;
 
   // =========================================================================
-  // Segment Replication (Data Node → Data Node)
+  // Segment Replication (Coordinator → Data Nodes)
   // =========================================================================
 
   grpc::Status ReplicateSegment(grpc::ServerContext* context,
-                                const proto::internal::ReplicateSegmentRequest* request,
+                                grpc::ServerReader<proto::internal::SegmentPart>* reader,
                                 proto::internal::ReplicateSegmentResponse* response) override;
 
   grpc::Status GetSegment(grpc::ServerContext* context,
                           const proto::internal::GetSegmentRequest* request,
-                          proto::internal::GetSegmentResponse* response) override;
+                          grpc::ServerWriter<proto::internal::SegmentPart>* writer) override;
 
   grpc::Status ListSegments(grpc::ServerContext* context,
                             const proto::internal::ListSegmentsRequest* request,
@@ -198,6 +198,10 @@ class InternalService final : public proto::internal::InternalService::Service {
                               proto::internal::UnfreezeWritesResponse* response) override;
 
  private:
+  // Puts a copy of a segment into the store, and on the disk. Refuses it when
+  // this node is the primary of the shard.
+  absl::Status InstallCopy(std::unique_ptr<storage::Segment> segment);
+
   std::shared_ptr<cluster::ShardManager> shard_manager_;
   std::shared_ptr<storage::ISegmentStore> segment_store_;
   std::shared_ptr<compute::QueryExecutor> query_executor_;

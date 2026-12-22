@@ -42,6 +42,7 @@ jobs:
               - 'cmake/**'
               - 'tools/ci/**'
               - 'Makefile'
+              - '**/.clang-tidy'
               - '.github/workflows/ci.yml'
               # The SDK integration tests download this job's
               # gvdb-server artifact, so SDK-only changes also need the
@@ -156,8 +157,8 @@ jobs:
 
   # macOS with Apple clang, Apple's libc++ and the Metal backend. The Linux
   # jobs use Clang 22 and LLVM's libc++, so code that only one of the two
-  # toolchains accepts fails in one of them. Tests with the gpu label need a
-  # Metal device, which the hosted runner does not have.
+  # toolchains accepts fails in one of them. The virtual Metal device of the
+  # hosted runner is enough for the GPU tests.
   build-and-test-macos:
     runs-on: macos-15
     timeout-minutes: 120
@@ -178,6 +179,8 @@ jobs:
               - 'CMakeLists.txt'
               - 'CMakePresets.json'
               - 'cmake/**'
+              - 'Makefile'
+              - '**/.clang-tidy'
               - '.github/workflows/ci.yml'
 
       - name: Install dependencies
@@ -237,7 +240,23 @@ jobs:
 
       - name: Test
         if: steps.filter.outputs.cpp == 'true'
-        run: ctest --preset metal --parallel "$(sysctl -n hw.ncpu)" -LE gpu
+        env:
+          GVDB_TEST_REQUIRE_METAL: 1
+        run: ctest --preset metal --parallel "$(sysctl -n hw.ncpu)"
+
+      # The Linux job runs clang-tidy on every file that it compiles. This
+      # step runs it on the files with code that only a Metal build compiles.
+      # Apple's compiler finds the macOS SDK on its own, but clang-tidy of
+      # Homebrew needs its path.
+      - name: Run clang-tidy on the Metal code
+        if: steps.filter.outputs.cpp == 'true'
+        run: |
+          v=$(sed -n 's/^set(GVDB_LLVM_VERSION \([0-9][0-9]*\).*/\1/p' cmake/toolchains/linux-clang-libcxx.cmake)
+          brew install "llvm@$v"
+          bin="$(brew --prefix "llvm@$v")/bin"
+          files=$(grep -rlE 'GVDB_HAS_METAL|index/metal/' src test --include='*.cpp' --include='*.mm' | paste -sd '|' -)
+          make tidy PRESET=metal TIDY_FILES="($files)" \
+            RUN_CLANG_TIDY="$bin/run-clang-tidy -clang-tidy-binary $bin/clang-tidy -extra-arg=-isysroot$(xcrun --show-sdk-path)"
 
       - name: Skip notice
         if: steps.filter.outputs.cpp == 'false'
@@ -645,6 +664,20 @@ jobs:
       - name: Vet
         if: steps.filter.outputs.operator == 'true'
         run: cd operator && go vet ./...
+
+      # The CRDs, the role and the deepcopy code are generated and checked in,
+      # and the Helm chart holds copies of the CRDs and of the role. The
+      # operator stops when the cluster has no CRD for a kind that it watches.
+      - name: Generated manifests are up to date
+        if: steps.filter.outputs.operator == 'true'
+        run: |
+          make -C operator manifests generate
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --short
+            git diff
+            echo "ERROR: run 'make -C operator manifests generate' and commit the result"
+            exit 1
+          fi
 
       - name: Unit tests (render + controller pure logic)
         if: steps.filter.outputs.operator == 'true'

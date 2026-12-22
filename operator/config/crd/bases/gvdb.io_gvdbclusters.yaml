@@ -445,13 +445,6 @@ spec:
               dataNode:
                 description: dataNode is the segment-storage workload.
                 properties:
-                  memoryLimitGb:
-                    default: 4
-                    description: memoryLimitGb is the in-process memory ceiling for
-                      segment caches (GiB).
-                    format: int32
-                    minimum: 1
-                    type: integer
                   podAntiAffinity:
                     description: podAntiAffinity configures pod anti-affinity.
                     properties:
@@ -1200,13 +1193,6 @@ spec:
               queryNode:
                 description: queryNode is the query-cache fan-out workload.
                 properties:
-                  memoryLimitGb:
-                    default: 4
-                    description: memoryLimitGb is the in-process memory ceiling for
-                      the query cache (GiB).
-                    format: int32
-                    minimum: 1
-                    type: integer
                   podAntiAffinity:
                     description: podAntiAffinity configures pod anti-affinity.
                     properties:

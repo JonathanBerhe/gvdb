@@ -62,8 +62,8 @@ float Segment::ComputeDistance(const core::Vector& a, const core::Vector& b) con
   }
 }
 
-absl::StatusOr<core::SearchResult> Segment::BruteForceSearchUnlocked(
-    const core::Vector& query, int k, const core::ShardScope* shard) const {
+absl::StatusOr<core::SearchResult> Segment::BruteForceSearchUnlocked(const core::Vector& query,
+                                                                     int k) const {
   if (vectors_.empty()) {
     return core::SearchResult{};
   }
@@ -73,8 +73,7 @@ absl::StatusOr<core::SearchResult> Segment::BruteForceSearchUnlocked(
 
   int64_t now = NowEpochSeconds();
   for (size_t i = 0; i < vectors_.size(); ++i) {
-    const uint64_t id = core::ToUInt64(vector_ids_[i]);
-    if (IsExpired(id, now) || (shard && !shard->Contains(id))) continue;
+    if (IsExpired(core::ToUInt64(vector_ids_[i]), now)) continue;
     float distance = ComputeDistance(query, vectors_[i]);
     results.emplace_back(vector_ids_[i], distance);
   }
@@ -99,13 +98,12 @@ absl::Status Segment::CheckQueryDimension(const core::Vector& query) const {
   return absl::OkStatus();
 }
 
-absl::StatusOr<core::SearchResult> Segment::Search(const core::Vector& query, int k,
-                                                   const core::ShardScope* shard) const {
+absl::StatusOr<core::SearchResult> Segment::Search(const core::Vector& query, int k) const {
   RETURN_IF_ERROR(CheckQueryDimension(query));
   std::shared_lock lock(mutex_);
 
   if (state_ == core::SegmentState::GROWING) {
-    return BruteForceSearchUnlocked(query, k, shard);
+    return BruteForceSearchUnlocked(query, k);
   }
 
   if (state_ != core::SegmentState::SEALED && state_ != core::SegmentState::FLUSHED) {
@@ -118,15 +116,12 @@ absl::StatusOr<core::SearchResult> Segment::Search(const core::Vector& query, in
         absl::StrCat("Segment ", core::ToUInt32(id_), " has no index"));
   }
 
-  // Over-fetch to make up for the expired entries, and the entries of other
-  // shards, that the search drops.
+  // Over-fetch to make up for the expired entries that the search drops.
   const int64_t now = NowEpochSeconds();
   return SearchKeeping(
       k, k * 2, static_cast<int>(index_->GetVectorCount()),
       [&](int fetch) { return index_->Search(query, fetch); },
-      [this, now, shard](uint64_t id) {
-        return !IsExpired(id, now) && (!shard || shard->Contains(id));
-      });
+      [this, now](uint64_t id) { return !IsExpired(id, now); });
 }
 
 // ========== Build Sparse Index ==========
@@ -226,8 +221,7 @@ absl::StatusOr<core::SearchResult> Segment::SearchRangeWithFilter(const core::Ve
 }
 
 absl::StatusOr<core::SearchResult> Segment::SearchWithFilter(const core::Vector& query, int k,
-                                                             const core::FilterNode& filter,
-                                                             const core::ShardScope* shard) const {
+                                                             const core::FilterNode& filter) const {
   RETURN_IF_ERROR(CheckQueryDimension(query));
   std::shared_lock lock(mutex_);
 
@@ -251,7 +245,7 @@ absl::StatusOr<core::SearchResult> Segment::SearchWithFilter(const core::Vector&
     for (size_t i = 0; i < vectors_.size(); ++i) {
       uint64_t id_uint = core::ToUInt64(vector_ids_[i]);
 
-      if (IsExpired(id_uint, now) || (shard && !shard->Contains(id_uint))) continue;
+      if (IsExpired(id_uint, now)) continue;
 
       // Fast path: scalar index pre-filter
       if (indexed_candidates) {
@@ -309,7 +303,7 @@ absl::StatusOr<core::SearchResult> Segment::SearchWithFilter(const core::Vector&
       k, k * 10, static_cast<int>(index_->GetVectorCount()),
       [&](int fetch) { return index_->Search(query, fetch); },
       [&](uint64_t id) {
-        if (IsExpired(id, now) || (shard && !shard->Contains(id))) return false;
+        if (IsExpired(id, now)) return false;
         // Fast path: check scalar index first
         if (indexed_candidates && !indexed_candidates->contains(id)) return false;
         // Full filter evaluation (for partial index coverage or unindexed predicates)

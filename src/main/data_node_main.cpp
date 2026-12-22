@@ -40,7 +40,6 @@ struct Args {
   std::string data_dir = "/tmp/gvdb/data_node";
   std::string config_file;
   std::vector<std::string> coordinator_addresses;
-  size_t memory_limit_gb = 8;
   // How long shutdown waits for the coordinator to move the shards off this
   // node. In Kubernetes, terminationGracePeriodSeconds bounds it.
   int drain_wait_seconds = 15;
@@ -59,7 +58,8 @@ absl::Status Run(const Args& args) {
 
   ASSIGN_OR_RETURN(server::SegmentStoreParts storage,
                    server::BuildSegmentStore(config.storage, args.data_dir,
-                                             server::ObjectStoreFailure::kLocalOnly));
+                                             server::ObjectStoreFailure::kLocalOnly,
+                                             "node-" + std::to_string(args.node_id)));
   auto segment_store = storage.segment_store;
   auto bulk_importer = server::MakeBulkImporter(storage, args.data_dir);
   auto data_node =
@@ -124,13 +124,12 @@ absl::Status Run(const Args& args) {
                           "gRPC Service: " + args.bind_address,
                           "Metrics: http://0.0.0.0:" + std::to_string(metrics_port) + "/metrics",
                           "Data Directory: " + args.data_dir,
-                          "Memory Limit: " + std::to_string(args.memory_limit_gb) + " GB",
                       });
 
-  auto heartbeat =
-      server::StartHeartbeat(args.coordinator_addresses, internal_tls, args.node_id,
-                             args.bind_address, args.advertise_address,
-                             proto::internal::NodeType::NODE_TYPE_DATA_NODE, &primary_term_tracker);
+  auto heartbeat = server::StartHeartbeat(args.coordinator_addresses, internal_tls, args.node_id,
+                                          args.bind_address, args.advertise_address,
+                                          proto::internal::NodeType::NODE_TYPE_DATA_NODE,
+                                          &primary_term_tracker, segment_store);
   server::WaitForShutdown();
 
   // Tell the coordinator that this node drains, so it stops routing new
@@ -169,8 +168,6 @@ int main(int argc, char** argv) {
                 &args.coordinator_addresses);
   flags.AddString("--config", "FILE", "YAML config file (for S3/MinIO settings)",
                   &args.config_file);
-  flags.AddSize("--memory-limit-gb", "SIZE", "Memory limit in GB (default: 8)",
-                &args.memory_limit_gb);
   flags.AddInt("--drain-wait-seconds", "SEC",
                "Max seconds to wait for shard drain on shutdown (default: 15)",
                &args.drain_wait_seconds);

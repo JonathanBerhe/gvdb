@@ -37,6 +37,9 @@ class SegmentCache {
   // Touch a segment to update its LRU position (most recently used)
   void Touch(core::SegmentId id);
 
+  // Forgets a segment, so that it is never evicted. Its files stay.
+  void Remove(core::SegmentId id);
+
   // Evict least-recently-used segments to free at least needed_bytes.
   // Returns the IDs of evicted segments.
   [[nodiscard]] absl::StatusOr<std::vector<core::SegmentId>> Evict(size_t needed_bytes);

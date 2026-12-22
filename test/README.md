@@ -43,7 +43,7 @@ A contract is a set of cases that every implementation of an interface must pass
 | `index/` | `index_test.cpp`, `sparse_index_test.cpp`, `turboquant_test.cpp` | FLAT, HNSW, IVF, sparse and TurboQuant indexes |
 | `storage/` | `storage_test.cpp`, `object_store_test.cpp`, `segment_cache_test.cpp`, `segment_manifest_test.cpp`, `tiered_segment_manager_test.cpp`, `segment_store_contract_test.cpp`, `bulk_import_test.cpp`, `backup_manifest_test.cpp`, `backup_manager_test.cpp` | Segment lifecycle and persistence, object store contract (in-memory, filesystem), `CreateObjectStore`, segment cache, tiered storage, segment store contract (`SegmentManager`, `TieredSegmentManager`), bulk import, backup and restore engines |
 | `compute/` | `compute_test.cpp` | Parallel query execution |
-| `cluster/` | `cluster_simple_test.cpp`, `node_registry_test.cpp`, `coordinator_backup_test.cpp`, `internal_client_test.cpp`, `data_node_test.cpp`, `query_node_test.cpp`, `primary_term_tracker_test.cpp`, `shard_write_gate_test.cpp` | ShardManager, Coordinator, node registry, backup fan-out, gRPC client, data and query nodes, primary terms, write fence |
+| `cluster/` | `cluster_simple_test.cpp`, `node_registry_test.cpp`, `coordinator_backup_test.cpp`, `internal_client_test.cpp`, `data_node_test.cpp`, `primary_term_tracker_test.cpp`, `shard_write_gate_test.cpp` | ShardManager, Coordinator, node registry, backup fan-out, gRPC client, data node, primary terms, write fence |
 | `consensus/` | `consensus_test.cpp`, `consensus_persistence_test.cpp` | Timestamp oracle, Raft peer parsing, single-node Raft, RocksDB log store |
 | `rpc/` | `auth_processor_test.cpp`, `audit_interceptor_test.cpp`, `replica_fallback_test.cpp`, `dns_channel_args_test.cpp` | API key authentication by RPC and collection, audit log, replica fallback, DNS channel arguments |
 | `service/` | `network_test.cpp`, `vectordb_service_*_test.cpp`, `collection_resolver_test.cpp`, `collection_metadata_cache_test.cpp`, `internal_service_*_test.cpp`, `proxy_service_test.cpp`, `write_path_test.cpp`, `read_path_test.cpp` | Proto conversions, VectorDBService on the single node and in distributed mode, CoordinatorService (collection operations shared by both in `vectordb_service_modes_test.cpp`), resolver contract (local, coordinator), the write gate, query counters and paging without a server, metadata cache, InternalService RPCs, proxy routing |
@@ -54,7 +54,7 @@ Four binaries stay outside this scheme, because they need special hardware or a 
 | Binary | File | Runs when |
 |--------|------|-----------|
 | `cuda_smoke_tests` | `index/cuda_smoke_test.cpp` | The build has CUDA (label `gpu`) |
-| `metal_distance_tests` | `index/metal_distance_test.cpp` | The build has Metal (label `gpu`) |
+| `metal_distance_tests` | `index/metal_distance_test.cpp` | The build has Metal (label `gpu`). Without a Metal device the test is skipped, or fails if `GVDB_TEST_REQUIRE_METAL` is set |
 | `object_store_s3_tests` | `storage/object_store_s3_test.cpp` | `GVDB_TEST_S3_ENDPOINT` is set, see `make test-s3` |
 | `object_store_gcs_tests` | `storage/object_store_gcs_test.cpp` | `GVDB_TEST_GCS_ENDPOINT` is set |
 

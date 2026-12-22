@@ -49,11 +49,13 @@ void RemoveSelfFromRaft(const consensus::RaftNode& raft, int node_id,
 // Starts the heartbeat to the first address in `coordinators`, or returns
 // null when the list is empty. The heartbeat advertises `advertise_address`,
 // or `bind_address` when `advertise_address` is empty. A non-null `tracker`
-// gets the shard primaries from each heartbeat response.
+// gets the shard primaries from each heartbeat response. With a non-null
+// `segment_store`, the heartbeats also carry the vector counts of the node.
 std::unique_ptr<cluster::HeartbeatSender> StartHeartbeat(
     const std::vector<std::string>& coordinators, std::shared_ptr<const rpc::InternalTls> tls,
     int node_id, const std::string& bind_address, const std::string& advertise_address,
-    proto::internal::NodeType node_type, cluster::PrimaryTermTracker* tracker = nullptr);
+    proto::internal::NodeType node_type, cluster::PrimaryTermTracker* tracker = nullptr,
+    std::shared_ptr<const storage::ISegmentStore> segment_store = nullptr);
 
 // Polls the coordinator until no shard is assigned to `node_id` any more,
 // or until `timeout` passes. A data node calls it during shutdown and keeps

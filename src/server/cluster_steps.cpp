@@ -93,11 +93,13 @@ void RemoveSelfFromRaft(const consensus::RaftNode& raft, int node_id,
 std::unique_ptr<cluster::HeartbeatSender> StartHeartbeat(
     const std::vector<std::string>& coordinators, std::shared_ptr<const rpc::InternalTls> tls,
     int node_id, const std::string& bind_address, const std::string& advertise_address,
-    proto::internal::NodeType node_type, cluster::PrimaryTermTracker* tracker) {
+    proto::internal::NodeType node_type, cluster::PrimaryTermTracker* tracker,
+    std::shared_ptr<const storage::ISegmentStore> segment_store) {
   if (coordinators.empty()) return nullptr;
   const std::string& address = advertise_address.empty() ? bind_address : advertise_address;
   auto heartbeat = std::make_unique<cluster::HeartbeatSender>(
-      coordinators[0], std::move(tls), node_id, address, node_type, ShutdownFlag(), tracker);
+      coordinators[0], std::move(tls), node_id, address, node_type, ShutdownFlag(), tracker,
+      std::move(segment_store));
   heartbeat->Start();
   return heartbeat;
 }

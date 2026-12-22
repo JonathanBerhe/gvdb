@@ -9,9 +9,16 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <filesystem>
+#include <iterator>
+#include <memory>
+#include <ranges>
+#include <string>
 #include <vector>
 
+#include "core/config.h"
 #include "core/types.h"
 #include "core/vector.h"
 #include "index/index_factory.h"
@@ -21,6 +28,7 @@
 #include "storage/objstore/object_store.h"
 #include "storage/segment/segment_manager.h"
 #include "support/temp_dir.h"
+#include "support/vectors.h"
 #include "support/wait.h"
 
 namespace {
@@ -78,6 +86,14 @@ struct BackupFixture {
     object_store = std::make_unique<InMemoryObjectStore>();
   }
 
+  // Adds the vectors with the ids `first` to `first + n - 1` to a segment.
+  void WriteIds(core::SegmentId segment, uint64_t first, size_t n) {
+    REQUIRE(store
+                ->WriteVectors(segment, gvdb::test::RandomVectors(n, dimension, first),
+                               gvdb::test::SequentialIds(n, first))
+                .ok());
+  }
+
   // Seed a growing segment with `n` deterministic vectors.
   core::SegmentId SeedGrowingSegment(size_t n) {
     auto sid_or = store->CreateSegment(collection_id, dimension, metric);
@@ -132,10 +148,8 @@ TEST_SUITE("BackupManager") {
     SeedGrowingSegment(3);
 
     BackupManager mgr(MakeBackupOptions());
-    auto id_or =
-        mgr.StartBackupSingleShard("products", collection_id, dimension, metric, index_type,
-                                   /*num_shards=*/1, /*replication_factor=*/1, core::MakeShardId(0),
-                                   /*primary_term=*/1, MakeS3Target("bk"), store, "bk-fixed");
+    auto id_or = mgr.StartBackupLocal("products", collection_id, dimension, metric, index_type,
+                                      /*num_shards=*/1, MakeS3Target("bk"), store, "bk-fixed");
     REQUIRE(id_or.ok());
     CHECK_EQ(*id_or, "bk-fixed");
 
@@ -172,10 +186,8 @@ TEST_SUITE("BackupManager") {
     // Enough vectors that the backup runs while the test reads its status.
     SeedGrowingSegment(20000);
     BackupManager mgr(MakeBackupOptions());
-    auto id_or =
-        mgr.StartBackupSingleShard("products", collection_id, dimension, metric, index_type,
-                                   /*num_shards=*/1, /*replication_factor=*/1, core::MakeShardId(0),
-                                   /*primary_term=*/1, MakeS3Target("bk"), store, "bk-polled");
+    auto id_or = mgr.StartBackupLocal("products", collection_id, dimension, metric, index_type,
+                                      /*num_shards=*/1, MakeS3Target("bk"), store, "bk-polled");
     REQUIRE(id_or.ok());
 
     std::string manifest_uri;
@@ -194,16 +206,14 @@ TEST_SUITE("BackupManager") {
     SeedGrowingSegment(2);
 
     BackupManager mgr(MakeBackupOptions());
-    auto first =
-        mgr.StartBackupSingleShard("c", collection_id, dimension, metric, index_type, 1, 1,
-                                   core::MakeShardId(0), 1, MakeS3Target(), store, "bk-same");
+    auto first = mgr.StartBackupLocal("c", collection_id, dimension, metric, index_type, 1,
+                                      MakeS3Target(), store, "bk-same");
     REQUIRE(first.ok());
     REQUIRE_EQ(WaitForBackup(mgr, *first), BackupState::COMPLETED);
 
     // Second call with the same requested id must not start a fresh run.
-    auto second =
-        mgr.StartBackupSingleShard("c", collection_id, dimension, metric, index_type, 1, 1,
-                                   core::MakeShardId(0), 1, MakeS3Target(), store, "bk-same");
+    auto second = mgr.StartBackupLocal("c", collection_id, dimension, metric, index_type, 1,
+                                       MakeS3Target(), store, "bk-same");
     REQUIRE(second.ok());
     CHECK_EQ(*first, *second);
     // Same status reported (no FAILED transition from re-queue).
@@ -216,8 +226,8 @@ TEST_SUITE("BackupManager") {
     SeedGrowingSegment(1);
     BackupManager mgr(MakeBackupOptions());
     BackupTarget unset;
-    auto r = mgr.StartBackupSingleShard("c", collection_id, dimension, metric, index_type, 1, 1,
-                                        core::MakeShardId(0), 1, unset, store);
+    auto r =
+        mgr.StartBackupLocal("c", collection_id, dimension, metric, index_type, 1, unset, store);
     CHECK_FALSE(r.ok());
   }
 
@@ -225,8 +235,8 @@ TEST_SUITE("BackupManager") {
     SeedGrowingSegment(1);
     BackupManager mgr(MakeBackupOptions());
     BackupTarget wrong{S3BackupTarget{"other-bucket", "p"}};
-    auto r = mgr.StartBackupSingleShard("c", collection_id, dimension, metric, index_type, 1, 1,
-                                        core::MakeShardId(0), 1, wrong, store);
+    auto r =
+        mgr.StartBackupLocal("c", collection_id, dimension, metric, index_type, 1, wrong, store);
     CHECK_FALSE(r.ok());
   }
 
@@ -243,8 +253,8 @@ TEST_SUITE("BackupManager") {
     fs::create_directories(opts.local_root_allowlist);
     BackupManager mgr(std::move(opts));
     BackupTarget escape{LocalBackupTarget{"/tmp/somewhere/else"}};
-    auto r = mgr.StartBackupSingleShard("c", collection_id, dimension, metric, index_type, 1, 1,
-                                        core::MakeShardId(0), 1, escape, store);
+    auto r =
+        mgr.StartBackupLocal("c", collection_id, dimension, metric, index_type, 1, escape, store);
     CHECK_FALSE(r.ok());
   }
 
@@ -257,9 +267,8 @@ TEST_SUITE("RestoreManager") {
     (void)src_seg_id;
 
     BackupManager bmgr(MakeBackupOptions());
-    auto bid =
-        bmgr.StartBackupSingleShard("c", collection_id, dimension, metric, index_type, 1, 1,
-                                    core::MakeShardId(0), 1, MakeS3Target("p"), store, "bk-rt");
+    auto bid = bmgr.StartBackupLocal("c", collection_id, dimension, metric, index_type, 1,
+                                     MakeS3Target("p"), store, "bk-rt");
     REQUIRE(bid.ok());
     REQUIRE_EQ(WaitForBackup(bmgr, *bid), BackupState::COMPLETED);
 
@@ -277,26 +286,121 @@ TEST_SUITE("RestoreManager") {
 
     // 3. Restore.
     RestoreManager rmgr(MakeRestoreOptions());
-    auto rid = rmgr.StartRestoreSingleShard(MakeS3Target("p"), "bk-rt", collection_id, "restored",
-                                            core::MakeShardId(0), restore_store);
+    auto rid = rmgr.StartRestoreLocal(MakeS3Target("p"), "bk-rt", collection_id, "restored",
+                                      {core::MakeShardId(0)}, restore_store);
     REQUIRE(rid.ok());
     REQUIRE_EQ(WaitForRestore(rmgr, *rid), BackupState::COMPLETED);
 
     // 4. The restored store should now have a segment with our 5 vectors.
     auto segs = restore_store->GetCollectionSegments(collection_id);
     REQUIRE_EQ(segs.size(), 1u);
-    auto* restored = restore_store->GetSegment(segs[0]);
+    auto restored = restore_store->GetSegment(segs[0]);
     REQUIRE(restored != nullptr);
     CHECK_EQ(restored->GetVectorCount(), 5u);
     CHECK_EQ(restored->GetDimension(), dimension);
   }
 
+  TEST_CASE_FIXTURE(BackupFixture, "A restore of two shards gives each vector back once") {
+    // One node holds both shards. Shard 0 has a second segment, because its
+    // first one is sealed.
+    const auto shard0 = core::ShardSegmentId(collection_id, 0);
+    const auto shard1 = core::ShardSegmentId(collection_id, 1);
+    for (const auto id : {shard0, shard1}) {
+      REQUIRE(store->CreateSegmentWithId(id, collection_id, dimension, metric, index_type).ok());
+    }
+    WriteIds(shard0, 1, 10);
+    WriteIds(shard1, 11, 10);
+    core::IndexConfig flat;
+    flat.index_type = index_type;
+    flat.dimension = dimension;
+    REQUIRE(store->SealSegment(shard0, flat).ok());
+    REQUIRE(store->FlushSegment(shard0).ok());
+    const auto second = store->GetWritableSegment(collection_id, 0, 0);
+    REQUIRE(second != nullptr);
+    WriteIds(second->GetId(), 21, 10);
+
+    BackupManager backups(MakeBackupOptions());
+    const auto backup =
+        backups.StartBackupLocal("c", collection_id, dimension, metric, index_type,
+                                 /*num_shards=*/2, MakeS3Target("p"), store, "bk-two");
+    REQUIRE(backup.ok());
+    REQUIRE_EQ(WaitForBackup(backups, *backup), BackupState::COMPLETED);
+
+    // The target is another collection on one node, with an empty segment for
+    // each shard.
+    const auto target = core::MakeCollectionId(5);
+    auto factory2 = std::make_unique<index::IndexFactory>();
+    auto restored = std::make_shared<SegmentManager>(test_dir + "/restored", factory2.get());
+    for (uint16_t i = 0; i < 2; ++i) {
+      REQUIRE(restored
+                  ->CreateSegmentWithId(core::ShardSegmentId(target, i), target, dimension, metric,
+                                        index_type)
+                  .ok());
+    }
+    RestoreManager restores(MakeRestoreOptions());
+    auto id = restores.StartRestoreLocal(MakeS3Target("p"), "bk-two", target, "restored",
+                                         {core::MakeShardId(0), core::MakeShardId(1)}, restored);
+    REQUIRE(id.ok());
+    REQUIRE_EQ(WaitForRestore(restores, *id), BackupState::COMPLETED);
+
+    const auto ids_of_shard = [&](uint32_t shard) {
+      std::vector<uint64_t> ids;
+      for (const auto segment : restored->GetShardSegments(target, shard)) {
+        for (const auto vector_id : restored->GetSegment(segment)->GetAllVectorIds()) {
+          ids.push_back(core::ToUInt64(vector_id));
+        }
+      }
+      std::ranges::sort(ids);
+      return ids;
+    };
+    auto expected = std::views::iota(uint64_t{1}, uint64_t{11}) | std::ranges::to<std::vector>();
+    std::ranges::copy(std::views::iota(uint64_t{21}, uint64_t{31}), std::back_inserter(expected));
+    CHECK_EQ(ids_of_shard(0), expected);
+    CHECK_EQ(ids_of_shard(1),
+             std::views::iota(uint64_t{11}, uint64_t{21}) | std::ranges::to<std::vector>());
+
+    const auto found = restored->SearchCollection(
+        target, gvdb::test::RandomVectors(10, dimension, 1).front(), /*k=*/30);
+    REQUIRE(found.ok());
+    CHECK_EQ(found->entries.size(), 30);
+    CHECK_EQ(core::ToUInt64(found->entries.front().id), 1);
+  }
+
+  TEST_CASE_FIXTURE(BackupFixture, "A shard without vectors restores to an empty segment") {
+    for (uint32_t i = 0; i < 2; ++i) {
+      REQUIRE(store
+                  ->CreateSegmentWithId(core::ShardSegmentId(collection_id, i), collection_id,
+                                        dimension, metric, index_type)
+                  .ok());
+    }
+    WriteIds(core::ShardSegmentId(collection_id, 0), 2, 1);
+    BackupManager backups(MakeBackupOptions());
+    const auto backup =
+        backups.StartBackupLocal("c", collection_id, dimension, metric, index_type,
+                                 /*num_shards=*/2, MakeS3Target("p"), store, "bk-empty");
+    REQUIRE(backup.ok());
+    REQUIRE_EQ(WaitForBackup(backups, *backup), BackupState::COMPLETED);
+
+    const auto target = core::MakeCollectionId(5);
+    const auto target_shard1 = core::ShardSegmentId(target, 1);
+    auto factory2 = std::make_unique<index::IndexFactory>();
+    auto restored = std::make_shared<SegmentManager>(test_dir + "/restored", factory2.get());
+    REQUIRE(
+        restored->CreateSegmentWithId(target_shard1, target, dimension, metric, index_type).ok());
+    RestoreManager restores(MakeRestoreOptions());
+    REQUIRE(
+        restores
+            .RunShardRestore(MakeS3Target("p"), "bk-empty", target, core::MakeShardId(1), restored)
+            .ok());
+    REQUIRE_EQ(restored->GetCollectionSegments(target).size(), 1);
+    CHECK_EQ(restored->GetSegment(target_shard1)->GetVectorCount(), 0);
+  }
+
   TEST_CASE_FIXTURE(BackupFixture, "ReadManifest returns the parsed top manifest") {
     SeedGrowingSegment(1);
     BackupManager bmgr(MakeBackupOptions());
-    auto bid =
-        bmgr.StartBackupSingleShard("c", collection_id, dimension, metric, index_type, 1, 1,
-                                    core::MakeShardId(0), 1, MakeS3Target("p"), store, "bk-read");
+    auto bid = bmgr.StartBackupLocal("c", collection_id, dimension, metric, index_type, 1,
+                                     MakeS3Target("p"), store, "bk-read");
     REQUIRE(bid.ok());
     REQUIRE_EQ(WaitForBackup(bmgr, *bid), BackupState::COMPLETED);
 

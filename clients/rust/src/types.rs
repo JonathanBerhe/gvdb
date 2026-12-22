@@ -326,7 +326,7 @@ pub struct ListVectorsResult {
 pub struct CreateCollectionOptions {
     pub metric: Metric,
     pub index_type: IndexType,
-    /// Number of shards. Zero uses the server default.
+    /// Number of shards, at most 1000. Zero uses the server default.
     pub num_shards: u32,
 }
 

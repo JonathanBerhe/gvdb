@@ -59,7 +59,6 @@ The chart is intentionally minimal. Exposed keys mirror [`deploy/helm/gvdb/value
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `dataNode.replicas` | `2` | Data nodes — scale for storage + insert throughput |
-| `dataNode.memoryLimitGb` | `4` | Memory budget for vector storage |
 | `dataNode.resources` | see values.yaml | CPU/memory requests and limits |
 | `dataNode.storage.size` | `5Gi` | PVC size per data node |
 | `dataNode.storage.storageClass` | `""` | StorageClass override |
@@ -69,7 +68,6 @@ The chart is intentionally minimal. Exposed keys mirror [`deploy/helm/gvdb/value
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `queryNode.replicas` | `1` | Query nodes — scale for QPS |
-| `queryNode.memoryLimitGb` | `4` | Memory budget |
 | `queryNode.resources` | see values.yaml | CPU/memory requests and limits |
 | `queryNode.storage.size` | `2Gi` | PVC size |
 | `queryNode.storage.storageClass` | `""` | StorageClass override |
@@ -198,7 +196,6 @@ coordinator:
 
 dataNode:
   replicas: 3
-  memoryLimitGb: 16
   storage: { size: 200Gi, storageClass: gp3 }
   podDisruptionBudget: { enabled: true, minAvailable: 2 }
   podAntiAffinity: { enabled: true, type: required, topologyKey: topology.kubernetes.io/zone }

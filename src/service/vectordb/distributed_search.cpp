@@ -26,14 +26,6 @@ grpc::Status ReadPath::SearchDistributed(const proto::SearchRequest* request,
   common::Timer timer;
   const rpc::InternalTls& tls = *fan_out_tls_;
 
-  // Each data node keeps only the vectors of the asked shard, so it needs the
-  // shard count that routes vectors to shards.
-  auto shard_segments = resolver_.GetSegmentIds(request->collection_name());
-  if (!shard_segments.ok()) {
-    return rpc::ToGrpcStatus(shard_segments.status());
-  }
-  const auto num_shards = static_cast<uint32_t>(shard_segments->size());
-
   common::Logger::Instance().Info("Distributed search: {} shards for '{}'", targets.size(),
                                   request->collection_name());
 
@@ -58,8 +50,8 @@ grpc::Status ReadPath::SearchDistributed(const proto::SearchRequest* request,
   futures.reserve(targets.size());
 
   for (const auto& target : targets) {
-    futures.push_back(std::async(
-        std::launch::async, [&target, &query, &request, &tls, num_shards]() -> ShardResult {
+    futures.push_back(
+        std::async(std::launch::async, [&target, &query, &request, &tls]() -> ShardResult {
           ShardResult result;
           result.shard_id = target.shard_id;
 
@@ -98,7 +90,6 @@ grpc::Status ReadPath::SearchDistributed(const proto::SearchRequest* request,
                 proto::internal::ExecuteShardQueryRequest shard_req;
                 shard_req.set_collection_id(target.collection_id);
                 shard_req.set_shard_id(target.shard_id);
-                shard_req.set_num_shards(num_shards);
                 shard_req.set_top_k(request->top_k());
                 shard_req.set_filter(request->filter());
                 shard_req.set_return_metadata(request->return_metadata());

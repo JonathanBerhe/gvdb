@@ -2,6 +2,7 @@
 # file helpers.
 gvdb_add_library(common
   SOURCES
+    collection_gauges.cpp
     logger.cpp
     metrics.cpp
     thread_pool.cpp
@@ -12,4 +13,8 @@ gvdb_add_library(common
     spdlog::spdlog
     prometheus-cpp::core
     prometheus-cpp::pull
+    absl::function_ref
+    absl::status
+    absl::statusor
+    absl::strings
 )

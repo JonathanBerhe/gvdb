@@ -5,17 +5,25 @@
 #include <grpcpp/grpcpp.h>
 #include <chrono>
 #include <initializer_list>
+#include <memory>
+#include <set>
 #include <utility>
 #include <vector>
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/coordinator/node_registry.h"
 #include "cluster/datanode/primary_term_tracker.h"
 #include "cluster/shard_manager.h"
+#include "compute/query_cache.h"
+#include "compute/query_executor.h"
 #include "index/index_factory.h"
 #include "internal.grpc.pb.h"
+#include "rpc/message_limits.h"
 #include "service/internal/internal_service.h"
+#include "storage/segment/segment.h"
 #include "storage/segment/segment_manager.h"
+#include "support/grpc_server.h"
 #include "support/temp_dir.h"
+#include "support/vectors.h"
 
 namespace {
 
@@ -37,6 +45,8 @@ class InternalServiceRpcTest {
     index_factory_ = std::make_unique<index::IndexFactory>();
     segment_store_ =
         std::make_shared<storage::SegmentManager>(tmp_dir_.str(), index_factory_.get());
+    query_executor_ = std::make_shared<compute::QueryExecutor>(
+        *segment_store_, nullptr, std::make_shared<compute::QueryCache>());
 
     // Register a fake data node
     proto::internal::NodeInfo proto_node;
@@ -54,17 +64,55 @@ class InternalServiceRpcTest {
   // in PausePrimary and PreparePromote. Null leaves the service without a
   // tracker.
   void UseTracker(PrimaryTermTracker* tracker) {
-    service_ = std::make_unique<InternalService>(
-        shard_manager_, segment_store_, nullptr /* query_executor */,
-        InternalServiceOptions{.node_registry = node_registry_,
-                               .coordinator = coordinator_,
-                               .primary_term_tracker = tracker});
+    service_ =
+        std::make_unique<InternalService>(shard_manager_, segment_store_, query_executor_,
+                                          InternalServiceOptions{.node_registry = node_registry_,
+                                                                 .coordinator = coordinator_,
+                                                                 .primary_term_tracker = tracker});
   }
 
   ~InternalServiceRpcTest() {
     service_.reset();
+    query_executor_.reset();
     segment_store_.reset();
     index_factory_.reset();
+  }
+
+  struct Fetched {
+    grpc::Status status;
+    std::vector<proto::internal::SegmentPart> parts;
+  };
+
+  // Calls GetSegment. The handler streams its reply, so the call needs a
+  // server.
+  Fetched FetchSegment(uint64_t segment_id) {
+    gvdb::test::TestGrpcServer server({service_.get()});
+    REQUIRE(server.ok());
+    auto stub = proto::internal::InternalService::NewStub(server.NewChannel());
+    grpc::ClientContext ctx;
+    proto::internal::GetSegmentRequest request;
+    request.set_segment_id(segment_id);
+    auto reader = stub->GetSegment(&ctx, request);
+    Fetched fetched;
+    proto::internal::SegmentPart part;
+    while (reader->Read(&part)) fetched.parts.push_back(part);
+    fetched.status = reader->Finish();
+    return fetched;
+  }
+
+  // Calls ReplicateSegment with the given parts.
+  grpc::Status SendSegment(const std::vector<proto::internal::SegmentPart>& parts,
+                           proto::internal::ReplicateSegmentResponse* response) {
+    gvdb::test::TestGrpcServer server({service_.get()});
+    REQUIRE(server.ok());
+    auto stub = proto::internal::InternalService::NewStub(server.NewChannel());
+    grpc::ClientContext ctx;
+    auto writer = stub->ReplicateSegment(&ctx, response);
+    for (const auto& part : parts) {
+      if (!writer->Write(part)) break;
+    }
+    writer->WritesDone();
+    return writer->Finish();
   }
 
  protected:
@@ -76,6 +124,7 @@ class InternalServiceRpcTest {
   std::shared_ptr<Coordinator> coordinator_;
   std::unique_ptr<index::IndexFactory> index_factory_;
   std::shared_ptr<storage::ISegmentStore> segment_store_;
+  std::shared_ptr<compute::QueryExecutor> query_executor_;
   std::unique_ptr<InternalService> service_;
 };
 
@@ -209,44 +258,6 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "CreateSegment_InvalidMetricType") {
   CHECK_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
 }
 
-TEST_CASE_FIXTURE(InternalServiceRpcTest, "ListSegments_WithData") {
-  // Create a segment first
-  {
-    grpc::ServerContext ctx;
-    proto::internal::CreateSegmentRequest req;
-    req.set_segment_id(300);
-    req.set_collection_id(5);
-    req.set_dimension(64);
-    req.set_metric_type("L2");
-    req.set_index_type("FLAT");
-    proto::internal::CreateSegmentResponse resp;
-    auto s = service_->CreateSegment(&ctx, &req, &resp);
-    REQUIRE(s.ok());
-    REQUIRE(resp.success());
-  }
-
-  // List segments for collection 5
-  grpc::ServerContext ctx;
-  proto::internal::ListSegmentsRequest request;
-  request.set_collection_id(5);
-  proto::internal::ListSegmentsResponse response;
-
-  auto status = service_->ListSegments(&ctx, &request, &response);
-
-  CHECK(status.ok());
-  CHECK(response.segments_size() >= 1);
-
-  // Verify at least one segment belongs to collection 5
-  bool found = false;
-  for (int i = 0; i < response.segments_size(); ++i) {
-    if (response.segments(i).collection_id() == 5) {
-      found = true;
-      break;
-    }
-  }
-  CHECK(found);
-}
-
 TEST_CASE_FIXTURE(InternalServiceRpcTest, "ListSegments_Empty") {
   // List segments for a collection that has no segments
   grpc::ServerContext ctx;
@@ -286,27 +297,157 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "DeleteSegment_Nonexistent") {
 }
 
 TEST_CASE_FIXTURE(InternalServiceRpcTest, "GetSegment_InvalidId") {
-  grpc::ServerContext ctx;
-  proto::internal::GetSegmentRequest request;
-  request.set_segment_id(0);  // Invalid
-  proto::internal::GetSegmentResponse response;
-
-  auto status = service_->GetSegment(&ctx, &request, &response);
+  auto status = FetchSegment(0).status;
 
   CHECK_FALSE(status.ok());
   CHECK_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
 }
 
 TEST_CASE_FIXTURE(InternalServiceRpcTest, "GetSegment_Nonexistent") {
-  grpc::ServerContext ctx;
-  proto::internal::GetSegmentRequest request;
-  request.set_segment_id(888888);
-  proto::internal::GetSegmentResponse response;
-
-  auto status = service_->GetSegment(&ctx, &request, &response);
+  auto status = FetchSegment(888888).status;
 
   CHECK_FALSE(status.ok());
   CHECK_EQ(status.error_code(), grpc::StatusCode::NOT_FOUND);
+}
+
+TEST_CASE_FIXTURE(InternalServiceRpcTest, "A segment travels in parts") {
+  // 3.2 MB of vectors.
+  constexpr core::Dimension kDimension = 1024;
+  constexpr size_t kVectors = 800;
+  const auto segment_id = core::MakeSegmentId(900);
+  REQUIRE(segment_store_
+              ->CreateSegmentWithId(segment_id, core::MakeCollectionId(4), kDimension,
+                                    core::MetricType::L2, core::IndexType::FLAT)
+              .ok());
+  REQUIRE(segment_store_
+              ->WriteVectors(segment_id, gvdb::test::RandomVectors(kVectors, kDimension, 1),
+                             gvdb::test::SequentialIds(kVectors))
+              .ok());
+
+  auto fetched = FetchSegment(900);
+  INFO(fetched.status.error_message());
+  REQUIRE(fetched.status.ok());
+  auto& parts = fetched.parts;
+  REQUIRE_EQ(parts.size(), 7);
+  CHECK_EQ(parts[0].segment_info().segment_id(), 900);
+  CHECK_EQ(parts[0].segment_info().collection_id(), 4);
+  CHECK_EQ(parts[0].segment_info().vector_count(), kVectors);
+  size_t bytes = 0;
+  for (const auto& part : parts) {
+    CHECK_LE(part.data().size(), rpc::kSegmentPartBytes);
+    // The smallest message limit that a server can have is 1 MB.
+    CHECK_LE(part.ByteSizeLong(), 1024 * 1024);
+    bytes += part.data().size();
+  }
+  CHECK_EQ(parts[0].total_bytes(), bytes);
+
+  // The node lost the segment and gets it back.
+  REQUIRE(segment_store_->DropSegment(segment_id, false).ok());
+  proto::internal::ReplicateSegmentResponse response;
+
+  SUBCASE("All parts give the segment") {
+    REQUIRE(SendSegment(parts, &response).ok());
+    INFO(response.message());
+    CHECK(response.success());
+    const auto segment = segment_store_->GetSegment(segment_id);
+    REQUIRE_NE(segment, nullptr);
+    CHECK_EQ(segment->GetVectorCount(), kVectors);
+  }
+  SUBCASE("A copy with wrong parts is refused") {
+    SUBCASE("The last part is missing") { parts.pop_back(); }
+    SUBCASE("A part came twice") { parts.push_back(parts.back()); }
+    SUBCASE("The first part has no size") { parts[0].clear_total_bytes(); }
+    SUBCASE("The first part has no segment id") { parts[0].clear_segment_info(); }
+    SUBCASE("There are no parts") { parts.clear(); }
+    CHECK_EQ(SendSegment(parts, &response).error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+    CHECK_EQ(segment_store_->GetSegment(segment_id), nullptr);
+  }
+}
+
+TEST_CASE_FIXTURE(InternalServiceRpcTest, "A search after a new copy of a segment finds its data") {
+  const auto collection = core::MakeCollectionId(4);
+  const auto segment_id = core::MakeSegmentId(900);
+  const auto vectors = gvdb::test::RandomVectors(2, 8, 1);
+  REQUIRE(segment_store_
+              ->CreateSegmentWithId(segment_id, collection, 8, core::MetricType::L2,
+                                    core::IndexType::FLAT)
+              .ok());
+  REQUIRE(segment_store_->WriteVectors(segment_id, {vectors[0]}, {core::MakeVectorId(1)}).ok());
+  const auto nearest = [&] {
+    const auto found = query_executor_->Search(collection, vectors[1], 1);
+    REQUIRE(found.ok());
+    REQUIRE_EQ(found->entries.size(), 1);
+    return core::ToUInt64(found->entries[0].id);
+  };
+  // The cache keeps this result.
+  CHECK_EQ(nearest(), 1);
+
+  storage::Segment source(segment_id, collection, 8, core::MetricType::L2);
+  REQUIRE(source.AddVectors(vectors, {core::MakeVectorId(1), core::MakeVectorId(2)}).ok());
+  const auto bytes = source.SerializeToBytes();
+  REQUIRE(bytes.ok());
+  proto::internal::SegmentPart part;
+  part.mutable_segment_info()->set_segment_id(900);
+  part.set_total_bytes(bytes->size());
+  part.set_data(*bytes);
+  proto::internal::ReplicateSegmentResponse response;
+  REQUIRE(SendSegment({part}, &response).ok());
+  INFO(response.message());
+  REQUIRE(response.success());
+  CHECK_EQ(nearest(), 2);
+}
+
+TEST_CASE_FIXTURE(InternalServiceRpcTest, "ListSegments gives the segments of a shard") {
+  const auto docs = core::MakeCollectionId(4);
+  const auto other = core::MakeCollectionId(5);
+  const auto create = [&](core::CollectionId collection, uint32_t shard) {
+    const auto id = core::ShardSegmentId(collection, shard);
+    REQUIRE(
+        segment_store_
+            ->CreateSegmentWithId(id, collection, 8, core::MetricType::L2, core::IndexType::FLAT)
+            .ok());
+    return uint64_t{core::ToUInt32(id)};
+  };
+  const auto docs_0 = create(docs, 0);
+  const auto docs_1 = create(docs, 1);
+  const auto other_0 = create(other, 0);
+  REQUIRE(segment_store_
+              ->WriteVectors(core::ShardSegmentId(docs, 1), gvdb::test::RandomVectors(3, 8, 1),
+                             gvdb::test::SequentialIds(3))
+              .ok());
+
+  proto::internal::ListSegmentsRequest request;
+  std::set<uint64_t> expected;
+  SUBCASE("all") { expected = {docs_0, docs_1, other_0}; }
+  SUBCASE("of a collection") {
+    request.set_collection_id(4);
+    expected = {docs_0, docs_1};
+  }
+  SUBCASE("of shard 0 of a collection") {
+    request.set_collection_id(4);
+    request.set_shard_id(0);
+    expected = {docs_0};
+  }
+  SUBCASE("of shard 1 of a collection") {
+    request.set_collection_id(4);
+    request.set_shard_id(1);
+    expected = {docs_1};
+  }
+
+  grpc::ServerContext ctx;
+  proto::internal::ListSegmentsResponse response;
+  REQUIRE(service_->ListSegments(&ctx, &request, &response).ok());
+  std::set<uint64_t> listed;
+  for (const auto& segment : response.segments()) {
+    listed.insert(segment.segment_id());
+    if (segment.segment_id() != docs_1) continue;
+    CHECK_EQ(segment.collection_id(), 4);
+    CHECK_EQ(segment.shard_id(), 1);
+    CHECK_EQ(segment.vector_count(), 3);
+    CHECK_EQ(segment.version(),
+             segment_store_->GetSegment(core::ShardSegmentId(docs, 1))->GetVersion());
+  }
+  CHECK_EQ(listed, expected);
 }
 
 // ============================================================================
@@ -660,7 +801,6 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "ExecuteShardQuery_NonexistentSegment"
   proto::internal::ExecuteShardQueryRequest request;
   request.set_collection_id(9999);
   request.set_shard_id(0);
-  request.set_num_shards(1);
   request.add_query_vector(1.0f);
   request.add_query_vector(2.0f);
   request.set_top_k(5);
@@ -684,7 +824,6 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "ExecuteShardQuery_BadFilterIsInvalidA
   proto::internal::ExecuteShardQueryRequest request;
   request.set_collection_id(77);
   request.set_shard_id(0);
-  request.set_num_shards(1);
   request.add_query_vector(1.0F);
   request.add_query_vector(2.0F);
   request.set_top_k(5);
@@ -695,48 +834,38 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "ExecuteShardQuery_BadFilterIsInvalidA
   CHECK_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
 }
 
-// A write for a shard lands in the newest writable segment of the collection
-// on the node, which can be the segment of another shard or a segment that
-// replaced a full one. So a shard query searches every segment of the
-// collection and keeps only the vectors of its shard.
-TEST_CASE_FIXTURE(InternalServiceRpcTest,
-                  "ExecuteShardQuery keeps the vectors of its shard from every segment") {
+// A shard has more than one segment after its first one was full.
+TEST_CASE_FIXTURE(InternalServiceRpcTest, "ExecuteShardQuery searches every segment of its shard") {
   const auto collection = core::MakeCollectionId(78);
   core::IndexConfig flat;
   flat.index_type = core::IndexType::FLAT;
   flat.dimension = 2;
   flat.metric_type = core::MetricType::L2;
-  for (uint32_t shard = 0; shard < 2; ++shard) {
-    REQUIRE(segment_store_
-                ->CreateSegmentWithId(core::ShardSegmentId(collection, shard), collection, 2,
-                                      core::MetricType::L2, core::IndexType::FLAT)
-                .ok());
-  }
   // The vector with id i is (i, 0), so the query (0, 0) ranks them by id.
-  auto vectors_for = [](std::initializer_list<uint64_t> ids) {
+  const auto write = [&](uint32_t shard, std::initializer_list<uint64_t> ids) {
     std::vector<core::Vector> vectors;
     std::vector<core::VectorId> vector_ids;
     for (uint64_t id : ids) {
       vectors.emplace_back(std::vector<float>{static_cast<float>(id), 0.0F});
       vector_ids.push_back(core::MakeVectorId(id));
     }
-    return std::pair{vectors, vector_ids};
+    auto segment = segment_store_->GetWritableSegment(collection, shard, 0);
+    REQUIRE(segment != nullptr);
+    REQUIRE(segment->AddVectors(vectors, vector_ids).ok());
   };
-  // The segment of shard 0 holds the vector 8. The vectors 1 to 4 of both
-  // shards are in the segment of shard 1. Both are full, so the vectors 5 and
-  // 6 are in a new segment.
-  const auto shard0_segment = core::ShardSegmentId(collection, 0);
-  const auto shard1_segment = core::ShardSegmentId(collection, 1);
-  auto [shard0_vectors, shard0_ids] = vectors_for({8});
-  REQUIRE(segment_store_->WriteVectors(shard0_segment, shard0_vectors, shard0_ids).ok());
-  auto [first_vectors, first_ids] = vectors_for({1, 2, 3, 4});
-  REQUIRE(segment_store_->WriteVectors(shard1_segment, first_vectors, first_ids).ok());
-  REQUIRE(segment_store_->SealSegment(shard0_segment, flat).ok());
-  REQUIRE(segment_store_->SealSegment(shard1_segment, flat).ok());
-  auto* rotated = segment_store_->GetWritableSegment(collection);
-  REQUIRE(rotated != nullptr);
-  auto [later_vectors, later_ids] = vectors_for({5, 6});
-  REQUIRE(rotated->AddVectors(later_vectors, later_ids).ok());
+  for (uint32_t shard = 0; shard < 2; ++shard) {
+    REQUIRE(segment_store_
+                ->CreateSegmentWithId(core::ShardSegmentId(collection, shard), collection, 2,
+                                      core::MetricType::L2, core::IndexType::FLAT)
+                .ok());
+  }
+  write(0, {2, 4});
+  write(1, {1, 3});
+  for (uint32_t shard = 0; shard < 2; ++shard) {
+    REQUIRE(segment_store_->SealSegment(core::ShardSegmentId(collection, shard), flat).ok());
+  }
+  write(0, {6, 8});
+  write(1, {5});
 
   struct Row {
     uint32_t shard;
@@ -748,7 +877,6 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest,
     proto::internal::ExecuteShardQueryRequest request;
     request.set_collection_id(78);
     request.set_shard_id(row.shard);
-    request.set_num_shards(2);
     request.add_query_vector(0.0F);
     request.add_query_vector(0.0F);
     request.set_top_k(10);
@@ -758,28 +886,18 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest,
     for (const auto& result : response.results()) ids.push_back(result.id());
     CHECK_EQ(ids, row.expected_ids);
   }
-}
 
-TEST_CASE_FIXTURE(InternalServiceRpcTest, "ExecuteShardQuery needs a shard inside num_shards") {
-  const auto collection = core::MakeCollectionId(79);
-  REQUIRE(segment_store_
-              ->CreateSegmentWithId(core::ShardSegmentId(collection, 0), collection, 2,
-                                    core::MetricType::L2, core::IndexType::FLAT)
-              .ok());
-  for (uint32_t num_shards : {0U, 1U}) {
-    CAPTURE(num_shards);
-    grpc::ServerContext ctx;
-    proto::internal::ExecuteShardQueryRequest request;
-    request.set_collection_id(79);
-    request.set_shard_id(1);
-    request.set_num_shards(num_shards);
-    request.add_query_vector(0.0F);
-    request.add_query_vector(0.0F);
-    request.set_top_k(5);
-    proto::internal::ExecuteShardQueryResponse response;
-    CHECK_EQ(service_->ExecuteShardQuery(&ctx, &request, &response).error_code(),
-             grpc::StatusCode::INVALID_ARGUMENT);
-  }
+  // The node has no segment of shard 2.
+  grpc::ServerContext ctx;
+  proto::internal::ExecuteShardQueryRequest request;
+  request.set_collection_id(78);
+  request.set_shard_id(2);
+  request.add_query_vector(0.0F);
+  request.add_query_vector(0.0F);
+  request.set_top_k(10);
+  proto::internal::ExecuteShardQueryResponse response;
+  CHECK_EQ(service_->ExecuteShardQuery(&ctx, &request, &response).error_code(),
+           grpc::StatusCode::NOT_FOUND);
 }
 
 // ============================================================================
@@ -947,15 +1065,12 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "CreateSegment_ThenGetSegment_RoundTri
 
   // Get the segment and verify fields match
   {
-    grpc::ServerContext ctx;
-    proto::internal::GetSegmentRequest req;
-    req.set_segment_id(600);
-    proto::internal::GetSegmentResponse resp;
-    auto s = service_->GetSegment(&ctx, &req, &resp);
-    CHECK(s.ok());
-    CHECK_EQ(resp.segment_info().segment_id(), 600);
-    CHECK_EQ(resp.segment_info().collection_id(), 3);
-    CHECK_EQ(resp.segment_info().vector_count(), 0);
+    auto [status, parts] = FetchSegment(600);
+    CHECK(status.ok());
+    REQUIRE_EQ(parts.size(), 1);
+    CHECK_EQ(parts[0].segment_info().segment_id(), 600);
+    CHECK_EQ(parts[0].segment_info().collection_id(), 3);
+    CHECK_EQ(parts[0].segment_info().vector_count(), 0);
   }
 }
 
@@ -989,11 +1104,7 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "CreateSegment_ThenDelete_ThenGetFails
 
   // Get should now fail
   {
-    grpc::ServerContext ctx;
-    proto::internal::GetSegmentRequest req;
-    req.set_segment_id(700);
-    proto::internal::GetSegmentResponse resp;
-    auto s = service_->GetSegment(&ctx, &req, &resp);
+    auto s = FetchSegment(700).status;
     CHECK_FALSE(s.ok());
     CHECK_EQ(s.error_code(), grpc::StatusCode::NOT_FOUND);
   }

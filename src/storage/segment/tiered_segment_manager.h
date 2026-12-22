@@ -7,12 +7,14 @@
 #include <chrono>
 #include <condition_variable>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
+#include "absl/functional/function_ref.h"
 #include "common/thread_pool.h"
 #include "storage/objstore/object_store.h"
 #include "storage/segment/segment_cache.h"
@@ -55,8 +57,8 @@ class TieredSegmentManager : public ISegmentStore {
                                                  core::Dimension dimension, core::MetricType metric,
                                                  core::IndexType index_type) override;
 
-  [[nodiscard]] Segment* GetSegment(core::SegmentId id) override;
-  [[nodiscard]] const Segment* GetSegment(core::SegmentId id) const override;
+  [[nodiscard]] std::shared_ptr<Segment> GetSegment(core::SegmentId id) override;
+  [[nodiscard]] std::shared_ptr<const Segment> GetSegment(core::SegmentId id) const override;
 
   [[nodiscard]] absl::Status SealSegment(core::SegmentId id,
                                          const core::IndexConfig& index_config) override;
@@ -67,6 +69,11 @@ class TieredSegmentManager : public ISegmentStore {
 
   [[nodiscard]] absl::Status AddReplicatedSegment(std::unique_ptr<Segment> segment) override;
 
+  [[nodiscard]] absl::Status ReplaceSegment(std::unique_ptr<Segment> segment,
+                                            absl::FunctionRef<absl::Status()> check) override;
+
+  [[nodiscard]] core::SegmentId NewSegmentId() override;
+
   [[nodiscard]] absl::Status WriteVectors(core::SegmentId segment_id,
                                           const std::vector<core::Vector>& vectors,
                                           const std::vector<core::VectorId>& ids) override;
@@ -76,8 +83,14 @@ class TieredSegmentManager : public ISegmentStore {
 
   void SetSealCallback(SealCallback callback) override;
 
-  [[nodiscard]] Segment* GetWritableSegment(core::CollectionId collection_id,
-                                            size_t required_bytes = 0) override;
+  [[nodiscard]] std::shared_ptr<Segment> GetWritableSegment(core::CollectionId collection_id,
+                                                            uint32_t shard_index,
+                                                            size_t required_bytes) override;
+
+  [[nodiscard]] absl::StatusOr<std::unique_ptr<Segment>> MakeSegment(
+      core::CollectionId collection_id, uint32_t shard_index) override;
+
+  [[nodiscard]] absl::Status AddSegments(std::vector<std::unique_ptr<Segment>> segments) override;
 
   void RunTTLSweepLoop(const std::atomic<bool>& shutdown) override;
 
@@ -85,6 +98,11 @@ class TieredSegmentManager : public ISegmentStore {
 
   [[nodiscard]] std::vector<core::SegmentId> GetCollectionSegments(
       core::CollectionId collection_id) const override;
+
+  [[nodiscard]] std::vector<core::SegmentId> GetShardSegments(core::CollectionId collection_id,
+                                                              uint32_t shard_index) const override;
+
+  [[nodiscard]] std::vector<SegmentSummary> ListSegments() const override;
 
   [[nodiscard]] size_t GetSegmentCount() const override;
 
@@ -125,10 +143,10 @@ class TieredSegmentManager : public ISegmentStore {
   mutable std::mutex upload_mutex_;
   std::unordered_set<uint32_t> uploading_;
   std::unordered_map<uint32_t, FailedUploadState> failed_uploads_;
-  // Segments that DropSegment is dropping. No upload starts for them, a
-  // running upload stops between two files, and DropSegment waits on
-  // upload_done_cv_ until their upload ends, because the upload reads the
-  // segment that the drop frees.
+  // Segments that a drop or a new copy removes from the object store. No
+  // upload starts for them, a running upload stops between two files, and
+  // StopUploads waits on upload_done_cv_ until their upload ends, because an
+  // upload records its segment as remote at its end.
   std::unordered_set<uint32_t> dropping_;
   std::condition_variable upload_done_cv_;
 
@@ -140,21 +158,41 @@ class TieredSegmentManager : public ISegmentStore {
   bool retry_stop_ = false;  // guarded by upload_mutex_
   std::thread retry_thread_;
 
-  // Remote segment metadata (discovered from manifest, not yet loaded)
+  // The segments in object storage. A segment can be local too.
   struct RemoteSegmentInfo {
     core::CollectionId collection_id;
+    uint32_t shard_index;
     core::Dimension dimension;
     core::MetricType metric;
     core::IndexType index_type;
     uint64_t vector_count;
+    uint64_t version;
     uint64_t size_bytes;
   };
   mutable std::shared_mutex remote_mutex_;
   std::unordered_map<uint32_t, RemoteSegmentInfo> remote_segments_;
 
-  // Manifest JSON (cached in memory)
+  // Stops the uploads of a segment and waits until a running one ends. True
+  // when an upload ran or waited for its retry. Then AllowUploads ends it.
+  bool StopUploads(core::SegmentId id);
+  void AllowUploads(core::SegmentId id);
+
+  // Deletes a segment from the object store, the manifest and the cache. A
+  // stopped upload can leave files of a segment that is not in the manifest.
+  // `collection_id` names them, when the caller knows it.
+  void DeleteRemoteCopy(core::SegmentId id, std::optional<core::CollectionId> collection_id);
+
+  // `ids` and the segments that `matches` accepts and that are only in object
+  // storage.
+  [[nodiscard]] std::vector<core::SegmentId> WithRemoteSegments(
+      std::vector<core::SegmentId> ids,
+      absl::FunctionRef<bool(const RemoteSegmentInfo&)> matches) const;
+
+  // The manifest in the object store lists the uploaded segments. Only this
+  // store writes it, so the copy here is current once it is loaded.
   mutable std::mutex manifest_mutex_;
   std::string manifest_json_;
+  bool manifest_loaded_ = false;
 
   // ── Internal methods ──
 
@@ -186,14 +224,23 @@ class TieredSegmentManager : public ISegmentStore {
   // Download a segment's files from object storage to local cache
   absl::Status DownloadSegmentFromS3(core::SegmentId id) const;
 
-  // Discover segments from manifest (or fallback to ListObjects)
-  absl::Status DiscoverSegmentsFromS3();
+  // Reads the manifest and tracks its segments as remote, also those that are
+  // on local disk. Does nothing after the first success. LoadManifestLocked
+  // needs manifest_mutex_ and takes remote_mutex_.
+  absl::Status LoadManifest();
+  absl::Status LoadManifestLocked();
 
   // Update manifest in object storage after upload/delete
   absl::Status UpdateManifest(const ManifestEntry& entry, bool remove = false);
 
+  [[nodiscard]] std::string ManifestKey() const;
+
   // Ensure a remote segment is loaded locally (lazy load)
   absl::Status EnsureSegmentLoaded(core::SegmentId id) const;
+
+  // Loads one segment of the collection when no segment of it is local. The
+  // local store takes the configuration of a new segment from another one.
+  void EnsureCollectionIsLocal(core::CollectionId collection_id);
 
   // Build S3 key for a segment file
   [[nodiscard]] std::string MakeS3Key(uint32_t collection_id, uint32_t segment_id,

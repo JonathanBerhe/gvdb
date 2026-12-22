@@ -126,8 +126,8 @@ struct ShardBackupResult {
 // BackupManager
 // ============================================================================
 //
-// Runs backups into one IObjectStore target. StartBackupSingleShard backs
-// up the local segment store of a single node. StartBackupDistributed runs
+// Runs backups into one IObjectStore target. StartBackupLocal backs up
+// the local segment store of a single node. StartBackupDistributed runs
 // one executor call per shard: the coordinator passes a call to the
 // BackupShard RPC, and each data node runs RunShardBackup.
 class BackupManager {
@@ -138,16 +138,16 @@ class BackupManager {
   BackupManager(const BackupManager&) = delete;
   BackupManager& operator=(const BackupManager&) = delete;
 
-  // Schedule a single-shard backup asynchronously. Returns the assigned
-  // backup_id immediately; caller polls GetStatus.
+  // Schedule a backup of every shard of a collection from the segment store
+  // of this process. Returns the assigned backup_id immediately; caller polls
+  // GetStatus.
   // `requested_backup_id` lets the caller supply an idempotency key; if
   // a job for the same id already exists in PENDING/RUNNING/COMPLETED
   // state, the existing id is returned.
-  [[nodiscard]] absl::StatusOr<std::string> StartBackupSingleShard(
+  [[nodiscard]] absl::StatusOr<std::string> StartBackupLocal(
       const std::string& collection_name, core::CollectionId collection_id,
       core::Dimension dimension, core::MetricType metric, core::IndexType index_type,
-      uint32_t num_shards, uint32_t replication_factor, core::ShardId shard_id,
-      uint64_t primary_term, const BackupTarget& target,
+      uint32_t num_shards, const BackupTarget& target,
       const std::shared_ptr<ISegmentStore>& segment_store,
       const std::string& requested_backup_id = "");
 
@@ -177,11 +177,9 @@ class BackupManager {
 
   [[nodiscard]] absl::Status Cancel(const std::string& backup_id);
 
-  // Pure synchronous per-shard executor. Uploads every segment of the
-  // collection belonging to `shard_id` (on a single node, every segment
-  // of the collection on the local store), writes
-  // a per-shard manifest, and returns the manifest's object key. Does
-  // NOT write the top-level manifest.
+  // Pure synchronous per-shard executor. Uploads every segment of
+  // `shard_id`, writes a per-shard manifest, and returns the manifest's
+  // object key. Does NOT write the top-level manifest.
   [[nodiscard]] absl::StatusOr<ShardBackupResult> RunShardBackup(
       const std::string& backup_id, core::CollectionId collection_id, core::ShardId shard_id,
       uint64_t primary_term, const BackupTarget& target,
@@ -201,21 +199,14 @@ class BackupManager {
   };
   [[nodiscard]] absl::StatusOr<ResolvedTarget> ResolveTarget(const BackupTarget& target);
 
-  void ExecuteSingleShardJob(const std::shared_ptr<BackupJob>& job, core::Dimension dimension,
-                             core::MetricType metric, core::IndexType index_type,
-                             uint32_t num_shards, uint32_t replication_factor,
-                             core::ShardId shard_id, uint64_t primary_term,
-                             const std::shared_ptr<ISegmentStore>& segment_store);
-
   void ExecuteDistributedJob(const std::shared_ptr<BackupJob>& job, core::Dimension dimension,
                              core::MetricType metric, core::IndexType index_type,
                              uint32_t replication_factor, std::vector<core::ShardId> shard_ids,
                              std::vector<uint64_t> primary_terms,
                              const ShardBackupExecutor& executor);
 
-  // Write the top-level manifest after every shard succeeded. Shared by
-  // both single- and multi-shard paths. Sets the manifest URI of the job and
-  // returns OK on success; on failure the partial upload is cleaned up
+  // Write the top-level manifest after every shard succeeded. Sets the
+  // manifest URI of the job and returns OK on success; on failure the partial upload is cleaned up
   // and the job is marked FAILED.
   absl::Status FinalizeTopManifest(const std::shared_ptr<BackupJob>& job, const ResolvedTarget& rt,
                                    core::Dimension dimension, core::MetricType metric,
