@@ -230,6 +230,9 @@ grpc::Status InternalService::DeleteSegment(grpc::ServerContext* /*context*/,
 
     // Delete segment from memory and disk
     auto drop_status = segment_store_->DropSegment(seg_id, true /* delete_files */);
+    if (auto* cache = query_executor_->GetCache()) {
+      cache->InvalidateCollection(core::ToUInt32(segment->GetCollectionId()));
+    }
     if (!drop_status.ok()) {
       response->set_success(false);
       response->set_message(absl::StrFormat("Failed to delete segment %lu: %s", segment_id,

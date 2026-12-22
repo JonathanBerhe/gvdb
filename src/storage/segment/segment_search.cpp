@@ -62,6 +62,14 @@ float Segment::ComputeDistance(const core::Vector& a, const core::Vector& b) con
   }
 }
 
+void Segment::SetExpiryUnlocked(core::SearchResult& result) const {
+  if (expiry_map_.empty()) return;
+  for (const auto& entry : result.entries) {
+    const auto it = expiry_map_.find(core::ToUInt64(entry.id));
+    if (it != expiry_map_.end()) result.ExpireAt(it->second);
+  }
+}
+
 absl::StatusOr<core::SearchResult> Segment::BruteForceSearchUnlocked(const core::Vector& query,
                                                                      int k) const {
   if (vectors_.empty()) {
@@ -87,6 +95,7 @@ absl::StatusOr<core::SearchResult> Segment::BruteForceSearchUnlocked(const core:
 
   core::SearchResult result;
   result.entries = std::move(results);
+  SetExpiryUnlocked(result);
   return result;
 }
 
@@ -118,10 +127,12 @@ absl::StatusOr<core::SearchResult> Segment::Search(const core::Vector& query, in
 
   // Over-fetch to make up for the expired entries that the search drops.
   const int64_t now = NowEpochSeconds();
-  return SearchKeeping(
+  auto result = SearchKeeping(
       k, k * 2, static_cast<int>(index_->GetVectorCount()),
       [&](int fetch) { return index_->Search(query, fetch); },
       [this, now](uint64_t id) { return !IsExpired(id, now); });
+  if (result.ok()) SetExpiryUnlocked(*result);
+  return result;
 }
 
 // ========== Build Sparse Index ==========
@@ -277,6 +288,7 @@ absl::StatusOr<core::SearchResult> Segment::SearchWithFilter(const core::Vector&
     for (int i = 0; i < std::min(k, static_cast<int>(results.size())); ++i) {
       result.AddEntry(results[i].id, results[i].distance);
     }
+    SetExpiryUnlocked(result);
     return result;
   }
 
@@ -299,7 +311,7 @@ absl::StatusOr<core::SearchResult> Segment::SearchWithFilter(const core::Vector&
   // The first round fetches 10 times k. When the filter passes fewer than k
   // of them, the search fetches more, so a selective filter still finds its
   // matches.
-  return SearchKeeping(
+  auto result = SearchKeeping(
       k, k * 10, static_cast<int>(index_->GetVectorCount()),
       [&](int fetch) { return index_->Search(query, fetch); },
       [&](uint64_t id) {
@@ -310,6 +322,8 @@ absl::StatusOr<core::SearchResult> Segment::SearchWithFilter(const core::Vector&
         auto it = metadata_map_.find(id);
         return it != metadata_map_.end() && filter.Evaluate(it->second);
       });
+  if (result.ok()) SetExpiryUnlocked(*result);
+  return result;
 }
 
 absl::StatusOr<core::SearchResult> Segment::SearchHybrid(

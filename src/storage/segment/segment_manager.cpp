@@ -561,7 +561,8 @@ absl::StatusOr<core::SearchResult> SegmentManager::SearchCollection(
   }
 
   // Search each segment and merge results
-  std::vector<core::SearchResultEntry> all_results;
+  core::SearchResult result;
+  auto& all_results = result.entries;
 
   for (const auto& segment_id : segment_ids) {
     auto it = segments_.find(segment_id);
@@ -579,6 +580,7 @@ absl::StatusOr<core::SearchResult> SegmentManager::SearchCollection(
     if (search_result.ok()) {
       all_results.insert(all_results.end(), search_result.value().entries.begin(),
                          search_result.value().entries.end());
+      result.ExpireAt(search_result->expires_at);
     }
   }
 
@@ -593,9 +595,6 @@ absl::StatusOr<core::SearchResult> SegmentManager::SearchCollection(
   if (all_results.size() > static_cast<size_t>(k)) {
     all_results.resize(k);
   }
-
-  core::SearchResult result;
-  result.entries = std::move(all_results);
   return result;
 }
 

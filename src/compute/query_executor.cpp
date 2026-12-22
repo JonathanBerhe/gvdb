@@ -57,10 +57,13 @@ absl::StatusOr<core::SearchResult> QueryExecutor::Search(core::CollectionId coll
     }
   }
 
-  // Check cache
+  // Check cache. The version comes before the search, so the cache refuses the
+  // result when a write lands while the search runs.
+  uint64_t version = 0;
   if (cache_) {
     auto cache_key =
         compute::MakeCacheKey(collection_id, query.data(), query.dimension(), top_k, filter);
+    version = cache_->Version(core::ToUInt32(collection_id));
     auto cached = cache_->Get(cache_key, core::ToUInt32(collection_id));
     if (cached.has_value()) {
       common::Logger::Instance().Debug("Cache hit for collection {} (top_k={}, filter={})",
@@ -102,7 +105,7 @@ absl::StatusOr<core::SearchResult> QueryExecutor::Search(core::CollectionId coll
     if (cache_) {
       auto cache_key =
           compute::MakeCacheKey(collection_id, query.data(), query.dimension(), top_k, filter);
-      cache_->Put(cache_key, *result, core::ToUInt32(collection_id));
+      cache_->Put(cache_key, *result, core::ToUInt32(collection_id), version);
     }
   }
 
@@ -116,6 +119,7 @@ core::SearchResult QueryExecutor::MergeResults(
   core::SearchResult merged;
   for (const auto& partial : partial_results) {
     merged.entries.insert(merged.entries.end(), partial.entries.begin(), partial.entries.end());
+    merged.ExpireAt(partial.expires_at);
   }
   const auto keep = std::min(merged.entries.size(), static_cast<size_t>(std::max(top_k, 0)));
   std::ranges::partial_sort(merged.entries,

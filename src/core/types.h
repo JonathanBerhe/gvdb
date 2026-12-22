@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -119,10 +121,18 @@ struct SearchResultEntry {
 struct SearchResult {
   std::vector<SearchResultEntry> entries;
 
+  // The result is out of date from this time on, in seconds since the epoch,
+  // because the TTL of one of its vectors ends. Only Segment::Search and
+  // Segment::SearchWithFilter, and the merges of their results, set it.
+  static constexpr int64_t kNeverExpires = std::numeric_limits<int64_t>::max();
+  int64_t expires_at = kNeverExpires;
+
   SearchResult() = default;
   explicit SearchResult(size_t reserve_size) { entries.reserve(reserve_size); }
 
   void AddEntry(VectorId id, float distance) { entries.emplace_back(id, distance); }
+
+  void ExpireAt(int64_t time) { expires_at = std::min(expires_at, time); }
 
   size_t Size() const { return entries.size(); }
 };
