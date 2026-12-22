@@ -63,6 +63,10 @@ class ISegmentStore {
   // Add replicated segment (from network transfer)
   [[nodiscard]] virtual absl::Status AddReplicatedSegment(std::unique_ptr<Segment> segment) = 0;
 
+  // An id that no segment of this store has, for a segment that
+  // AddReplicatedSegment installs next.
+  [[nodiscard]] virtual core::SegmentId NewSegmentId() = 0;
+
   // ========== Data Operations ==========
 
   // Write vectors to a segment

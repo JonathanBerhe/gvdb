@@ -490,6 +490,41 @@ void Segment::SetSegmentIdForRestore(core::SegmentId segment_id) {
   id_ = segment_id;
 }
 
+void Segment::KeepShardForRestore(const core::ShardScope& shard) {
+  std::unique_lock lock(mutex_);
+  size_t kept = 0;
+  size_t kept_bytes = 0;
+  for (size_t i = 0; i < vector_ids_.size(); ++i) {
+    const uint64_t id = core::ToUInt64(vector_ids_[i]);
+    if (shard.Contains(id)) {
+      kept_bytes += vectors_[i].byte_size();
+      if (auto it = sparse_vectors_.find(id); it != sparse_vectors_.end()) {
+        kept_bytes += it->second.byte_size();
+      }
+      if (kept != i) {
+        vectors_[kept] = std::move(vectors_[i]);
+        vector_ids_[kept] = vector_ids_[i];
+      }
+      ++kept;
+      continue;
+    }
+    if (auto it = metadata_map_.find(id); it != metadata_map_.end()) {
+      scalar_indexes_.RemoveVector(id, it->second);
+      metadata_map_.erase(it);
+    }
+    sparse_vectors_.erase(id);
+    expiry_map_.erase(id);
+  }
+  if (kept == vector_ids_.size()) return;
+
+  vectors_.erase(vectors_.begin() + static_cast<std::ptrdiff_t>(kept), vectors_.end());
+  vector_ids_.erase(vector_ids_.begin() + static_cast<std::ptrdiff_t>(kept), vector_ids_.end());
+  memory_usage_ = kept_bytes;
+  index_.reset();
+  text_index_.reset();
+  sparse_index_.reset();
+}
+
 core::SegmentState Segment::GetState() const {
   std::shared_lock lock(mutex_);
   return state_;

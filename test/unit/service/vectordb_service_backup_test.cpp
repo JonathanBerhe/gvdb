@@ -21,6 +21,7 @@
 #include "auth/auth_context.h"
 #include "auth/rbac.h"
 #include "compute/query_executor.h"
+#include "core/types.h"
 #include "index/index_factory.h"
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/vectordb_service.h"
@@ -414,6 +415,35 @@ TEST_CASE_FIXTURE(BackupServiceTest, "LocalTargetBackupDropRestoreAndSearch") {
       path + "/backups/" + backup.backup_id() + "/backup.manifest.json";
   CHECK_EQ(backup.manifest_uri(), "file://" + manifest_file);
   CHECK(fs::is_regular_file(manifest_file));
+}
+
+TEST_CASE_FIXTURE(BackupServiceTest, "A single node restores every shard of a cluster backup") {
+  CreatePopulatedSource();
+  const auto source =
+      service::MakeLocalResolver(segment_store_, data_dir_)->GetCollectionId(kSource);
+  REQUIRE(source.ok());
+
+  // The backup of a cluster with two shards, as the coordinator makes it.
+  const storage::BackupTarget target = storage::S3BackupTarget{kBucket, kS3Prefix};
+  auto backup = backup_manager_->StartBackupDistributed(
+      kSource, *source, static_cast<core::Dimension>(kDim), core::MetricType::L2,
+      core::IndexType::FLAT, /*replication_factor=*/1, {core::MakeShardId(0), core::MakeShardId(1)},
+      /*primary_terms=*/{1, 1}, target,
+      [&](const std::string& backup_id, core::ShardId shard, uint64_t term,
+          const storage::BackupTarget& shard_target) {
+        return backup_manager_->RunShardBackup(backup_id, *source, shard, term, shard_target,
+                                               segment_store_);
+      });
+  REQUIRE(backup.ok());
+  REQUIRE_EQ(WaitForBackup(*backup).state(), proto::BACKUP_COMPLETED);
+
+  proto::RestoreCollectionResponse restore;
+  REQUIRE(Restore(S3Target(), *backup, kRestored, /*overwrite=*/false, &restore).ok());
+  const auto done = WaitForRestore(restore.restore_id());
+  INFO("restore error: " << done.error_message());
+  REQUIRE_EQ(done.state(), proto::BACKUP_COMPLETED);
+  CHECK_EQ(done.shards_completed(), 2);
+  CheckHoldsInsertedVectors(kRestored);
 }
 
 // ============================================================================

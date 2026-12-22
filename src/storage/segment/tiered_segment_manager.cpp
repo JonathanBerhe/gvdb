@@ -173,6 +173,8 @@ absl::Status TieredSegmentManager::AddReplicatedSegment(std::unique_ptr<Segment>
   return local_->AddReplicatedSegment(std::move(segment));
 }
 
+core::SegmentId TieredSegmentManager::NewSegmentId() { return local_->NewSegmentId(); }
+
 // ============================================================================
 // Data Operations: delegate with lazy load fallback
 // ============================================================================
