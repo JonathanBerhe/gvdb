@@ -3,11 +3,13 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <shared_mutex>
@@ -112,9 +114,10 @@ class Coordinator {
   void RunConsistencyCheck();
 
   // Copies a segment from the source node to the target node, part by part.
-  // The coordinator never holds the whole segment.
-  absl::Status ReplicateSegmentData(core::SegmentId segment_id, core::NodeId source_node,
-                                    core::NodeId target_node);
+  // The coordinator never holds the whole segment. The copy stops at `end`.
+  absl::Status ReplicateSegmentData(
+      core::SegmentId segment_id, core::NodeId source_node, core::NodeId target_node,
+      std::optional<std::chrono::system_clock::time_point> end = std::nullopt);
 
   // Handle failed node: reassign shards, promote replicas
   void HandleFailedNode(core::NodeId failed_node_id);
@@ -280,8 +283,11 @@ class Coordinator {
   // Copies to `target` every segment of the shard that it does not have in the
   // version of `source`. Returns the number of copied segments. After an
   // error it goes on with the next segment, and it returns the first error.
-  absl::StatusOr<size_t> CopyShard(core::CollectionId collection_id, uint32_t shard_index,
-                                   core::NodeId source, core::NodeId target);
+  // NotFound when the source has no segment of the shard. No copy goes on
+  // after `end`. The caller holds the CopyMutex of the shard.
+  absl::StatusOr<size_t> CopyShard(
+      core::CollectionId collection_id, uint32_t shard_index, core::NodeId source,
+      core::NodeId target, std::optional<std::chrono::system_clock::time_point> end = std::nullopt);
 
   // Repair state
   static constexpr uint32_t kRepairIntervalCycles = 6;  // every ~30s
@@ -294,28 +300,54 @@ class Coordinator {
   absl::Status ExecuteSingleMove(const ShardManager::RebalanceMove& move,
                                  core::CollectionId collection_id, uint32_t shard_index);
 
-  // Two-phase primary swap orchestrator. Drives the protocol that lets
-  // a write-in-flight survive a primary change without losing
-  // linearizability:
-  //   1. Read current term from ShardManager; new_term = current + 1.
-  //   2. PausePrimary(old_node, shard, new_term, new_node): old node
-  //      stops accepting writes for this shard.
-  //   3. PreparePromote(new_node, shard, new_term): new node starts
-  //      accepting writes at the bumped term.
-  //   4. ShardManager::SetPrimaryNode(shard, new_node, new_term):
-  //      RouteQuery now points the proxy at new_node@new_term.
+  // Makes `new_node` the primary of the shard at the next term.
   //
-  // On any RPC failure the state is recoverable: each step is
-  // idempotent and the ShardManager commit hasn't happened yet, so the
-  // next reconcile pass repeats the orchestration. Callers should
-  // surface the returned status to their reconcile loop and not retry
-  // synchronously: a stuck swap blocks all writes for the shard.
+  // `old_node` is the primary until now. It gives all its data of the shard to
+  // the new node, for every collection of the shard, also for the ones without
+  // replicas:
+  //   1. The new node gets a copy while the old node still takes writes.
+  //   2. PausePrimary: the old node refuses new writes and waits for the
+  //      running ones.
+  //   3. The new node gets what changed since the first copy.
+  //   4. PreparePromote: the new node takes writes at the new term. Then the
+  //      shard map names it, and RouteQuery sends the writes to it.
+  // When a step fails, the old node stays the primary and takes writes again,
+  // and the caller can try again later.
   //
-  // `old_node` may equal `kInvalidNodeId` when no current primary
-  // exists (shard previously unowned, e.g. a cold-promote during
-  // recovery). PausePrimary is then skipped.
+  // `old_node` is kInvalidNodeId after a failure of the primary. The new node
+  // then goes on with the data that it has.
   absl::Status TransferPrimary(core::ShardId shard_id, core::NodeId old_node,
                                core::NodeId new_node);
+  // The swap from a primary that runs.
+  absl::Status SwapPrimary(core::ShardId shard_id, core::NodeId old_node, core::NodeId new_node);
+  // The steps 3 and 4.
+  absl::Status CopyAndPromote(core::ShardId shard_id, core::NodeId old_node, core::NodeId new_node,
+                              uint64_t new_term);
+  // Ends a swap that failed after the pause.
+  void ResumePrimary(core::ShardId shard_id, core::NodeId old_node, core::NodeId new_node,
+                     uint64_t new_term);
+  // The two RPCs of a swap.
+  absl::Status PauseOnNode(core::ShardId shard_id, core::NodeId node_id, core::NodeId new_primary,
+                           uint64_t new_term);
+  absl::Status PromoteOnNode(core::ShardId shard_id, core::NodeId node_id, uint64_t new_term);
+
+  // The collections that use the shard, each with the index that the shard has
+  // in it. The caller holds collection_mutex_.
+  std::map<core::CollectionId, uint32_t> CollectionsOnShardLocked(core::ShardId shard_id) const;
+  // CopyShard for each of the collections. A collection without data on the
+  // source is no error.
+  absl::Status CopyShards(const std::map<core::CollectionId, uint32_t>& collections,
+                          core::NodeId source, core::NodeId target,
+                          std::optional<std::chrono::system_clock::time_point> end);
+
+  // Whoever copies a shard between two nodes holds its mutex. Otherwise a slow
+  // copy can put old data in place of the last copy of a swap. The shard ID
+  // picks the mutex.
+  std::mutex& CopyMutex(core::ShardId shard_id) {
+    return copy_mutexes_[core::ToUInt16(shard_id) % copy_mutexes_.size()];
+  }
+  std::array<std::mutex, 64> copy_mutexes_;
+
   static constexpr size_t kMaxMovesPerCycle = 4;
   mutable std::mutex migration_mutex_;
   std::set<core::ShardId> shards_migrating_;

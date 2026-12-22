@@ -32,7 +32,7 @@ VectorDBService::VectorDBService(std::shared_ptr<storage::ISegmentStore> segment
       admin_(*resolver_, query_executor_),
       backup_(*resolver_, segment_store_, guard_, std::move(options.backup_manager),
               std::move(options.restore_manager), /*coordinator=*/nullptr),
-      import_(*resolver_, guard_, query_executor_, std::move(options.bulk_importer)) {
+      import_(*resolver_, guard_, write_path_, query_executor_, std::move(options.bulk_importer)) {
   common::Logger::Instance().Info(
       "VectorDBService initialized (RBAC {}, BulkImport {}, Backup {}, Restore {})",
       guard_.enabled() ? "enabled" : "disabled", import_.enabled() ? "enabled" : "disabled",

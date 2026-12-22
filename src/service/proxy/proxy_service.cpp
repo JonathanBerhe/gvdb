@@ -4,7 +4,6 @@
 #include "service/proxy/proxy_service.h"
 
 #include <algorithm>
-#include <thread>
 #include <utility>
 
 #include "absl/strings/str_cat.h"
@@ -271,9 +270,6 @@ grpc::Status ProxyService::Insert(grpc::ServerContext* /*context*/,
   }
 
   // Multi-shard: split vectors by shard and route each batch to correct node.
-  // Per-shard ABORTED retries are inline (one re-route hop per shard) because
-  // the helper assumes a single primary; multi-shard fan-out is bespoke to
-  // the proxy-side hash-by-vector-id split.
   std::vector<proto::InsertRequest> shard_reqs(num_shards);
   for (int i = 0; i < num_shards; ++i) {
     shard_reqs[i].set_collection_name(request->collection_name());
@@ -291,64 +287,40 @@ grpc::Status ProxyService::Insert(grpc::ServerContext* /*context*/,
   for (int i = 0; i < num_shards; ++i) {
     if (shard_reqs[i].vectors_size() == 0) continue;
 
-    // Send to the routed primary; on ABORTED (primary swap raced our
-    // route lookup), re-issue RouteQuery, pick the fresh primary for
-    // shard `i`, and try once more before declaring this shard failed.
-    std::string addr = route_resp.target_node_addresses(i);
-    uint64_t shard_term = shard_term_at(i);
-    auto collection_id = core::MakeCollectionId(route_resp.collection_id());
-
-    grpc::Status status;
+    rpc::PrimaryRoute route{
+        .address = route_resp.target_node_addresses(i),
+        .term = shard_term_at(i),
+        .collection_id = core::MakeCollectionId(route_resp.collection_id()),
+    };
     proto::InsertResponse shard_resp;
-    auto attempt_call = [&](const std::string& a, uint64_t t) -> grpc::Status {
-      auto* client = GetOrCreateDataClient(a);
+    const auto insert = [&]() -> grpc::Status {
+      auto* client = GetOrCreateDataClient(route.address);
       if (!client) {
         return grpc::Status(grpc::StatusCode::UNAVAILABLE, "Data node unavailable");
       }
       grpc::ClientContext ctx;
-      if (t > 0) rpc::StampPrimaryTermHeader(&ctx, t);
-      rpc::StampCollectionIdHeader(&ctx, collection_id);
+      if (route.term > 0) rpc::StampPrimaryTermHeader(&ctx, route.term);
+      rpc::StampCollectionIdHeader(&ctx, route.collection_id);
       shard_resp.Clear();
       return client->Insert(&ctx, shard_reqs[i], &shard_resp);
     };
 
-    status = attempt_call(addr, shard_term);
-
-    if (!status.ok() && (status.error_code() == grpc::StatusCode::ABORTED ||
-                         status.error_code() == grpc::StatusCode::FAILED_PRECONDITION)) {
-      // Re-route once. ABORTED: a concurrent primary swap moved this
-      // shard's primary and the data-node bounced our stale-term write.
-      // FAILED_PRECONDITION: the node has no primary record for the
-      // shard yet (fresh creation racing the coordinator's record
-      // push); the routing is usually already right, so give the record
-      // a short beat to land before the retry.
-      if (status.error_code() == grpc::StatusCode::FAILED_PRECONDITION) {
-        std::this_thread::sleep_for(rpc::kWriteUnknownShardBackoff);
+    grpc::Status status = insert();
+    for (int attempt = 1;
+         attempt <= rpc::kRouteWriteMaxReroutes && rpc::IsWriteGateError(status.error_code());
+         ++attempt) {
+      if (!rpc::RerouteWrite(internal_client, request->collection_name(), i, status, attempt,
+                             &route)
+               .ok()) {
+        break;
       }
-      common::Logger::Instance().Info(
-          "Insert: shard {} got {} (term={}, msg=\"{}\"); re-routing", i,
-          status.error_code() == grpc::StatusCode::ABORTED ? "ABORTED" : "FAILED_PRECONDITION",
-          shard_term, status.error_message());
-      proto::internal::RouteQueryRequest reroute_req;
-      reroute_req.set_collection_name(request->collection_name());
-      proto::internal::RouteQueryResponse reroute_resp;
-      grpc::ClientContext reroute_ctx;
-      auto reroute_status = internal_client->RouteQuery(&reroute_ctx, reroute_req, &reroute_resp);
-      if (reroute_status.ok() && i < reroute_resp.target_node_addresses_size()) {
-        addr = reroute_resp.target_node_addresses(i);
-        collection_id = core::MakeCollectionId(reroute_resp.collection_id());
-        if (i < reroute_resp.per_shard_options_size() &&
-            reroute_resp.per_shard_options(i).options_size() > 0) {
-          shard_term = reroute_resp.per_shard_options(i).options(0).primary_term();
-        }
-        status = attempt_call(addr, shard_term);
-      }
+      status = insert();
     }
 
     if (status.ok()) {
       total_inserted += shard_resp.inserted_count();
     } else {
-      common::Logger::Instance().Warn("Insert: shard {} failed on {}: {}", i, addr,
+      common::Logger::Instance().Warn("Insert: shard {} failed on {}: {}", i, route.address,
                                       status.error_message());
       if (first_error.empty()) {
         first_error = status.error_message();

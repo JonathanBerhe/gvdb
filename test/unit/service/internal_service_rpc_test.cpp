@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <memory>
 #include <set>
+#include <thread>
 #include <utility>
 #include <vector>
 #include "cluster/coordinator/coordinator.h"
@@ -24,6 +25,7 @@
 #include "support/grpc_server.h"
 #include "support/temp_dir.h"
 #include "support/vectors.h"
+#include "support/wait.h"
 
 namespace {
 
@@ -63,12 +65,14 @@ class InternalServiceRpcTest {
   // Replaces the service under test with one that changes `tracker`
   // in PausePrimary and PreparePromote. Null leaves the service without a
   // tracker.
-  void UseTracker(PrimaryTermTracker* tracker) {
-    service_ =
-        std::make_unique<InternalService>(shard_manager_, segment_store_, query_executor_,
-                                          InternalServiceOptions{.node_registry = node_registry_,
-                                                                 .coordinator = coordinator_,
-                                                                 .primary_term_tracker = tracker});
+  void UseTracker(PrimaryTermTracker* tracker,
+                  std::chrono::milliseconds running_write_limit = std::chrono::seconds(30)) {
+    service_ = std::make_unique<InternalService>(
+        shard_manager_, segment_store_, query_executor_,
+        InternalServiceOptions{.node_registry = node_registry_,
+                               .coordinator = coordinator_,
+                               .primary_term_tracker = tracker,
+                               .running_write_limit = running_write_limit});
   }
 
   ~InternalServiceRpcTest() {
@@ -1332,6 +1336,49 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "PausePrimary_ReplaySafe") {
   }
 
   CHECK_FALSE(tracker.Get(8).is_primary);
+}
+
+TEST_CASE_FIXTURE(InternalServiceRpcTest, "PausePrimary waits for the running writes") {
+  PrimaryTermTracker tracker;
+  CHECK(tracker.RecordPrimary(8, 2));
+  auto write = tracker.BeginWrite(8, 2);
+
+  proto::internal::PausePrimaryRequest req;
+  req.set_shard_id(8);
+  req.set_new_term(3);
+  grpc::ServerContext ctx;
+  proto::internal::PausePrimaryResponse resp;
+  SUBCASE("and succeeds after their end") {
+    UseTracker(&tracker);
+    std::thread writer([&] {
+      // The write ends only after the pause began.
+      CHECK(test::WaitFor([&] { return !tracker.Get(8).is_primary; }, std::chrono::seconds(30)));
+      write.running = {};
+    });
+    CHECK(service_->PausePrimary(&ctx, &req, &resp).ok());
+    writer.join();
+    CHECK(resp.success());
+  }
+  SUBCASE("and fails when one does not end") {
+    UseTracker(&tracker, std::chrono::milliseconds(10));
+    CHECK(service_->PausePrimary(&ctx, &req, &resp).ok());
+    CHECK_FALSE(resp.success());
+  }
+}
+
+TEST_CASE_FIXTURE(InternalServiceRpcTest, "PausePrimary fails on a primary at a newer term") {
+  PrimaryTermTracker tracker;
+  UseTracker(&tracker);
+  CHECK(tracker.RecordPrimary(8, 5));
+
+  proto::internal::PausePrimaryRequest req;
+  req.set_shard_id(8);
+  req.set_new_term(3);
+  grpc::ServerContext ctx;
+  proto::internal::PausePrimaryResponse resp;
+  CHECK(service_->PausePrimary(&ctx, &req, &resp).ok());
+  CHECK_FALSE(resp.success());
+  CHECK(tracker.Get(8).is_primary);
 }
 
 TEST_CASE_FIXTURE(InternalServiceRpcTest, "PausePrimary_NewTermZeroRejected") {

@@ -78,6 +78,9 @@ void Coordinator::RepairReplicas(const ReplicatedShard& shard) {
   if (!primary.ok() || *primary == core::kInvalidNodeId) return;
   const auto replicas = shard_manager_->GetReplicaNodes(shard.shard_id);
   if (!replicas.ok()) return;
+  // The shard moves to another node. The next check repairs it.
+  const std::unique_lock copy_lock(CopyMutex(shard.shard_id), std::try_to_lock);
+  if (!copy_lock) return;
 
   for (const auto& replica : *replicas) {
     if (replica == core::kInvalidNodeId) continue;
@@ -95,9 +98,9 @@ void Coordinator::RepairReplicas(const ReplicatedShard& shard) {
   }
 }
 
-absl::StatusOr<size_t> Coordinator::CopyShard(core::CollectionId collection_id,
-                                              uint32_t shard_index, core::NodeId source,
-                                              core::NodeId target) {
+absl::StatusOr<size_t> Coordinator::CopyShard(
+    core::CollectionId collection_id, uint32_t shard_index, core::NodeId source,
+    core::NodeId target, std::optional<std::chrono::system_clock::time_point> end) {
   ASSIGN_OR_RETURN(const auto source_segments,
                    ListSegmentsOnNode(collection_id, shard_index, source));
   if (source_segments.segments().empty()) {
@@ -128,7 +131,7 @@ absl::StatusOr<size_t> Coordinator::CopyShard(core::CollectionId collection_id,
       }
     }
     const auto status = ReplicateSegmentData(
-        core::MakeSegmentId(static_cast<uint32_t>(segment.segment_id())), source, target);
+        core::MakeSegmentId(static_cast<uint32_t>(segment.segment_id())), source, target, end);
     result.Update(status);
     if (status.ok()) ++copied;
   }
@@ -144,8 +147,9 @@ absl::StatusOr<size_t> Coordinator::CopyShard(core::CollectionId collection_id,
   return copied;
 }
 
-absl::Status Coordinator::ReplicateSegmentData(core::SegmentId segment_id, core::NodeId source_node,
-                                               core::NodeId target_node) {
+absl::Status Coordinator::ReplicateSegmentData(
+    core::SegmentId segment_id, core::NodeId source_node, core::NodeId target_node,
+    std::optional<std::chrono::system_clock::time_point> end) {
   if (!client_factory_) {
     return absl::FailedPreconditionError("Distributed mode not enabled");
   }
@@ -161,7 +165,9 @@ absl::Status Coordinator::ReplicateSegmentData(core::SegmentId segment_id, core:
         absl::StrCat("Cannot reach target node ", core::ToUInt32(target_node)));
   }
 
-  const auto deadline = std::chrono::system_clock::now() + kSegmentCopyDeadline;
+  std::chrono::system_clock::time_point deadline =
+      std::chrono::system_clock::now() + kSegmentCopyDeadline;
+  if (end) deadline = std::min(deadline, *end);
   const auto source_error = [&](const grpc::Status& status) {
     return absl::InternalError(absl::StrCat("GetSegment from node ", core::ToUInt32(source_node),
                                             " failed: ", status.error_message()));
@@ -178,7 +184,7 @@ absl::Status Coordinator::ReplicateSegmentData(core::SegmentId segment_id, core:
   if (!source->Read(&part)) {
     auto status = source->Finish();
     if (!status.ok()) return source_error(status);
-    return absl::NotFoundError("Segment data is empty on source node");
+    return absl::InternalError("Segment data is empty on source node");
   }
 
   proto::internal::ReplicateSegmentResponse response;

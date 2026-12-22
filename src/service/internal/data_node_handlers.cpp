@@ -436,7 +436,8 @@ grpc::Status InternalService::ExecuteShardQuery(
 //   PausePrimary: stop accepting writes for `shard_id`. Records
 //     last_known_term = new_term - 1 so a subsequent stale-routing write
 //     tagged with `term ≤ last_known_term` is rejected with the right
-//     error. Replay (already-not-primary) returns OK.
+//     error. Then waits for the running writes, so after success the data
+//     of the shard stays as it is. Replay (already-not-primary) returns OK.
 //
 //   PreparePromote: claim primary status at `new_term`. Strictly
 //     monotonic: re-promote at an equal or older term returns
@@ -478,18 +479,22 @@ grpc::Status InternalService::PausePrimary(grpc::ServerContext* /*context*/,
       "PausePrimary: shard={} stepping_down_from_term={} new_primary_node={} record_ok={}",
       shard_id, last_known_term, new_primary, ok);
 
-  // RecordNotPrimary returns false only on term regression: a coordinator
-  // bug or a stale retry from a swap that already advanced beyond this
-  // term. Either way the local view is already correct (or fresher), so
-  // surface the regression as success=true with a diagnostic message
-  // rather than failing the swap. Idempotency depends on this.
-  response->set_success(true);
-  if (!ok) {
-    response->set_message(
-        "term regression detected; local view already at or beyond new_term, idempotent ok");
-  } else {
-    response->set_message("paused");
+  // A term that is too old changes nothing. After a repeated call this node is
+  // not the primary, and that is what the caller wants. But when it is the
+  // primary at a newer term, it still takes writes.
+  if (!ok && primary_term_tracker_->Get(shard_id).is_primary) {
+    response->set_success(false);
+    response->set_message(absl::StrCat("this node is the primary of shard ", shard_id, " at term ",
+                                       primary_term_tracker_->Get(shard_id).term));
+    return grpc::Status::OK;
   }
+  if (!primary_term_tracker_->WaitForWrites(shard_id, running_write_limit_)) {
+    response->set_success(false);
+    response->set_message(absl::StrCat("a write to shard ", shard_id, " still runs"));
+    return grpc::Status::OK;
+  }
+  response->set_success(true);
+  response->set_message("paused");
   return grpc::Status::OK;
 }
 

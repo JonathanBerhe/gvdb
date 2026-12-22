@@ -163,6 +163,8 @@ client.cancel_import(import_id)      # -> True if accepted
 
 The collection gets all rows when the job completes. Until then a search does not find them. A job that fails or that you cancel changes nothing in the collection, and its `imported_vectors` and `segments_created` go back to 0. You can then start an import of the same file again.
 
+In a cluster, a job also fails when the collection moves to another data node before the job ends, for example when the node shuts down. Start the import again. A backup of the collection delays the end of the job until the backup ends.
+
 The server reads `.npy` files only. For Parquet, CSV, pandas or AnnData files, or to keep your own ids and metadata, use a client-side importer. The job of a file that is not `.npy` fails, and `error_message` says so.
 
 In a cluster, the proxy sends the import to the data node of the collection, and that node writes every vector. So the collection must have one shard, which is the default. The proxy refuses a collection with more shards with `FAILED_PRECONDITION`: use a client-side importer for it.

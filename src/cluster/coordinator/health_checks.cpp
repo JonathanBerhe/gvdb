@@ -342,6 +342,9 @@ void Coordinator::CheckReplication() {
       return info.node_id != primary && !std::ranges::contains(replicas, info.node_id);
     });
     if (node == nodes.end()) continue;
+    // The shard moves to another node. The next check looks at it again.
+    const std::unique_lock copy_lock(CopyMutex(shard.shard_id), std::try_to_lock);
+    if (!copy_lock) continue;
 
     // One new replica for each shard in one check.
     const auto copied = CopyShard(shard.collection_id, shard.shard_index, primary, node->node_id);

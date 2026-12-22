@@ -14,6 +14,7 @@
 
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/coordinator/node_registry.h"
+#include "cluster/datanode/primary_term_tracker.h"
 #include "cluster/shard_manager.h"
 #include "common/logger.h"
 #include "compute/query_executor.h"
@@ -223,10 +224,12 @@ class ReadRepairIntegrationTest {
     // with its own segment manager
     primary_internal_ = std::make_unique<service::InternalService>(
         shard_manager_, primary_segment_store_, primary_qe,
-        service::InternalServiceOptions{.coordinator = coordinator_});
+        service::InternalServiceOptions{.coordinator = coordinator_,
+                                        .primary_term_tracker = &primary_tracker_});
     replica_internal_ = std::make_unique<service::InternalService>(
         shard_manager_, replica_segment_store_, replica_qe,
-        service::InternalServiceOptions{.coordinator = coordinator_});
+        service::InternalServiceOptions{.coordinator = coordinator_,
+                                        .primary_term_tracker = &replica_tracker_});
 
     grpc::ServerBuilder builder1;
     builder1.AddListeningPort("localhost:0", gvdb::test::ClusterTls()->ServerCredentials(),
@@ -304,6 +307,8 @@ class ReadRepairIntegrationTest {
 
   std::shared_ptr<storage::ISegmentStore> primary_segment_store_;
   std::shared_ptr<storage::ISegmentStore> replica_segment_store_;
+  cluster::PrimaryTermTracker primary_tracker_;
+  cluster::PrimaryTermTracker replica_tracker_;
 
   std::unique_ptr<service::InternalService> primary_internal_;
   std::unique_ptr<service::InternalService> replica_internal_;
@@ -358,6 +363,42 @@ TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "The repair makes a replica equal t
     const auto copy = replica.GetSegment(id);
     REQUIRE_NE(copy, nullptr);
     CHECK_EQ(ValuesOf(*copy), ValuesOf(*primary.GetSegment(id)));
+  }
+}
+
+// The repair runs every 30 seconds, so a replica does not have the last
+// writes. It has nothing of a collection without replicas that uses the same
+// shard of the cluster.
+TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "A drain gives every write to the new primary") {
+  const auto replicated =
+      coordinator_->CreateCollection("replicated", kDimension, core::MetricType::L2,
+                                     core::IndexType::FLAT, /*replication_factor=*/2);
+  REQUIRE(replicated.ok());
+  const auto single = coordinator_->CreateCollection(
+      "single", kDimension, core::MetricType::L2, core::IndexType::FLAT, /*replication_factor=*/1);
+  REQUIRE(single.ok());
+  const auto shard = core::MakeShardId(0);
+  const auto old_primary = shard_manager_->GetPrimaryNode(shard);
+  REQUIRE(old_primary.ok());
+  auto [source, target] = StoresOf("replicated", 0);
+
+  const auto replicated_segment = source.GetSegment(core::ShardSegmentId(*replicated, 0));
+  REQUIRE_NE(replicated_segment, nullptr);
+  REQUIRE(replicated_segment->AddVectors(VectorsOf(1, 3), SequentialIds(3)).ok());
+  coordinator_->RunConsistencyCheck();
+  REQUIRE(replicated_segment->AddVectors(VectorsOf(2, 4), SequentialIds(4, 4)).ok());
+  const auto single_segment = source.GetSegment(core::ShardSegmentId(*single, 0));
+  REQUIRE_NE(single_segment, nullptr);
+  REQUIRE(single_segment->AddVectors(VectorsOf(3, 5), SequentialIds(5)).ok());
+
+  coordinator_->HandleDrainingNode(*old_primary);
+
+  REQUIRE_NE(shard_manager_->GetPrimaryNode(shard).value(), *old_primary);
+  for (const auto& segment : {replicated_segment, single_segment}) {
+    CAPTURE(core::ToUInt32(segment->GetId()));
+    const auto copy = target.GetSegment(segment->GetId());
+    REQUIRE_NE(copy, nullptr);
+    CHECK_EQ(ValuesOf(*copy), ValuesOf(*segment));
   }
 }
 

@@ -96,6 +96,8 @@ println!("state={:?} imported={}", status.state, status.imported_vectors);
 
 The collection gets all rows when the job completes. Until then a search does not find them. A job that fails or that you cancel changes nothing in the collection, and its `imported_vectors` and `segments_created` go back to 0. You can then start an import of the same file again.
 
+In a cluster, a job also fails when the collection moves to another data node before the job ends, for example when the node shuts down. Start the import again. A backup of the collection delays the end of the job until the backup ends.
+
 Unlike client-side importers, `bulk_import` requires the target collection to already exist. The server reads `.npy` files only. For Parquet or CSV files, use the client-side importers above.
 
 ## See also

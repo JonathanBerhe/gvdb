@@ -95,8 +95,10 @@ grpc::Status VectorDBService::Upsert(grpc::ServerContext* context,
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "No vectors provided");
   }
 
-  RETURN_IF_ERROR(write_path_.CheckGate(rpc::ReadPrimaryTermHeader(context),
-                                        request->collection_name(), request->vectors(0).id()));
+  WritePath::RunningWrites running;
+  RETURN_IF_ERROR(write_path_.BeginWrite(rpc::ReadPrimaryTermHeader(context),
+                                         request->collection_name(), request->vectors(0).id(),
+                                         &running));
 
   storage::Segment::UpsertResult result{0, 0};
   RETURN_IF_ERROR(write_path_.Upsert(*request, &result));
@@ -144,8 +146,9 @@ grpc::Status VectorDBService::Delete(grpc::ServerContext* context,
                                   " vectors in one request. Requested: ", request->ids().size())));
   }
 
-  if (auto gate = write_path_.CheckGate(rpc::ReadPrimaryTermHeader(context),
-                                        request->collection_name(), request->ids(0));
+  WritePath::RunningWrites running;
+  if (auto gate = write_path_.BeginWrite(rpc::ReadPrimaryTermHeader(context),
+                                         request->collection_name(), request->ids(0), &running);
       !gate.ok()) {
     return fail(gate);
   }
@@ -194,8 +197,9 @@ grpc::Status VectorDBService::UpdateMetadata(grpc::ServerContext* context,
     return fail(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Metadata cannot be empty"));
   }
 
-  if (auto gate = write_path_.CheckGate(rpc::ReadPrimaryTermHeader(context),
-                                        request->collection_name(), request->id());
+  WritePath::RunningWrites running;
+  if (auto gate = write_path_.BeginWrite(rpc::ReadPrimaryTermHeader(context),
+                                         request->collection_name(), request->id(), &running);
       !gate.ok()) {
     return fail(gate);
   }

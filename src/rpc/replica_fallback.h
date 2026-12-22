@@ -11,6 +11,7 @@
 #include <grpcpp/grpcpp.h>
 
 #include "absl/functional/function_ref.h"
+#include "core/types.h"
 #include "internal.grpc.pb.h"
 #include "internal.pb.h"
 #include "vectordb.grpc.pb.h"
@@ -117,14 +118,42 @@ grpc::Status RouteReadAndCallWithFallback(proto::internal::InternalService::Stub
 // times in two RTTs has bigger problems than a write succeeding.
 inline constexpr int kRouteWriteMaxReroutes = 2;
 
-// Backoff before a re-routed attempt when the data-node reported
-// FAILED_PRECONDITION (no primary record for the shard yet). Unlike an
-// ABORTED swap (where the fix is purely re-routing to the new primary),
-// the missing-record case needs a beat of wall-clock for the
-// coordinator's record push (or the next heartbeat) to land on the node,
-// which the routing already correctly targets. Scaled by attempt number:
-// 200ms, then 400ms; bounded by kRouteWriteMaxReroutes.
-inline constexpr std::chrono::milliseconds kWriteUnknownShardBackoff{200};
+// The unit of the wait before a re-routed attempt (see RerouteWrite). The
+// second re-route waits twice as long.
+inline constexpr std::chrono::milliseconds kRouteWriteBackoff{200};
+
+// Where the writes to a shard go.
+struct PrimaryRoute {
+  std::string address;
+  uint64_t term = 0;
+  core::CollectionId collection_id{};
+
+  bool operator==(const PrimaryRoute&) const = default;
+};
+
+// Asks the coordinator for the primary of the shard with the index `shard`
+// in the collection.
+grpc::Status QueryPrimaryRoute(proto::internal::InternalService::Stub* internal_client,
+                               const std::string& collection_name, int shard, PrimaryRoute* route);
+
+// True for the errors of the write gate of a data node that a new route or
+// some time can cure:
+//   - ABORTED: the node is not the primary at the term of the write.
+//   - FAILED_PRECONDITION: the node has no record of the shard yet.
+bool IsWriteGateError(grpc::StatusCode code);
+
+// Gets the route for the next attempt of a write that failed with `error` on
+// `*route`. `attempt` is 1 for the first re-route.
+//
+// Some errors need time, and the function then waits:
+//   - After FAILED_PRECONDITION the route is usually right, and the node gets
+//     its record with a push of the coordinator or the next heartbeat.
+//   - After ABORTED the route can still be the old one. The old primary takes
+//     no writes while the new one gets its last data, and the coordinator
+//     names the new one only after that.
+grpc::Status RerouteWrite(proto::internal::InternalService::Stub* internal_client,
+                          const std::string& collection_name, int shard, const grpc::Status& error,
+                          int attempt, PrimaryRoute* route);
 
 // Write-side analogue of RouteReadAndCallWithFallback. Differs in three
 // ways:
@@ -144,12 +173,9 @@ inline constexpr std::chrono::milliseconds kWriteUnknownShardBackoff{200};
 //      gate), the helper re-issues RouteQuery rather than walking the
 //      original options list. The swap means the primary genuinely
 //      moved; the original options[0] still points at the demoted node
-//      and would loop forever. On FAILED_PRECONDITION (same gate: the
-//      node has no primary record for the shard yet, e.g. right after
-//      collection creation) the helper backs off briefly and re-routes;
-//      the routing is usually already correct and the record push
-//      just hasn't landed. Both are bounded by kRouteWriteMaxReroutes
-//      before surfacing the last status.
+//      and would loop forever. RerouteWrite does this and the waits, at
+//      most kRouteWriteMaxReroutes times. Then the last status goes to the
+//      caller.
 //
 // `per_attempt_deadline` is applied to every dispatched call (and to
 // the RouteQuery RPCs). Unlike the read helper, this is NOT a budget

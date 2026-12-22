@@ -3,12 +3,10 @@
 
 #include "cluster/datanode/primary_term_tracker.h"
 
-#include <mutex>  // std::unique_lock: header pulls in only <shared_mutex>
-
 namespace gvdb::cluster {
 
 bool PrimaryTermTracker::RecordPrimary(uint32_t shard_id, uint64_t term) {
-  std::unique_lock lock(mu_);
+  std::scoped_lock lock(mu_);
   auto it = table_.find(shard_id);
   if (it == table_.end()) {
     table_.emplace(shard_id, Entry{/*is_primary=*/true, term});
@@ -31,7 +29,7 @@ bool PrimaryTermTracker::RecordPrimary(uint32_t shard_id, uint64_t term) {
 }
 
 bool PrimaryTermTracker::RecordNotPrimary(uint32_t shard_id, uint64_t last_known_term) {
-  std::unique_lock lock(mu_);
+  std::scoped_lock lock(mu_);
   auto it = table_.find(shard_id);
   if (it == table_.end()) {
     table_.emplace(shard_id, Entry{/*is_primary=*/false, last_known_term});
@@ -45,9 +43,9 @@ bool PrimaryTermTracker::RecordNotPrimary(uint32_t shard_id, uint64_t last_known
   return true;
 }
 
-PrimaryTermTracker::AcceptDecision PrimaryTermTracker::EvaluateWrite(uint32_t shard_id,
-                                                                     uint64_t request_term) const {
-  std::shared_lock lock(mu_);
+PrimaryTermTracker::WriteStart PrimaryTermTracker::BeginWrite(
+    uint32_t shard_id, std::optional<uint64_t> request_term) {
+  std::scoped_lock lock(mu_);
   auto it = table_.find(shard_id);
   if (it == table_.end()) {
     // No entry yet. The coordinator hasn't told this data-node
@@ -56,20 +54,34 @@ PrimaryTermTracker::AcceptDecision PrimaryTermTracker::EvaluateWrite(uint32_t sh
     // proxy has stale/wrong routing pointing at this node for a
     // shard we don't own. Either way, decline: the proxy must
     // re-route via a fresh RouteQuery.
-    return AcceptDecision::UnknownShard;
+    return {.decision = AcceptDecision::UnknownShard, .running = {}};
   }
   const auto& e = it->second;
   if (!e.is_primary) {
-    return AcceptDecision::NotPrimary;
+    return {.decision = AcceptDecision::NotPrimary, .running = {}};
   }
-  if (e.term != request_term) {
-    return AcceptDecision::StaleTerm;
+  if (request_term && e.term != *request_term) {
+    return {.decision = AcceptDecision::StaleTerm, .running = {}};
   }
-  return AcceptDecision::Accept;
+  ++running_[shard_id];
+  return {.decision = AcceptDecision::Accept, .running = RunningWrite(this, shard_id)};
+}
+
+void PrimaryTermTracker::EndWrite(uint32_t shard_id) {
+  std::scoped_lock lock(mu_);
+  const auto it = running_.find(shard_id);
+  if (--it->second > 0) return;
+  running_.erase(it);
+  write_ended_.notify_all();
+}
+
+bool PrimaryTermTracker::WaitForWrites(uint32_t shard_id, std::chrono::milliseconds limit) {
+  std::unique_lock lock(mu_);
+  return write_ended_.wait_for(lock, limit, [&] { return !running_.contains(shard_id); });
 }
 
 PrimaryTermTracker::Snapshot PrimaryTermTracker::Get(uint32_t shard_id) const {
-  std::shared_lock lock(mu_);
+  std::scoped_lock lock(mu_);
   auto it = table_.find(shard_id);
   if (it == table_.end()) {
     return Snapshot{false, false, 0};
