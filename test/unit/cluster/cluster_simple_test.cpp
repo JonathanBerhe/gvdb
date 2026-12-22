@@ -643,6 +643,26 @@ TEST_CASE_FIXTURE(CoordinatorTest, "DetectNewDataNodesSpawnsWorkerWhenClientFact
   CHECK_EQ(last->moves, 0u);
 }
 
+TEST_CASE_FIXTURE(CoordinatorTest, "A coordinator stops while a rebalance runs") {
+  proto::internal::NodeInfo node;
+  node.set_node_id(101);
+  node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+  node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
+  node.set_grpc_address("localhost:50060");
+  // The worker records its result while the coordinator waits for its end. The
+  // two race, so the test does this more than once.
+  for (int i = 0; i < 20; ++i) {
+    auto node_registry = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
+    node_registry->UpdateNode(node);
+    Coordinator coordinator(
+        std::make_shared<ShardManager>(16, ShardingStrategy::HASH), node_registry,
+        CoordinatorOptions{.client_factory = std::make_shared<NullInternalServiceClientFactory>()});
+    coordinator.DetectNewDataNodes();
+    CHECK(coordinator.Shutdown().ok());
+    CHECK(coordinator.GetLastAutoRebalance().has_value());
+  }
+}
+
 // Debounce: with the debounce window set to a large value, a second call
 // immediately after the first is suppressed, no new worker spawns.
 TEST_CASE_FIXTURE(CoordinatorTest, "DetectNewDataNodesDebouncesSecondCall") {
