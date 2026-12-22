@@ -20,6 +20,3 @@ spec:
     # configured with `storage.local_backup_dir` covering this path):
     # local:
     #   path: /var/lib/gvdb/backups
-  # Optional: 0 (default) retains the backup data indefinitely. The
-  # operator's reaper (planned follow-up) honors this field.
-  retentionDays: 0
