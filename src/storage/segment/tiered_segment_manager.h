@@ -140,7 +140,7 @@ class TieredSegmentManager : public ISegmentStore {
   bool retry_stop_ = false;  // guarded by upload_mutex_
   std::thread retry_thread_;
 
-  // Remote segment metadata (discovered from manifest, not yet loaded)
+  // The segments in object storage. A segment can be local too.
   struct RemoteSegmentInfo {
     core::CollectionId collection_id;
     core::Dimension dimension;
@@ -186,7 +186,8 @@ class TieredSegmentManager : public ISegmentStore {
   // Download a segment's files from object storage to local cache
   absl::Status DownloadSegmentFromS3(core::SegmentId id) const;
 
-  // Discover segments from manifest (or fallback to ListObjects)
+  // Track the segments of the manifest as remote, also those that are on
+  // local disk (or fallback to ListObjects)
   absl::Status DiscoverSegmentsFromS3();
 
   // Update manifest in object storage after upload/delete

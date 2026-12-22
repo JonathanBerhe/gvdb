@@ -8,9 +8,9 @@ Attach a time-to-live to individual vectors. Expired vectors are skipped at quer
 - **Regulatory retention** windows
 - **A/B embeddings** that age out after an experiment
 
-## Insert with TTL
+## Write with TTL
 
-Pass a per-vector `ttl_seconds` list to `insert`. The TTL is a **relative duration** (seconds from now) — a value of `0` means "no expiration":
+Pass a per-vector `ttl_seconds` list to `insert`, `upsert` or `stream_insert`. An upsert replaces the whole record, so an upsert without a TTL removes the old one. The TTL is a **relative duration** (seconds from now) — a value of `0` means "no expiration":
 
 ```python
 from gvdb import GVDBClient

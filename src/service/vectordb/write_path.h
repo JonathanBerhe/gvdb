@@ -5,8 +5,10 @@
 
 #include <grpcpp/grpcpp.h>
 
+#include <array>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -77,8 +79,14 @@ class WritePath {
   [[nodiscard]] grpc::Status Insert(const rpc::PrimaryTermFromHeader& header,
                                     const proto::InsertRequest& request, size_t* inserted);
 
-  // Upserts the vectors of `request` into the first writable shard-primary
-  // segment.
+  // Writes each vector of `request` so that the collection holds one copy of
+  // its id. A vector that a segment holds is replaced in that segment. A new
+  // vector goes to a writable segment, like in Insert. When an id comes twice
+  // in the request, the later entry wins.
+  //
+  // A sealed segment cannot change, so an id that a sealed segment holds
+  // gives FAILED_PRECONDITION. This check, and the checks of the vectors, run
+  // before the first write.
   [[nodiscard]] grpc::Status Upsert(const proto::UpsertRequest& request,
                                     storage::Segment::UpsertResult* result);
 
@@ -106,6 +114,11 @@ class WritePath {
   SegmentLocator& locator_;
   cluster::PrimaryTermTracker* primary_term_tracker_;
   cluster::ShardWriteGate* shard_write_gate_;
+
+  // Upserts of one collection run one after another (the name picks the
+  // mutex). Otherwise two upserts of the same new id can both find no copy,
+  // and each one adds its own.
+  std::array<std::mutex, 16> upsert_mutexes_;
 };
 
 }  // namespace service

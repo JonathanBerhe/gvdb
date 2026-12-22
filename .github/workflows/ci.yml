@@ -665,6 +665,20 @@ jobs:
         if: steps.filter.outputs.operator == 'true'
         run: cd operator && go vet ./...
 
+      # The CRDs, the role and the deepcopy code are generated and checked in,
+      # and the Helm chart holds copies of the CRDs and of the role. The
+      # operator stops when the cluster has no CRD for a kind that it watches.
+      - name: Generated manifests are up to date
+        if: steps.filter.outputs.operator == 'true'
+        run: |
+          make -C operator manifests generate
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --short
+            git diff
+            echo "ERROR: run 'make -C operator manifests generate' and commit the result"
+            exit 1
+          fi
+
       - name: Unit tests (render + controller pure logic)
         if: steps.filter.outputs.operator == 'true'
         run: make test-operator
