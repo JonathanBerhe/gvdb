@@ -1618,6 +1618,60 @@ TEST_CASE_FIXTURE(StorageTest, "A load gives the same results with a good and a 
   }
 }
 
+// Records the index types that a store asks for.
+class RecordingFactory : public core::IIndexFactory {
+ public:
+  absl::StatusOr<std::unique_ptr<core::IVectorIndex>> CreateIndex(
+      const core::IndexConfig& config) override {
+    requested.push_back(config.index_type);
+    return factory_.CreateIndex(config);
+  }
+
+  std::vector<core::IndexType> requested;
+
+ private:
+  index::IndexFactory factory_;
+};
+
+// Each segment of an AUTO collection gets the index type that fits its size,
+// also when an older segment of the collection came from the disk.
+TEST_CASE_FIXTURE(StorageTest, "A collection keeps the index type AUTO after a load") {
+  constexpr size_t kVectors = 20;
+  const auto id = core::ShardSegmentId(collection_id_, 0);
+  const auto vectors = CreateTestVectors(kVectors);
+  auto type = core::IndexType::FLAT;
+  SUBCASE("FLAT") {}
+  SUBCASE("HNSW") { type = core::IndexType::HNSW; }
+  {
+    storage::SegmentManager store(test_dir_, index_factory_.get());
+    REQUIRE(
+        store.CreateSegmentWithId(id, collection_id_, dimension_, metric_, core::IndexType::AUTO)
+            .ok());
+    REQUIRE(store.WriteVectors(id, vectors, CreateTestVectorIds(kVectors)).ok());
+    core::IndexConfig config;
+    config.index_type = type;
+    config.dimension = dimension_;
+    config.metric_type = metric_;
+    REQUIRE(store.SealSegment(id, config).ok());
+    REQUIRE(store.FlushSegment(id).ok());
+  }
+
+  RecordingFactory factory;
+  storage::SegmentManager store(test_dir_, &factory);
+  REQUIRE(store.LoadAllSegments().ok());
+  // A load that cannot use the saved index asks for a second one.
+  CHECK_EQ(factory.requested, std::vector{type});
+  const auto loaded = store.GetSegment(id).value_or(nullptr);
+  REQUIRE_NE(loaded, nullptr);
+  CHECK(loaded->HasIndex());
+  CHECK_EQ(loaded->GetIndexType(), core::IndexType::AUTO);
+
+  const auto next = store.GetWritableSegment(collection_id_, 0, 0);
+  REQUIRE_NE(next, nullptr);
+  CHECK_NE(next->GetId(), id);
+  CHECK_EQ(next->GetIndexType(), core::IndexType::AUTO);
+}
+
 // A flush and a load keep the sparse vectors and the TTL expiry times. Before
 // the fix, Load returned the segment without them: an expired vector came
 // back, and a sparse search found nothing.

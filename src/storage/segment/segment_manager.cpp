@@ -26,12 +26,11 @@ namespace gvdb::storage {
 
 namespace {
 
-// The index of a sealed segment, with the default parameters of its type. A
-// segment of a collection with the type AUTO keeps that type, so its number
-// of vectors gives the type of the index, as in the seal.
-core::IndexConfig IndexConfigOf(const Segment& segment) {
-  return core::ResolveAutoIndexConfig(segment.GetIndexType(), segment.GetVectorCount(),
-                                      segment.GetDimension(), segment.GetMetric());
+// An index of the given type for a sealed segment, with the default parameters
+// of the type. For AUTO, the number of vectors gives the type, as in the seal.
+core::IndexConfig IndexConfigOf(const Segment& segment, core::IndexType type) {
+  return core::ResolveAutoIndexConfig(type, segment.GetVectorCount(), segment.GetDimension(),
+                                      segment.GetMetric());
 }
 
 // Reads the index file of a segment into `index` and makes sure that the
@@ -306,7 +305,7 @@ void SegmentManager::LoadSavedIndex(Segment& segment) {
   if (!index_factory_ || segment.GetVectorCount() == 0 || !std::filesystem::exists(path, ec)) {
     return;
   }
-  auto index = index_factory_->CreateIndex(IndexConfigOf(segment));
+  auto index = index_factory_->CreateIndex(IndexConfigOf(segment, segment.saved_index_type_));
   auto status = index.ok() ? ReadIndexFile(path, segment, **index) : index.status();
   if (!status.ok()) {
     common::Logger::Instance().Warn("Cannot use the saved index of segment {}, building it: {}",
@@ -328,7 +327,7 @@ void SegmentManager::RebuildIndexIfMissing(Segment* segment) {
     return;
   }
 
-  auto index = index_factory_->CreateIndex(IndexConfigOf(*segment));
+  auto index = index_factory_->CreateIndex(IndexConfigOf(*segment, segment->GetIndexType()));
   const auto status = index.ok() ? segment->BuildMissingIndex(std::move(*index)) : index.status();
   if (!status.ok()) {
     common::Logger::Instance().Warn(
