@@ -53,19 +53,7 @@ grpc::Status VectorDBService::HybridSearch(grpc::ServerContext* context,
   common::Logger::Instance().Info("HybridSearch: collection={}, text_query='{}'",
                                   request->collection_name(), request->text_query());
 
-  bool has_vector = request->has_query_vector() && request->query_vector().dimension() > 0;
-  bool has_text = !request->text_query().empty();
-  bool has_sparse = request->has_sparse_query() && request->sparse_query().indices_size() > 0;
-
-  if (!has_vector && !has_text && !has_sparse) {
-    return grpc::Status(
-        grpc::StatusCode::INVALID_ARGUMENT,
-        "At least one of query_vector, text_query, or sparse_query must be provided");
-  }
-
-  const auto shard_index = rpc::ReadShardIndexHeader(context);
-  if (!shard_index.ok()) return rpc::ToGrpcStatus(shard_index.status());
-  return read_path_.HybridSearch(*request, response, *shard_index);
+  return read_path_.HybridSearch(*request, response);
 }
 
 grpc::Status VectorDBService::Get(grpc::ServerContext* context, const proto::GetRequest* request,

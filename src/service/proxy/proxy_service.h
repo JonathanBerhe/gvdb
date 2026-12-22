@@ -91,16 +91,15 @@ class ProxyService final : public proto::VectorDBService::Service {
   grpc::Status ListVectors(grpc::ServerContext* context, const proto::ListVectorsRequest* request,
                            proto::ListVectorsResponse* response) override;
 
-  // Hybrid search → Data Nodes, one search per shard
-  grpc::Status HybridSearch(grpc::ServerContext* context, const proto::HybridSearchRequest* request,
-                            proto::HybridSearchResponse* response) override;
-
   // Query operations → Query Nodes (load balanced)
   grpc::Status Search(grpc::ServerContext* context, const proto::SearchRequest* request,
                       proto::SearchResponse* response) override;
 
   grpc::Status RangeSearch(grpc::ServerContext* context, const proto::RangeSearchRequest* request,
                            proto::RangeSearchResponse* response) override;
+
+  grpc::Status HybridSearch(grpc::ServerContext* context, const proto::HybridSearchRequest* request,
+                            proto::HybridSearchResponse* response) override;
 
   // Stats aggregation
   grpc::Status GetStats(grpc::ServerContext* context, const proto::GetStatsRequest* request,

@@ -11,7 +11,6 @@
 
 #include "absl/strings/str_cat.h"
 #include "common/logger.h"
-#include "common/timer.h"
 #include "core/status.h"
 #include "core/types.h"
 #include "rpc/dns_channel_args.h"
@@ -419,30 +418,9 @@ grpc::Status ProxyService::ListVectors(grpc::ServerContext* /*context*/,
 grpc::Status ProxyService::HybridSearch(grpc::ServerContext* /*context*/,
                                         const proto::HybridSearchRequest* request,
                                         proto::HybridSearchResponse* response) {
-  common::Timer timer;
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::HYBRID_SEARCH, request->collection_name()));
-
-  proto::internal::RouteQueryResponse routes;
-  RETURN_IF_ERROR(
-      rpc::QueryReadRoutes(GetCoordinatorInternalClient(), request->collection_name(), &routes));
-  auto parts = WholeForEveryShard<proto::HybridSearchResponse>(
-      *request, static_cast<uint32_t>(routes.per_shard_options_size()));
-  RETURN_IF_ERROR(ReadParts(routes, "hybrid_search", kReadBudget, Dialer(),
-                            &proto::VectorDBService::Stub::HybridSearch, &parts));
-
-  // A data node merges its segments in the same way: by the fused score, the
-  // highest first.
-  std::vector<proto::SearchResultEntry> results;
-  for (auto& part : parts) {
-    for (auto& result : *part.response.mutable_results()) results.push_back(std::move(result));
-  }
-  std::ranges::stable_sort(results, std::ranges::greater{}, &proto::SearchResultEntry::distance);
-  if (results.size() > request->top_k()) {
-    results.erase(results.begin() + request->top_k(), results.end());
-  }
-  for (auto& result : results) *response->add_results() = std::move(result);
-  response->set_query_time_ms(static_cast<float>(timer.ElapsedMillis()));
-  return grpc::Status::OK;
+  return Forward(GetQueryNodeClient(), kNoQueryNode, &proto::VectorDBService::Stub::HybridSearch,
+                 *request, response);
 }
 
 grpc::Status ProxyService::Search(grpc::ServerContext* /*context*/,

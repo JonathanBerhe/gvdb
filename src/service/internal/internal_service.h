@@ -129,6 +129,10 @@ class InternalService final : public proto::internal::InternalService::Service {
                                  const proto::internal::ExecuteShardQueryRequest* request,
                                  proto::internal::ExecuteShardQueryResponse* response) override;
 
+  grpc::Status ExecuteHybridShardQuery(
+      grpc::ServerContext* context, const proto::internal::ExecuteHybridShardQueryRequest* request,
+      proto::internal::ExecuteHybridShardQueryResponse* response) override;
+
   // =========================================================================
   // Health Monitoring (All Nodes → Coordinator)
   // =========================================================================

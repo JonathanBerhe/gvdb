@@ -168,10 +168,10 @@ TEST_CASE("A growing segment has every change again after a restart or a kill") 
   REQUIRE_EQ(filtered->entries.size(), 2);
   CHECK(filtered->entries[0].id == Id(5));
   REQUIRE(loaded->BuildSparseIndex(std::make_unique<index::SparseIndex>()).ok());
-  auto hybrid = loaded->SearchHybrid(VectorOf(0), "", 1, 0.0F, 0.0F, "text", &sparse, 1.0F);
+  auto hybrid = loaded->SearchHybrid(nullptr, "", &sparse, 1);
   REQUIRE(hybrid.ok());
-  REQUIRE_EQ(hybrid->entries.size(), 1);
-  CHECK(hybrid->entries[0].id == Id(5));
+  REQUIRE_EQ(hybrid->sparse.size(), 1);
+  CHECK(hybrid->sparse[0].id == Id(5));
 }
 
 TEST_CASE("An expiry time in the log belongs to its vector only") {

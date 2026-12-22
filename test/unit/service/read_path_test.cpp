@@ -157,10 +157,6 @@ TEST_CASE_FIXTURE(ReadPathFixture, "ReadPath reads one shard of a collection") {
   proto::ListVectorsRequest list;
   list.set_collection_name("sharded");
   list.set_limit(100);
-  proto::HybridSearchRequest search;
-  search.set_collection_name("sharded");
-  *search.mutable_query_vector() = Query();
-  search.set_top_k(100);
 
   proto::GetResponse everything;
   REQUIRE(read_path_->Get(get, &everything).ok());
@@ -180,10 +176,6 @@ TEST_CASE_FIXTURE(ReadPathFixture, "ReadPath reads one shard of a collection") {
     REQUIRE(read_path_->ListVectors(list, &listed, shard).ok());
     CHECK(std::ranges::all_of(listed.vectors(), in_shard));
     CHECK_EQ(listed.total_count(), got.vectors_size());
-    proto::HybridSearchResponse found;
-    REQUIRE(read_path_->HybridSearch(search, &found, shard).ok());
-    CHECK(std::ranges::all_of(found.results(), in_shard));
-    CHECK_EQ(found.results_size(), got.vectors_size());
     total += listed.total_count();
   }
   CHECK_EQ(total, kVectorCount);
@@ -230,8 +222,6 @@ TEST_CASE_FIXTURE(ReadPathFixture, "ReadPath searches the segment that replaced 
       ids.push_back(result.id());
       CHECK(result.metadata().fields().contains("tag"));
     }
-    // Hybrid search ranks by fused rank, so only the set of ids counts.
-    std::ranges::sort(ids);
     CHECK_EQ(ids, expected_ids);
   };
 
@@ -286,9 +276,19 @@ class CountingDataNode final : public proto::VectorDBService::Service,
     ++shard_queries;
     return grpc::Status::OK;
   }
+  grpc::Status ExecuteHybridShardQuery(
+      grpc::ServerContext* /*context*/,
+      const proto::internal::ExecuteHybridShardQueryRequest* request,
+      proto::internal::ExecuteHybridShardQueryResponse* /*response*/) override {
+    ++hybrid_shard_queries;
+    CHECK_EQ(request->shard_id(), 0);
+    CHECK_EQ(request->query().top_k(), 3);
+    return grpc::Status::OK;
+  }
 
   std::atomic<int> range_searches{0};
   std::atomic<int> shard_queries{0};
+  std::atomic<int> hybrid_shard_queries{0};
 };
 
 // The local resolver, with `address` as the data node of every shard, like
@@ -399,6 +399,14 @@ struct NoLocalSegmentFixture {
     return request;
   }
 
+  static proto::HybridSearchRequest HybridSearchRequest() {
+    proto::HybridSearchRequest request;
+    request.set_collection_name("c");
+    *request.mutable_query_vector() = Query();
+    request.set_top_k(3);
+    return request;
+  }
+
   CountingDataNode data_node_;
   test::TestGrpcServer data_node_server_{
       static_cast<proto::VectorDBService::Service*>(&data_node_),
@@ -428,6 +436,11 @@ TEST_CASE_FIXTURE(NoLocalSegmentFixture,
   CHECK_EQ(search_status.error_code(), grpc::StatusCode::NOT_FOUND);
   CHECK_EQ(search_status.error_message(), "No segments found");
 
+  proto::HybridSearchResponse hybrid_response;
+  const auto hybrid_status = read_path->HybridSearch(HybridSearchRequest(), &hybrid_response);
+  CHECK_EQ(hybrid_status.error_code(), grpc::StatusCode::NOT_FOUND);
+
+  CHECK_EQ(data_node_.hybrid_shard_queries.load(), 0);
   CHECK_EQ(data_node_.range_searches.load(), 0);
   CHECK_EQ(data_node_.shard_queries.load(), 0);
 }
@@ -448,8 +461,14 @@ TEST_CASE_FIXTURE(NoLocalSegmentFixture,
   INFO(search_status.error_message());
   CHECK(search_status.ok());
 
+  proto::HybridSearchResponse hybrid_response;
+  const auto hybrid_status = read_path->HybridSearch(HybridSearchRequest(), &hybrid_response);
+  INFO(hybrid_status.error_message());
+  CHECK(hybrid_status.ok());
+
   CHECK_EQ(data_node_.range_searches.load(), 1);
   CHECK_EQ(data_node_.shard_queries.load(), 1);
+  CHECK_EQ(data_node_.hybrid_shard_queries.load(), 1);
 }
 
 // A query node routes a search first: on a real query node, the collection

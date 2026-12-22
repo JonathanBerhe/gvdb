@@ -276,6 +276,23 @@ message ExecuteShardQueryResponse {
   reserved "query_time_ms", "vectors_scanned";
 }
 
+message ExecuteHybridShardQueryRequest {
+  uint32 collection_id = 1;
+  uint32 shard_id = 2;
+  // The request of the client. Its collection name has no effect here.
+  gvdb.proto.HybridSearchRequest query = 3;
+}
+
+// The best candidates of the shard for each query, without metadata. The
+// caller collects the candidates of all shards and then fuses the ranks.
+message ExecuteHybridShardQueryResponse {
+  repeated SearchResult dense = 1;   // distance: the lowest is the best
+  repeated SearchResult text = 2;    // distance: the BM25 score, the highest is the best
+  repeated SearchResult sparse = 3;  // distance: the dot product, the highest is the best
+  // The metadata of the candidates by id, when the request asks for it.
+  map<uint64, gvdb.proto.Metadata> metadata = 4;
+}
+
 // ============================================================================
 // Heartbeat and Health Monitoring
 // ============================================================================
@@ -625,6 +642,7 @@ service InternalService {
   // Query routing and execution (Proxy → Query Nodes)
   rpc RouteQuery(RouteQueryRequest) returns (RouteQueryResponse);
   rpc ExecuteShardQuery(ExecuteShardQueryRequest) returns (ExecuteShardQueryResponse);
+  rpc ExecuteHybridShardQuery(ExecuteHybridShardQueryRequest) returns (ExecuteHybridShardQueryResponse);
 
   // Health monitoring (All Nodes → Coordinator)
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);

@@ -11,6 +11,7 @@ gvdb_add_library(service
     vectordb/request_checks.cpp
     vectordb/segment_locator.cpp
     vectordb/write_path.cpp
+    vectordb/hybrid_search.cpp
     vectordb/read_path.cpp
     vectordb/collection_admin.cpp
     vectordb/backup_ops.cpp

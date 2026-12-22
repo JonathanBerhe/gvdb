@@ -27,6 +27,8 @@
 #include "rpc/message_limits.h"
 #include "rpc/proto_conversions.h"
 #include "service/internal/internal_service.h"
+#include "service/vectordb/hybrid_search.h"
+#include "service/vectordb/segment_locator.h"
 #include "storage/backup/backup_manager.h"
 #include "storage/backup/restore_manager.h"
 
@@ -332,6 +334,26 @@ grpc::Status InternalService::CreateSegment(grpc::ServerContext* /*context*/,
   }
 }
 
+namespace {
+
+grpc::Status NoShardSegment(uint32_t collection_id, uint32_t shard_id) {
+  return grpc::Status(grpc::StatusCode::NOT_FOUND,
+                      absl::StrCat("This node has no segment for shard ", shard_id,
+                                   " of collection ", collection_id));
+}
+
+// INVALID_ARGUMENT when the query vector does not fit the segment.
+grpc::Status CheckQueryVector(const storage::Segment& segment, const core::Vector& query) {
+  if (query.dimension() != segment.GetDimension()) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                        absl::StrCat("Query dimension mismatch: expected ", segment.GetDimension(),
+                                     ", got ", query.dimension()));
+  }
+  return rpc::ToGrpcStatus(core::CheckVectorForMetric(segment.GetMetric(), query));
+}
+
+}  // namespace
+
 grpc::Status InternalService::ExecuteShardQuery(
     grpc::ServerContext* /*context*/, const proto::internal::ExecuteShardQueryRequest* request,
     proto::internal::ExecuteShardQueryResponse* response) {
@@ -344,17 +366,9 @@ grpc::Status InternalService::ExecuteShardQuery(
 
     const uint32_t shard_id = request->shard_id();
 
-    // A shard has more than one segment after its first one was full.
-    std::vector<std::shared_ptr<const storage::Segment>> segments;
-    for (const auto& segment_id :
-         segment_store_->GetShardSegments(core::MakeCollectionId(collection_id), shard_id)) {
-      if (auto segment = segment_store_->GetSegment(segment_id)) segments.push_back(segment);
-    }
-    if (segments.empty()) {
-      return grpc::Status(grpc::StatusCode::NOT_FOUND,
-                          absl::StrCat("This node has no segment for shard ", shard_id,
-                                       " of collection ", collection_id));
-    }
+    const auto segments = SegmentLocator::LocalShardSegments(
+        *segment_store_, core::MakeCollectionId(collection_id), shard_id);
+    if (segments.empty()) return NoShardSegment(collection_id, shard_id);
 
     // Convert query vector from proto
     if (request->query_vector().empty()) {
@@ -364,16 +378,7 @@ grpc::Status InternalService::ExecuteShardQuery(
     std::vector<float> query_data(request->query_vector().begin(), request->query_vector().end());
     core::Vector query(query_data);
 
-    // Validate dimension
-    const auto& first = segments.front();
-    if (query.dimension() != first->GetDimension()) {
-      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
-                          absl::StrCat("Query dimension mismatch: expected ", first->GetDimension(),
-                                       ", got ", query.dimension()));
-    }
-    if (auto status = core::CheckVectorForMetric(first->GetMetric(), query); !status.ok()) {
-      return rpc::ToGrpcStatus(status);
-    }
+    RETURN_IF_ERROR(CheckQueryVector(*segments.front(), query));
 
     // A bad filter is an INVALID_ARGUMENT error.
     std::unique_ptr<core::FilterNode> filter;
@@ -429,6 +434,36 @@ grpc::Status InternalService::ExecuteShardQuery(
     common::Logger::Instance().Error("ExecuteShardQuery failed: {}", e.what());
     return grpc::Status(grpc::StatusCode::INTERNAL, e.what());
   }
+}
+
+grpc::Status InternalService::ExecuteHybridShardQuery(
+    grpc::ServerContext* /*context*/,
+    const proto::internal::ExecuteHybridShardQueryRequest* request,
+    proto::internal::ExecuteHybridShardQueryResponse* response) {
+  const auto segments = SegmentLocator::LocalShardSegments(
+      *segment_store_, core::MakeCollectionId(request->collection_id()), request->shard_id());
+  if (segments.empty()) return NoShardSegment(request->collection_id(), request->shard_id());
+
+  const auto query = ParseHybridQuery(request->query());
+  if (!query.ok()) return rpc::ToGrpcStatus(query.status());
+  if (query->dense) RETURN_IF_ERROR(CheckQueryVector(*segments.front(), *query->dense));
+
+  const auto candidates = CollectHybridCandidates(segments, *query);
+  if (!candidates.ok()) return rpc::ToGrpcStatus(candidates.status());
+  ToProto(*candidates, response);
+
+  if (request->query().return_metadata()) {
+    auto& metadata = *response->mutable_metadata();
+    for (const auto* list : {&candidates->dense, &candidates->text, &candidates->sparse}) {
+      for (const auto& entry : *list) {
+        const auto [slot, is_new] = metadata.try_emplace(core::ToUInt64(entry.id));
+        if (!is_new) continue;
+        const auto found = SegmentLocator::FindMetadata(entry.id, segments);
+        if (found) rpc::ToProto(*found, &slot->second);
+      }
+    }
+  }
+  return grpc::Status::OK;
 }
 
 // =============================================================================

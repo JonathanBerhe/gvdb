@@ -961,6 +961,83 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "ExecuteShardQuery searches every segm
            grpc::StatusCode::NOT_FOUND);
 }
 
+// The caller fuses the ranks of all shards, so a shard answers with the score
+// of each candidate.
+TEST_CASE_FIXTURE(InternalServiceRpcTest, "ExecuteHybridShardQuery returns the candidates") {
+  const auto collection = core::MakeCollectionId(79);
+  for (uint32_t shard = 0; shard < 2; ++shard) {
+    REQUIRE(segment_store_
+                ->CreateSegmentWithId(core::ShardSegmentId(collection, shard), collection, 2,
+                                      core::MetricType::L2, core::IndexType::FLAT)
+                .ok());
+    auto segment = segment_store_->GetWritableSegment(collection, shard, 0);
+    REQUIRE(segment != nullptr);
+    // Shard 0 has the vectors 2 to 8 and shard 1 has the vectors 1 to 7. The
+    // vector with id i is (i, 0) and has the sparse value i.
+    for (uint64_t id = shard == 0 ? 2 : 1; id <= 8; id += 2) {
+      REQUIRE(segment
+                  ->AddVectorsWithSparse(
+                      {core::Vector(std::vector<float>{static_cast<float>(id), 0.0F})},
+                      {core::MakeVectorId(id)}, {{{"text", "word" + std::to_string(id)}}},
+                      {{id, core::SparseVector({{9, static_cast<float>(id)}})}})
+                  .ok());
+    }
+  }
+
+  proto::internal::ExecuteHybridShardQueryRequest request;
+  request.set_collection_id(79);
+  request.set_shard_id(0);
+  auto& query = *request.mutable_query();
+  query.mutable_query_vector()->set_dimension(2);
+  query.mutable_query_vector()->add_values(1.0F);
+  query.mutable_query_vector()->add_values(0.0F);
+  query.set_text_query("word6 word7");
+  query.mutable_sparse_query()->add_indices(9);
+  query.mutable_sparse_query()->add_values(2.0F);
+  query.set_top_k(1);
+  query.set_return_metadata(true);
+  proto::internal::ExecuteHybridShardQueryResponse response;
+  const auto execute = [&] {
+    grpc::ServerContext context;
+    response.Clear();
+    return service_->ExecuteHybridShardQuery(&context, &request, &response);
+  };
+  const auto check = [](const auto& list, const std::vector<std::pair<uint64_t, float>>& expected) {
+    std::vector<std::pair<uint64_t, float>> found;
+    found.reserve(list.size());
+    for (const auto& entry : list) found.emplace_back(entry.id(), entry.distance());
+    CHECK(found == expected);
+  };
+
+  // Each query gives three candidates for a top_k of 1.
+  REQUIRE(execute().ok());
+  check(response.dense(), {{2, 1.0F}, {4, 3.0F}, {6, 5.0F}});
+  check(response.sparse(), {{8, 16.0F}, {6, 12.0F}, {4, 8.0F}});
+  REQUIRE_EQ(response.text_size(), 1);
+  CHECK_EQ(response.text(0).id(), 6);
+  CHECK_GT(response.text(0).distance(), 0.0F);
+  CHECK_EQ(response.metadata_size(), 4);
+  CHECK_EQ(response.metadata().at(8).fields().at("text").string_value(), "word8");
+
+  // A query with weight 0 gives none.
+  query.set_vector_weight(0.0F);
+  query.set_return_metadata(false);
+  REQUIRE(execute().ok());
+  CHECK_EQ(response.dense_size(), 0);
+  CHECK_EQ(response.sparse_size(), 3);
+  CHECK_EQ(response.metadata_size(), 0);
+
+  query.mutable_query_vector()->set_dimension(3);
+  query.mutable_query_vector()->add_values(0.0F);
+  CHECK_EQ(execute().error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  query.clear_query_vector();
+  query.set_filter("text = ");
+  CHECK_EQ(execute().error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  query.clear_filter();
+  request.set_shard_id(2);
+  CHECK_EQ(execute().error_code(), grpc::StatusCode::NOT_FOUND);
+}
+
 // ============================================================================
 // 4. Health Monitoring Tests
 // ============================================================================

@@ -417,7 +417,7 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentSearchesRefuseAQueryOfAnotherDimension") 
     CHECK(absl::IsInvalidArgument(segment.SearchWithFilter(query, 2, *filter).status()));
     CHECK(absl::IsInvalidArgument(segment.SearchRange(query, 10.0F).status()));
     CHECK(absl::IsInvalidArgument(segment.SearchRangeWithFilter(query, 10.0F, *filter).status()));
-    CHECK(absl::IsInvalidArgument(segment.SearchHybrid(query, "a", 2).status()));
+    CHECK(absl::IsInvalidArgument(segment.SearchHybrid(&query, "a", nullptr, 2).status()));
   };
 
   SUBCASE("a growing segment") { check_every_search(); }
@@ -461,17 +461,17 @@ TEST_CASE_FIXTURE(StorageTest, "SealedSearchFindsTheFarMatchesOfASelectiveFilter
   REQUIRE(segment.Seal(index_result.value().release()).ok());
 
   const core::Vector query(std::vector<float>{0.0F, 0.0F, 0.0F, 0.0F});
-  const auto ids_of = [](const core::SearchResult& result) {
+  const auto ids_of = [](const std::vector<core::SearchResultEntry>& entries) {
     std::vector<uint64_t> out;
-    out.reserve(result.entries.size());
-    for (const auto& e : result.entries) out.push_back(core::ToUInt64(e.id));
+    out.reserve(entries.size());
+    for (const auto& e : entries) out.push_back(core::ToUInt64(e.id));
     return out;
   };
 
   SUBCASE("a filter that only far vectors pass") {
     auto result = segment.SearchWithFilter(query, 5, *Filter("rare = 'yes'"));
     REQUIRE(result.ok());
-    CHECK_EQ(ids_of(*result), std::vector<uint64_t>{996, 997, 998, 999, 1000});
+    CHECK_EQ(ids_of(result->entries), std::vector<uint64_t>{996, 997, 998, 999, 1000});
   }
 
   SUBCASE("top_k above the number of matches returns every match") {
@@ -482,15 +482,15 @@ TEST_CASE_FIXTURE(StorageTest, "SealedSearchFindsTheFarMatchesOfASelectiveFilter
 
   SUBCASE("a hybrid search with a filter that only far vectors pass") {
     auto filter = Filter("rare = 'yes'");
-    auto result = segment.SearchHybrid(query, "", 5, 1.0F, 0.0F, "", nullptr, 0.0F, filter.get());
+    auto result = segment.SearchHybrid(&query, "", nullptr, 5, filter.get());
     REQUIRE(result.ok());
-    CHECK_EQ(ids_of(*result), std::vector<uint64_t>{996, 997, 998, 999, 1000});
+    CHECK_EQ(ids_of(result->dense), std::vector<uint64_t>{996, 997, 998, 999, 1000});
   }
 
   SUBCASE("a search without a filter skips the expired nearest vectors") {
     auto result = segment.Search(query, 5);
     REQUIRE(result.ok());
-    CHECK_EQ(ids_of(*result), std::vector<uint64_t>{21, 22, 23, 24, 25});
+    CHECK_EQ(ids_of(result->entries), std::vector<uint64_t>{21, 22, 23, 24, 25});
   }
 }
 
@@ -1544,12 +1544,11 @@ TEST_CASE_FIXTURE(StorageTest, "FlushAndLoadKeepSparseVectorsAndExpiry") {
   // The sparse vectors survive: a sparse-only search finds vector 2.
   REQUIRE((*loaded)->BuildSparseIndex(std::make_unique<index::SparseIndex>()).ok());
   const core::SparseVector query({{7, 1.0F}});
-  auto result = (*loaded)->SearchHybrid(core::ZeroVector(4), "", 5, /*vector_weight=*/0.0F,
-                                        /*text_weight=*/0.0F, "text", &query,
-                                        /*sparse_weight=*/1.0F);
+  auto result = (*loaded)->SearchHybrid(nullptr, "", &query, 5);
   REQUIRE(result.ok());
-  REQUIRE_FALSE(result->entries.empty());
-  CHECK_EQ(result->entries[0].id, core::MakeVectorId(2));
+  CHECK(result->dense.empty());
+  REQUIRE_FALSE(result->sparse.empty());
+  CHECK_EQ(result->sparse[0].id, core::MakeVectorId(2));
 }
 
 // Hybrid search skips expired vectors in each of its searches, as Search
@@ -1573,12 +1572,12 @@ TEST_CASE_FIXTURE(StorageTest, "SearchHybridSkipsExpiredVectors") {
   REQUIRE(segment.BuildTextIndex(std::make_unique<index::BM25Index>(), "text").ok());
 
   // The query vector is vector 3, and the text matches every vector.
-  auto result =
-      segment.SearchHybrid(core::Vector(std::vector<float>{3.0F, 0.0F, 0.0F, 0.0F}), "shoes", 5);
+  const core::Vector query(std::vector<float>{3.0F, 0.0F, 0.0F, 0.0F});
+  auto result = segment.SearchHybrid(&query, "shoes", nullptr, 5);
   REQUIRE(result.ok());
-  REQUIRE_FALSE(result->entries.empty());
-  for (const auto& entry : result->entries) {
-    CHECK_NE(entry.id, core::MakeVectorId(3));
+  for (const auto& list : {result->dense, result->text}) {
+    CHECK_EQ(list.size(), 2);
+    for (const auto& entry : list) CHECK_NE(entry.id, core::MakeVectorId(3));
   }
 }
 

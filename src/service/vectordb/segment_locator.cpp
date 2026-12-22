@@ -66,13 +66,19 @@ absl::StatusOr<std::vector<std::shared_ptr<storage::Segment>>> SegmentLocator::S
     const std::string& collection_name, uint32_t shard_index) {
   ASSIGN_OR_RETURN(const core::CollectionId collection_id,
                    resolver_.GetCollectionId(collection_name));
-  std::vector<std::shared_ptr<storage::Segment>> segments;
-  for (const auto& seg_id : segment_store_->GetShardSegments(collection_id, shard_index)) {
-    if (auto segment = segment_store_->GetSegment(seg_id)) segments.push_back(std::move(segment));
-  }
+  auto segments = LocalShardSegments(*segment_store_, collection_id, shard_index);
   if (segments.empty()) {
     return absl::NotFoundError(absl::StrCat("This node has no segment of shard ", shard_index,
                                             " of collection '", collection_name, "'"));
+  }
+  return segments;
+}
+
+std::vector<std::shared_ptr<storage::Segment>> SegmentLocator::LocalShardSegments(
+    storage::ISegmentStore& segment_store, core::CollectionId collection_id, uint32_t shard_index) {
+  std::vector<std::shared_ptr<storage::Segment>> segments;
+  for (const auto& seg_id : segment_store.GetShardSegments(collection_id, shard_index)) {
+    if (auto segment = segment_store.GetSegment(seg_id)) segments.push_back(std::move(segment));
   }
   return segments;
 }
