@@ -24,6 +24,7 @@
 #include "core/status.h"
 #include "core/vector.h"
 #include "rpc/proto_conversions.h"
+#include "service/vectordb/request_checks.h"
 #include "storage/segment/batch_splitter.h"
 
 namespace gvdb::service {
@@ -62,11 +63,11 @@ WritePath::WritePath(std::shared_ptr<storage::ISegmentStore> segment_store,
       shard_write_gate_(shard_write_gate) {}
 
 grpc::Status WritePath::BeginWrite(const rpc::PrimaryTermFromHeader& header,
-                                   const std::string& collection_name, uint64_t sample_vector_id,
-                                   RunningWrites* running) const {
+                                   const std::string& collection_name,
+                                   std::span<const uint64_t> ids, RunningWrites* running) const {
   if (primary_term_tracker_ == nullptr && shard_write_gate_ == nullptr) return grpc::Status::OK;
 
-  // Map the request to a shard via the same hash the proxy uses
+  // Map the ids to shards via the same hash the proxy uses
   // (core::ShardIndexForVector). num_shards comes from the resolver's segment
   // list: every shard owns one segment by the ShardSegmentId scheme.
   // If the resolver can't answer (collection unknown locally), fall
@@ -80,8 +81,17 @@ grpc::Status WritePath::BeginWrite(const rpc::PrimaryTermFromHeader& header,
     return grpc::Status::OK;
   }
   const auto num_shards = static_cast<uint32_t>(seg_ids->size());
-  return BeginWriteToShard(header, core::ShardIndexForVector(sample_vector_id, num_shards),
-                           running);
+  std::vector<bool> written(num_shards);
+  for (const uint64_t id : ids) written[core::ShardIndexForVector(id, num_shards)] = true;
+  for (uint32_t shard_id = 0; shard_id < num_shards; ++shard_id) {
+    if (written[shard_id]) RETURN_IF_ERROR(BeginWriteToShard(header, shard_id, running));
+  }
+  return grpc::Status::OK;
+}
+
+std::vector<uint64_t> WritePath::IdsOf(
+    const google::protobuf::RepeatedPtrField<proto::VectorWithId>& vectors) {
+  return vectors | std::views::transform(&proto::VectorWithId::id) | std::ranges::to<std::vector>();
 }
 
 grpc::Status WritePath::BeginWriteToAll(const rpc::PrimaryTermFromHeader& header,
@@ -150,20 +160,11 @@ grpc::Status WritePath::BeginWriteToShard(const rpc::PrimaryTermFromHeader& head
 
 grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
                                const proto::InsertRequest& request, size_t* inserted) {
-  if (request.vectors().empty()) {
-    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Cannot insert empty vector batch");
-  }
-  if (static_cast<size_t>(request.vectors().size()) > kMaxInsertBatch) {
-    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
-                        absl::StrCat("Batch size exceeds maximum (", kMaxInsertBatch,
-                                     " vectors). Current batch: ", request.vectors().size()));
-  }
+  RETURN_IF_ERROR(CheckRequest(request));
 
-  // The first vector's id is the shard sample: the proxy splits per shard
-  // before it sends, so all vectors in an RPC share a shard. A malformed
-  // client that sends mixed shards still gets the gate of the dominant one.
   RunningWrites running;
-  RETURN_IF_ERROR(BeginWrite(header, request.collection_name(), request.vectors(0).id(), &running));
+  RETURN_IF_ERROR(
+      BeginWrite(header, request.collection_name(), IdsOf(request.vectors()), &running));
 
   // Get all segment IDs for this collection
   auto segment_ids_result = resolver_.GetSegmentIds(request.collection_name());

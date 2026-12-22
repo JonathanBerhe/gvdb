@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -52,8 +53,10 @@ class WritePath {
   // The running writes of a request, one for each shard that it writes to.
   using RunningWrites = std::vector<cluster::PrimaryTermTracker::RunningWrite>;
 
-  // The gate of one write. `sample_vector_id` picks the shard with the hash
-  // that the proxy uses (core::ShardIndexForVector). The caller keeps
+  // The gate of one write to the vectors `ids`. It checks the shard of every
+  // id, with the hash that the proxy uses (core::ShardIndexForVector). The
+  // proxy sends the ids of one shard in a request, but another client can mix
+  // shards, and this node is not the primary of every shard. The caller keeps
   // `running` until the write ends: a primary swap waits for it before the
   // last copy of the shard.
   //
@@ -68,19 +71,19 @@ class WritePath {
   //   - The tracker does not know the shard: FAILED_PRECONDITION.
   [[nodiscard]] grpc::Status BeginWrite(const rpc::PrimaryTermFromHeader& header,
                                         const std::string& collection_name,
-                                        uint64_t sample_vector_id, RunningWrites* running) const;
+                                        std::span<const uint64_t> ids,
+                                        RunningWrites* running) const;
+
+  // The ids of the vectors of a request.
+  [[nodiscard]] static std::vector<uint64_t> IdsOf(
+      const google::protobuf::RepeatedPtrField<proto::VectorWithId>& vectors);
 
   // The same gate for a write to each of the shards 0 to num_shards - 1.
   [[nodiscard]] grpc::Status BeginWriteToAll(const rpc::PrimaryTermFromHeader& header,
                                              uint32_t num_shards, RunningWrites* running) const;
 
-  // The most vectors that one Insert request, or one message of a
-  // StreamInsert, can hold.
-  static constexpr size_t kMaxInsertBatch = 50000;
-
-  // Writes an Insert request, or one message of a StreamInsert. It refuses
-  // an empty batch and a batch of more than kMaxInsertBatch vectors with
-  // INVALID_ARGUMENT, and runs BeginWrite for the shard of the first vector.
+  // Writes an Insert request, or one message of a StreamInsert. It runs
+  // CheckRequest (request_checks.h) and BeginWrite for the vectors.
   // Then it groups the vectors by shard, splits each shard batch into ranges
   // that fit an empty segment, and writes each range to a writable segment
   // of the collection, with metadata, sparse vectors and TTL. Sets

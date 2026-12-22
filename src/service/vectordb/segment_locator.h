@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -29,8 +30,11 @@ class SegmentLocator {
   // the store tracks for the collection, without duplicates and with the
   // shard primaries first. NotFound when this node has no shard-primary
   // segment of the collection.
+  //
+  // With a `shard_index`, only the segments of that shard. NotFound when this
+  // node has none: an empty answer would look like a shard without vectors.
   absl::StatusOr<std::vector<std::shared_ptr<storage::Segment>>> CollectionSegments(
-      const std::string& collection_name);
+      const std::string& collection_name, std::optional<uint32_t> shard_index = std::nullopt);
 
   // Every segment of the collection in the local store, with the rotated
   // ones.
@@ -43,6 +47,9 @@ class SegmentLocator {
       core::VectorId id, const std::vector<std::shared_ptr<storage::Segment>>& segments);
 
  private:
+  absl::StatusOr<std::vector<std::shared_ptr<storage::Segment>>> ShardSegments(
+      const std::string& collection_name, uint32_t shard_index);
+
   std::shared_ptr<storage::ISegmentStore> segment_store_;
   ICollectionResolver& resolver_;
 };

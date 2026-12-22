@@ -22,6 +22,7 @@
 #include "core/types.h"
 #include "index/index_factory.h"
 #include "service/vectordb/collection_resolver.h"
+#include "service/vectordb/request_checks.h"
 #include "service/vectordb/vectordb_service.h"
 #include "service/vectordb/write_path.h"
 #include "storage/segment/segment_manager.h"
@@ -1138,7 +1139,7 @@ TEST_CASE_FIXTURE(ServiceWriteServerTest, "StreamInsertChecksEveryMessageLikeIns
   SUBCASE("a message over the batch limit") {
     proto::InsertRequest big;
     big.set_collection_name(coll);
-    for (uint64_t id = 1; id <= service::WritePath::kMaxInsertBatch + 1; ++id) {
+    for (uint64_t id = 1; id <= service::kMaxInsertBatch + 1; ++id) {
       *big.add_vectors() = MakeVector(id, {static_cast<float>(id), 0, 0, 0});
     }
     CHECK_EQ(StreamInsert({big}, &resp).error_code(), grpc::StatusCode::INVALID_ARGUMENT);

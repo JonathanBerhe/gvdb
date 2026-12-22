@@ -13,6 +13,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "cluster/datanode/primary_term_tracker.h"
 #include "cluster/datanode/shard_write_gate.h"
@@ -110,8 +111,8 @@ TEST_CASE_FIXTURE(WritePathFixture, "WritePath::BeginWrite decisions") {
     auto write_path = MakeWritePath(row.tracker == Tracker::kNone ? nullptr : &tracker,
                                     row.freeze_gate ? &gate : nullptr);
     service::WritePath::RunningWrites running;
-    auto status =
-        write_path.BeginWrite(row.header, row.collection, /*sample_vector_id=*/42, &running);
+    const uint64_t id = 42;
+    auto status = write_path.BeginWrite(row.header, row.collection, {&id, 1}, &running);
     CHECK_EQ(status.error_code(), row.expected);
     // The write runs until the caller lets it go.
     const bool runs = row.tracker != Tracker::kNone && status.ok() && row.collection[0] == 'c';
@@ -119,6 +120,24 @@ TEST_CASE_FIXTURE(WritePathFixture, "WritePath::BeginWrite decisions") {
     running.clear();
     CHECK(tracker.WaitForWrites(0, std::chrono::milliseconds(0)));
   }
+}
+
+// A request can have vectors of several shards. This node is the primary of
+// shard 0 only.
+TEST_CASE_FIXTURE(WritePathFixture, "The write gate checks the shard of every vector") {
+  REQUIRE(
+      resolver_->CreateCollection("two", 4, core::MetricType::L2, core::IndexType::FLAT, 2).ok());
+  cluster::PrimaryTermTracker tracker;
+  REQUIRE(tracker.RecordPrimary(0, 5));
+  REQUIRE(tracker.RecordNotPrimary(1, 5));
+  auto write_path = MakeWritePath(&tracker, nullptr);
+  const auto begin = [&](const std::vector<uint64_t>& ids) {
+    service::WritePath::RunningWrites running;
+    return write_path.BeginWrite({}, "two", ids, &running).error_code();
+  };
+  CHECK_EQ(begin({2, 4, 6}), grpc::StatusCode::OK);
+  CHECK_EQ(begin({2, 4, 7}), grpc::StatusCode::ABORTED);
+  CHECK_EQ(begin({3}), grpc::StatusCode::ABORTED);
 }
 
 // A primary swap copies the shard after the pause. An insert that passed the

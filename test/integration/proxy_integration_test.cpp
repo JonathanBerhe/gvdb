@@ -1,19 +1,25 @@
 // Copyright 2026 jonathanberhe
 // Licensed under the Apache License, Version 2.0
 //
-// Integration test: full flow through proxy -> coordinator + data node
+// Integration test: full flow through proxy -> coordinator + data nodes
 
 #include <doctest/doctest.h>
 #include <grpcpp/grpcpp.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
+#include <optional>
+#include <set>
 #include <string>
+#include <vector>
 
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/coordinator/internal_client.h"
 #include "cluster/coordinator/node_registry.h"
+#include "cluster/datanode/primary_term_tracker.h"
 #include "cluster/shard_manager.h"
 #include "compute/query_executor.h"
 #include "index/index_factory.h"
@@ -59,7 +65,7 @@ std::unique_ptr<grpc::Server> StartServer(std::initializer_list<grpc::Service*> 
 
 class ProxyIntegrationTest {
  public:
-  ProxyIntegrationTest() {
+  explicit ProxyIntegrationTest(int data_nodes = 1) {
     index_factory_ = std::make_unique<index::IndexFactory>();
 
     // --- Step 1: Start coordinator first (data node needs its address) ---
@@ -89,40 +95,12 @@ class ProxyIntegrationTest {
     coord_server_ = StartServer({coord_internal_service_.get(), coord_vectordb_service_.get()},
                                 &coord_address_);
 
-    // --- Step 2: Start data node (InternalService for CreateSegment + VectorDBService for
-    // Insert/Search) ---
-    dn_segment_store_ = std::make_shared<storage::SegmentManager>((dir_ / "data_node").string(),
-                                                                  index_factory_.get());
-    dn_query_executor_ = std::make_shared<compute::QueryExecutor>(*dn_segment_store_);
+    // --- Step 2: Start the data nodes and register them with the coordinator ---
+    for (int i = 0; i < data_nodes; ++i) {
+      data_nodes_.push_back(StartDataNode(static_cast<uint32_t>(100 + i)));
+    }
 
-    auto dn_shard_manager =
-        std::make_shared<cluster::ShardManager>(8, cluster::ShardingStrategy::HASH);
-    dn_internal_service_ = std::make_unique<service::InternalService>(
-        dn_shard_manager, dn_segment_store_, dn_query_executor_);
-
-    // The data node runs server-side imports from an in-memory object store.
-    dn_bulk_importer_ = std::make_shared<storage::BulkImporter>(dn_segment_store_, &object_store_,
-                                                                (dir_ / "import_tmp").string());
-
-    // Data node's VectorDBService uses CachedCoordinatorResolver -> can resolve collection names
-    auto dn_resolver =
-        service::MakeCachedCoordinatorResolver(coord_address_, *gvdb::test::ClusterTls());
-    dn_vectordb_service_ = std::make_unique<service::VectorDBService>(
-        dn_segment_store_, dn_query_executor_, std::move(dn_resolver),
-        service::VectorDBServiceOptions{.bulk_importer = dn_bulk_importer_});
-
-    dn_server_ =
-        StartServer({dn_internal_service_.get(), dn_vectordb_service_.get()}, &dn_address_);
-
-    // --- Step 3: Register data node with the coordinator ---
-    proto::internal::NodeInfo proto_node;
-    proto_node.set_node_id(100);
-    proto_node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
-    proto_node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
-    proto_node.set_grpc_address(dn_address_);
-    node_registry_->UpdateNode(proto_node);
-
-    // --- Step 4: Start proxy ---
+    // --- Step 3: Start proxy ---
     // Post-1.7: proxy takes a single query-node URI (no more static
     // --data-nodes fallback list). In production this is a dns:///
     // headless-service URI; here we substitute the data-node address as
@@ -132,8 +110,9 @@ class ProxyIntegrationTest {
     // query-node binary. Do NOT take this as "data-nodes serve Search in
     // production": they do not, because a real deployment always has query-node
     // pods.
-    proxy_service_ = std::make_unique<service::ProxyService>(
-        std::vector<std::string>{coord_address_}, dn_address_, gvdb::test::ClusterTls());
+    proxy_service_ =
+        std::make_unique<service::ProxyService>(std::vector<std::string>{coord_address_},
+                                                data_nodes_[0]->address, gvdb::test::ClusterTls());
     proxy_server_ = StartServer({proxy_service_.get()}, &proxy_address_);
 
     // Client connects to proxy
@@ -160,9 +139,57 @@ class ProxyIntegrationTest {
     coord_server_.reset();
     coord_vectordb_service_.reset();
     coord_internal_service_.reset();
-    coordinator_.reset();  // Its clients dial the data node.
-    dn_server_->Shutdown();
-    dn_server_.reset();
+    coordinator_.reset();  // Its clients dial the data nodes.
+    for (auto& node : data_nodes_) {
+      node->server->Shutdown();
+      node->server.reset();
+    }
+  }
+
+  // A data node with InternalService for CreateSegment and VectorDBService
+  // for the reads and the writes.
+  struct DataNode {
+    cluster::PrimaryTermTracker primary_terms;
+    std::shared_ptr<storage::ISegmentStore> segment_store;
+    std::shared_ptr<compute::QueryExecutor> query_executor;
+    std::shared_ptr<storage::BulkImporter> bulk_importer;
+    std::unique_ptr<service::InternalService> internal_service;
+    std::unique_ptr<service::VectorDBService> vectordb_service;
+    std::unique_ptr<grpc::Server> server;
+    std::string address;
+  };
+
+  std::unique_ptr<DataNode> StartDataNode(uint32_t node_id) {
+    const std::string name = "data_node_" + std::to_string(node_id);
+    auto node = std::make_unique<DataNode>();
+    node->segment_store =
+        std::make_shared<storage::SegmentManager>((dir_ / name).string(), index_factory_.get());
+    node->query_executor = std::make_shared<compute::QueryExecutor>(*node->segment_store);
+    node->internal_service = std::make_unique<service::InternalService>(
+        std::make_shared<cluster::ShardManager>(8, cluster::ShardingStrategy::HASH),
+        node->segment_store, node->query_executor,
+        service::InternalServiceOptions{.primary_term_tracker = &node->primary_terms});
+
+    // The data node runs server-side imports from an in-memory object store.
+    node->bulk_importer = std::make_shared<storage::BulkImporter>(
+        node->segment_store, &object_store_, (dir_ / (name + "_import_tmp")).string());
+
+    // The CachedCoordinatorResolver resolves the collection names.
+    node->vectordb_service = std::make_unique<service::VectorDBService>(
+        node->segment_store, node->query_executor,
+        service::MakeCachedCoordinatorResolver(coord_address_, *gvdb::test::ClusterTls()),
+        service::VectorDBServiceOptions{.bulk_importer = node->bulk_importer,
+                                        .primary_term_tracker = &node->primary_terms});
+    node->server =
+        StartServer({node->internal_service.get(), node->vectordb_service.get()}, &node->address);
+
+    proto::internal::NodeInfo info;
+    info.set_node_id(node_id);
+    info.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+    info.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
+    info.set_grpc_address(node->address);
+    node_registry_->UpdateNode(info);
+    return node;
   }
 
   ScopedTempDir dir_{"gvdb_proxy_integration"};
@@ -180,13 +207,7 @@ class ProxyIntegrationTest {
   std::string coord_address_;
 
   storage::InMemoryObjectStore object_store_;
-  std::shared_ptr<storage::ISegmentStore> dn_segment_store_;
-  std::shared_ptr<compute::QueryExecutor> dn_query_executor_;
-  std::shared_ptr<storage::BulkImporter> dn_bulk_importer_;
-  std::unique_ptr<service::InternalService> dn_internal_service_;
-  std::unique_ptr<service::VectorDBService> dn_vectordb_service_;
-  std::unique_ptr<grpc::Server> dn_server_;
-  std::string dn_address_;
+  std::vector<std::unique_ptr<DataNode>> data_nodes_;
 
   std::unique_ptr<service::ProxyService> proxy_service_;
   std::unique_ptr<grpc::Server> proxy_server_;
@@ -494,6 +515,244 @@ TEST_CASE_FIXTURE(ProxyIntegrationTest, "The proxy passes on a reply of several 
   INFO("Get: " << status.error_message());
   REQUIRE(status.ok());
   CHECK_EQ(resp.vectors_size(), kVectors);
+}
+
+// A collection of four shards on two data nodes. Vector `id` is
+// (id, 0, 0, 0) in shard id % 4, with the text "word<id>".
+class ShardedProxyTest : public ProxyIntegrationTest {
+ public:
+  static constexpr uint32_t kShards = 4;
+  static constexpr uint64_t kVectors = 40;
+
+  ShardedProxyTest() : ProxyIntegrationTest(2) {
+    proto::CreateCollectionRequest create;
+    create.set_collection_name("sharded");
+    create.set_dimension(4);
+    create.set_num_shards(kShards);
+    proto::CreateCollectionResponse created;
+    grpc::ClientContext create_context;
+    REQUIRE(client_->CreateCollection(&create_context, create, &created).ok());
+    // Each node has some of the shards, so no node has every vector.
+    for (const auto& node : data_nodes_) {
+      const auto segments = node->segment_store->ListSegments().size();
+      REQUIRE_GT(segments, 0);
+      REQUIRE_LT(segments, kShards);
+    }
+
+    proto::InsertRequest insert;
+    insert.set_collection_name("sharded");
+    for (uint64_t id = 1; id <= kVectors; ++id) AddVector(insert, id);
+    proto::InsertResponse inserted;
+    grpc::ClientContext insert_context;
+    const auto status = client_->Insert(&insert_context, insert, &inserted);
+    INFO(status.error_message());
+    REQUIRE(status.ok());
+    REQUIRE_EQ(inserted.inserted_count(), kVectors);
+  }
+
+  template <typename Request>
+  static void AddVector(Request& request, uint64_t id) {
+    auto* entry = request.add_vectors();
+    entry->set_id(id);
+    *entry->mutable_vector() = MakeVector(static_cast<float>(id));
+    (*entry->mutable_metadata()->mutable_fields())["text"].set_string_value("word" +
+                                                                            std::to_string(id));
+  }
+
+  static proto::Vector MakeVector(float first) {
+    proto::Vector vector;
+    vector.set_dimension(4);
+    for (const float value : {first, 0.0F, 0.0F, 0.0F}) vector.add_values(value);
+    return vector;
+  }
+
+  proto::GetResponse Get(const std::vector<uint64_t>& ids) {
+    proto::GetRequest request;
+    request.set_collection_name("sharded");
+    request.set_return_metadata(true);
+    request.mutable_ids()->Add(ids.begin(), ids.end());
+    proto::GetResponse response;
+    grpc::ClientContext context;
+    const auto status = client_->Get(&context, request, &response);
+    INFO(status.error_message());
+    REQUIRE(status.ok());
+    return response;
+  }
+
+  proto::ListVectorsResponse List(uint64_t offset, uint32_t limit) {
+    proto::ListVectorsRequest request;
+    request.set_collection_name("sharded");
+    request.set_offset(offset);
+    request.set_limit(limit);
+    proto::ListVectorsResponse response;
+    grpc::ClientContext context;
+    const auto status = client_->ListVectors(&context, request, &response);
+    INFO(status.error_message());
+    REQUIRE(status.ok());
+    return response;
+  }
+};
+
+TEST_CASE_FIXTURE(ShardedProxyTest, "Get returns the vectors of every shard in the asked order") {
+  const auto response = Get({40, 99, 3, 2, 1, 40, 100, 17});
+  std::vector<uint64_t> found;
+  for (const auto& vector : response.vectors()) {
+    found.push_back(vector.id());
+    CHECK_EQ(vector.vector().values(0), static_cast<float>(vector.id()));
+    CHECK_EQ(vector.metadata().fields().at("text").string_value(),
+             "word" + std::to_string(vector.id()));
+  }
+  CHECK_EQ(found, std::vector<uint64_t>{40, 3, 2, 1, 40, 17});
+  CHECK_EQ(std::vector<uint64_t>(response.not_found_ids().begin(), response.not_found_ids().end()),
+           std::vector<uint64_t>{99, 100});
+}
+
+TEST_CASE_FIXTURE(ShardedProxyTest, "A list pages through every shard") {
+  for (const uint32_t limit : {1U, 7U, 20U, 40U, 100U}) {
+    CAPTURE(limit);
+    std::vector<uint64_t> listed;
+    bool has_more = true;
+    while (has_more && listed.size() <= kVectors) {
+      const auto page = List(listed.size(), limit);
+      CHECK_EQ(page.total_count(), kVectors);
+      CHECK_EQ(page.vectors_size(), std::min<uint64_t>(limit, kVectors - listed.size()));
+      for (const auto& vector : page.vectors()) listed.push_back(vector.id());
+      has_more = page.has_more();
+    }
+    CHECK_EQ(listed.size(), kVectors);
+    CHECK_EQ(std::set<uint64_t>(listed.begin(), listed.end()).size(), kVectors);
+  }
+  // The default page has 20 vectors, and a page after the end has none.
+  CHECK_EQ(List(0, 0).vectors_size(), 20);
+  const auto after = List(kVectors, 10);
+  CHECK_EQ(after.vectors_size(), 0);
+  CHECK_EQ(after.total_count(), kVectors);
+  CHECK_FALSE(after.has_more());
+}
+
+TEST_CASE_FIXTURE(ShardedProxyTest, "A hybrid search finds the vectors of every shard") {
+  const auto search = [&](const std::string& text, std::optional<float> vector, uint32_t top_k) {
+    proto::HybridSearchRequest request;
+    request.set_collection_name("sharded");
+    request.set_text_query(text);
+    if (vector) *request.mutable_query_vector() = MakeVector(*vector);
+    request.set_top_k(top_k);
+    request.set_return_metadata(true);
+    proto::HybridSearchResponse response;
+    grpc::ClientContext context;
+    const auto status = client_->HybridSearch(&context, request, &response);
+    INFO(status.error_message());
+    REQUIRE(status.ok());
+    return response;
+  };
+  for (const uint64_t id : {5, 6, 7, 8}) {
+    CAPTURE(id);
+    const auto by_text = search("word" + std::to_string(id), std::nullopt, 1);
+    REQUIRE_EQ(by_text.results_size(), 1);
+    CHECK_EQ(by_text.results(0).id(), id);
+    CHECK_EQ(by_text.results(0).metadata().fields().at("text").string_value(),
+             "word" + std::to_string(id));
+  }
+  // The nearest vector of each shard has the best rank of its shard.
+  const auto by_vector = search("", 20.0F, 4);
+  std::set<uint64_t> nearest;
+  for (const auto& result : by_vector.results()) nearest.insert(result.id());
+  CHECK_EQ(nearest.size(), 4);
+  CHECK(nearest.contains(20));
+  CHECK_GE(*nearest.begin(), 18);
+  CHECK_LE(*nearest.rbegin(), 22);
+}
+
+TEST_CASE_FIXTURE(ShardedProxyTest, "An upsert writes each vector to its shard") {
+  proto::UpsertRequest request;
+  request.set_collection_name("sharded");
+  // Vectors 35 to 40 are there, and 41 to 46 are new.
+  for (uint64_t id = 35; id <= 46; ++id) {
+    AddVector(request, id);
+    request.mutable_vectors()->rbegin()->mutable_vector()->set_values(1, 1.0F);
+  }
+  proto::UpsertResponse response;
+  grpc::ClientContext context;
+  const auto status = client_->Upsert(&context, request, &response);
+  INFO(status.error_message());
+  REQUIRE(status.ok());
+  CHECK_EQ(response.upserted_count(), 12);
+  CHECK_EQ(response.updated_count(), 6);
+  CHECK_EQ(response.inserted_count(), 6);
+
+  CHECK_EQ(List(0, 1).total_count(), 46);
+  const auto stored = Get({35, 36, 37, 38, 43, 44, 45, 46});
+  REQUIRE_EQ(stored.vectors_size(), 8);
+  for (const auto& vector : stored.vectors()) CHECK_EQ(vector.vector().values(1), 1.0F);
+}
+
+TEST_CASE_FIXTURE(ShardedProxyTest, "A delete and a metadata update reach every shard") {
+  for (const uint64_t id : {9, 10, 11, 12}) {
+    CAPTURE(id);
+    proto::UpdateMetadataRequest request;
+    request.set_collection_name("sharded");
+    request.set_id(id);
+    (*request.mutable_metadata()->mutable_fields())["text"].set_string_value("changed");
+    proto::UpdateMetadataResponse response;
+    grpc::ClientContext context;
+    const auto status = client_->UpdateMetadata(&context, request, &response);
+    INFO(status.error_message());
+    REQUIRE(status.ok());
+    CHECK(response.updated());
+  }
+  const auto changed = Get({9, 10, 11, 12});
+  REQUIRE_EQ(changed.vectors_size(), 4);
+  for (const auto& vector : changed.vectors()) {
+    CHECK_EQ(vector.metadata().fields().at("text").string_value(), "changed");
+  }
+
+  proto::DeleteRequest request;
+  request.set_collection_name("sharded");
+  for (const uint64_t id : {99, 1, 2, 3, 4, 98}) request.add_ids(id);
+  proto::DeleteResponse response;
+  grpc::ClientContext context;
+  const auto status = client_->Delete(&context, request, &response);
+  INFO(status.error_message());
+  REQUIRE(status.ok());
+  CHECK_EQ(response.deleted_count(), 4);
+  CHECK_EQ(std::vector<uint64_t>(response.not_found_ids().begin(), response.not_found_ids().end()),
+           std::vector<uint64_t>{99, 98});
+  CHECK_EQ(Get({1, 2, 3, 4, 5}).vectors_size(), 1);
+  CHECK_EQ(List(0, 1).total_count(), kVectors - 4);
+}
+
+TEST_CASE_FIXTURE(ShardedProxyTest, "A stream insert writes each vector to its shard") {
+  proto::InsertResponse response;
+  grpc::ClientContext context;
+  auto writer = client_->StreamInsert(&context, &response);
+  for (uint64_t first = 41; first <= 61; first += 10) {
+    proto::InsertRequest chunk;
+    chunk.set_collection_name("sharded");
+    for (uint64_t id = first; id < first + 10; ++id) AddVector(chunk, id);
+    REQUIRE(writer->Write(chunk));
+  }
+  writer->WritesDone();
+  const auto status = writer->Finish();
+  INFO(status.error_message());
+  REQUIRE(status.ok());
+  CHECK_EQ(response.inserted_count(), 30);
+  CHECK_EQ(Get({41, 42, 43, 44, 67, 68, 69, 70}).vectors_size(), 8);
+  CHECK_EQ(List(0, 1).total_count(), 70);
+}
+
+TEST_CASE_FIXTURE(ShardedProxyTest, "A stream insert writes to one collection") {
+  proto::InsertResponse response;
+  grpc::ClientContext context;
+  auto writer = client_->StreamInsert(&context, &response);
+  proto::InsertRequest message;
+  message.set_collection_name("sharded");
+  AddVector(message, 41);
+  REQUIRE(writer->Write(message));
+  message.set_collection_name("other");
+  writer->Write(message);
+  writer->WritesDone();
+  CHECK_EQ(writer->Finish().error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  CHECK_EQ(List(0, 1).total_count(), kVectors + 1);
 }
 
 TEST_CASE_FIXTURE(ProxyIntegrationTest, "HealthCheckThroughProxy") {

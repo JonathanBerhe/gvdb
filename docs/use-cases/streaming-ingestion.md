@@ -44,7 +44,7 @@ total = client.stream_insert(
 
 ## Distributed clusters
 
-Point the client at your [Helm-deployed proxy](../getting-started/distributed-cluster.md). The proxy sends each insert to the primary data node of its shard. The server handles replication.
+Point the client at your [Helm-deployed proxy](../getting-started/distributed-cluster.md). The proxy sends each vector to the primary data node of its shard, also in a `stream_insert`. The server handles replication.
 
 ## See also
 

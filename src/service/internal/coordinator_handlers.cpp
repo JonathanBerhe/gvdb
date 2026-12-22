@@ -7,6 +7,8 @@
 #include "cluster/coordinator/coordinator.h"
 
 #include <utility>
+
+#include "absl/strings/str_cat.h"
 #include "cluster/coordinator/node_registry.h"
 #include "common/logger.h"
 #include "consensus/raft_node.h"
@@ -200,11 +202,16 @@ grpc::Status InternalService::RouteQuery(grpc::ServerContext* /*context*/,
       // concurrent SetPrimaryNode could pair an old node with a new
       // term (or vice versa), feeding the proxy a contradiction.
       auto primary_view = shard_manager_->GetPrimaryNodeAndTerm(shard_id);
-      if (!primary_view.ok()) continue;
+      if (!primary_view.ok()) {
+        // The caller takes the position of a shard in the answer as its
+        // index, and an answer without the shard would hide its vectors.
+        return grpc::Status(grpc::StatusCode::UNAVAILABLE,
+                            absl::StrCat("Shard ", core::ToUInt16(shard_id), " of collection '",
+                                         collection_name, "' has no primary data node"));
+      }
 
       core::NodeId primary_id = primary_view->node_id;
       const uint64_t primary_term = primary_view->term;
-      if (primary_id == core::kInvalidNodeId) continue;
 
       // Resolve a node-id to (address, routable) using the registry.
       auto resolve = [&](core::NodeId nid) -> std::pair<std::string, bool> {
