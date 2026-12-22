@@ -132,8 +132,9 @@ absl::Status TieredSegmentManager::DropSegment(core::SegmentId id, bool delete_f
     collection_id = (*local)->GetCollectionId();
   }
   auto status = local_->DropSegment(id, delete_files);
-  DeleteRemoteCopy(id, collection_id);
+  const bool was_remote = DeleteRemoteCopy(id, collection_id);
   AllowUploads(id);
+  if (was_remote && absl::IsNotFound(status)) return absl::OkStatus();
   return status;
 }
 
@@ -153,7 +154,7 @@ void TieredSegmentManager::AllowUploads(core::SegmentId id) {
   dropping_.erase(core::ToUInt64(id));
 }
 
-void TieredSegmentManager::DeleteRemoteCopy(core::SegmentId id,
+bool TieredSegmentManager::DeleteRemoteCopy(core::SegmentId id,
                                             std::optional<core::CollectionId> collection_id) {
   const auto seg_key = core::ToUInt64(id);
 
@@ -190,6 +191,7 @@ void TieredSegmentManager::DeleteRemoteCopy(core::SegmentId id,
     remote_segments_.erase(seg_key);
   }
   if (cache_) cache_->Remove(id);
+  return is_remote;
 }
 
 absl::Status TieredSegmentManager::AddReplicatedSegment(std::unique_ptr<Segment> segment) {

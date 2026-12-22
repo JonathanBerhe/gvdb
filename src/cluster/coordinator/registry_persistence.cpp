@@ -6,9 +6,13 @@
 #include <chrono>
 #include <mutex>
 #include <sstream>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
 #include "cluster/coordinator/coordinator.h"
 #include "common/file_util.h"
@@ -24,6 +28,28 @@ namespace {
 // nodes can start at the same time as the coordinator and load their segments
 // first. A failover in that time loses the writes that no replica has.
 constexpr std::chrono::minutes kReturnTime{5};
+
+// The numbers of the array `field` of a JSON object. Empty without the field.
+std::vector<uint32_t> ParseIds(const std::string& object, std::string_view field) {
+  std::vector<uint32_t> ids;
+  const std::string_view array = common::json::ExtractArrayBody(object, field);
+  if (array.size() < 2) return ids;
+  for (const absl::string_view piece :
+       absl::StrSplit(array.substr(1, array.size() - 2), ',', absl::SkipEmpty())) {
+    uint32_t id = 0;
+    if (absl::SimpleAtoi(piece, &id)) ids.push_back(id);
+  }
+  return ids;
+}
+
+// A JSON array with the numbers of the IDs.
+template <typename Ids>
+std::string IdArray(const Ids& ids) {
+  const auto append = [](std::string* out, auto id) {
+    absl::StrAppend(out, std::to_underlying(id));
+  };
+  return absl::StrCat("[", absl::StrJoin(ids, ",", append), "]");
+}
 
 }  // namespace
 
@@ -55,14 +81,9 @@ void Coordinator::PersistRegistryLocked() const {
        << ",\"num_shards\":" << meta.num_shards
        << ",\"replication_factor\":" << meta.replication_factor
        << ",\"created_at\":" << meta.created_at << ",\"updated_at\":" << meta.updated_at
-       << ",\"shard_ids\":[";
-    for (size_t i = 0; i < meta.shard_ids.size(); ++i) {
-      if (i) ss << ",";
-      ss << core::ToUInt16(meta.shard_ids[i]);
-    }
-    ss << "]}";
+       << ",\"shard_ids\":" << IdArray(meta.shard_ids) << "}";
   }
-  ss << "],\"shards\":[";
+  ss << "],\"dropped_collections\":" << IdArray(dropped_collections_) << ",\"shards\":[";
   first = true;
   for (const auto& shard : shard_manager_->GetAllShards()) {
     // Only assignments matter for recovery; untouched pool entries
@@ -74,12 +95,8 @@ void Coordinator::PersistRegistryLocked() const {
     first = false;
     ss << "{\"shard_id\":" << core::ToUInt16(shard.shard_id)
        << ",\"primary_node\":" << core::ToUInt32(shard.primary_node)
-       << ",\"primary_term\":" << shard.primary_term << ",\"replicas\":[";
-    for (size_t i = 0; i < shard.replica_nodes.size(); ++i) {
-      if (i) ss << ",";
-      ss << core::ToUInt32(shard.replica_nodes[i]);
-    }
-    ss << "]}";
+       << ",\"primary_term\":" << shard.primary_term
+       << ",\"replicas\":" << IdArray(shard.replica_nodes) << "}";
   }
   ss << "]}";
 
@@ -145,20 +162,17 @@ absl::Status Coordinator::LoadRegistry() {
     (void)common::json::ParseUint64(obj, "created_at", meta.created_at);
     (void)common::json::ParseUint64(obj, "updated_at", meta.updated_at);
 
-    auto shard_ids_body = common::json::ExtractArrayBody(obj, "shard_ids");
-    if (shard_ids_body.size() >= 2) {
-      std::string inner(shard_ids_body.substr(1, shard_ids_body.size() - 2));
-      for (absl::string_view piece : absl::StrSplit(inner, ',', absl::SkipEmpty())) {
-        uint32_t sid = 0;
-        if (absl::SimpleAtoi(piece, &sid)) {
-          meta.shard_ids.push_back(core::MakeShardId(static_cast<uint16_t>(sid)));
-        }
-      }
+    for (const uint32_t id : ParseIds(obj, "shard_ids")) {
+      meta.shard_ids.push_back(core::MakeShardId(static_cast<uint16_t>(id)));
     }
 
     collections_[meta.collection_id] = meta;
     collection_name_to_id_[name] = meta.collection_id;
     ++loaded;
+  }
+
+  for (const uint32_t id : ParseIds(doc, "dropped_collections")) {
+    dropped_collections_.insert(core::MakeCollectionId(id));
   }
 
   auto shards_body = common::json::ExtractArrayBody(doc, "shards");
@@ -182,15 +196,8 @@ absl::Status Coordinator::LoadRegistry() {
                                       shard_raw, status.message());
       continue;
     }
-    auto replicas_body = common::json::ExtractArrayBody(obj, "replicas");
-    if (replicas_body.size() >= 2) {
-      std::string inner(replicas_body.substr(1, replicas_body.size() - 2));
-      for (absl::string_view piece : absl::StrSplit(inner, ',', absl::SkipEmpty())) {
-        uint32_t rid = 0;
-        if (absl::SimpleAtoi(piece, &rid)) {
-          (void)shard_manager_->AddReplica(shard_id, core::MakeNodeId(rid));
-        }
-      }
+    for (const uint32_t id : ParseIds(obj, "replicas")) {
+      (void)shard_manager_->AddReplica(shard_id, core::MakeNodeId(id));
     }
     ++restored_shards;
   }

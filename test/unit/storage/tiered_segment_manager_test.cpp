@@ -417,6 +417,21 @@ TEST_CASE_FIXTURE(TieredTest, "ListSegments does not load a segment that is only
   CHECK_EQ(counts[0].vectors, 50);
 }
 
+TEST_CASE_FIXTURE(TieredTest, "A drop of a segment that is only remote needs no download") {
+  auto [tiered, store] = MakeRemoteOnly(1);
+  store->on_download = [](const std::string& /*key*/) {
+    return absl::InternalError("the segment is damaged");
+  };
+  const auto segments = tiered->ListSegments();
+  REQUIRE_EQ(segments.size(), 1);
+  const auto id = segments[0].segment_id;
+
+  CHECK(tiered->DropSegment(id, /*delete_files=*/true).ok());
+  CHECK(tiered->ListSegments().empty());
+  CHECK_EQ(store->ListObjects("").value(), std::vector<std::string>{kManifestKey});
+  CHECK(absl::IsNotFound(tiered->DropSegment(id, /*delete_files=*/true)));
+}
+
 TEST_CASE_FIXTURE(TieredTest, "A collection that is only remote takes the segments of an import") {
   auto tiered = MakeRemoteOnly(1).tiered;
 

@@ -218,25 +218,22 @@ grpc::Status InternalService::DeleteSegment(grpc::ServerContext* /*context*/,
       return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Invalid segment_id");
     }
 
-    // Check if segment exists
-    auto seg_id = static_cast<core::SegmentId>(segment_id);
-    const auto found = segment_store_->GetSegment(seg_id);
-    if (!found.ok()) {
+    // GetSegment downloads a segment that is only in the object store, and it
+    // fails for a damaged one. Neither must stop the delete.
+    const auto seg_id = core::MakeSegmentId(segment_id);
+    const auto segments = segment_store_->ListSegments();
+    const auto segment =
+        std::ranges::find(segments, seg_id, &storage::ISegmentStore::SegmentSummary::segment_id);
+    if (segment == segments.end()) {
       response->set_success(false);
-      response->set_message(std::string(found.status().message()));
+      response->set_message(absl::StrCat("Segment not found: ", segment_id));
       return grpc::Status::OK;
     }
-    const auto& segment = *found;
-
-    // Check segment state before deletion
-    auto state = segment->GetState();
-    common::Logger::Instance().Info("DeleteSegment: segment={} state={}", segment_id,
-                                    std::to_underlying(state));
 
     // Delete segment from memory and disk
     auto drop_status = segment_store_->DropSegment(seg_id, true /* delete_files */);
     if (auto* cache = query_executor_->GetCache()) {
-      cache->InvalidateCollection(core::ToUInt32(segment->GetCollectionId()));
+      cache->InvalidateCollection(core::ToUInt32(segment->collection_id));
     }
     if (!drop_status.ok()) {
       response->set_success(false);

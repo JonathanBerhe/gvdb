@@ -154,8 +154,6 @@ absl::Status Coordinator::ExecuteSingleMove(const ShardManager::RebalanceMove& m
                                        copied.status().message());
       return abort_move(copied.status());
     }
-    // A replica move changes the map before it deletes any data. When the
-    // map refuses a change, the source keeps its segment.
     if (auto status = shard_manager_->AddReplica(move.shard_id, move.target_node); !status.ok()) {
       common::Logger::Instance().Error("Rebalance: shard {} did not get the replica on node {}: {}",
                                        shard_key, core::ToUInt32(move.target_node),
@@ -171,17 +169,10 @@ absl::Status Coordinator::ExecuteSingleMove(const ShardManager::RebalanceMove& m
     }
   }
 
-  // 4. Delete the segments of the shard from the source (best-effort). The
-  //    shard map no longer names the source for this shard.
-  if (auto status = DeleteSegmentsOnNode(collection_id, shard_index, move.source_node);
-      !status.ok()) {
-    common::Logger::Instance().Warn(
-        "Rebalance: node {} still has segments of shard {} of collection {}: {}",
-        core::ToUInt32(move.source_node), shard_index, core::ToUInt32(collection_id),
-        status.message());
-  }
+  // The source keeps its segments for the searches that got their route before
+  // the move. DeleteLeftoverSegments deletes them.
 
-  // 5. Set shard back to ACTIVE. The map already holds the move, so it is
+  // 4. Set shard back to ACTIVE. The map already holds the move, so it is
   //    saved also when the shard stays MIGRATING.
   auto active_status = shard_manager_->SetShardState(move.shard_id, ShardState::ACTIVE);
   PersistRegistry();
@@ -196,9 +187,6 @@ absl::Status Coordinator::ExecuteSingleMove(const ShardManager::RebalanceMove& m
 }
 
 void Coordinator::RecoverMigratingShards() {
-  // TODO: A crash between replication and remap leaves orphaned segment data
-  // on the target node. Add a background GC that reconciles actual segments
-  // against shard mappings to reclaim leaked storage.
   auto all_shards = shard_manager_->GetAllShards();
   for (const auto& shard : all_shards) {
     if (shard.state == ShardState::MIGRATING) {

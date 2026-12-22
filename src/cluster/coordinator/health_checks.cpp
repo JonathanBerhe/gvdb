@@ -84,10 +84,9 @@ void Coordinator::RunHealthCheckCycle() {
   DetectNewDataNodes();
   CheckReplication();
 
-  health_check_cycle_count_++;
-  if (health_check_cycle_count_ % kRepairIntervalCycles == 0 || next_repair_) {
-    CheckConsistency();
-  }
+  const bool repair = ++health_check_cycle_count_ % kRepairIntervalCycles == 0;
+  if (repair || next_repair_) CheckConsistency();
+  if (repair) DeleteLeftoverSegments();
 }
 
 void Coordinator::DetectDrainingNodes() {
