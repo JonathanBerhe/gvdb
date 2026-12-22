@@ -100,22 +100,41 @@ SegmentManager::~SegmentManager() {
 // ========== Logs of growing segments ==========
 
 absl::Status SegmentManager::StartLog(Segment& segment) {
+  RETURN_IF_ERROR(WriteLog(segment));
+  RETURN_IF_ERROR(ActivateLog(segment));
+  const auto log = segment.GetLog();
+  return log != nullptr ? log->Sync() : absl::OkStatus();
+}
+
+absl::Status SegmentManager::WriteLog(Segment& segment) {
   if (growing_ == GrowingSegments::kForget || segment.GetState() != core::SegmentState::GROWING) {
     return absl::OkStatus();
   }
   const std::string segment_path = GetSegmentPath(segment.GetId());
   std::error_code ec;
   std::filesystem::create_directories(segment_path, ec);
-  // A load takes flushed files before a log. If the folder has the files of
-  // an older segment that did not load, they must not win.
-  if (!ec) std::filesystem::remove(segment_path + "/metadata.txt", ec);
   if (ec) {
     return absl::InternalError(
-        absl::StrCat("Cannot prepare the folder ", segment_path, ": ", ec.message()));
+        absl::StrCat("Cannot create the folder ", segment_path, ": ", ec.message()));
   }
   RETURN_IF_ERROR(common::SyncDirectory(base_path_));
-  RETURN_IF_ERROR(segment.StartLog(segment_path + "/wal.log"));
-  return segment.GetLog()->Sync();
+  return segment.StartLog(segment_path + "/wal.log.new");
+}
+
+absl::Status SegmentManager::ActivateLog(Segment& segment) {
+  const auto log = segment.GetLog();
+  if (log == nullptr) return absl::OkStatus();
+  const std::string segment_path = GetSegmentPath(segment.GetId());
+  RETURN_IF_ERROR(log->Rename(segment_path + "/wal.log"));
+  // A load takes flushed files before a log. If the folder has the files of
+  // an older segment, they must not win.
+  std::error_code ec;
+  std::filesystem::remove(segment_path + "/metadata.txt", ec);
+  if (ec) {
+    return absl::InternalError(
+        absl::StrCat("Cannot delete the old files in ", segment_path, ": ", ec.message()));
+  }
+  return absl::OkStatus();
 }
 
 void SegmentManager::SyncLogs() {
@@ -429,33 +448,67 @@ absl::Status SegmentManager::AddReplicatedSegment(std::unique_ptr<Segment> segme
     return absl::InvalidArgumentError("Segment is null");
   }
 
-  auto id = segment->GetId();
-  auto collection_id = segment->GetCollectionId();
+  const auto id = segment->GetId();
+  return ReplaceSegment(std::move(segment), [&]() -> absl::Status {
+    if (!segments_.contains(id)) return absl::OkStatus();
+    return absl::AlreadyExistsError(absl::StrCat("Segment already exists: ", core::ToUInt32(id)));
+  });
+}
+
+absl::Status SegmentManager::ReplaceSegment(std::unique_ptr<Segment> copy,
+                                            absl::FunctionRef<absl::Status()> check) {
+  if (!copy) {
+    return absl::InvalidArgumentError("Segment is null");
+  }
+  const std::shared_ptr<Segment> segment = std::move(copy);
+  const auto id = segment->GetId();
+  const auto collection_id = segment->GetCollectionId();
 
   // Segments arriving from restore staging (SegmentExporter::Import) or a
   // sealed-layout deserialization carry vectors but no live index; without a
   // rebuild every search against them fails with "has no index".
   RebuildIndexIfMissing(segment.get());
 
-  std::unique_lock lock(mutex_);
+  // The log of a large segment takes time, so the store writes it without the
+  // lock that the searches need.
+  std::scoped_lock install_lock(install_mutex_);
+  RETURN_IF_ERROR(WriteLog(*segment));
+  {
+    std::unique_lock lock(mutex_);
+    const auto old = segments_.find(id);
+    const auto activate = [&] { return ActivateLog(*segment); };
+    auto status = check();
+    if (status.ok()) {
+      status = old != segments_.end() ? old->second->HandOverLog(activate) : activate();
+    }
+    if (!status.ok()) {
+      segment->DeleteLog();
+      // Deletes only an empty folder.
+      std::error_code ec;
+      std::filesystem::remove(GetSegmentPath(id), ec);
+      return status;
+    }
 
-  // Check if segment already exists
-  if (segments_.contains(id)) {
-    return absl::AlreadyExistsError(absl::StrCat("Segment already exists: ", core::ToUInt32(id)));
+    if (segment->GetLog() == nullptr) {
+      // The files on disk are the ones of the old segment. After a restart,
+      // this node must not have old content, so it gets the copy again.
+      std::error_code ec;
+      std::filesystem::remove(GetSegmentPath(id) + "/metadata.txt", ec);
+      std::filesystem::remove(GetSegmentPath(id) + "/wal.log", ec);
+    }
+    if (old != segments_.end()) {
+      old->second = segment;
+    } else {
+      ReserveSegmentIdLocked(id);
+      segments_[id] = segment;
+      collection_segments_[collection_id].push_back(id);
+    }
   }
-  RETURN_IF_ERROR(StartLog(*segment));
-  ReserveSegmentIdLocked(id);
 
-  // Store segment
-  segments_[id] = std::move(segment);
-
-  // Add to collection mapping
-  collection_segments_[collection_id].push_back(id);
-
-  common::Logger::Instance().Info("Added replicated segment {} to collection {}",
+  common::Logger::Instance().Info("Installed a copy of segment {} of collection {}",
                                   core::ToUInt32(id), core::ToUInt32(collection_id));
-
-  return absl::OkStatus();
+  const auto log = segment->GetLog();
+  return log != nullptr ? log->Sync() : absl::OkStatus();
 }
 
 // ========== Data Operations ==========
@@ -559,17 +612,18 @@ std::vector<core::SegmentId> SegmentManager::ShardSegmentsLocked(core::Collectio
   return ids;
 }
 
-std::vector<ISegmentStore::SegmentVectorCount> SegmentManager::CountVectors() const {
+std::vector<ISegmentStore::SegmentSummary> SegmentManager::ListSegments() const {
   std::shared_lock lock(mutex_);
-  std::vector<SegmentVectorCount> counts;
-  counts.reserve(segments_.size());
+  std::vector<SegmentSummary> summaries;
+  summaries.reserve(segments_.size());
   for (const auto& [id, segment] : segments_) {
-    counts.push_back({.segment_id = id,
-                      .collection_id = segment->GetCollectionId(),
-                      .shard_index = segment->GetShardIndex(),
-                      .vectors = segment->GetVectorCount()});
+    summaries.push_back({.segment_id = id,
+                         .collection_id = segment->GetCollectionId(),
+                         .shard_index = segment->GetShardIndex(),
+                         .vectors = segment->GetVectorCount(),
+                         .version = segment->GetVersion()});
   }
-  return counts;
+  return summaries;
 }
 
 size_t SegmentManager::GetSegmentCount() const {

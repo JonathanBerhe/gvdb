@@ -15,6 +15,7 @@
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
+#include "absl/functional/function_ref.h"
 #include "core/filter.h"
 #include "core/interfaces.h"
 #include "core/metadata.h"
@@ -217,6 +218,11 @@ class Segment {
   // Does not take the lock of the segment, because Seal holds it for the
   // whole index build and a heartbeat must not wait for that.
   [[nodiscard]] size_t GetVectorCount() const { return vector_count_.load(); }
+  // A random number that each change of the content replaces. A copy of the
+  // segment has the same version, so two copies with the same version have
+  // the same content. Only expired vectors can differ, because each copy
+  // sweeps them itself. The version is 0 before the first change.
+  [[nodiscard]] uint64_t GetVersion() const { return version_.load(); }
   [[nodiscard]] size_t GetMemoryUsage() const;
 
   // Check if segment can accept more vectors
@@ -265,6 +271,11 @@ class Segment {
   // Deletes the log file. The segment is flushed or dropped.
   void DeleteLog();
 
+  // A copy that replaces this segment gives its own log the path of this one.
+  // No write uses the path while `take_path` runs, and none does after it. If
+  // it fails, this segment keeps its log.
+  [[nodiscard]] absl::Status HandOverLog(absl::FunctionRef<absl::Status()> take_path);
+
   // Segment identification
   core::SegmentId id_;
   core::CollectionId collection_id_;
@@ -285,6 +296,7 @@ class Segment {
   absl::flat_hash_map<core::VectorId, absl::InlinedVector<size_t, 1>> positions_;
   // The size of vectors_. Every change of vectors_ updates it.
   std::atomic<size_t> vector_count_{0};
+  std::atomic<uint64_t> version_{0};
   size_t memory_usage_{0};
   size_t max_segment_size_;
 
@@ -328,9 +340,10 @@ class Segment {
   // change is possible, write it to the log, apply it in memory. The caller
   // of these functions holds unique_lock.
   //
-  // CommitUnlocked does the last two steps. ApplyUnlocked only does the last
-  // step, and it cannot fail, so a load from the log uses it too.
-  [[nodiscard]] absl::Status CommitUnlocked(const SegmentChange& change);
+  // CommitUnlocked does the last two steps, and it gives a change without a
+  // version a new one. ApplyUnlocked only does the last step, and it cannot
+  // fail, so a load from the log uses it too.
+  [[nodiscard]] absl::Status CommitUnlocked(SegmentChange change);
   void ApplyUnlocked(const SegmentChange& change);
   void InsertUnlocked(const SegmentChange& change);
   void RemoveUnlocked(std::span<const core::VectorId> ids);

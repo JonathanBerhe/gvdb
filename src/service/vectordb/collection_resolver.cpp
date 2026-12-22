@@ -129,7 +129,7 @@ class LocalCollectionResolver : public ICollectionResolver {
 
   std::vector<CollectionInfo> ListCollections() override {
     std::unordered_map<uint32_t, uint64_t> vectors;
-    for (const auto& segment : segment_store_->CountVectors()) {
+    for (const auto& segment : segment_store_->ListSegments()) {
       vectors[core::ToUInt32(segment.collection_id)] += segment.vectors;
     }
 

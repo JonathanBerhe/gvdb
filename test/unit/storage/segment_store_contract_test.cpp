@@ -217,10 +217,60 @@ TEST_CASE_TEMPLATE("SegmentStore contract: a dropped segment stays valid for its
   CHECK_EQ(f.store().GetSegmentCount(), 0);
 }
 
-TEST_CASE_TEMPLATE("SegmentStore contract: CountVectors counts each segment", F,
+// A repair gives a replica the segment of the primary again and again.
+TEST_CASE_TEMPLATE("SegmentStore contract: ReplaceSegment installs a copy", F,
                    SEGMENT_STORE_FIXTURES) {
   F f;
-  CHECK(f.store().CountVectors().empty());
+  const auto vectors = test::RandomVectors(5, kDimension, 42);
+  const auto ids = test::SequentialIds(5);
+  const auto segment_id = *f.store().CreateSegment(kCollection, kDimension, kMetric);
+  REQUIRE(f.store().WriteVectors(segment_id, {vectors[0]}, {ids[0]}).ok());
+  SUBCASE("in place of a growing segment") {}
+  SUBCASE("in place of a flushed segment") {
+    REQUIRE(f.store().SealSegment(segment_id, FlatIndexConfig()).ok());
+    REQUIRE(f.store().FlushSegment(segment_id).ok());
+  }
+  SUBCASE("without an old segment") {
+    REQUIRE(f.store().DropSegment(segment_id, /*delete_files=*/true).ok());
+  }
+  const std::shared_ptr<Segment> old = f.store().GetSegment(segment_id);
+
+  Segment source(segment_id, kCollection, kDimension, kMetric);
+  REQUIRE(source.AddVectors(vectors, ids).ok());
+  const auto copy_of_source = [&] {
+    auto copy = Segment::DeserializeFromBytes(*source.SerializeToBytes());
+    REQUIRE(copy.ok());
+    return std::move(*copy);
+  };
+
+  // The check decides, and a refused copy changes nothing.
+  const auto refused = f.store().ReplaceSegment(
+      copy_of_source(), [] { return absl::FailedPreconditionError("not now"); });
+  CHECK_EQ(refused.message(), "not now");
+  CHECK_EQ(f.store().GetSegment(segment_id), old);
+
+  REQUIRE(f.store().ReplaceSegment(copy_of_source(), [] { return absl::OkStatus(); }).ok());
+  // A search that started before the install goes on with the old segment.
+  if (old != nullptr) CHECK_EQ(old->GetVectorCount(), 1);
+
+  const auto check_copy = [&] {
+    const auto copy = f.store().GetSegment(segment_id);
+    REQUIRE_NE(copy, nullptr);
+    CHECK_EQ(copy->GetVectorCount(), 5);
+    CHECK_EQ(copy->GetVersion(), source.GetVersion());
+    CHECK_EQ(f.store().GetCollectionSegments(kCollection), std::vector{segment_id});
+  };
+  check_copy();
+  // The old files must not come back.
+  f.Reopen();
+  REQUIRE(f.store().LoadAllSegments().ok());
+  check_copy();
+}
+
+TEST_CASE_TEMPLATE("SegmentStore contract: ListSegments lists each segment", F,
+                   SEGMENT_STORE_FIXTURES) {
+  F f;
+  CHECK(f.store().ListSegments().empty());
   const auto other = core::CollectionId(2);
   const auto first = *f.store().CreateSegment(kCollection, kDimension, kMetric);
   const auto second = *f.store().CreateSegment(other, kDimension, kMetric);
@@ -228,13 +278,16 @@ TEST_CASE_TEMPLATE("SegmentStore contract: CountVectors counts each segment", F,
               .WriteVectors(first, test::RandomVectors(5, kDimension, 42), test::SequentialIds(5))
               .ok());
 
-  std::map<core::SegmentId, std::pair<core::CollectionId, uint64_t>> counts;
-  for (const auto& count : f.store().CountVectors()) {
-    counts[count.segment_id] = {count.collection_id, count.vectors};
-  }
-  REQUIRE_EQ(counts.size(), 2);
-  CHECK_EQ(counts[first], std::pair{kCollection, uint64_t{5}});
-  CHECK_EQ(counts[second], std::pair{other, uint64_t{0}});
+  std::map<core::SegmentId, ISegmentStore::SegmentSummary> segments;
+  for (const auto& segment : f.store().ListSegments()) segments[segment.segment_id] = segment;
+  REQUIRE_EQ(segments.size(), 2);
+  CHECK_EQ(segments[first].collection_id, kCollection);
+  CHECK_EQ(segments[first].vectors, 5);
+  CHECK_NE(segments[first].version, 0);
+  CHECK_EQ(segments[first].version, f.store().GetSegment(first)->GetVersion());
+  CHECK_EQ(segments[second].collection_id, other);
+  CHECK_EQ(segments[second].vectors, 0);
+  CHECK_EQ(segments[second].version, 0);
 }
 
 TEST_CASE_TEMPLATE("SegmentStore contract: Clear removes every segment", F,

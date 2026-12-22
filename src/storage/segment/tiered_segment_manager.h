@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <thread>
@@ -68,6 +69,9 @@ class TieredSegmentManager : public ISegmentStore {
 
   [[nodiscard]] absl::Status AddReplicatedSegment(std::unique_ptr<Segment> segment) override;
 
+  [[nodiscard]] absl::Status ReplaceSegment(std::unique_ptr<Segment> segment,
+                                            absl::FunctionRef<absl::Status()> check) override;
+
   [[nodiscard]] core::SegmentId NewSegmentId() override;
 
   [[nodiscard]] absl::Status WriteVectors(core::SegmentId segment_id,
@@ -93,7 +97,7 @@ class TieredSegmentManager : public ISegmentStore {
   [[nodiscard]] std::vector<core::SegmentId> GetShardSegments(core::CollectionId collection_id,
                                                               uint32_t shard_index) const override;
 
-  [[nodiscard]] std::vector<SegmentVectorCount> CountVectors() const override;
+  [[nodiscard]] std::vector<SegmentSummary> ListSegments() const override;
 
   [[nodiscard]] size_t GetSegmentCount() const override;
 
@@ -134,10 +138,10 @@ class TieredSegmentManager : public ISegmentStore {
   mutable std::mutex upload_mutex_;
   std::unordered_set<uint32_t> uploading_;
   std::unordered_map<uint32_t, FailedUploadState> failed_uploads_;
-  // Segments that DropSegment is dropping. No upload starts for them, a
-  // running upload stops between two files, and DropSegment waits on
-  // upload_done_cv_ until their upload ends, because the upload reads the
-  // segment that the drop frees.
+  // Segments that a drop or a new copy removes from the object store. No
+  // upload starts for them, a running upload stops between two files, and
+  // StopUploads waits on upload_done_cv_ until their upload ends, because an
+  // upload records its segment as remote at its end.
   std::unordered_set<uint32_t> dropping_;
   std::condition_variable upload_done_cv_;
 
@@ -157,10 +161,21 @@ class TieredSegmentManager : public ISegmentStore {
     core::MetricType metric;
     core::IndexType index_type;
     uint64_t vector_count;
+    uint64_t version;
     uint64_t size_bytes;
   };
   mutable std::shared_mutex remote_mutex_;
   std::unordered_map<uint32_t, RemoteSegmentInfo> remote_segments_;
+
+  // Stops the uploads of a segment and waits until a running one ends. True
+  // when an upload ran or waited for its retry. Then AllowUploads ends it.
+  bool StopUploads(core::SegmentId id);
+  void AllowUploads(core::SegmentId id);
+
+  // Deletes a segment from the object store, the manifest and the cache. A
+  // stopped upload can leave files of a segment that is not in the manifest.
+  // `collection_id` names them, when the caller knows it.
+  void DeleteRemoteCopy(core::SegmentId id, std::optional<core::CollectionId> collection_id);
 
   // `ids` and the segments that `matches` accepts and that are only in object
   // storage.

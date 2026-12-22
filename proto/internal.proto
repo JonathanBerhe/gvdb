@@ -102,6 +102,9 @@ message SegmentInfo {
   uint32 collection_id = 2;
   uint32 shard_id = 3;
   uint64 vector_count = 4;
+  // Each change of the content gives the segment a new random version, and a
+  // copy has the version of its source. 0 means that there was no change yet.
+  uint64 version = 9;
 
   reserved 5 to 8;
   reserved "size_bytes", "is_sealed", "created_at", "sealed_at";
@@ -126,7 +129,8 @@ message GetSegmentRequest {
 
 message ListSegmentsRequest {
   uint32 collection_id = 1;  // 0 means all collections
-  uint32 shard_id = 2;       // 0 means all shards
+  // The shard of the collection, as in SegmentInfo. Without it, all shards.
+  optional uint32 shard_id = 2;
 }
 
 message ListSegmentsResponse {

@@ -8,6 +8,7 @@
 #include <memory>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "core/status.h"
 #include "core/types.h"
 #include "core/vector.h"
@@ -25,11 +26,13 @@ namespace gvdb::storage {
 // Thread-safety: Implementations must be thread-safe.
 class ISegmentStore {
  public:
-  struct SegmentVectorCount {
+  struct SegmentSummary {
     core::SegmentId segment_id{};
     core::CollectionId collection_id{};
     uint32_t shard_index = 0;
     uint64_t vectors = 0;
+    // See Segment::GetVersion.
+    uint64_t version = 0;
   };
 
   virtual ~ISegmentStore() = default;
@@ -69,8 +72,16 @@ class ISegmentStore {
   // Drop a segment (remove from memory and optionally delete from disk)
   [[nodiscard]] virtual absl::Status DropSegment(core::SegmentId id, bool delete_files = false) = 0;
 
-  // Add replicated segment (from network transfer)
+  // Adds a segment that another store made. AlreadyExists when this store has
+  // a segment with its id.
   [[nodiscard]] virtual absl::Status AddReplicatedSegment(std::unique_ptr<Segment> segment) = 0;
+
+  // Installs a copy of a segment from another node, in place of the segment
+  // with its id if there is one. A reader that already has the old segment can
+  // go on with it. The store calls `check` just before the install, while no
+  // one can get a segment from it, and it changes nothing when `check` fails.
+  [[nodiscard]] virtual absl::Status ReplaceSegment(std::unique_ptr<Segment> segment,
+                                                    absl::FunctionRef<absl::Status()> check) = 0;
 
   // An id that no segment of this store has, for a segment that
   // AddReplicatedSegment installs next.
@@ -122,9 +133,9 @@ class ISegmentStore {
   [[nodiscard]] virtual std::vector<core::SegmentId> GetShardSegments(
       core::CollectionId collection_id, uint32_t shard_index) const = 0;
 
-  // The vector count of every segment. It does not load a segment that is only
-  // in object storage and does not wait for an index build.
-  [[nodiscard]] virtual std::vector<SegmentVectorCount> CountVectors() const = 0;
+  // Every segment. It does not load a segment that is only in object storage
+  // and does not wait for an index build.
+  [[nodiscard]] virtual std::vector<SegmentSummary> ListSegments() const = 0;
 
   // Get segment count
   [[nodiscard]] virtual size_t GetSegmentCount() const = 0;

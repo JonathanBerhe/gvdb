@@ -198,6 +198,10 @@ class InternalService final : public proto::internal::InternalService::Service {
                               proto::internal::UnfreezeWritesResponse* response) override;
 
  private:
+  // Puts a copy of a segment into the store, and on the disk. Refuses it when
+  // this node is the primary of the shard.
+  absl::Status InstallCopy(std::unique_ptr<storage::Segment> segment);
+
   std::shared_ptr<cluster::ShardManager> shard_manager_;
   std::shared_ptr<storage::ISegmentStore> segment_store_;
   std::shared_ptr<compute::QueryExecutor> query_executor_;

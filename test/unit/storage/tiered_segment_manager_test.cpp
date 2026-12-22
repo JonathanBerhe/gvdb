@@ -374,7 +374,7 @@ TEST_CASE_FIXTURE(TieredTest, "A new segment does not take the id of an uploaded
   CHECK_EQ(core::ToUInt32(*created), uploaded.segment_id + 1);
 }
 
-TEST_CASE_FIXTURE(TieredTest, "CountVectors does not load a segment that is only remote") {
+TEST_CASE_FIXTURE(TieredTest, "ListSegments does not load a segment that is only remote") {
   ManifestEntry uploaded;
   uploaded.segment_id = 7;
   uploaded.collection_id = core::ToUInt32(collection_id_);
@@ -387,11 +387,59 @@ TEST_CASE_FIXTURE(TieredTest, "CountVectors does not load a segment that is only
       MakeTieredOver(std::move(object_store), /*upload_threads=*/1, std::chrono::seconds(3)).tiered;
   REQUIRE(tiered->LoadAllSegments().ok());
 
-  const auto counts = tiered->CountVectors();
+  const auto counts = tiered->ListSegments();
   REQUIRE_EQ(counts.size(), 1);
   CHECK_EQ(counts[0].segment_id, core::MakeSegmentId(7));
   CHECK_EQ(counts[0].collection_id, collection_id_);
   CHECK_EQ(counts[0].vectors, 50);
+}
+
+TEST_CASE_FIXTURE(TieredTest, "A new copy of a segment replaces the uploaded one") {
+  auto [tiered, store] = MakeTieredWithStore();
+  const auto seg_id = FlushOneSegment(*tiered, 10);
+  REQUIRE_EQ(WaitForManifestEntries(*store, 1).size(), 1);
+
+  Segment source(seg_id, collection_id_, dimension_, metric_);
+  REQUIRE(source.AddVectors(MakeVectors(20), MakeIds(20)).ok());
+  auto copy = Segment::DeserializeFromBytes(*source.SerializeToBytes());
+  REQUIRE(copy.ok());
+  REQUIRE(tiered->ReplaceSegment(std::move(*copy), [] { return absl::OkStatus(); }).ok());
+
+  // The object store does not keep the old one.
+  CHECK(WaitForManifestEntries(*store, 0).empty());
+  CHECK(store->ListObjects(SegmentKeyPrefix(seg_id))->empty());
+
+  // The new one gets its own upload after its flush.
+  REQUIRE(tiered->SealSegment(seg_id, FlatIndexConfig()).ok());
+  REQUIRE(tiered->FlushSegment(seg_id).ok());
+  const auto entries = WaitForManifestEntries(*store, 1);
+  REQUIRE_EQ(entries.size(), 1);
+  CHECK_EQ(entries[0].vector_count, 20);
+  CHECK_EQ(entries[0].version, source.GetVersion());
+}
+
+TEST_CASE_FIXTURE(TieredTest, "A refused copy does not stop the upload of a segment") {
+  auto parts = MakeTieredOver(std::make_unique<BlockingObjectStore>(), /*upload_threads=*/1,
+                              std::chrono::minutes(5));
+  const auto seg_id = FlushOneSegment(*parts.tiered, 10);
+  REQUIRE(test::WaitFor([&] { return parts.store->Blocked(); }));
+
+  Segment source(seg_id, collection_id_, dimension_, metric_);
+  REQUIRE(source.AddVectors(MakeVectors(20), MakeIds(20)).ok());
+  auto copy = Segment::DeserializeFromBytes(*source.SerializeToBytes());
+  REQUIRE(copy.ok());
+  std::thread release([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    parts.store->Release();
+  });
+  const auto status = parts.tiered->ReplaceSegment(
+      std::move(*copy), [] { return absl::FailedPreconditionError("not now"); });
+  release.join();
+  CHECK_EQ(status.message(), "not now");
+
+  const auto entries = WaitForManifestEntries(*parts.store, 1);
+  REQUIRE_EQ(entries.size(), 1);
+  CHECK_EQ(entries[0].vector_count, 10);
 }
 
 TEST_CASE_FIXTURE(TieredTest, "DropUploadedSegmentRemovesRemoteCopy") {
@@ -674,7 +722,7 @@ TEST_CASE_FIXTURE(TieredTest, "RestartUploadsOnlyWhatTheManifestDoesNotDescribe"
     CHECK(parts.store->ListObjects(SegmentKeyPrefix(seg_id))->empty());
   }
   SUBCASE("a segment that differs from its entry is uploaded") {
-    entries[0].vector_count = 19;
+    entries[0].version += 1;
     REQUIRE(first_store->PutObject(kManifestKey, SegmentManifest::Serialize(entries)).ok());
     auto parts = restart();
     REQUIRE(parts.tiered->LoadAllSegments().ok());

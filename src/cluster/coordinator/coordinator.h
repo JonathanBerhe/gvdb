@@ -13,6 +13,8 @@
 #include <shared_mutex>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "cluster/coordinator/internal_client.h"
@@ -61,6 +63,10 @@ struct CoordinatorOptions {
   std::function<bool()> is_leader = nullptr;
   // The time between two passes of the health-check loop.
   std::chrono::milliseconds health_check_interval{5000};
+  // After this time, a consistency check starts no repair of another shard.
+  // The detection of failed nodes runs in the same thread and must not wait
+  // for the copies of every shard.
+  std::chrono::milliseconds repair_time{5000};
 };
 
 // Coordinator manages cluster metadata and operations
@@ -104,7 +110,6 @@ class Coordinator {
 
   // Read repair: run consistency check (public for testing)
   void RunConsistencyCheck();
-  size_t GetRepairQueueSize() const;
 
   // Copies a segment from the source node to the target node, part by part.
   // The coordinator never holds the whole segment.
@@ -245,6 +250,7 @@ class Coordinator {
   // Health check
   std::function<bool()> is_leader_;
   std::chrono::milliseconds health_check_interval_;
+  std::chrono::milliseconds repair_time_;
   std::atomic<bool> running_{false};
   std::unique_ptr<std::thread> health_check_thread_;
   void HealthCheckLoop();
@@ -259,14 +265,30 @@ class Coordinator {
   void DetectDrainingNodes();
   void CheckReplication();
   void CheckConsistency();
-  absl::Status RepairSegment(core::SegmentId segment_id, core::NodeId primary_node,
-                             core::NodeId stale_replica);
+
+  // A shard of a collection that has replicas.
+  struct ReplicatedShard {
+    core::CollectionId collection_id{};
+    uint32_t shard_index = 0;
+    core::ShardId shard_id{};
+    size_t replication_factor = 0;
+  };
+  // In the order of the collection ID and the shard index.
+  std::vector<ReplicatedShard> ReplicatedShards() const;
+  void RepairReplicas(const ReplicatedShard& shard);
+
+  // Copies to `target` every segment of the shard that it does not have in the
+  // version of `source`. Returns the number of copied segments. After an
+  // error it goes on with the next segment, and it returns the first error.
+  absl::StatusOr<size_t> CopyShard(core::CollectionId collection_id, uint32_t shard_index,
+                                   core::NodeId source, core::NodeId target);
 
   // Repair state
   static constexpr uint32_t kRepairIntervalCycles = 6;  // every ~30s
   uint32_t health_check_cycle_count_{0};
-  mutable std::mutex repair_mutex_;
-  std::set<core::ShardId> shards_being_repaired_;
+  // The collection and the shard index where a check stopped because its time
+  // was over. The next pass of the health check goes on there.
+  std::optional<std::pair<core::CollectionId, uint32_t>> next_repair_;
 
   // Rebalancing internals
   absl::Status ExecuteSingleMove(const ShardManager::RebalanceMove& move,
@@ -351,8 +373,11 @@ class Coordinator {
   bool IsShardInUse(core::ShardId shard_id) const;
   absl::Status CreateShardSegment(const meta::CollectionMetadata& metadata, uint32_t shard_index);
   absl::Status DeleteCollectionSegments(const meta::CollectionMetadata& metadata);
-  absl::Status DeleteCollectionSegmentsOnNode(core::CollectionId collection_id,
-                                              core::NodeId node_id);
+  // Without `shard_index`, these two work on every shard of the collection.
+  absl::StatusOr<proto::internal::ListSegmentsResponse> ListSegmentsOnNode(
+      core::CollectionId collection_id, std::optional<uint32_t> shard_index, core::NodeId node_id);
+  absl::Status DeleteSegmentsOnNode(core::CollectionId collection_id,
+                                    std::optional<uint32_t> shard_index, core::NodeId node_id);
 
   // Backup / restore engines. Null on a coordinator that doesn't host
   // backups; the public Start* methods return UNIMPLEMENTED in that case.

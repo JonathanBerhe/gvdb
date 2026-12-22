@@ -928,7 +928,8 @@ TEST_CASE_FIXTURE(CoordinatorTest, "RegistryPersistsAcrossRestart") {
 
 class MockClient : public IInternalServiceClient {
  public:
-  uint64_t vector_count = 100;
+  // The version of the only segment.
+  uint64_t version = 1;
   bool list_fails = false;
   bool segment_missing = false;
   // GetSegment sends this many of its three parts, then the status.
@@ -948,6 +949,8 @@ class MockClient : public IInternalServiceClient {
   // test through every copy. The hook runs inside ReplicateSegment, as a
   // change that happens during a shard move.
   std::shared_ptr<std::vector<Copy>> copies = std::make_shared<std::vector<Copy>>();
+  // The IDs that GetSegment got.
+  std::shared_ptr<std::vector<uint64_t>> sent = std::make_shared<std::vector<uint64_t>>();
   std::shared_ptr<std::atomic<int>> delete_segment_calls = std::make_shared<std::atomic<int>>(0);
   std::shared_ptr<std::function<void()>> on_replicate = std::make_shared<std::function<void()>>();
 
@@ -989,7 +992,8 @@ class MockClient : public IInternalServiceClient {
         accepted_parts);
   }
   std::unique_ptr<grpc::ClientReaderInterface<proto::internal::SegmentPart>> GetSegment(
-      grpc::ClientContext*, const proto::internal::GetSegmentRequest&) override {
+      grpc::ClientContext*, const proto::internal::GetSegmentRequest& request) override {
+    sent->push_back(request.segment_id());
     std::vector<proto::internal::SegmentPart> parts;
     for (const auto* data : {"one ", "two ", "three"}) {
       if (parts.size() == sent_parts) break;
@@ -1016,7 +1020,7 @@ class MockClient : public IInternalServiceClient {
       auto* info = resp->add_segments();
       info->set_segment_id(uint64_t{req.collection_id()} * 65536);
       info->set_collection_id(req.collection_id());
-      info->set_vector_count(vector_count);
+      info->set_version(version);
     }
     return grpc::Status::OK;
   }
@@ -1074,7 +1078,7 @@ class MockClientFactory : public IInternalServiceClientFactory {
 class ReadRepairTest {
  public:
   ReadRepairTest() {
-    auto shard_manager = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
+    shard_manager_ = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
     node_registry_ = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
     factory_ = std::make_shared<MockClientFactory>();
 
@@ -1096,16 +1100,29 @@ class ReadRepairTest {
     factory_->client_map["node1:50051"] = &primary_mock_;
     factory_->client_map["node2:50051"] = &replica_mock_;
 
-    coordinator_ = std::make_unique<Coordinator>(shard_manager, node_registry_,
+    coordinator_ = std::make_unique<Coordinator>(shard_manager_, node_registry_,
                                                  CoordinatorOptions{.client_factory = factory_});
   }
 
+  // A collection of one shard. Node 1 is the primary, and node 2 the replica.
   core::CollectionId CreateReplicatedCollection(const std::string& name) {
-    auto result =
-        coordinator_->CreateCollection(name, 128, core::MetricType::L2, core::IndexType::FLAT, 2);
-    return result.ok() ? *result : core::kInvalidCollectionId;
+    REQUIRE(
+        coordinator_->CreateCollection(name, 128, core::MetricType::L2, core::IndexType::FLAT, 2)
+            .ok());
+    const auto metadata = coordinator_->GetCollectionMetadata(name);
+    REQUIRE(metadata.ok());
+    REQUIRE_EQ(metadata->shard_ids.size(), 1);
+    const auto shard = metadata->shard_ids[0];
+    const auto replicas = shard_manager_->GetReplicaNodes(shard);
+    REQUIRE(replicas.ok());
+    for (const auto& replica : *replicas)
+      REQUIRE(shard_manager_->RemoveReplica(shard, replica).ok());
+    REQUIRE(shard_manager_->SetPrimaryNode(shard, core::MakeNodeId(1)).ok());
+    REQUIRE(shard_manager_->AddReplica(shard, core::MakeNodeId(2)).ok());
+    return metadata->collection_id;
   }
 
+  std::shared_ptr<ShardManager> shard_manager_;
   std::shared_ptr<NodeRegistry> node_registry_;
   std::shared_ptr<MockClientFactory> factory_;
   std::unique_ptr<Coordinator> coordinator_;
@@ -1113,57 +1130,53 @@ class ReadRepairTest {
   MockClient replica_mock_;
 };
 
-TEST_CASE_FIXTURE(ReadRepairTest, "ReadRepair_DetectsDivergence") {
-  auto coll_id = CreateReplicatedCollection("repair_divergence");
-  REQUIRE(coll_id != core::kInvalidCollectionId);
+TEST_CASE_FIXTURE(ReadRepairTest, "The repair copies a segment that the replica needs") {
+  size_t expected_copies = 0;
+  primary_mock_.version = 7;
+  SUBCASE("the replica has another version") {
+    replica_mock_.version = 6;
+    expected_copies = 1;
+  }
+  SUBCASE("the replica does not have the segment") {
+    replica_mock_.segment_missing = true;
+    expected_copies = 1;
+  }
+  SUBCASE("the replica has the same version") { replica_mock_.version = 7; }
+  SUBCASE("the primary has a new, empty segment") {
+    // It lost its data, and the replica has the only copy.
+    primary_mock_.version = 0;
+    replica_mock_.version = 6;
+  }
+  SUBCASE("the primary has no segment") { primary_mock_.segment_missing = true; }
+  SUBCASE("the replica does not answer") { replica_mock_.list_fails = true; }
 
-  primary_mock_.vector_count = 100;
-  replica_mock_.vector_count = 50;
-
+  CreateReplicatedCollection("docs");
   coordinator_->RunConsistencyCheck();
-  CHECK_EQ(coordinator_->GetRepairQueueSize(), 0);
+  CHECK_EQ(replica_mock_.copies->size(), expected_copies);
+  CHECK(primary_mock_.copies->empty());
 }
 
-TEST_CASE_FIXTURE(ReadRepairTest, "ReadRepair_NoActionWhenConsistent") {
-  auto coll_id = CreateReplicatedCollection("repair_consistent");
-  REQUIRE(coll_id != core::kInvalidCollectionId);
+TEST_CASE_FIXTURE(ReadRepairTest, "A check that has no time left goes on at the next check") {
+  // The copies never become equal, as with a primary that gets writes all the
+  // time.
+  primary_mock_.version = 7;
+  replica_mock_.version = 6;
+  coordinator_ = std::make_unique<Coordinator>(
+      shard_manager_, node_registry_,
+      CoordinatorOptions{.client_factory = factory_, .repair_time = std::chrono::milliseconds(0)});
+  std::vector<uint64_t> shard_segments;
+  for (const char* name : {"first", "second", "third"}) {
+    shard_segments.push_back(core::ToUInt32(CreateReplicatedCollection(name)) * uint64_t{65536});
+  }
 
-  primary_mock_.vector_count = 100;
-  replica_mock_.vector_count = 100;
-
-  coordinator_->RunConsistencyCheck();
-  CHECK_EQ(coordinator_->GetRepairQueueSize(), 0);
-}
-
-TEST_CASE_FIXTURE(ReadRepairTest, "ReadRepair_SkipsSingleReplicaCollections") {
-  auto result = coordinator_->CreateCollection("single_replica", 128, core::MetricType::L2,
-                                               core::IndexType::FLAT, 1);
-  REQUIRE(result.ok());
-
-  coordinator_->RunConsistencyCheck();
-  CHECK_EQ(coordinator_->GetRepairQueueSize(), 0);
-}
-
-TEST_CASE_FIXTURE(ReadRepairTest, "ReadRepair_HandlesMissingSegment") {
-  auto coll_id = CreateReplicatedCollection("repair_missing");
-  REQUIRE(coll_id != core::kInvalidCollectionId);
-
-  primary_mock_.vector_count = 100;
-  replica_mock_.segment_missing = true;
-
-  coordinator_->RunConsistencyCheck();
-  CHECK_EQ(coordinator_->GetRepairQueueSize(), 0);
-}
-
-TEST_CASE_FIXTURE(ReadRepairTest, "ReadRepair_HandlesListSegmentsFailure") {
-  auto coll_id = CreateReplicatedCollection("repair_failure");
-  REQUIRE(coll_id != core::kInvalidCollectionId);
-
-  primary_mock_.vector_count = 100;
-  replica_mock_.list_fails = true;
-
-  coordinator_->RunConsistencyCheck();
-  CHECK_EQ(coordinator_->GetRepairQueueSize(), 0);
+  std::vector<uint64_t> expected;
+  for (int round = 0; round < 2; ++round) {
+    for (const auto segment : shard_segments) {
+      coordinator_->RunConsistencyCheck();
+      expected.push_back(segment);
+      CHECK_EQ(*primary_mock_.sent, expected);
+    }
+  }
 }
 
 // A copy of a segment goes from node 1 to node 2 through the coordinator.
@@ -1355,7 +1368,8 @@ TEST_CASE_FIXTURE(CollectionSegmentsTest, "Collections share the shards of the c
 // Three data nodes and a collection of one shard S. S has its primary on
 // node 2 and a replica on node 1. Node 1 also holds shards A and B, so it
 // carries 800 of the load of 1200 and node 3 carries none. The rebalance
-// plan then has one move: the replica of S from node 1 to node 3.
+// plan then has one move: the replica of S from node 1 to node 3. Node 1 has
+// two segments of S, because the first one was full.
 class RebalanceMoveTest {
  public:
   RebalanceMoveTest() {
@@ -1371,6 +1385,7 @@ class RebalanceMoveTest {
       info.type = meta::NodeType::DATA_NODE;
       info.status = meta::NodeStatus::HEALTHY;
       info.address = "node" + std::to_string(id) + ":50051";
+      mocks_[id - 1].list_stored = true;
       factory_->client_map[info.address] = &mocks_[id - 1];
       REQUIRE(coordinator_->RegisterNode(info).ok());
     }
@@ -1381,6 +1396,11 @@ class RebalanceMoveTest {
     REQUIRE(metadata.ok());
     REQUIRE_EQ(metadata->shard_ids.size(), 1);
     shard_ = metadata->shard_ids[0];
+    const uint32_t collection = core::ToUInt32(metadata->collection_id);
+    for (auto& mock : mocks_) mock.stored->clear();
+    *mocks_[0].stored = {
+        {core::ToUInt32(core::ShardSegmentId(metadata->collection_id, 0)), collection},
+        {900, collection}};
 
     REQUIRE(shard_manager_->SetPrimaryNode(shard_, node2_).ok());
     auto replicas = shard_manager_->GetReplicaNodes(shard_);
@@ -1428,7 +1448,8 @@ TEST_CASE_FIXTURE(RebalanceMoveTest,
   CHECK_EQ(*moves, 1);
   CHECK(HasReplica(node3_));
   CHECK_FALSE(HasReplica(node1_));
-  CHECK_EQ(mocks_[0].delete_segment_calls->load(), 1);
+  CHECK_EQ(mocks_[2].copies->size(), 2);
+  CHECK(mocks_[0].stored->empty());
   CHECK_EQ(shard_manager_->GetShardState(shard_).value(), ShardState::ACTIVE);
 }
 
@@ -1436,11 +1457,13 @@ TEST_CASE_FIXTURE(RebalanceMoveTest,
 // the step of the move. The move stops, and node 1 keeps its segment.
 TEST_CASE_FIXTURE(RebalanceMoveTest, "A rebalance move stops when the shard map refuses a step") {
   SUBCASE("Node 3 is already a replica") {
-    *mocks_[2].on_replicate = [this] { REQUIRE(shard_manager_->AddReplica(shard_, node3_).ok()); };
+    *mocks_[2].on_replicate = [this] {
+      if (!HasReplica(node3_)) REQUIRE(shard_manager_->AddReplica(shard_, node3_).ok());
+    };
   }
   SUBCASE("Node 1 is no longer a replica") {
     *mocks_[2].on_replicate = [this] {
-      REQUIRE(shard_manager_->RemoveReplica(shard_, node1_).ok());
+      if (HasReplica(node1_)) REQUIRE(shard_manager_->RemoveReplica(shard_, node1_).ok());
     };
   }
 

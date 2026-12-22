@@ -11,6 +11,7 @@
 #include <functional>
 #include <iterator>
 #include <mutex>
+#include <random>
 #include <utility>
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -19,6 +20,20 @@
 #include "core/status.h"
 
 namespace gvdb::storage {
+
+namespace {
+
+// Never 0, the version of a segment without changes.
+uint64_t NewVersion() {
+  thread_local std::mt19937_64 random = [] {
+    std::random_device device;
+    std::seed_seq seed{device(), device(), device(), device()};
+    return std::mt19937_64(seed);
+  }();
+  return std::uniform_int_distribution<uint64_t>(1)(random);
+}
+
+}  // namespace
 
 Segment::Segment(core::SegmentId id, core::CollectionId collection_id, core::Dimension dimension,
                  core::MetricType metric, size_t max_segment_size)
@@ -109,7 +124,8 @@ absl::Status Segment::Add(const std::vector<core::Vector>& vectors,
 
 // ========== Changes ==========
 
-absl::Status Segment::CommitUnlocked(const SegmentChange& change) {
+absl::Status Segment::CommitUnlocked(SegmentChange change) {
+  if (change.version == 0) change.version = NewVersion();
   if (log_ != nullptr) RETURN_IF_ERROR(log_->Append(change));
   ApplyUnlocked(change);
 
@@ -157,6 +173,7 @@ void Segment::ApplyUnlocked(const SegmentChange& change) {
       break;
   }
   vector_count_ = vectors_.size();
+  version_ = change.version;
 }
 
 void Segment::InsertUnlocked(const SegmentChange& change) {
@@ -365,20 +382,22 @@ size_t Segment::SweepExpired() {
 
   std::vector<core::VectorId> to_delete;
   for (const auto& [vid, expiry] : expiry_map_) {
-    if (now >= expiry) {
-      to_delete.push_back(core::MakeVectorId(vid));
-    }
+    const auto id = core::MakeVectorId(vid);
+    if (now >= expiry && positions_.contains(id)) to_delete.push_back(id);
   }
 
   if (to_delete.empty()) return 0;
 
-  auto result = DeleteVectorsUnlocked(to_delete);
-  if (!result.ok()) {
+  // The other copies of the segment sweep the same vectors, so the version
+  // stays the same.
+  const auto status = CommitUnlocked(
+      {.kind = SegmentChangeKind::kDelete, .ids = to_delete, .version = version_.load()});
+  if (!status.ok()) {
     common::Logger::Instance().Error("TTL sweep delete failed for segment {}: {}",
-                                     core::ToUInt32(id_), result.status().message());
+                                     core::ToUInt32(id_), status.message());
     return 0;
   }
-  return result->deleted_count;
+  return to_delete.size();
 }
 
 // ========== Upsert ==========

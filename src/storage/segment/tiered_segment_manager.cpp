@@ -109,28 +109,37 @@ absl::Status TieredSegmentManager::FlushSegment(core::SegmentId id) {
 }
 
 absl::Status TieredSegmentManager::DropSegment(core::SegmentId id, bool delete_files) {
-  auto seg_key = core::ToUInt32(id);
-
-  // An upload reads the segment until it ends, and then records it as
-  // remote. So stop new uploads, forget a failed one, and wait until a
-  // running one ends before the segment is freed.
-  {
-    std::unique_lock lock(upload_mutex_);
-    dropping_.insert(seg_key);
-    if (failed_uploads_.erase(seg_key) > 0) UpdateFailedUploadsMetricLocked();
-    upload_done_cv_.wait(lock, [&] { return !uploading_.contains(seg_key); });
-  }
-
-  // The collection of the segment names its object keys. A stopped upload
-  // can leave some files of a segment that is not tracked as remote, so the
-  // local segment gives the collection too.
+  StopUploads(id);
   std::optional<core::CollectionId> collection_id;
   if (const auto local = local_->GetSegment(id)) collection_id = local->GetCollectionId();
-
   auto status = local_->DropSegment(id, delete_files);
+  DeleteRemoteCopy(id, collection_id);
+  AllowUploads(id);
+  return status;
+}
 
-  // Copy remote info under lock, then do S3 I/O without holding the lock
-  // to avoid blocking concurrent readers during potentially slow network calls.
+bool TieredSegmentManager::StopUploads(core::SegmentId id) {
+  const auto seg_key = core::ToUInt32(id);
+  std::unique_lock lock(upload_mutex_);
+  dropping_.insert(seg_key);
+  const bool failed = failed_uploads_.erase(seg_key) > 0;
+  if (failed) UpdateFailedUploadsMetricLocked();
+  const bool running = uploading_.contains(seg_key);
+  upload_done_cv_.wait(lock, [&] { return !uploading_.contains(seg_key); });
+  return failed || running;
+}
+
+void TieredSegmentManager::AllowUploads(core::SegmentId id) {
+  std::scoped_lock lock(upload_mutex_);
+  dropping_.erase(core::ToUInt32(id));
+}
+
+void TieredSegmentManager::DeleteRemoteCopy(core::SegmentId id,
+                                            std::optional<core::CollectionId> collection_id) {
+  const auto seg_key = core::ToUInt32(id);
+
+  // The calls to the object store run without the lock, because they can be
+  // slow.
   bool is_remote = false;
   {
     std::shared_lock lock(remote_mutex_);
@@ -157,21 +166,47 @@ absl::Status TieredSegmentManager::DropSegment(core::SegmentId id, bool delete_f
     (void)UpdateManifest(dummy, /*remove=*/true);
   }
 
-  // Remove from remote tracking
   {
     std::unique_lock lock(remote_mutex_);
     remote_segments_.erase(seg_key);
   }
-
-  {
-    std::scoped_lock lock(upload_mutex_);
-    dropping_.erase(seg_key);
-  }
-  return status;
+  if (cache_) cache_->Remove(id);
 }
 
 absl::Status TieredSegmentManager::AddReplicatedSegment(std::unique_ptr<Segment> segment) {
   return local_->AddReplicatedSegment(std::move(segment));
+}
+
+absl::Status TieredSegmentManager::ReplaceSegment(std::unique_ptr<Segment> segment,
+                                                  absl::FunctionRef<absl::Status()> check) {
+  if (!segment) {
+    return absl::InvalidArgumentError("Segment is null");
+  }
+  const auto id = segment->GetId();
+  const auto collection_id = segment->GetCollectionId();
+
+  // The object store can have the old segment. An eviction would delete the
+  // new one, and a restart would load the old one.
+  const bool had_upload = StopUploads(id);
+  const auto status = local_->ReplaceSegment(std::move(segment), check);
+  if (status.ok()) {
+    const bool is_remote = [&] {
+      std::shared_lock lock(remote_mutex_);
+      return remote_segments_.contains(core::ToUInt32(id));
+    }();
+    if (had_upload || is_remote) DeleteRemoteCopy(id, collection_id);
+  }
+  AllowUploads(id);
+
+  // The old segment stays, so it needs its upload.
+  if (!status.ok() && had_upload) {
+    {
+      std::scoped_lock lock(upload_mutex_);
+      uploading_.insert(core::ToUInt32(id));
+    }
+    upload_pool_->Enqueue([this, id]() { RunUpload(id, 0); });
+  }
+  return status;
 }
 
 core::SegmentId TieredSegmentManager::NewSegmentId() { return local_->NewSegmentId(); }
@@ -279,21 +314,22 @@ std::vector<core::SegmentId> TieredSegmentManager::WithRemoteSegments(
   return ids;
 }
 
-std::vector<ISegmentStore::SegmentVectorCount> TieredSegmentManager::CountVectors() const {
-  auto counts = local_->CountVectors();
+std::vector<ISegmentStore::SegmentSummary> TieredSegmentManager::ListSegments() const {
+  auto summaries = local_->ListSegments();
   absl::flat_hash_set<uint32_t> local_ids;
-  local_ids.reserve(counts.size());
-  for (const auto& count : counts) local_ids.insert(core::ToUInt32(count.segment_id));
+  local_ids.reserve(summaries.size());
+  for (const auto& summary : summaries) local_ids.insert(core::ToUInt32(summary.segment_id));
 
   std::shared_lock lock(remote_mutex_);
   for (const auto& [id, info] : remote_segments_) {
     if (local_ids.contains(id)) continue;
-    counts.push_back({.segment_id = core::MakeSegmentId(id),
-                      .collection_id = info.collection_id,
-                      .shard_index = info.shard_index,
-                      .vectors = info.vector_count});
+    summaries.push_back({.segment_id = core::MakeSegmentId(id),
+                         .collection_id = info.collection_id,
+                         .shard_index = info.shard_index,
+                         .vectors = info.vector_count,
+                         .version = info.version});
   }
-  return counts;
+  return summaries;
 }
 
 size_t TieredSegmentManager::GetSegmentCount() const {

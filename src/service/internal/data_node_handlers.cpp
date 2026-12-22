@@ -18,6 +18,7 @@
 #include "cluster/datanode/shard_write_gate.h"
 #include "common/logger.h"
 #include "core/filter.h"
+#include "core/status.h"
 #include "core/type_names.h"
 #include "core/types.h"
 #include "core/vector.h"
@@ -75,10 +76,11 @@ grpc::Status InternalService::ReplicateSegment(
       common::Logger::Instance().Error("Deserialization failed: {}", segment.status().message());
       return grpc::Status::OK;
     }
-    if (auto status = segment_store_->AddReplicatedSegment(std::move(*segment)); !status.ok()) {
+    if (auto status = InstallCopy(std::move(*segment)); !status.ok()) {
       response->set_success(false);
-      response->set_message(absl::StrCat("Failed to add segment: ", status.message()));
-      common::Logger::Instance().Error("AddReplicatedSegment failed: {}", status.message());
+      response->set_message(absl::StrCat("Failed to install segment: ", status.message()));
+      common::Logger::Instance().Error("ReplicateSegment: cannot install segment {}: {}",
+                                       segment_id, status.message());
       return grpc::Status::OK;
     }
 
@@ -93,6 +95,29 @@ grpc::Status InternalService::ReplicateSegment(
     common::Logger::Instance().Error("ReplicateSegment failed: {}", e.what());
     return grpc::Status(grpc::StatusCode::INTERNAL, e.what());
   }
+}
+
+absl::Status InternalService::InstallCopy(std::unique_ptr<storage::Segment> segment) {
+  const auto id = segment->GetId();
+  const auto collection_id = segment->GetCollectionId();
+  const uint32_t shard = segment->GetShardIndex();
+  RETURN_IF_ERROR(segment_store_->ReplaceSegment(std::move(segment), [&]() -> absl::Status {
+    // A primary can have writes that the sender of the copy does not have.
+    if (primary_term_tracker_ == nullptr || !primary_term_tracker_->Get(shard).is_primary) {
+      return absl::OkStatus();
+    }
+    return absl::FailedPreconditionError(
+        absl::StrCat("this node is the primary of shard ", shard, " and takes no copy of it"));
+  }));
+  if (auto* cache = query_executor_->GetCache()) {
+    cache->InvalidateCollection(core::ToUInt32(collection_id));
+  }
+
+  // A growing segment has its log on disk. A sealed one is in memory only
+  // until its flush.
+  const auto installed = segment_store_->GetSegment(id);
+  if (installed == nullptr || !installed->HasIndex()) return absl::OkStatus();
+  return segment_store_->FlushSegment(id);
 }
 
 grpc::Status InternalService::GetSegment(grpc::ServerContext* /*context*/,
@@ -125,6 +150,7 @@ grpc::Status InternalService::GetSegment(grpc::ServerContext* /*context*/,
     info->set_collection_id(core::ToUInt32(segment->GetCollectionId()));
     info->set_shard_id(segment->GetShardIndex());
     info->set_vector_count(segment->GetVectorCount());
+    info->set_version(segment->GetVersion());
     part.set_total_bytes(data->size());
     for (size_t offset = 0; offset < data->size(); offset += rpc::kSegmentPartBytes) {
       part.set_data(data->data() + offset, std::min(rpc::kSegmentPartBytes, data->size() - offset));
@@ -148,35 +174,18 @@ grpc::Status InternalService::ListSegments(grpc::ServerContext* /*context*/,
                                            const proto::internal::ListSegmentsRequest* request,
                                            proto::internal::ListSegmentsResponse* response) {
   try {
-    uint32_t collection_id = request->collection_id();
-    uint32_t shard_id = request->shard_id();
+    const uint32_t collection_id = request->collection_id();
+    common::Logger::Instance().Debug("ListSegments: collection={}", collection_id);
 
-    common::Logger::Instance().Debug("ListSegments: collection={}, shard={}", collection_id,
-                                     shard_id);
-
-    // List segments, optionally filtered by collection_id
-    std::vector<core::SegmentId> segment_ids;
-
-    if (collection_id > 0) {
-      segment_ids = segment_store_->GetCollectionSegments(core::MakeCollectionId(collection_id));
-    } else {
-      // Get all segments by iterating all collections
-      // SegmentManager doesn't expose a GetAllSegments, so use GetSegment
-      // to check known IDs. For now, return segments for all known collections.
-      // This is a best-effort approach.
-      segment_ids = segment_store_->GetCollectionSegments(
-          core::MakeCollectionId(0));  // Will return empty if no collection 0
-    }
-
-    for (const auto& seg_id : segment_ids) {
-      auto segment = segment_store_->GetSegment(seg_id);
-      if (!segment) continue;
-
+    for (const auto& segment : segment_store_->ListSegments()) {
+      if (collection_id != 0 && core::ToUInt32(segment.collection_id) != collection_id) continue;
+      if (request->has_shard_id() && segment.shard_index != request->shard_id()) continue;
       auto* info = response->add_segments();
-      info->set_segment_id(static_cast<uint64_t>(core::ToUInt32(seg_id)));
-      info->set_collection_id(collection_id);
-      info->set_shard_id(segment->GetShardIndex());
-      info->set_vector_count(segment->GetVectorCount());
+      info->set_segment_id(core::ToUInt32(segment.segment_id));
+      info->set_collection_id(core::ToUInt32(segment.collection_id));
+      info->set_shard_id(segment.shard_index);
+      info->set_vector_count(segment.vectors);
+      info->set_version(segment.version);
     }
 
     return grpc::Status::OK;
