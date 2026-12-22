@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -22,6 +23,7 @@
 #include "index/index_factory.h"
 #include "internal.grpc.pb.h"
 #include "rpc/proto_conversions.h"
+#include "rpc/shard_index_header.h"
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/read_path.h"
 #include "service/vectordb/segment_locator.h"
@@ -109,6 +111,69 @@ TEST_CASE_FIXTURE(ReadPathFixture, "ReadPath counts searches and range searches"
   CHECK_FALSE(read_path_->Search(search, &missing).ok());
 
   CHECK_EQ(read_path_->total_queries(), 3);
+}
+
+TEST_CASE_FIXTURE(ReadPathFixture, "A range search takes every value of max_results") {
+  struct Row {
+    uint32_t max_results;
+    int expected_count;
+  };
+  const Row rows[] = {
+      {0, kVectorCount},  // the default is 1000
+      {3, 3},
+      {std::numeric_limits<uint32_t>::max(), kVectorCount},
+  };
+  for (const Row& row : rows) {
+    for (const std::string filter : {"", "n >= 0"}) {
+      CAPTURE(row.max_results);
+      CAPTURE(filter);
+      proto::RangeSearchRequest request;
+      request.set_collection_name("c");
+      *request.mutable_query_vector() = Query();
+      request.set_radius(1e6F);
+      request.set_max_results(row.max_results);
+      request.set_filter(filter);
+      proto::RangeSearchResponse response;
+      const auto status = read_path_->RangeSearch(request, &response);
+      INFO(status.error_message());
+      REQUIRE(status.ok());
+      CHECK_EQ(response.results_size(), filter.empty() ? row.expected_count : 0);
+    }
+  }
+}
+
+// A result without the vectors of a segment would look complete.
+TEST_CASE_FIXTURE(ReadPathFixture, "A search fails when one of its segments fails") {
+  // A segment of another dimension cannot answer the query.
+  const auto collection_id = resolver_->GetCollectionId("c");
+  REQUIRE(collection_id.ok());
+  REQUIRE(segment_store_->CreateSegment(*collection_id, 2 * kDimension, core::MetricType::L2).ok());
+
+  for (const std::string filter : {"", "n >= 0"}) {
+    CAPTURE(filter);
+    proto::SearchRequest search;
+    search.set_collection_name("c");
+    *search.mutable_query_vector() = Query();
+    search.set_top_k(3);
+    search.set_filter(filter);
+    proto::SearchResponse search_response;
+    CHECK_FALSE(read_path_->Search(search, &search_response).ok());
+
+    proto::RangeSearchRequest range;
+    range.set_collection_name("c");
+    *range.mutable_query_vector() = Query();
+    range.set_radius(1e6F);
+    range.set_filter(filter);
+    proto::RangeSearchResponse range_response;
+    CHECK_FALSE(read_path_->RangeSearch(range, &range_response).ok());
+  }
+
+  proto::HybridSearchRequest hybrid;
+  hybrid.set_collection_name("c");
+  *hybrid.mutable_query_vector() = Query();
+  hybrid.set_top_k(3);
+  proto::HybridSearchResponse hybrid_response;
+  CHECK_FALSE(read_path_->HybridSearch(hybrid, &hybrid_response).ok());
 }
 
 TEST_CASE_FIXTURE(ReadPathFixture, "ReadPath::ListVectors pages through the collection") {
@@ -263,10 +328,13 @@ TEST_CASE_FIXTURE(ReadPathFixture, "ReadPath searches the segment that replaced 
 class CountingDataNode final : public proto::VectorDBService::Service,
                                public proto::internal::InternalService::Service {
  public:
-  grpc::Status RangeSearch(grpc::ServerContext* /*context*/,
+  grpc::Status RangeSearch(grpc::ServerContext* context,
                            const proto::RangeSearchRequest* /*request*/,
                            proto::RangeSearchResponse* /*response*/) override {
     ++range_searches;
+    const auto shard_index = rpc::ReadShardIndexHeader(context);
+    CHECK(shard_index.ok());
+    CHECK_EQ(shard_index.value_or(std::nullopt), 0);
     return grpc::Status::OK;
   }
   grpc::Status ExecuteShardQuery(

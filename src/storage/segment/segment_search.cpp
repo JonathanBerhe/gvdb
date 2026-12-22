@@ -154,7 +154,7 @@ absl::Status Segment::BuildSparseIndex(std::unique_ptr<index::SparseIndex> spars
 // ========== Range Search ==========
 
 absl::StatusOr<core::SearchResult> Segment::SearchRange(const core::Vector& query, float radius,
-                                                        int max_results) const {
+                                                        size_t max_results) const {
   RETURN_IF_ERROR(CheckQueryDimension(query));
   std::shared_lock lock(mutex_);
 
@@ -198,9 +198,7 @@ absl::StatusOr<core::SearchResult> Segment::SearchRange(const core::Vector& quer
   });
   std::ranges::sort(result.entries,
                     [](const auto& a, const auto& b) { return a.distance < b.distance; });
-  if (max_results > 0 && std::cmp_greater(result.entries.size(), max_results)) {
-    result.entries.resize(static_cast<size_t>(max_results));
-  }
+  if (max_results > 0 && result.entries.size() > max_results) result.entries.resize(max_results);
 
   return result;
 }
@@ -208,7 +206,7 @@ absl::StatusOr<core::SearchResult> Segment::SearchRange(const core::Vector& quer
 absl::StatusOr<core::SearchResult> Segment::SearchRangeWithFilter(const core::Vector& query,
                                                                   float radius,
                                                                   const core::FilterNode& filter,
-                                                                  int max_results) const {
+                                                                  size_t max_results) const {
   // Get range results first
   auto range_result = SearchRange(query, radius, 0);  // No limit for pre-filter
   if (!range_result.ok()) {
@@ -222,7 +220,7 @@ absl::StatusOr<core::SearchResult> Segment::SearchRangeWithFilter(const core::Ve
     auto it = metadata_map_.find(core::ToUInt64(entry.id));
     if (it != metadata_map_.end() && filter.Evaluate(it->second)) {
       filtered.entries.push_back(entry);
-      if (max_results > 0 && static_cast<int>(filtered.entries.size()) >= max_results) {
+      if (max_results > 0 && filtered.entries.size() >= max_results) {
         break;
       }
     }
