@@ -93,8 +93,8 @@ message SegmentInfo {
   uint32 collection_id = 2;
   uint32 shard_id = 3;
   uint64 vector_count = 4;
-  // Each change of the content gives the segment a new random version, and a
-  // copy has the version of its source. 0 means that there was no change yet.
+  // Each change of the content gives the segment a greater version, and a copy
+  // has the version of its source. 0 means that there was no change yet.
   uint64 version = 9;
 
   reserved 5 to 8;

@@ -56,15 +56,14 @@ void Coordinator::DeleteLeftoverSegments() {
   }
 
   std::map<core::NodeId, NodeSegments> nodes;
-  for (const auto& node : GetHealthyNodes(meta::NodeType::DATA_NODE)) {
-    const auto listed = ListSegmentsOnNode(core::MakeCollectionId(0), std::nullopt, node.node_id);
-    if (!listed.ok()) {
+  for (const auto node_id : RoutableDataNodes()) {
+    auto segments = SegmentsOnNode(node_id);
+    if (segments.ok()) {
+      nodes[node_id] = *std::move(segments);
+    } else {
       common::Logger::Instance().Warn("Cannot look for leftover segments on node {}: {}",
-                                      core::ToUInt32(node.node_id), listed.status().message());
-      continue;
+                                      core::ToUInt32(node_id), segments.status().message());
     }
-    auto& segments = nodes[node.node_id];
-    for (const auto& segment : listed->segments()) segments[segment.segment_id()] = segment;
   }
 
   const auto now = std::chrono::steady_clock::now();

@@ -455,8 +455,8 @@ type SegmentInfo struct {
 	CollectionId uint32                 `protobuf:"varint,2,opt,name=collection_id,json=collectionId,proto3" json:"collection_id,omitempty"`
 	ShardId      uint32                 `protobuf:"varint,3,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
 	VectorCount  uint64                 `protobuf:"varint,4,opt,name=vector_count,json=vectorCount,proto3" json:"vector_count,omitempty"`
-	// Each change of the content gives the segment a new random version, and a
-	// copy has the version of its source. 0 means that there was no change yet.
+	// Each change of the content gives the segment a greater version, and a copy
+	// has the version of its source. 0 means that there was no change yet.
 	Version       uint64 `protobuf:"varint,9,opt,name=version,proto3" json:"version,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

@@ -60,7 +60,7 @@ A crash can cut the last record of a write-ahead log. The node then uses all rec
 - A write goes to the primary node of its shard only. The replicas get it with the next repair.
 - If a shard has too few replicas, the coordinator copies all segments of the shard to the data node with the fewest shards. This node becomes a replica when it has every collection of the shard.
 - A segment that a data node makes itself, for example because the last one is full, gets a random 64-bit ID. Thus two data nodes never use the same ID, and a copy never replaces a segment of another shard.
-- Each change gives a segment a new random version, and a copy has the version of its source. The versions are in the logs and the flushed files, so a restart keeps them.
+- Each change gives a segment a greater version, and a copy has the version of its source. The version contains the time of the change, so the coordinator knows which of two copies is newer. The versions are in the logs and the flushed files, so a restart keeps them.
 - Every 30 seconds, the coordinator compares the versions on the primary node with the versions on each replica (read repair). It copies each segment that a replica does not have or that has another version there. The new copy replaces the old one, and searches that run at that moment finish on the old one.
 - A repair, or a check for missing replicas, starts no copy for another shard after 5 seconds. The next pass of the health check goes on with that shard.
 - A node refuses a copy of a shard when it is the primary node of that shard, so a late copy cannot remove new writes.

@@ -115,8 +115,25 @@ absl::Status Segment::Add(const std::vector<core::Vector>& vectors,
 
 // ========== Changes ==========
 
+uint64_t Segment::NextVersion(uint64_t version, std::chrono::system_clock::time_point now) {
+  // The time in milliseconds, and then random bits. Two nodes can change their
+  // copies of a segment at the same time, for example around a failover, and
+  // the versions must differ then.
+  constexpr unsigned kRandomBits = 22;
+  const uint64_t random = common::RandomNumber();
+  const auto time = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch());
+  const uint64_t by_time =
+      (static_cast<uint64_t>(time.count()) << kRandomBits) | (random >> (64U - kRandomBits));
+  // The last change can be from the same millisecond, or from a node whose
+  // clock is ahead.
+  constexpr uint64_t kLargestStep = 1U << 16U;
+  return std::max(by_time, version + 1 + (random % kLargestStep));
+}
+
 absl::Status Segment::CommitUnlocked(SegmentChange change) {
-  if (change.version == 0) change.version = common::RandomNumber();
+  if (change.version == 0) {
+    change.version = NextVersion(version_, std::chrono::system_clock::now());
+  }
   if (log_ != nullptr) RETURN_IF_ERROR(log_->Append(change));
   ApplyUnlocked(change);
 

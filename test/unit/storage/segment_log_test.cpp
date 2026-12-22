@@ -7,6 +7,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -413,6 +414,28 @@ TEST_CASE("A start deletes the log of a segment that never got into the store") 
   CHECK_EQ(f.Restart().GetVectorCount(), 1);
   CHECK_FALSE(fs::exists(orphan));
   CHECK_FALSE(fs::exists(f.segment_dir() / "wal.log.new"));
+}
+
+TEST_CASE("The version of a later change is greater") {
+  const std::chrono::system_clock::time_point now{std::chrono::days(20'000)};
+  const auto second = std::chrono::seconds(1);
+  const uint64_t version = Segment::NextVersion(0, now);
+  // Another node changes its copy in the same millisecond.
+  CHECK_NE(Segment::NextVersion(0, now), version);
+  CHECK_GT(Segment::NextVersion(0, now + second), version);
+  // The clock of the next node is behind.
+  const uint64_t next = Segment::NextVersion(version, now - second);
+  CHECK_GT(next, version);
+  CHECK_NE(Segment::NextVersion(version, now - second), next);
+
+  // A thousand changes in one millisecond stay near the clock.
+  uint64_t last = version;
+  for (int i = 0; i < 1000; ++i) {
+    const uint64_t after = Segment::NextVersion(last, now);
+    REQUIRE_GT(after, last);
+    last = after;
+  }
+  CHECK_LT(last, Segment::NextVersion(0, now + second));
 }
 
 TEST_CASE("Each change of a segment gives it a new version") {
