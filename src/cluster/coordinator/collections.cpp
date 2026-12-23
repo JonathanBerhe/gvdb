@@ -53,7 +53,12 @@ absl::StatusOr<core::CollectionId> Coordinator::CreateCollection(
   }
 
   meta::CollectionMetadata metadata;
-  metadata.collection_id = core::MakeCollectionId(registry.next_collection_id++);
+  // A coordinator that lost its registry does not know the collections whose
+  // segments the data nodes still have.
+  const uint32_t id =
+      std::max(registry.next_collection_id, node_registry_->HighestCollectionId() + 1);
+  registry.next_collection_id = id + 1;
+  metadata.collection_id = core::MakeCollectionId(id);
   metadata.collection_name = name;
   metadata.dimension = dimension;
   metadata.metric_type = metric_type;
@@ -73,7 +78,7 @@ absl::StatusOr<core::CollectionId> Coordinator::CreateCollection(
       auto status = CreateShardSegments(metadata, i);
       if (status.ok()) continue;
       common::Logger::Instance().Error("Collection '{}' not created: {}", name, status.message());
-      if (auto cleanup = DeleteCollectionSegments(metadata); !cleanup.ok()) {
+      if (auto cleanup = DeleteCollectionSegments(metadata, /*only_empty=*/true); !cleanup.ok()) {
         common::Logger::Instance().Warn("Collection '{}' can leave segments on a data node: {}",
                                         name, cleanup.message());
       }
@@ -90,7 +95,7 @@ absl::StatusOr<core::CollectionId> Coordinator::CreateCollection(
     // Unavailable means that the collection is in no registry, so nobody drops
     // it later.
     if (client_factory_ && absl::IsUnavailable(status)) {
-      DeleteCollectionSegments(metadata).IgnoreError();
+      DeleteCollectionSegments(metadata, /*only_empty=*/true).IgnoreError();
     }
     return status;
   }
@@ -175,7 +180,7 @@ absl::Status Coordinator::DropCollection(const std::string& name) {
   const meta::CollectionMetadata metadata = coll_it->second;
 
   if (client_factory_) {
-    if (auto status = DeleteCollectionSegments(metadata); !status.ok()) {
+    if (auto status = DeleteCollectionSegments(metadata, /*only_empty=*/false); !status.ok()) {
       common::Logger::Instance().Error("Collection '{}' not dropped: {}", name, status.message());
       return status;
     }
@@ -192,7 +197,8 @@ absl::Status Coordinator::DropCollection(const std::string& name) {
   return absl::OkStatus();
 }
 
-absl::Status Coordinator::DeleteCollectionSegments(const meta::CollectionMetadata& metadata) {
+absl::Status Coordinator::DeleteCollectionSegments(const meta::CollectionMetadata& metadata,
+                                                   bool only_empty) {
   std::set<core::NodeId> nodes;
   for (const auto& shard_id : metadata.shard_ids) {
     if (auto primary = shard_manager_->GetPrimaryNode(shard_id); primary.ok()) {
@@ -206,7 +212,7 @@ absl::Status Coordinator::DeleteCollectionSegments(const meta::CollectionMetadat
 
   absl::Status result = absl::OkStatus();
   for (const auto& node_id : nodes) {
-    auto status = DeleteSegmentsOnNode(metadata.collection_id, node_id);
+    auto status = DeleteSegmentsOnNode(metadata.collection_id, node_id, only_empty);
     if (status.ok()) continue;
     result.Update(absl::Status(
         status.code(),
@@ -240,11 +246,12 @@ absl::StatusOr<Coordinator::NodeSegments> Coordinator::SegmentsOnNode(core::Node
 }
 
 absl::Status Coordinator::DeleteSegmentsOnNode(core::CollectionId collection_id,
-                                               core::NodeId node_id) {
+                                               core::NodeId node_id, bool only_empty) {
   // The node also holds segments that the coordinator does not know: the ones
   // that replaced a full segment, and the copies of a replica.
   ASSIGN_OR_RETURN(const auto segments, ListSegmentsOnNode(collection_id, std::nullopt, node_id));
   for (const auto& segment : segments.segments()) {
+    if (only_empty && segment.version() != 0) continue;
     RETURN_IF_ERROR(DeleteSegmentOnNode(segment.segment_id(), node_id));
   }
   return absl::OkStatus();

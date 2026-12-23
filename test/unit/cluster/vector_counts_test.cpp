@@ -67,6 +67,7 @@ TEST_CASE("CountPrimaryVectors leaves out the replicas of other nodes") {
   const auto counts = CountPrimaryVectors(store, tracker);
   REQUIRE_EQ(counts.by_collection().size(), 1);
   CHECK_EQ(counts.by_collection().at(core::ToUInt32(docs)), 15);
+  CHECK_EQ(counts.highest_collection_id(), core::ToUInt32(images));
 }
 
 }  // namespace

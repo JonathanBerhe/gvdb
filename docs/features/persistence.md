@@ -84,7 +84,7 @@ A data node can have segments that it does not need any more. This happens after
 - The segments of a dropped collection.
 - The segments of a shard that other nodes have now. The shard must have all its replicas. The primary node must have the same segment, or the segment must have only [lost writes](#lost-writes).
 
-The coordinator waits 60 seconds before it deletes a segment, because a search can still read it. If the primary node does not have the segment and its writes are not lost ones, the data stays, because it can be the only copy. The log of the coordinator then has a warning. The coordinator also keeps the segments of a collection that it does not know.
+The coordinator waits 60 seconds before it deletes a segment, because a search can still read it. If the primary node does not have the segment and its writes are not lost ones, the data stays, because it can be the only copy. The log of the coordinator then has a warning. The coordinator also keeps the segments of a collection that it does not know. This can happen when the coordinators lose their data. A new collection never gets the ID of such a collection.
 
 ## Further reading
 

@@ -147,10 +147,13 @@ func (NodeStatus) EnumDescriptor() ([]byte, []int) {
 
 // The vectors that a data node holds as the primary, by collection ID.
 type VectorCounts struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ByCollection  map[uint32]uint64      `protobuf:"bytes,1,rep,name=by_collection,json=byCollection,proto3" json:"by_collection,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	ByCollection map[uint32]uint64      `protobuf:"bytes,1,rep,name=by_collection,json=byCollection,proto3" json:"by_collection,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"`
+	// The highest ID of a collection that has a segment on the node, also as a
+	// replica. 0 without a segment.
+	HighestCollectionId uint32 `protobuf:"varint,2,opt,name=highest_collection_id,json=highestCollectionId,proto3" json:"highest_collection_id,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *VectorCounts) Reset() {
@@ -188,6 +191,13 @@ func (x *VectorCounts) GetByCollection() map[uint32]uint64 {
 		return x.ByCollection
 	}
 	return nil
+}
+
+func (x *VectorCounts) GetHighestCollectionId() uint32 {
+	if x != nil {
+		return x.HighestCollectionId
+	}
+	return 0
 }
 
 type NodeInfo struct {
@@ -3419,9 +3429,10 @@ var File_internal_proto protoreflect.FileDescriptor
 
 const file_internal_proto_rawDesc = "" +
 	"\n" +
-	"\x0einternal.proto\x12\x13gvdb.proto.internal\x1a\x0evectordb.proto\"\xa9\x01\n" +
+	"\x0einternal.proto\x12\x13gvdb.proto.internal\x1a\x0evectordb.proto\"\xdd\x01\n" +
 	"\fVectorCounts\x12X\n" +
-	"\rby_collection\x18\x01 \x03(\v23.gvdb.proto.internal.VectorCounts.ByCollectionEntryR\fbyCollection\x1a?\n" +
+	"\rby_collection\x18\x01 \x03(\v23.gvdb.proto.internal.VectorCounts.ByCollectionEntryR\fbyCollection\x122\n" +
+	"\x15highest_collection_id\x18\x02 \x01(\rR\x13highestCollectionId\x1a?\n" +
 	"\x11ByCollectionEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\rR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\x04R\x05value:\x028\x01\"\x82\x04\n" +

@@ -93,6 +93,10 @@ class NodeRegistry {
   // Get all nodes
   std::vector<RegisteredNode> GetAllNodes() const;
 
+  // The highest ID of a collection that has a segment on a node, by the last
+  // heartbeats. 0 without a segment.
+  uint32_t HighestCollectionId() const;
+
   // Get only healthy nodes (alive per heartbeat timeout). Includes nodes that
   // drain. Use GetRoutableNodesByType() or
   // IsNodeRoutable() if you need to filter those out for routing decisions.
