@@ -57,10 +57,6 @@ absl::StatusOr<SegmentStoreParts> BuildSegmentStore(const config::StorageConfig&
                                                     ObjectStoreFailure on_failure,
                                                     const std::string& node_folder = "");
 
-// Seals a full segment and flushes it in the calling thread. A program
-// without a background index builder uses this.
-void SealFullSegmentsInline(storage::ISegmentStore& segment_store);
-
 // The bulk importer reads its files from the object store, so the result is
 // null without one. It stages files in <data_dir>/tmp.
 std::shared_ptr<storage::BulkImporter> MakeBulkImporter(const SegmentStoreParts& parts,

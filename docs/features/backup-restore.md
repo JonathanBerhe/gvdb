@@ -191,8 +191,7 @@ collection.
   them without a copy.
 - **A long write can stop a backup.** If a write to the shard still runs
   after 20 seconds, the backup fails and writes continue. Start the backup
-  again. On a single node, the write that fills a segment also builds the
-  index of that segment, and this can take longer than 20 seconds.
+  again.
 - **Crash-safety across coordinator restart is best-effort.** The
   multi-shard job state lives in the memory of the leading coordinator; if
   it stops, or if another coordinator becomes the leader mid-backup, the

@@ -26,6 +26,7 @@
 #include "server/flags.h"
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/vectordb_service.h"
+#include "storage/segment/index_builder.h"
 
 namespace gvdb {
 namespace {
@@ -64,7 +65,7 @@ absl::Status Run(const Args& args) {
   auto segment_store = storage.segment_store;
   auto query_executor = std::make_shared<compute::QueryExecutor>(
       *segment_store, nullptr, std::make_shared<compute::QueryCache>(10000));
-  server::SealFullSegmentsInline(*segment_store);
+  const auto index_builder = storage::IndexBuilder::Create(segment_store);
 
   server::InterceptorFactories interceptors;
   ASSIGN_OR_RETURN(auto rbac_store, server::AddAuthInterceptor(config.server.auth, interceptors));
@@ -104,6 +105,7 @@ absl::Status Run(const Args& args) {
                                            std::move(interceptors)));
 
   server::BackgroundThreads background(server::ShutdownFlag());
+  background.Start([index_builder] { index_builder->Run(server::ShutdownFlag()); });
   background.Start([segment_store] { segment_store->RunTTLSweepLoop(server::ShutdownFlag()); });
 
   server::PrintBanner("GVDB All-in-One Server", {
