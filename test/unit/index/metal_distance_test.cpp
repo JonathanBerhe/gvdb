@@ -3,12 +3,19 @@
 //
 // Metal GPU distance computation correctness tests.
 // Compares MetalFlatIndex results against FaissFlatIndex (CPU) for all metrics.
-// Skips gracefully on non-Apple / non-Metal systems.
+//
+// Without a usable Metal device the binary exits with code 77, which counts
+// as skipped. If GVDB_TEST_REQUIRE_METAL is set, it fails instead, so CI
+// notices when the tests stop running.
 
+#define DOCTEST_CONFIG_IMPLEMENT
 #include <doctest/doctest.h>
+#include <Metal/Metal.hpp>
 
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <vector>
@@ -23,10 +30,8 @@
 // FaissFlatIndex is in a private header, so the CPU baseline includes it directly.
 #include "index/faiss/faiss_flat.h"
 
-#ifdef GVDB_HAS_METAL
 #include "index/metal/metal_compute.h"
 #include "index/metal/metal_flat_index.h"
-#endif
 
 using namespace gvdb;
 
@@ -35,13 +40,7 @@ namespace {
 using test::RandomVectors;
 using test::SequentialIds;
 
-bool MetalAvailable() {
-#ifdef GVDB_HAS_METAL
-  return index::metal::MetalCompute::IsAvailable();
-#else
-  return false;
-#endif
-}
+constexpr int kSkipReturnCode = 77;
 
 }  // namespace
 
@@ -50,8 +49,6 @@ bool MetalAvailable() {
 // ============================================================================
 
 TEST_CASE("Metal L2 search matches CPU") {
-  if (!MetalAvailable()) return;
-
   const size_t N = 1000;
   const core::Dimension DIM = 128;
   const int K = 10;
@@ -67,7 +64,6 @@ TEST_CASE("Metal L2 search matches CPU") {
   cpu_config.dimension = DIM;
   cpu_config.metric_type = core::MetricType::L2;
 
-#ifdef GVDB_HAS_METAL
   // Metal index
   index::metal::MetalFlatIndex metal_idx(DIM, core::MetricType::L2);
   REQUIRE(metal_idx.Build(vectors, ids).ok());
@@ -94,13 +90,9 @@ TEST_CASE("Metal L2 search matches CPU") {
       CHECK(m[i].distance == doctest::Approx(c[i].distance).epsilon(1e-4));
     }
   }
-#endif
 }
 
 TEST_CASE("Metal inner product search matches CPU") {
-  if (!MetalAvailable()) return;
-
-#ifdef GVDB_HAS_METAL
   const size_t N = 1000;
   const core::Dimension DIM = 128;
   const int K = 10;
@@ -128,13 +120,9 @@ TEST_CASE("Metal inner product search matches CPU") {
     CHECK(m[i].id == c[i].id);
     CHECK(m[i].distance == doctest::Approx(c[i].distance).epsilon(1e-4));
   }
-#endif
 }
 
 TEST_CASE("Metal cosine search matches CPU") {
-  if (!MetalAvailable()) return;
-
-#ifdef GVDB_HAS_METAL
   const size_t N = 500;
   const core::Dimension DIM = 64;
   const int K = 5;
@@ -163,7 +151,6 @@ TEST_CASE("Metal cosine search matches CPU") {
 
   // Top-1 must match (strongest signal)
   CHECK(m[0].id == c[0].id);
-#endif
 }
 
 // ============================================================================
@@ -171,14 +158,11 @@ TEST_CASE("Metal cosine search matches CPU") {
 // ============================================================================
 
 TEST_CASE("Metal: dimension=1") {
-  if (!MetalAvailable()) return;
-
-#ifdef GVDB_HAS_METAL
   index::metal::MetalFlatIndex idx(1, core::MetricType::L2);
   std::vector<core::Vector> vecs;
-  vecs.push_back(core::Vector(std::vector<float>{1.0f}));
-  vecs.push_back(core::Vector(std::vector<float>{5.0f}));
-  vecs.push_back(core::Vector(std::vector<float>{3.0f}));
+  vecs.emplace_back(std::vector<float>{1.0f});
+  vecs.emplace_back(std::vector<float>{5.0f});
+  vecs.emplace_back(std::vector<float>{3.0f});
   auto ids = SequentialIds(3);
   REQUIRE(idx.Build(vecs, ids).ok());
 
@@ -187,13 +171,9 @@ TEST_CASE("Metal: dimension=1") {
   REQUIRE(res.ok());
   // Closest to 2.0: 1.0 (dist=1), 3.0 (dist=1), 5.0 (dist=9)
   CHECK(res.value().entries[0].distance == doctest::Approx(1.0f).epsilon(1e-5));
-#endif
 }
 
 TEST_CASE("Metal: large dimension 4096") {
-  if (!MetalAvailable()) return;
-
-#ifdef GVDB_HAS_METAL
   const core::Dimension DIM = 4096;
   auto vectors = RandomVectors(100, DIM);
   auto ids = SequentialIds(100);
@@ -205,16 +185,12 @@ TEST_CASE("Metal: large dimension 4096") {
   auto res = idx.Search(query, 5);
   REQUIRE(res.ok());
   CHECK(res.value().entries.size() == 5);
-#endif
 }
 
 TEST_CASE("Metal: single vector") {
-  if (!MetalAvailable()) return;
-
-#ifdef GVDB_HAS_METAL
   index::metal::MetalFlatIndex idx(4, core::MetricType::L2);
   std::vector<core::Vector> vecs;
-  vecs.push_back(core::Vector(std::vector<float>{1.0f, 2.0f, 3.0f, 4.0f}));
+  vecs.emplace_back(std::vector<float>{1.0f, 2.0f, 3.0f, 4.0f});
   auto ids = SequentialIds(1);
   REQUIRE(idx.Build(vecs, ids).ok());
 
@@ -223,24 +199,16 @@ TEST_CASE("Metal: single vector") {
   REQUIRE(res.ok());
   CHECK(res.value().entries.size() == 1);
   CHECK(res.value().entries[0].distance == doctest::Approx(0.0f).epsilon(1e-5));
-#endif
 }
 
 TEST_CASE("Metal: empty index returns error") {
-  if (!MetalAvailable()) return;
-
-#ifdef GVDB_HAS_METAL
   index::metal::MetalFlatIndex idx(4, core::MetricType::L2);
   core::Vector query({1.0f, 2.0f, 3.0f, 4.0f});
   auto res = idx.Search(query, 5);
   CHECK_FALSE(res.ok());
-#endif
 }
 
 TEST_CASE("Metal: batch search") {
-  if (!MetalAvailable()) return;
-
-#ifdef GVDB_HAS_METAL
   const size_t N = 500;
   const core::Dimension DIM = 64;
   const int K = 5;
@@ -267,13 +235,9 @@ TEST_CASE("Metal: batch search") {
     REQUIRE(single_res.ok());
     CHECK(batch_res.value()[i].entries[0].id == single_res.value().entries[0].id);
   }
-#endif
 }
 
 TEST_CASE("Metal: AddBatch then search") {
-  if (!MetalAvailable()) return;
-
-#ifdef GVDB_HAS_METAL
   const core::Dimension DIM = 32;
   index::metal::MetalFlatIndex idx(DIM, core::MetricType::L2);
 
@@ -283,6 +247,7 @@ TEST_CASE("Metal: AddBatch then search") {
 
   auto v2 = RandomVectors(50, DIM, 2);
   std::vector<core::VectorId> id2;
+  id2.reserve(50);
   for (size_t i = 0; i < 50; ++i) id2.push_back(core::MakeVectorId(51 + i));
   REQUIRE(idx.AddBatch(v2, id2).ok());
 
@@ -292,13 +257,9 @@ TEST_CASE("Metal: AddBatch then search") {
   auto res = idx.Search(query, 10);
   REQUIRE(res.ok());
   CHECK(res.value().entries.size() == 10);
-#endif
 }
 
 TEST_CASE("Metal: an index loaded from disk searches like the saved one") {
-  if (!MetalAvailable()) return;
-
-#ifdef GVDB_HAS_METAL
   const core::Dimension DIM = 16;
   test::ScopedTempDir dir("gvdb_metal_load");
   const std::string path = dir.str() + "/flat.index";
@@ -320,13 +281,9 @@ TEST_CASE("Metal: an index loaded from disk searches like the saved one") {
     CHECK(got->entries[i].id == expected->entries[i].id);
     CHECK(got->entries[i].distance == doctest::Approx(expected->entries[i].distance));
   }
-#endif
 }
 
 TEST_CASE("Metal: a short or foreign index file gives an error status") {
-  if (!MetalAvailable()) return;
-
-#ifdef GVDB_HAS_METAL
   const core::Dimension DIM = 16;
   test::ScopedTempDir dir("gvdb_metal_bad_load");
   const std::string path = dir.str() + "/flat.index";
@@ -367,9 +324,33 @@ TEST_CASE("Metal: a short or foreign index file gives an error status") {
     CHECK(load(DIM, core::MetricType::INNER_PRODUCT).code() ==
           absl::StatusCode::kFailedPrecondition);
   }
-#endif
 }
 
 // ============================================================================
 // Non-Metal fallback
 // ============================================================================
+
+TEST_CASE("Metal: a destroyed index frees its GPU memory") {
+  MTL::Device* device = index::metal::MetalCompute::Instance().GetDevice();
+  const auto vectors = RandomVectors(1000, 256);
+  const auto ids = SequentialIds(1000);
+  const auto build_and_destroy = [&] {
+    index::metal::MetalFlatIndex idx(256, core::MetricType::L2);
+    REQUIRE(idx.Build(vectors, ids).ok());
+  };
+  build_and_destroy();
+  const auto before = device->currentAllocatedSize();
+  for (int i = 0; i < 10; ++i) {
+    build_and_destroy();
+  }
+  CHECK(device->currentAllocatedSize() <= before);
+}
+
+int main(int argc, char** argv) {
+  if (!index::metal::MetalCompute::IsAvailable()) {
+    std::fprintf(stderr, "metal_distance_tests: no usable Metal device\n");
+    return std::getenv("GVDB_TEST_REQUIRE_METAL") != nullptr ? EXIT_FAILURE : kSkipReturnCode;
+  }
+  doctest::Context context(argc, argv);
+  return context.run();
+}
