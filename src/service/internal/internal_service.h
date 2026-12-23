@@ -197,6 +197,14 @@ class InternalService final : public proto::internal::InternalService::Service {
   // Puts a copy of a segment into the store, and on the disk. Refuses it when
   // this node is the primary of the shard.
   absl::Status InstallCopy(std::unique_ptr<storage::Segment> segment);
+  // Makes the changes from another node in the copy that this node has with the
+  // version `version`.
+  absl::Status ChangeCopy(core::SegmentId id, uint64_t version, std::string changes);
+  // FailedPrecondition on the primary of the shard: it can have writes that the
+  // sender of a copy does not have.
+  absl::Status CheckTakesCopies(uint32_t shard) const;
+  // Writes a sealed copy to the disk.
+  absl::Status FlushCopy(core::SegmentId id);
 
   // UNAVAILABLE on a coordinator that is not the leader, because its registry
   // can be old. Every coordinator RPC that reads the registry calls it.

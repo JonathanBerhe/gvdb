@@ -579,6 +579,7 @@ class MockClient : public IInternalServiceClient {
   struct Copy {
     std::string data;
     bool complete = false;
+    uint64_t changes_after = 0;
     std::chrono::system_clock::time_point deadline{};
   };
   // The factory hands out copies of a mock, and the coordinator keeps the
@@ -586,8 +587,15 @@ class MockClient : public IInternalServiceClient {
   // test through every copy. The hooks run inside CreateSegment,
   // ReplicateSegment and PausePrimary, as a change that happens at that time.
   std::shared_ptr<std::vector<Copy>> copies = std::make_shared<std::vector<Copy>>();
-  // The IDs that GetSegment got.
+  // The IDs and the known versions that GetSegment got. It sends the changes
+  // after a known version.
   std::shared_ptr<std::vector<uint64_t>> sent = std::make_shared<std::vector<uint64_t>>();
+  std::shared_ptr<std::vector<uint64_t>> known_versions = std::make_shared<std::vector<uint64_t>>();
+  // GetSegment sends the whole segment also for a known version.
+  bool sends_no_changes = false;
+  // ReplicateSegment refuses changes, or every copy.
+  bool refuses_changes = false;
+  bool refuses_copies = false;
   std::shared_ptr<std::atomic<int>> delete_segment_calls = std::make_shared<std::atomic<int>>(0);
   std::shared_ptr<std::function<void()>> on_create = std::make_shared<std::function<void()>>();
   std::shared_ptr<std::function<void()>> on_replicate = std::make_shared<std::function<void()>>();
@@ -645,9 +653,14 @@ class MockClient : public IInternalServiceClient {
                               bool complete) {
           std::string data;
           for (const auto& part : parts) data += part.data();
-          copies->push_back({.data = data, .complete = complete, .deadline = context->deadline()});
+          const uint64_t changes_after = parts.empty() ? 0 : parts.front().changes_after();
+          copies->push_back({.data = data,
+                             .complete = complete,
+                             .changes_after = changes_after,
+                             .deadline = context->deadline()});
           if (*on_replicate) (*on_replicate)();
-          resp->set_success(true);
+          resp->set_success(!refuses_copies && (!refuses_changes || changes_after == 0));
+          if (!resp->success()) resp->set_message("this copy cannot take it");
           return *replicate_status;
         },
         accepted_parts);
@@ -655,10 +668,14 @@ class MockClient : public IInternalServiceClient {
   std::unique_ptr<grpc::ClientReaderInterface<proto::internal::SegmentPart>> GetSegment(
       grpc::ClientContext*, const proto::internal::GetSegmentRequest& request) override {
     sent->push_back(request.segment_id());
+    known_versions->push_back(request.known_version());
     std::vector<proto::internal::SegmentPart> parts;
     for (const auto* data : {"one ", "two ", "three"}) {
       if (parts.size() == sent_parts) break;
       parts.emplace_back().set_data(data);
+    }
+    if (!parts.empty() && !sends_no_changes) {
+      parts.front().set_changes_after(request.known_version());
     }
     return std::make_unique<test::FakeClientReader<proto::internal::SegmentPart>>(std::move(parts),
                                                                                   get_status);
@@ -827,6 +844,44 @@ TEST_CASE_FIXTURE(ReadRepairTest, "The repair copies a segment that the replica 
   coordinator_->RunConsistencyCheck();
   CHECK_EQ(replica_mock_.copies->size(), expected_copies);
   CHECK(primary_mock_.copies->empty());
+}
+
+TEST_CASE_FIXTURE(ReadRepairTest,
+                  "The repair asks only for the changes that a sealed copy misses") {
+  primary_mock_.version = 7;
+  replica_mock_.version = 6;
+  // The first value of each copy that the replica gets.
+  std::vector<uint64_t> changes_after{6};
+  SUBCASE("a sealed copy") {}
+  SUBCASE("a growing copy") {
+    replica_mock_.growing = true;
+    changes_after = {0};
+  }
+  SUBCASE("no copy") {
+    replica_mock_.segment_missing = true;
+    changes_after = {0};
+  }
+  SUBCASE("a copy that cannot take the changes") {
+    replica_mock_.refuses_changes = true;
+    changes_after = {6, 0};
+  }
+  SUBCASE("a copy that the primary does not know") {
+    primary_mock_.sends_no_changes = true;
+    changes_after = {0};
+    SUBCASE("") {}
+    // The whole segment does not travel twice.
+    SUBCASE("and a node that refuses the segment") { replica_mock_.refuses_copies = true; }
+  }
+  SUBCASE("a node that takes nothing") {
+    replica_mock_.refuses_copies = true;
+    changes_after = {6, 0};
+  }
+  CreateReplicatedCollection("docs");
+  coordinator_->RunConsistencyCheck();
+  std::vector<uint64_t> got;
+  got.reserve(replica_mock_.copies->size());
+  for (const auto& copy : *replica_mock_.copies) got.push_back(copy.changes_after);
+  CHECK_EQ(got, changes_after);
 }
 
 TEST_CASE_FIXTURE(ReadRepairTest, "A check that has no time left goes on at the next check") {
@@ -1553,8 +1608,12 @@ TEST_CASE_FIXTURE(LostNodeTest, "A new primary first gets the newer segments of 
   Versions(second)[Stored(primary_).rbegin()->first] = 4;
   *target.on_replicate = [&] { CHECK(target.promoted_terms->empty()); };
 
+  uint64_t known_version = 4;
   SUBCASE("it has an older version") {}
-  SUBCASE("it does not have the segment") { Stored(first).erase(missing); }
+  SUBCASE("it does not have the segment") {
+    Stored(first).erase(missing);
+    known_version = 0;
+  }
   SUBCASE("the copy fails") {
     *target.replicate_status = {grpc::StatusCode::UNAVAILABLE, "disk full"};
   }
@@ -1562,6 +1621,7 @@ TEST_CASE_FIXTURE(LostNodeTest, "A new primary first gets the newer segments of 
   Pass();
   CHECK_EQ(Primary(), first);
   CHECK_EQ(*source.sent, std::vector<uint64_t>{missing});
+  CHECK_EQ(*source.known_versions, std::vector<uint64_t>{known_version});
   CHECK(target.sent->empty());
   REQUIRE_EQ(target.copies->size(), 1);
   // The shard takes no writes until then.

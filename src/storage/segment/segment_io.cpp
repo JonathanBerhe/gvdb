@@ -141,6 +141,11 @@ absl::StatusOr<Segment::FlushedFiles> Segment::KeepFiles(const std::string& chan
   return files;
 }
 
+bool Segment::IsFlushed() const {
+  std::shared_lock lock(mutex_);
+  return !flushed_folder_.empty();
+}
+
 // ========== Rebuild ==========
 
 bool Segment::NeedsRebuild() const {
@@ -189,6 +194,7 @@ absl::Status Segment::TakeOver(Segment& old) {
   RETURN_IF_ERROR(old.VisitChangesUnlocked(
       base_version_, [&](const SegmentChange& change) { return CommitUnlocked(change); }));
   ASSIGN_OR_RETURN(log_, WriteChangesUnlocked(old.flushed_folder_));
+  copied_versions_ = old.copied_versions_;
   flushed_folder_ = std::exchange(old.flushed_folder_, {});
   old.log_ = nullptr;
   return absl::OkStatus();
@@ -215,7 +221,7 @@ absl::StatusOr<std::shared_ptr<SegmentLog>> Segment::WriteLogUnlocked(const std:
                                 .version = only_changes ? base_version_.load() : version_.load(),
                                 .first_version = first_version_.load()};
   return SegmentLog::Create(path, header, [&](SegmentLog& log) -> absl::Status {
-    const auto append = [&](const SegmentChange& change) { return log.Append(change); };
+    const auto append = [&](const SegmentChange& change) { return log.Append({&change, 1}); };
     return only_changes ? VisitChangesUnlocked(base_version_, append)
                         : VisitCurrentUnlocked(append);
   });
@@ -424,6 +430,8 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::Load(const std::string& base_p
   segment->state_ = core::SegmentState::FLUSHED;
   segment->flushed_folder_ = segment_path;
   RETURN_IF_ERROR(segment->LoadChanges());
+  // Other nodes can have copies from before the restart.
+  segment->NoteCopyUnlocked();
 
   return segment;
 }
@@ -532,12 +540,67 @@ absl::StatusOr<std::string> Segment::SerializeToBytes() const {
   std::shared_lock lock(mutex_);
   std::stringstream ss;
   WriteBytes(ss, Content::kAll);
+  NoteCopyUnlocked();
   const uint64_t vector_count = vector_count_.load();
 
   common::Logger::Instance().Info("Serialized segment {} ({} vectors, {} bytes)",
                                   core::ToUInt64(id_), vector_count, ss.str().size());
 
   return ss.str();
+}
+
+void Segment::NoteCopyUnlocked() const {
+  const std::scoped_lock lock(copied_versions_mutex_);
+  if (std::ranges::contains(copied_versions_, version_.load())) return;
+  if (copied_versions_.size() == kMaxCopiedVersions) {
+    copied_versions_.erase(copied_versions_.begin());
+  }
+  copied_versions_.push_back(version_.load());
+}
+
+std::optional<std::string> Segment::SerializeChanges(uint64_t version) const {
+  std::shared_lock lock(mutex_);
+  if (version < base_version_) return std::nullopt;
+  if (version != base_version_) {
+    const std::scoped_lock versions_lock(copied_versions_mutex_);
+    if (!std::ranges::contains(copied_versions_, version)) return std::nullopt;
+  }
+
+  std::ostringstream out;
+  VisitChangesUnlocked(version, [&](const SegmentChange& change) {
+    EncodeChange(change, out);
+    return absl::OkStatus();
+  }).IgnoreError();
+  auto bytes = std::move(out).str();
+  // A growing segment does not know its changes.
+  if (bytes.empty()) return std::nullopt;
+  NoteCopyUnlocked();
+  common::Logger::Instance().Info("Serialized the changes of segment {} ({} bytes)",
+                                  core::ToUInt64(id_), bytes.size());
+  return bytes;
+}
+
+absl::Status Segment::ApplyCopiedChanges(uint64_t version, std::string bytes) {
+  ASSIGN_OR_RETURN(const auto owned, DecodeChanges(std::move(bytes), dimension_));
+  std::vector<SegmentChange> changes;
+  changes.reserve(owned.size());
+  for (const auto& change : owned) changes.push_back(change.View());
+  const auto is_later = [&](const SegmentChange& change) {
+    return change.version > version && change.version == changes.front().version;
+  };
+  if (changes.empty() || !std::ranges::all_of(changes, is_later)) {
+    return absl::DataLossError("the changes do not have one later version");
+  }
+
+  std::unique_lock lock(mutex_);
+  if (state_ == core::SegmentState::GROWING || version_ != version) {
+    return absl::FailedPreconditionError(
+        absl::StrCat("segment ", core::ToUInt64(id_), " is not a sealed segment with the version ",
+                     version, ", it has the version ", version_.load()));
+  }
+  RETURN_IF_ERROR(CommitAllUnlocked(changes));
+  NoteCopyUnlocked();
+  return absl::OkStatus();
 }
 
 absl::StatusOr<std::unique_ptr<Segment>> Segment::DeserializeFromBytes(
