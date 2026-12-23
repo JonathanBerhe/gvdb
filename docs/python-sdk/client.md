@@ -91,7 +91,7 @@ result = client.upsert(
 # result == {"upserted_count": 2, "inserted_count": 1, "updated_count": 1}
 ```
 
-`upsert` replaces an existing id in the segment that holds it, and adds a new id. The new record replaces the whole old one. An existing vector loses its old metadata, sparse vector and TTL when the call does not give new ones. When an id comes twice in one call, the last entry wins. When a sealed segment holds one of the ids, the call fails with `FAILED_PRECONDITION` and writes nothing. See [Segment lifecycle](../features/persistence.md#segment-lifecycle).
+`upsert` replaces an existing id in the segment that holds it, and adds a new id. The new record replaces the whole old one. An existing vector loses its old metadata, sparse vector and TTL when the call does not give new ones. When an id comes twice in one call, the last entry wins.
 
 ### Stream insert
 

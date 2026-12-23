@@ -9,6 +9,7 @@
 #include "index/index_factory.h"
 #include "storage/objstore/object_store.h"
 #include "support/hooked_object_store.h"
+#include "support/segment_changes.h"
 #include "support/temp_dir.h"
 #include "support/vectors.h"
 #include "support/wait.h"
@@ -21,6 +22,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -216,15 +218,16 @@ struct TieredTest {
   };
 
   template <typename Store>
-  TieredWith<Store> MakeTieredOver(std::unique_ptr<Store> object_store, int upload_threads,
-                                   std::chrono::milliseconds retry_delay,
-                                   size_t cache_bytes = size_t{256} * 1024 * 1024) {
+  TieredWith<Store> MakeTieredOver(
+      std::unique_ptr<Store> object_store, int upload_threads,
+      std::chrono::milliseconds retry_delay, size_t cache_bytes = size_t{256} * 1024 * 1024,
+      std::chrono::milliseconds changes_delay = std::chrono::hours(1)) {
     auto* store_ptr = object_store.get();
     auto local = std::make_unique<SegmentManager>(test_dir_, index_factory_.get());
     auto cache = std::make_unique<SegmentCache>(cache_dir_, cache_bytes);
     auto tiered = std::make_unique<TieredSegmentManager>(std::move(local), std::move(object_store),
                                                          std::move(cache), kPrefix, upload_threads,
-                                                         retry_delay);
+                                                         retry_delay, changes_delay);
     return {std::move(tiered), store_ptr};
   }
 
@@ -312,6 +315,20 @@ struct TieredTest {
 
   std::vector<core::VectorId> MakeIds(size_t count, uint64_t start = 1) {
     return test::SequentialIds(count, start);
+  }
+
+  // A change for ChangeSegment.
+  static std::function<absl::Status(Segment&)> DeleteVector(uint64_t id) {
+    return
+        [id](Segment& segment) { return segment.DeleteVectors({core::MakeVectorId(id)}).status(); };
+  }
+
+  // Waits until the only entry of the manifest has this version.
+  static bool WaitForVersion(InMemoryObjectStore& store, uint64_t version) {
+    return test::WaitFor([&] {
+      const auto entries = WaitForManifestEntries(store, 1);
+      return entries.size() == 1 && entries[0].version == version;
+    });
   }
 
   // Object-store key prefix of a segment in the fixture's collection.
@@ -520,7 +537,7 @@ TEST_CASE_FIXTURE(TieredTest, "Readers that load a segment at the same time all 
     for (auto& reader : readers) reader.join();
   }
   CHECK_EQ(loaded.load(), 8);
-  CHECK_EQ(downloads.load(), 3);  // one for each file
+  CHECK_EQ(downloads.load(), 4);  // one for each file
 }
 
 TEST_CASE_FIXTURE(TieredTest, "A search covers more segments than the cache can hold") {
@@ -897,12 +914,117 @@ TEST_CASE_FIXTURE(TieredTest, "RestartUploadsOnlyWhatTheManifestDoesNotDescribe"
   }
   SUBCASE("a segment that differs from its entry is uploaded") {
     entries[0].version += 1;
+    entries[0].base_version += 1;
     REQUIRE(first_store->PutObject(kManifestKey, SegmentManifest::Serialize(entries)).ok());
     auto parts = restart();
     REQUIRE(parts.tiered->LoadAllSegments().ok());
     parts.tiered.reset();
-    CHECK_GT(uploads->load(), 0);
+    CHECK_EQ(uploads->load(), 3);
   }
+  SUBCASE("only the changes of an uploaded segment are uploaded") {
+    REQUIRE(first->ChangeSegment(seg_id, DeleteVector(1)).ok());
+    const auto version = (*first->GetSegment(seg_id))->GetVersion();
+    auto parts = restart();
+    REQUIRE(parts.tiered->LoadAllSegments().ok());
+    CHECK(WaitForVersion(*parts.store, version));
+    parts.tiered.reset();
+    CHECK_EQ(uploads->load(), 1);
+  }
+}
+
+TEST_CASE_FIXTURE(TieredTest, "The object store gets the changes of an uploaded segment") {
+  auto [tiered, store] =
+      MakeTieredOver(std::make_unique<test::HookedObjectStore>(), /*upload_threads=*/1,
+                     std::chrono::seconds(3), size_t{1024} * 1024, std::chrono::milliseconds(5));
+  const auto id =
+      *tiered->CreateSegment(collection_id_, test::kChangesDimension, core::MetricType::L2);
+  REQUIRE(test::AddSixVectors(**tiered->GetSegment(id)).ok());
+  auto config = FlatIndexConfig();
+  config.dimension = test::kChangesDimension;
+  REQUIRE(tiered->SealSegment(id, config).ok());
+
+  std::mutex mutex;
+  std::vector<std::string> keys;
+  bool change_during_upload = false;
+  SUBCASE("a change after the upload") {}
+  SUBCASE("a change during the upload") { change_during_upload = true; }
+  store->on_upload = [&, tiered = tiered.get()](const std::string& key) {
+    std::unique_lock lock(mutex);
+    keys.push_back(key);
+    if (!change_during_upload || !key.ends_with("/index.faiss")) return absl::OkStatus();
+    lock.unlock();
+    return tiered->ChangeSegment(id, test::ChangeFourVectors);
+  };
+  REQUIRE(tiered->FlushSegment(id).ok());
+  REQUIRE_EQ(WaitForManifestEntries(*store, 1).size(), 1);
+  if (!change_during_upload) {
+    REQUIRE(tiered->ChangeSegment(id, test::ChangeFourVectors).ok());
+  }
+  CHECK(WaitForVersion(*store, (*tiered->GetSegment(id))->GetVersion()));
+  CHECK(tiered->GetFailedUploads().empty());
+  {
+    // The large files are uploaded once.
+    const std::scoped_lock lock(mutex);
+    CHECK_EQ(std::ranges::count(keys, SegmentKeyPrefix(id) + "vectors.bin"), 1);
+    CHECK_EQ(std::ranges::count(keys, SegmentKeyPrefix(id) + "index.faiss"), 1);
+  }
+
+  // A node with an empty disk gets the segment with its changes.
+  auto objects = std::make_unique<InMemoryObjectStore>();
+  CopyObjects(*store, *objects);
+  tiered.reset();
+  std::filesystem::remove_all(test_dir_);
+  std::filesystem::create_directories(test_dir_);
+  auto other =
+      MakeTieredOver(std::move(objects), /*upload_threads=*/1, std::chrono::seconds(3)).tiered;
+  REQUIRE(other->LoadAllSegments().ok());
+  CHECK_EQ(other->ListSegments()[0].vectors, 5);
+  const auto segment = other->GetSegment(id);
+  REQUIRE(segment.ok());
+  test::CheckFourChanges(**segment);
+}
+
+TEST_CASE_FIXTURE(TieredTest, "A first upload removes the changes of an older segment") {
+  auto [tiered, store] = MakeTieredWithStore();
+  const auto id = SealOneSegment(*tiered, 10);
+  const auto key = SegmentKeyPrefix(id) + "changes.log";
+  REQUIRE(store->PutObject(key, "old changes").ok());
+  REQUIRE(tiered->FlushSegment(id).ok());
+  REQUIRE_EQ(WaitForManifestEntries(*store, 1).size(), 1);
+  CHECK(absl::IsNotFound(store->GetObject(key).status()));
+}
+
+TEST_CASE_FIXTURE(TieredTest, "A change loads a segment, and no eviction loses it") {
+  auto [tiered, store] = MakeRemoteOnly(2, CacheBytesFor(1));
+  const auto ids = tiered->GetCollectionSegments(collection_id_);
+  const auto first = (*tiered->GetSegment(ids[0]))->GetAllVectorIds()[0];
+  // This load evicts the first segment.
+  REQUIRE(tiered->GetSegment(ids[1]).ok());
+  std::atomic<int> downloads{0};
+  store->on_download = [&](const std::string& /*key*/) {
+    downloads.fetch_add(1);
+    return absl::OkStatus();
+  };
+  REQUIRE(tiered->ChangeSegment(ids[0], DeleteVector(core::ToUInt64(first))).ok());
+  CHECK_EQ(downloads.load(), 4);
+
+  REQUIRE(tiered->GetSegment(ids[1]).ok());
+  CHECK_EQ(downloads.load(), 8);
+  const auto segment = tiered->GetSegment(ids[0]);
+  REQUIRE(segment.ok());
+  CHECK_EQ((*segment)->GetVectorCount(), 9);
+  CHECK_EQ(downloads.load(), 8);
+}
+
+TEST_CASE_FIXTURE(TieredTest, "A drop removes a segment whose changes wait for their upload") {
+  auto [tiered, store] = MakeTieredWithStore();
+  const auto id = FlushOneSegment(*tiered, 10);
+  REQUIRE_EQ(WaitForManifestEntries(*store, 1).size(), 1);
+  REQUIRE(tiered->ChangeSegment(id, DeleteVector(1)).ok());
+  CHECK(tiered->GetFailedUploads().empty());
+  REQUIRE(tiered->DropSegment(id, /*delete_files=*/true).ok());
+  CHECK(WaitForManifestEntries(*store, 0).empty());
+  CHECK(store->ListObjects(SegmentKeyPrefix(id))->empty());
 }
 
 }  // namespace

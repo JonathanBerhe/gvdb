@@ -16,6 +16,7 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <ranges>
 #include <string>
 #include <thread>
@@ -33,6 +34,7 @@
 #include "storage/segment/segment_manager.h"
 #include "support/failing_index_factory.h"
 #include "support/hooked_object_store.h"
+#include "support/segment_changes.h"
 #include "support/temp_dir.h"
 #include "support/unloadable_segment_store.h"
 #include "support/vectors.h"
@@ -76,6 +78,14 @@ class WatchedSegmentStore : public gvdb::test::UnloadableSegmentStore {
   using UnloadableSegmentStore::UnloadableSegmentStore;
 
   std::function<void(core::SegmentId)> on_get;
+  // ListSegments says that this segment is only in object storage.
+  std::optional<core::SegmentId> only_remote;
+
+  std::vector<SegmentSummary> ListSegments() const override {
+    auto summaries = UnloadableSegmentStore::ListSegments();
+    for (auto& summary : summaries) summary.only_remote = summary.segment_id == only_remote;
+    return summaries;
+  }
 
   absl::StatusOr<std::shared_ptr<Segment>> GetSegment(core::SegmentId id) override {
     if (on_get) on_get(id);
@@ -321,6 +331,10 @@ TEST_SUITE("BackupManager") {
     flat.dimension = dimension;
     REQUIRE(store->SealSegment(sealed, flat).ok());
     REQUIRE(store->FlushSegment(sealed).ok());
+    SUBCASE("the sealed segment is on this node") {}
+    SUBCASE("the sealed segment is in object storage") { store->only_remote = sealed; }
+    const auto sealed_segment = store->GetSegment(sealed).value();
+    REQUIRE(sealed_segment->DeleteVectors({core::MakeVectorId(1)}).ok());
     const std::vector growing{store->CreateSegment(collection_id, dimension, metric).value(),
                               store->CreateSegment(collection_id, dimension, metric).value()};
     WriteIds(growing[0], 100, 5);
@@ -334,15 +348,21 @@ TEST_SUITE("BackupManager") {
       for (const auto segment : growing) WriteIds(segment, next_id++, 1);
       return absl::OkStatus();
     };
-    // The load of a sealed segment can take long. The writes do not wait for
-    // it, but they wait for the copies of the growing segments.
+    // The load of a segment from object storage can take long. The writes do
+    // not wait for it, but they wait for the copies of the other segments.
     store->on_get = [&](core::SegmentId id) {
-      CHECK_EQ(gvdb::test::CanPauseWrites(backups.WriteGate(), 0), id == sealed);
+      const bool writes_run = gvdb::test::CanPauseWrites(backups.WriteGate(), 0);
+      if (id == sealed && !store->only_remote) {
+        // This delete comes after the copy of the changes.
+        if (writes_run) CHECK(sealed_segment->DeleteVectors({core::MakeVectorId(2)}).ok());
+        return;
+      }
+      CHECK_EQ(writes_run, id == sealed);
     };
     REQUIRE(BackUpShard(backups, "bk").ok());
     store->on_get = nullptr;
     CHECK_GT(next_id, 1000);
-    CHECK_EQ(VectorsInBackup("bk"), 15);
+    CHECK_EQ(VectorsInBackup("bk"), 14);
   }
 
   TEST_CASE_FIXTURE(BackupFixture, "Two backups can copy one shard at the same time") {
@@ -457,6 +477,43 @@ TEST_SUITE("RestoreManager") {
     REQUIRE(found.ok());
     REQUIRE_EQ(found->entries.size(), 3);
     CHECK_EQ(core::ToUInt64(found->entries.front().id), 2);
+
+    // A restart keeps the version of the restored segment.
+    const auto id = restored->GetCollectionSegments(target).at(0);
+    const auto version = restored->GetSegment(id).value()->GetVersion();
+    restored = std::make_shared<SegmentManager>(test_dir + "/restored", factory.get());
+    REQUIRE(restored->LoadAllSegments().ok());
+    CHECK_EQ(restored->GetSegment(id).value()->GetVersion(), version);
+  }
+
+  TEST_CASE_FIXTURE(BackupFixture, "A backup has the changes of a sealed segment") {
+    const auto id =
+        *store->CreateSegment(collection_id, gvdb::test::kChangesDimension, core::MetricType::L2);
+    REQUIRE(gvdb::test::AddSixVectors(**store->GetSegment(id)).ok());
+    core::IndexConfig flat;
+    flat.index_type = core::IndexType::FLAT;
+    flat.dimension = gvdb::test::kChangesDimension;
+    REQUIRE(store->SealSegment(id, flat).ok());
+    SUBCASE("the segment is not on the disk yet") {}
+    SUBCASE("the segment is on the disk") { REQUIRE(store->FlushSegment(id).ok()); }
+    REQUIRE(store->ChangeSegment(id, gvdb::test::ChangeFourVectors).ok());
+    BackupManager backups(MakeBackupOptions());
+    REQUIRE(BackUpShard(backups, "bk").ok());
+
+    const auto target = core::MakeCollectionId(5);
+    const std::string folder = test_dir + "/restored";
+    auto restored = std::make_shared<SegmentManager>(folder, factory.get());
+    RestoreManager restores(MakeRestoreOptions());
+    REQUIRE(restores.RunShardRestore(MakeS3Target(), "bk", target, core::MakeShardId(0), restored)
+                .ok());
+    // The second pass reads the segment after a restart.
+    for (int pass = 0; pass < 2; ++pass) {
+      const auto ids = restored->GetCollectionSegments(target);
+      REQUIRE_EQ(ids.size(), 1);
+      gvdb::test::CheckFourChanges(**restored->GetSegment(ids[0]));
+      restored = std::make_shared<SegmentManager>(folder, factory.get());
+      REQUIRE(restored->LoadAllSegments().ok());
+    }
   }
 
   TEST_CASE_FIXTURE(BackupFixture, "A restore keeps a segment of the target that does not load") {

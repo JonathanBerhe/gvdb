@@ -10,6 +10,7 @@
 #include <chrono>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <utility>
 #include "absl/cleanup/cleanup.h"
@@ -141,12 +142,17 @@ absl::Status Segment::CommitUnlocked(SegmentChange change) {
   if (change.version == 0) {
     change.version = NextVersion(version_, std::chrono::system_clock::now());
   }
+  const Content content = flushed_folder_.empty() ? Content::kAll : Content::kChanges;
+  if (log_ == nullptr && content == Content::kChanges) {
+    ASSIGN_OR_RETURN(log_,
+                     WriteLogUnlocked(absl::StrCat(flushed_folder_, "/changes.log"), content));
+  }
   if (log_ != nullptr) RETURN_IF_ERROR(log_->Append(change));
   ApplyUnlocked(change);
 
   if (log_ != nullptr && log_->NeedsRewrite()) {
     const auto old_size = log_->size();
-    auto log = WriteLogUnlocked(log_->path());
+    auto log = WriteLogUnlocked(log_->path(), content);
     if (log.ok()) {
       log_ = std::move(*log);
       common::Logger::Instance().Info("Rewrote the log of segment {}: {} bytes, {} before",
@@ -161,7 +167,20 @@ absl::Status Segment::CommitUnlocked(SegmentChange change) {
   return absl::OkStatus();
 }
 
+const Segment* Segment::PartWithUnlocked(core::VectorId id) const {
+  if (positions_.contains(id) && !hidden_.contains(id)) return this;
+  if (patch_ != nullptr && patch_->positions_.contains(id)) return patch_.get();
+  return nullptr;
+}
+
 void Segment::ApplyUnlocked(const SegmentChange& change) {
+  version_ = change.version;
+  if (first_version_ == 0) first_version_ = change.version;
+  if (state_ != core::SegmentState::GROWING) {
+    PatchUnlocked(change);
+    return;
+  }
+
   hybrid_indexes_.Clear();
   switch (change.kind) {
     case SegmentChangeKind::kAdd:
@@ -189,8 +208,40 @@ void Segment::ApplyUnlocked(const SegmentChange& change) {
       break;
   }
   vector_count_ = vectors_.size();
-  version_ = change.version;
-  if (first_version_ == 0) first_version_ = change.version;
+}
+
+void Segment::PatchUnlocked(const SegmentChange& change) {
+  for (const auto& id : change.ids) {
+    const auto positions = positions_.find(id);
+    if (positions != positions_.end() && hidden_.insert(id).second) {
+      hidden_count_ += positions->second.size();
+    }
+  }
+  if (patch_ == nullptr && !change.vectors.empty()) {
+    patch_ = std::make_unique<Segment>(id_, collection_id_, dimension_, metric_,
+                                       std::numeric_limits<size_t>::max());
+  }
+  if (patch_ != nullptr) patch_->ApplyUnlocked(change);
+  vector_count_ =
+      vectors_.size() - hidden_count_ + (patch_ != nullptr ? patch_->vectors_.size() : 0);
+}
+
+void Segment::MergePatchUnlocked() {
+  if (hidden_.empty()) return;
+  RemoveUnlocked(std::vector<core::VectorId>(hidden_.begin(), hidden_.end()));
+  hidden_.clear();
+  hidden_count_ = 0;
+  if (const auto patch = std::move(patch_); patch != nullptr) {
+    patch
+        ->VisitVectorsUnlocked(SegmentChangeKind::kUpsert,
+                               [&](const SegmentChange& change) {
+                                 InsertUnlocked(change);
+                                 return absl::OkStatus();
+                               })
+        .IgnoreError();
+  }
+  hybrid_indexes_.Clear();
+  vector_count_ = vectors_.size();
 }
 
 void Segment::InsertUnlocked(const SegmentChange& change) {
@@ -260,12 +311,12 @@ absl::StatusOr<std::vector<core::Vector>> Segment::ReadVectors(
   result.reserve(ids.size());
 
   for (const auto& query_id : ids) {
-    const auto it = positions_.find(query_id);
-    if (it == positions_.end()) {
+    const auto* part = PartWithUnlocked(query_id);
+    if (part == nullptr) {
       return absl::NotFoundError(absl::StrCat("Vector ID ", core::ToUInt64(query_id),
                                               " not found in segment ", core::ToUInt64(id_)));
     }
-    result.push_back(vectors_[it->second.front()]);
+    result.push_back(part->vectors_[part->positions_.at(query_id).front()]);
   }
 
   return result;
@@ -286,17 +337,17 @@ Segment::GetVectorsResult Segment::GetVectors(const std::vector<core::VectorId>&
 
   for (const auto& query_id : ids) {
     const uint64_t id_uint = core::ToUInt64(query_id);
-    const auto position = positions_.find(query_id);
-    if (position == positions_.end() || IsExpired(id_uint, now)) {
+    const auto* part = PartWithUnlocked(query_id);
+    if (part == nullptr || part->IsExpired(id_uint, now)) {
       result.not_found_ids.push_back(query_id);
       continue;
     }
     result.found_ids.push_back(query_id);
-    result.found_vectors.push_back(vectors_[position->second.front()]);
+    result.found_vectors.push_back(part->vectors_[part->positions_.at(query_id).front()]);
     if (include_metadata) {
-      const auto metadata = metadata_map_.find(id_uint);
-      result.found_metadata.push_back(metadata == metadata_map_.end() ? core::Metadata{}
-                                                                      : metadata->second);
+      const auto metadata = part->metadata_map_.find(id_uint);
+      result.found_metadata.push_back(metadata == part->metadata_map_.end() ? core::Metadata{}
+                                                                            : metadata->second);
     }
   }
 
@@ -309,28 +360,21 @@ std::vector<core::VectorId> Segment::HeldIds(const std::unordered_set<uint64_t>&
   const int64_t now = NowEpochSeconds();
   std::vector<core::VectorId> held;
   for (const uint64_t id : ids) {
-    if (positions_.contains(core::MakeVectorId(id)) && !IsExpired(id, now)) {
-      held.push_back(core::MakeVectorId(id));
-    }
+    const auto* part = PartWithUnlocked(core::MakeVectorId(id));
+    if (part != nullptr && !part->IsExpired(id, now)) held.push_back(core::MakeVectorId(id));
   }
   return held;
 }
 
 absl::StatusOr<Segment::DeleteVectorsResult> Segment::DeleteVectorsUnlocked(
     const std::vector<core::VectorId>& ids) {
-  // Validate state - can only delete from GROWING segments
-  if (state_ != core::SegmentState::GROWING) {
-    return absl::FailedPreconditionError(absl::StrCat(
-        "Cannot delete vectors from segment in state: ", std::to_underlying(state_.load())));
-  }
-
   // Each id counts once, also when the call has it two times.
   DeleteVectorsResult result;
   std::vector<core::VectorId> held;
   absl::flat_hash_set<core::VectorId> seen;
   for (const auto& id : ids) {
     if (!seen.insert(id).second) continue;
-    (positions_.contains(id) ? held : result.not_found_ids).push_back(id);
+    (PartWithUnlocked(id) != nullptr ? held : result.not_found_ids).push_back(id);
   }
   if (!held.empty()) {
     RETURN_IF_ERROR(CommitUnlocked({.kind = SegmentChangeKind::kDelete, .ids = held}));
@@ -349,29 +393,44 @@ absl::Status Segment::UpdateMetadata(core::VectorId id, const core::Metadata& me
                                      bool merge) {
   std::unique_lock lock(mutex_);
 
-  // Validate state - can only update metadata in GROWING segments
-  if (state_ != core::SegmentState::GROWING) {
-    return absl::FailedPreconditionError(absl::StrCat("Cannot update metadata in segment state: ",
-                                                      std::to_underlying(state_.load())));
-  }
-
-  if (!positions_.contains(id)) {
+  const auto* part = PartWithUnlocked(id);
+  if (part == nullptr) {
     return absl::NotFoundError(absl::StrCat("Vector ID ", core::ToUInt64(id),
                                             " not found in segment ", core::ToUInt64(id_)));
   }
 
   // A merge updates the existing fields and adds the new ones.
+  const uint64_t id_uint = core::ToUInt64(id);
   core::Metadata updated = metadata;
   if (merge) {
-    if (auto it = metadata_map_.find(core::ToUInt64(id)); it != metadata_map_.end()) {
+    if (auto it = part->metadata_map_.find(id_uint); it != part->metadata_map_.end()) {
       updated.insert(it->second.begin(), it->second.end());
     }
   }
   // A merge can have too many fields although each part has not.
   RETURN_IF_ERROR(core::ValidateMetadata(updated));
 
-  return CommitUnlocked(
-      {.kind = SegmentChangeKind::kSetMetadata, .ids = {&id, 1}, .metadata = {&updated, 1}});
+  if (state_ == core::SegmentState::GROWING) {
+    return CommitUnlocked(
+        {.kind = SegmentChangeKind::kSetMetadata, .ids = {&id, 1}, .metadata = {&updated, 1}});
+  }
+
+  // The base does not change, so the whole vector goes to the patch.
+  const core::Vector vector = part->vectors_[part->positions_.at(id).front()];
+  SparseVectorMap sparse;
+  if (auto it = part->sparse_vectors_.find(id_uint); it != part->sparse_vectors_.end()) {
+    sparse.insert(*it);
+  }
+  ExpiryMap expiry;
+  if (auto it = part->expiry_map_.find(id_uint); it != part->expiry_map_.end()) {
+    expiry.insert(*it);
+  }
+  return CommitUnlocked({.kind = SegmentChangeKind::kUpsert,
+                         .ids = {&id, 1},
+                         .vectors = {&vector, 1},
+                         .metadata = {&updated, 1},
+                         .sparse = &sparse,
+                         .expiry = &expiry});
 }
 
 // ========== Sparse Vectors ==========
@@ -426,11 +485,6 @@ absl::StatusOr<Segment::UpsertResult> Segment::UpsertVectors(
     const std::unordered_map<uint64_t, int64_t>& expiry_entries) {
   std::unique_lock lock(mutex_);
 
-  if (state_ != core::SegmentState::GROWING) {
-    return absl::FailedPreconditionError(
-        absl::StrCat("Cannot upsert in segment state: ", std::to_underlying(state_.load())));
-  }
-
   RETURN_IF_ERROR(ValidateVectors(vectors, ids));
 
   if (!metadata.empty() && metadata.size() != vectors.size()) {
@@ -442,8 +496,12 @@ absl::StatusOr<Segment::UpsertResult> Segment::UpsertVectors(
   // An id that is new and that the call has two times counts as an insert and
   // an update.
   const absl::flat_hash_set<core::VectorId> distinct(ids.begin(), ids.end());
-  const auto inserted = static_cast<uint64_t>(
-      std::ranges::count_if(distinct, [&](core::VectorId id) { return !positions_.contains(id); }));
+  const auto inserted = static_cast<uint64_t>(std::ranges::count_if(
+      distinct, [&](core::VectorId id) { return PartWithUnlocked(id) == nullptr; }));
+  if (inserted > 0 && state_ != core::SegmentState::GROWING) {
+    return absl::FailedPreconditionError(absl::StrCat("Cannot add vectors to segment in state: ",
+                                                      std::to_underlying(state_.load())));
+  }
 
   RETURN_IF_ERROR(CommitUnlocked({.kind = SegmentChangeKind::kUpsert,
                                   .ids = ids,
@@ -457,13 +515,15 @@ absl::StatusOr<Segment::UpsertResult> Segment::UpsertVectors(
 absl::StatusOr<core::Metadata> Segment::GetMetadata(core::VectorId id) const {
   std::shared_lock lock(mutex_);
 
-  auto it = metadata_map_.find(core::ToUInt64(id));
-  if (it == metadata_map_.end() || IsExpired(core::ToUInt64(id), NowEpochSeconds())) {
-    return absl::NotFoundError(absl::StrCat("Metadata for vector ", core::ToUInt64(id),
-                                            " not found in segment ", core::ToUInt64(id_)));
+  const uint64_t id_uint = core::ToUInt64(id);
+  if (const auto* part = PartWithUnlocked(id);
+      part != nullptr && !part->IsExpired(id_uint, NowEpochSeconds())) {
+    if (auto it = part->metadata_map_.find(id_uint); it != part->metadata_map_.end()) {
+      return it->second;
+    }
   }
-
-  return it->second;
+  return absl::NotFoundError(
+      absl::StrCat("Metadata for vector ", id_uint, " not found in segment ", core::ToUInt64(id_)));
 }
 
 // ========== State Management ==========
@@ -476,10 +536,12 @@ absl::Status Segment::Seal(std::unique_ptr<core::IVectorIndex> index) {
           absl::StrCat("Cannot seal segment in state: ", std::to_underlying(state_.load())));
     }
     state_ = core::SegmentState::SEALING;
+    base_version_ = version_.load();
   }
   absl::Cleanup accept_writes_again = [this] {
     std::unique_lock lock(mutex_);
     state_ = core::SegmentState::GROWING;
+    MergePatchUnlocked();
   };
   RETURN_IF_ERROR(BuildIndex(std::move(index)));
   std::move(accept_writes_again).Cancel();
@@ -519,7 +581,13 @@ absl::Status Segment::BuildIndex(std::unique_ptr<core::IVectorIndex> index) {
 
 std::vector<core::VectorId> Segment::GetAllVectorIds() const {
   std::shared_lock lock(mutex_);
-  return vector_ids_;
+  if (hidden_.empty()) return vector_ids_;
+  std::vector<core::VectorId> ids;
+  ids.reserve(vector_count_);
+  std::ranges::copy_if(vector_ids_, std::back_inserter(ids),
+                       [&](core::VectorId id) { return !hidden_.contains(id); });
+  if (patch_ != nullptr) std::ranges::copy(patch_->vector_ids_, std::back_inserter(ids));
+  return ids;
 }
 
 // ========== Accessors ==========
@@ -532,6 +600,7 @@ void Segment::SetCollectionIdForRestore(core::CollectionId collection_id) {
   if (version_ == 0) return;
   version_ = NextVersion(version_, std::chrono::system_clock::now());
   first_version_ = version_.load();
+  base_version_ = version_.load();
 }
 
 void Segment::SetSegmentIdForRestore(core::SegmentId segment_id) {
@@ -542,7 +611,13 @@ void Segment::SetSegmentIdForRestore(core::SegmentId segment_id) {
 size_t Segment::GetMemoryUsage() const {
   std::shared_lock lock(mutex_);
 
-  return index_ ? index_->GetMemoryUsage() : memory_usage_;
+  return (index_ ? index_->GetMemoryUsage() : memory_usage_) +
+         (patch_ != nullptr ? patch_->memory_usage_ : 0);
+}
+
+size_t Segment::GetIndexedCount() const {
+  std::shared_lock lock(mutex_);
+  return vectors_.size();
 }
 
 bool Segment::CanAcceptWrites() const {

@@ -35,8 +35,10 @@ class ISegmentStore {
     // See Segment::GetVersion and Segment::GetFirstVersion.
     uint64_t version = 0;
     uint64_t first_version = 0;
-    // A write can change the segment, now or after an index build that fails.
+    // The segment takes new vectors, now or after an index build that fails.
     bool growing = false;
+    // The segment is in object storage and not on this node.
+    bool only_remote = false;
   };
 
   virtual ~ISegmentStore() = default;
@@ -108,6 +110,14 @@ class ISegmentStore {
   [[nodiscard]] virtual absl::Status WriteVectors(core::SegmentId segment_id,
                                                   const std::vector<core::Vector>& vectors,
                                                   const std::vector<core::VectorId>& ids) = 0;
+
+  // Calls `change` with the segment, in any state, for a change of the vectors
+  // that it has. The store keeps the segment during the call, and it saves the
+  // change where it keeps the segment. NotFound when the store has no segment
+  // with this id, Unavailable when the segment does not load, or the error of
+  // `change`.
+  [[nodiscard]] virtual absl::Status ChangeSegment(
+      core::SegmentId id, absl::FunctionRef<absl::Status(Segment&)> change) = 0;
 
   // Search across all segments in a collection. Fails when one of them cannot
   // be searched, because a result without its vectors would look complete. The

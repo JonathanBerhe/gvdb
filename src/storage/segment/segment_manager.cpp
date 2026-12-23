@@ -43,12 +43,12 @@ absl::Status ReadIndexFile(const std::string& path, const Segment& segment,
   } catch (const std::exception& e) {
     return absl::DataLossError(e.what());
   }
-  if (index.GetVectorCount() != segment.GetVectorCount() ||
+  if (index.GetVectorCount() != segment.GetIndexedCount() ||
       index.GetDimension() != segment.GetDimension() ||
       index.GetMetricType() != segment.GetMetric()) {
     return absl::DataLossError(absl::StrCat(
         "the index has ", index.GetVectorCount(), " vectors of dimension ", index.GetDimension(),
-        ", the segment has ", segment.GetVectorCount(), " of dimension ", segment.GetDimension()));
+        ", the segment has ", segment.GetIndexedCount(), " of dimension ", segment.GetDimension()));
   }
   return absl::OkStatus();
 }
@@ -258,9 +258,7 @@ absl::Status SegmentManager::FlushSegment(core::SegmentId id) {
   std::filesystem::create_directories(segment_path);
   RETURN_IF_ERROR(common::SyncDirectory(base_path_));
 
-  RETURN_IF_ERROR(it->second->Flush(base_path_));
-  it->second->DeleteLog();
-  return absl::OkStatus();
+  return it->second->Flush(base_path_);
 }
 
 absl::Status SegmentManager::DropSegment(core::SegmentId id, bool delete_files) {
@@ -302,7 +300,7 @@ absl::Status SegmentManager::DropSegment(core::SegmentId id, bool delete_files) 
 void SegmentManager::LoadSavedIndex(Segment& segment) {
   const std::string path = GetSegmentPath(segment.GetId()) + "/index.faiss";
   std::error_code ec;
-  if (!index_factory_ || segment.GetVectorCount() == 0 || !std::filesystem::exists(path, ec)) {
+  if (!index_factory_ || segment.GetIndexedCount() == 0 || !std::filesystem::exists(path, ec)) {
     return;
   }
   auto index = index_factory_->CreateIndex(IndexConfigOf(segment, segment.saved_index_type_));
@@ -447,6 +445,9 @@ absl::Status SegmentManager::ReplaceSegment(std::unique_ptr<Segment> copy,
   // sealed-layout deserialization carry vectors but no live index.
   RebuildIndexIfMissing(segment.get());
 
+  // A restored segment has its files in the folder of the restore.
+  segment->ForgetFiles();
+
   // The log of a large segment takes time, so the store writes it without the
   // lock that the searches need.
   std::scoped_lock install_lock(install_mutex_);
@@ -460,7 +461,7 @@ absl::Status SegmentManager::ReplaceSegment(std::unique_ptr<Segment> copy,
     const auto activate = [&] { return ActivateLog(*segment); };
     auto status = check();
     if (status.ok()) {
-      status = old != segments_.end() ? old->second->HandOverLog(activate) : activate();
+      status = old != segments_.end() ? old->second->HandOverFolder(activate) : activate();
     }
     if (!status.ok()) {
       DiscardLog(*segment);
@@ -501,6 +502,16 @@ absl::Status SegmentManager::WriteVectors(core::SegmentId segment_id,
   }
 
   return it->second->AddVectors(vectors, ids);
+}
+
+absl::Status SegmentManager::ChangeSegment(core::SegmentId id,
+                                           absl::FunctionRef<absl::Status(Segment&)> change) {
+  std::shared_lock lock(mutex_);
+  const auto it = segments_.find(id);
+  if (it == segments_.end()) {
+    return absl::NotFoundError(absl::StrCat("Segment not found: ", core::ToUInt64(id)));
+  }
+  return change(*it->second);
 }
 
 // ========== Management ==========

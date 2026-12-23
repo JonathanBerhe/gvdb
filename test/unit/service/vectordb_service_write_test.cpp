@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "compute/query_cache.h"
 #include "compute/query_executor.h"
 #include "core/config.h"
@@ -113,6 +114,23 @@ int64_t EpochMillis() {
       .count();
 }
 
+// A store that can refuse the changes of one segment, and that calls
+// `on_change` before each change.
+class RefusingSegmentStore : public storage::SegmentManager {
+ public:
+  using SegmentManager::SegmentManager;
+
+  std::optional<core::SegmentId> refused;
+  std::function<void()> on_change;
+
+  absl::Status ChangeSegment(core::SegmentId id,
+                             absl::FunctionRef<absl::Status(storage::Segment&)> change) override {
+    if (on_change) on_change();
+    if (id == refused) return absl::UnavailableError("injected write failure");
+    return SegmentManager::ChangeSegment(id, change);
+  }
+};
+
 // ============================================================================
 // Test fixture: VectorDBService in local (single-node) mode
 // ============================================================================
@@ -124,8 +142,8 @@ class ServiceWriteTest {
                             service::VectorDBServiceOptions options = {},
                             std::shared_ptr<compute::QueryCache> cache = nullptr) {
     index_factory_ = std::make_unique<index::IndexFactory>();
-    segment_store_ = std::make_shared<storage::SegmentManager>(
-        test_dir_.str(), index_factory_.get(), max_segment_bytes);
+    segment_store_ = std::make_shared<RefusingSegmentStore>(test_dir_.str(), index_factory_.get(),
+                                                            max_segment_bytes);
     query_executor_ =
         std::make_shared<compute::QueryExecutor>(*segment_store_, nullptr, std::move(cache));
 
@@ -299,7 +317,7 @@ class ServiceWriteTest {
 
   test::ScopedTempDir test_dir_{"gvdb_service_write_test"};
   std::unique_ptr<index::IndexFactory> index_factory_;
-  std::shared_ptr<storage::ISegmentStore> segment_store_;
+  std::shared_ptr<RefusingSegmentStore> segment_store_;
   std::shared_ptr<compute::QueryExecutor> query_executor_;
   std::unique_ptr<service::VectorDBService> service_;
 };
@@ -614,7 +632,7 @@ TEST_CASE_FIXTURE(ServiceWriteTest, "An upsert writes the sparse vectors of the 
   CHECK_EQ(SparseSearch("upsert_sparse", 5), std::set<uint64_t>{2});
 }
 
-TEST_CASE_FIXTURE(ServiceWriteTest, "An upsert of a vector in a sealed segment writes nothing") {
+TEST_CASE_FIXTURE(ServiceWriteTest, "An upsert replaces a vector in a sealed segment") {
   CreateCollection("upsert_sealed");
   InsertOk("upsert_sealed", {MakeVector(1, {1, 0, 0, 0}, "old")});
   SealSegmentOf("upsert_sealed", 1);
@@ -622,16 +640,18 @@ TEST_CASE_FIXTURE(ServiceWriteTest, "An upsert of a vector in a sealed segment w
 
   // Vector 2 is in a segment that accepts writes, and vector 3 is new.
   proto::UpsertResponse resp;
-  auto upsert = [&] {
-    return Upsert("upsert_sealed",
-                  {MakeVector(2, {0, 0, 1, 0}, "new"), MakeVector(3, {0, 0, 0, 1}, "new"),
-                   MakeVector(1, {0, 0, 1, 1}, "new")},
-                  &resp);
-  };
-  CHECK_EQ(upsert().error_code(), grpc::StatusCode::FAILED_PRECONDITION);
-  CHECK_EQ(IdsOf(Get("upsert_sealed", {1, 2, 3})), std::set<uint64_t>{1, 2});
-  CHECK_EQ(NameOf(GetOne("upsert_sealed", 1)), "old");
-  CHECK_EQ(NameOf(GetOne("upsert_sealed", 2)), "old");
+  const auto status =
+      Upsert("upsert_sealed",
+             {MakeVector(2, {0, 0, 1, 0}, "new"), MakeVector(3, {0, 0, 0, 1}, "new"),
+              MakeVector(1, {0, 0, 1, 1}, "new")},
+             &resp);
+  INFO(status.error_message());
+  REQUIRE(status.ok());
+  CHECK_EQ(resp.updated_count(), 2);
+  CHECK_EQ(resp.inserted_count(), 1);
+  CHECK_EQ(TotalCount("upsert_sealed"), 3);
+  for (const uint64_t id : {1, 2, 3}) CHECK_EQ(NameOf(GetOne("upsert_sealed", id)), "new");
+  CheckValues(GetOne("upsert_sealed", 1).vector(), {0, 0, 1, 1});
 }
 
 // An expired vector does not exist for a client, so it does not stop an
@@ -1383,17 +1403,51 @@ TEST_CASE_FIXTURE(SmallSegmentCachedWriteTest,
   CHECK_EQ(Nearest("insert_fails"), 10);
 }
 
+TEST_CASE_FIXTURE(CachedWriteTest, "A sealed segment takes deletes and metadata updates") {
+  CreateThreeVectors("sealed");
+  SealSegmentOf("sealed", 1);
+  CHECK_EQ(Nearest("sealed"), 1);
+
+  REQUIRE(Delete("sealed", {1}).ok());
+  CHECK_EQ(Nearest("sealed"), 2);
+  CHECK_EQ(NotFoundOf(Get("sealed", {1, 2})), std::set<uint64_t>{1});
+  CHECK_EQ(TotalCount("sealed"), 2);
+
+  REQUIRE(Rename("sealed", 2, "c").ok());
+  CHECK_EQ(NameOf(GetOne("sealed", 2)), "c");
+  CHECK_EQ(Nearest("sealed", "name = 'c'"), 2);
+  CHECK_EQ(Rename("sealed", 1, "c").error_code(), grpc::StatusCode::NOT_FOUND);
+}
+
+TEST_CASE_FIXTURE(CachedWriteTest, "A delete waits for the upsert of the same collection") {
+  CreateThreeVectors("both");
+  SealSegmentOf("both", 1);
+  // Without the wait, the upsert finds vector 1, and then the segment that must
+  // replace it does not have it any more.
+  std::atomic<bool> first{true};
+  std::future<bool> deleted;
+  segment_store_->on_change = [&] {
+    if (!first.exchange(false)) return;
+    deleted = std::async(std::launch::async, [&] { return Delete("both", {1}).ok(); });
+    CHECK_EQ(deleted.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+  };
+  proto::UpsertResponse resp;
+  const auto status = Upsert("both", {MakeVector(1, {0, 0, 1, 1}, "new")}, &resp);
+  INFO(status.error_message());
+  CHECK(status.ok());
+  CHECK(deleted.get());
+  CHECK_EQ(NotFoundOf(Get("both", {1})), std::set<uint64_t>{1});
+}
+
 TEST_CASE_FIXTURE(CachedWriteTest, "A write that fails after a partial write clears the cache") {
   SUBCASE("Delete") {
     // A write goes to the newest writable segment of the collection. With
-    // two shards, vector 1 goes to the second segment, which is then sealed,
-    // and vector 2 goes to the first one. Delete goes through the segments
-    // in order: it deletes vector 2, then fails, because a sealed segment
-    // refuses a delete.
+    // two shards, vector 1 goes to the second segment and vector 2 goes to
+    // the first one. Delete goes through the segments in order: it deletes
+    // vector 2, then fails.
     CreateCollection("delete_fails", kDim, proto::CreateCollectionRequest::L2, 2);
-    InsertOk("delete_fails", {MakeVector(1, {1, 0, 0, 0})});
-    SealSegmentOf("delete_fails", 1);
-    InsertOk("delete_fails", {MakeVector(2, kQuery)});
+    InsertOk("delete_fails", {MakeVector(1, {1, 0, 0, 0}), MakeVector(2, kQuery)});
+    segment_store_->refused = SegmentOf("delete_fails", 1)->GetId();
     CHECK_EQ(Nearest("delete_fails"), 2);
 
     auto status = Delete("delete_fails", {2, 1});
