@@ -69,6 +69,9 @@ struct CoordinatorOptions {
   // The detection of failed nodes runs in the same thread and must not wait
   // for the copies of every shard.
   std::chrono::milliseconds repair_time{5000};
+  // How long a data node keeps a segment after the shard map gave its shard to
+  // other nodes. A search that got its route before still reads the segment.
+  std::chrono::milliseconds leftover_time{60000};
 };
 
 // Coordinator manages cluster metadata and operations
@@ -111,11 +114,19 @@ class Coordinator {
   void StopHealthCheckLoop();
 
   // One pass of the checks: drain, failure, new nodes, replication and, every
-  // kRepairIntervalCycles passes, consistency. The health check loop calls it.
+  // kRepairIntervalCycles passes, consistency and leftover segments. The health
+  // check loop calls it.
   void RunHealthCheckCycle();
 
   // Read repair: run consistency check (public for testing)
   void RunConsistencyCheck();
+
+  // Deletes the segments that a data node does not need any more: the shard
+  // map gives their shard to other nodes, or their collection was dropped. A
+  // node has such segments after a rebalance, a failed copy, or when it comes
+  // back after a failure. A segment stays when it can be the only good copy.
+  // The health check loop calls it.
+  void DeleteLeftoverSegments();
 
   // Copies a segment from the source node to the target node, part by part.
   // The coordinator never holds the whole segment. The copy stops at `end`.
@@ -243,6 +254,8 @@ class Coordinator {
   mutable std::shared_mutex collection_mutex_;
   std::map<core::CollectionId, meta::CollectionMetadata> collections_;
   std::map<std::string, core::CollectionId> collection_name_to_id_;
+  // A data node that was down during a drop can still have segments of these.
+  std::set<core::CollectionId> dropped_collections_;
 
   // Registry persistence. Empty path disables it. PersistRegistryLocked
   // requires collection_mutex_ held (shared or unique); PersistRegistry
@@ -290,6 +303,25 @@ class Coordinator {
   absl::StatusOr<size_t> CopyShard(
       core::CollectionId collection_id, uint32_t shard_index, core::NodeId source,
       core::NodeId target, std::optional<std::chrono::system_clock::time_point> end = std::nullopt);
+
+  // The segments of a data node, by their ID.
+  using NodeSegments = std::map<uint64_t, proto::internal::SegmentInfo>;
+  enum class SegmentUse {
+    kNeeded,    // or the coordinator does not know its collection
+    kLeftover,  // the node does not need it
+    kOnlyCopy,  // the shard has other nodes, but its primary does not have it
+  };
+  struct SegmentCheck {
+    SegmentUse use = SegmentUse::kNeeded;
+    std::optional<core::ShardId> shard_id{};  // empty after the drop of the collection
+  };
+  // `nodes` has the segments of each data node that answered.
+  SegmentCheck CheckSegment(core::NodeId node_id, const proto::internal::SegmentInfo& segment,
+                            const std::map<core::NodeId, NodeSegments>& nodes) const;
+  std::chrono::milliseconds leftover_time_;
+  // When a check saw a leftover segment first, by its node and its ID. Only the
+  // health check uses it.
+  std::map<std::pair<core::NodeId, uint64_t>, std::chrono::steady_clock::time_point> leftovers_;
 
   // Repair state
   static constexpr uint32_t kRepairIntervalCycles = 6;  // every ~30s
@@ -407,11 +439,12 @@ class Coordinator {
   bool IsShardInUse(core::ShardId shard_id) const;
   absl::Status CreateShardSegment(const meta::CollectionMetadata& metadata, uint32_t shard_index);
   absl::Status DeleteCollectionSegments(const meta::CollectionMetadata& metadata);
-  // Without `shard_index`, these two work on every shard of the collection.
+  // Without `shard_index`, every shard of the collection. Collection 0 stands
+  // for all collections.
   absl::StatusOr<proto::internal::ListSegmentsResponse> ListSegmentsOnNode(
       core::CollectionId collection_id, std::optional<uint32_t> shard_index, core::NodeId node_id);
-  absl::Status DeleteSegmentsOnNode(core::CollectionId collection_id,
-                                    std::optional<uint32_t> shard_index, core::NodeId node_id);
+  absl::Status DeleteSegmentsOnNode(core::CollectionId collection_id, core::NodeId node_id);
+  absl::Status DeleteSegmentOnNode(uint64_t segment_id, core::NodeId node_id);
 
   // Backup / restore engines. Null on a coordinator that doesn't host
   // backups; the public Start* methods return UNIMPLEMENTED in that case.

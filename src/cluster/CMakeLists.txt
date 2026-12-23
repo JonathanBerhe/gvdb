@@ -12,6 +12,7 @@ gvdb_add_library(cluster
     coordinator/collections.cpp
     coordinator/health_checks.cpp
     coordinator/replication.cpp
+    coordinator/leftover_segments.cpp
     coordinator/rebalance.cpp
     coordinator/primary_swap.cpp
     coordinator/backup_orchestration.cpp

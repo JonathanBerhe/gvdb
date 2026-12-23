@@ -159,6 +159,7 @@ absl::Status Coordinator::DropCollection(const std::string& name) {
 
   collections_.erase(coll_it);
   collection_name_to_id_.erase(name_it);
+  dropped_collections_.insert(metadata.collection_id);
   ReleaseShards(metadata);
   PersistRegistryLocked();
 
@@ -181,7 +182,7 @@ absl::Status Coordinator::DeleteCollectionSegments(const meta::CollectionMetadat
 
   absl::Status result = absl::OkStatus();
   for (const auto& node_id : nodes) {
-    auto status = DeleteSegmentsOnNode(metadata.collection_id, std::nullopt, node_id);
+    auto status = DeleteSegmentsOnNode(metadata.collection_id, node_id);
     if (status.ok()) continue;
     result.Update(absl::Status(
         status.code(),
@@ -207,24 +208,27 @@ absl::StatusOr<proto::internal::ListSegmentsResponse> Coordinator::ListSegmentsO
 }
 
 absl::Status Coordinator::DeleteSegmentsOnNode(core::CollectionId collection_id,
-                                               std::optional<uint32_t> shard_index,
                                                core::NodeId node_id) {
   // The node also holds segments that the coordinator does not know: the ones
   // that replaced a full segment, and the copies of a replica.
-  ASSIGN_OR_RETURN(const auto segments, ListSegmentsOnNode(collection_id, shard_index, node_id));
+  ASSIGN_OR_RETURN(const auto segments, ListSegmentsOnNode(collection_id, std::nullopt, node_id));
+  for (const auto& segment : segments.segments()) {
+    RETURN_IF_ERROR(DeleteSegmentOnNode(segment.segment_id(), node_id));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status Coordinator::DeleteSegmentOnNode(uint64_t segment_id, core::NodeId node_id) {
   auto* client = GetOrCreateDataNodeClient(node_id);
   if (!client) return absl::UnavailableError("no connection");
 
-  for (const auto& segment : segments.segments()) {
-    proto::internal::DeleteSegmentRequest request;
-    request.set_segment_id(segment.segment_id());
-    request.set_force(true);
-    proto::internal::DeleteSegmentResponse response;
-    grpc::ClientContext context;
-    context.set_deadline(std::chrono::system_clock::now() + kSegmentRpcTimeout);
-    RETURN_IF_ERROR(RpcResult(client->DeleteSegment(&context, request, &response), response));
-  }
-  return absl::OkStatus();
+  proto::internal::DeleteSegmentRequest request;
+  request.set_segment_id(segment_id);
+  request.set_force(true);
+  proto::internal::DeleteSegmentResponse response;
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + kSegmentRpcTimeout);
+  return RpcResult(client->DeleteSegment(&context, request, &response), response);
 }
 
 bool Coordinator::IsShardInUse(core::ShardId shard_id) const {

@@ -58,6 +58,15 @@ A crash can cut the last record of a write-ahead log. The node then uses all rec
 - A node refuses a copy of a shard when it is the primary node of that shard, so a late copy cannot remove new writes.
 - If a replica has a segment that the primary node does not have, the repair does not delete it. The log of the coordinator has a warning.
 
+### Leftover segments
+
+A data node can have segments that it does not need any more. This happens after a rebalance, after a copy that failed, and when a node comes back after a failure. Every 30 seconds, the coordinator asks each data node for its segments and deletes the leftover ones:
+
+- The segments of a dropped collection.
+- The segments of a shard that other nodes have now. The primary node must have the same segment, and the shard must have all its replicas.
+
+The coordinator waits 60 seconds before it deletes a segment, because a search can still read it. If the primary node does not have the segment, the data stays, because it can be the only copy. The log of the coordinator then has a warning. The coordinator also keeps the segments of a collection that it does not know.
+
 ## Further reading
 
 - [Tiered storage](tiered-storage.md) for S3/MinIO offload

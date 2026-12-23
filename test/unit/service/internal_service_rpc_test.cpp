@@ -874,7 +874,6 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "ExecuteShardQuery_NonexistentSegment"
   CHECK_EQ(status.error_code(), grpc::StatusCode::NOT_FOUND);
 }
 
-// A bad filter is an INVALID_ARGUMENT error, not an INTERNAL one.
 // The proxy asks a replica after UNAVAILABLE, but not after NOT_FOUND.
 TEST_CASE_FIXTURE(InternalServiceRpcTest, "A segment that does not load is unavailable") {
   auto store = std::make_shared<gvdb::test::UnloadableSegmentStore>(tmp_dir_.str() + "/node",
@@ -916,10 +915,12 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "A segment that does not load is unava
   grpc::ServerContext remove_ctx;
   proto::internal::DeleteSegmentResponse remove_response;
   REQUIRE(service_->DeleteSegment(&remove_ctx, &remove, &remove_response).ok());
-  CHECK_FALSE(remove_response.success());
-  CHECK_EQ(remove_response.message(), "injected load failure");
+  // A drop of the collection must also delete a damaged segment.
+  CHECK(remove_response.success());
+  CHECK(segment_store_->ListSegments().empty());
 }
 
+// A bad filter is an INVALID_ARGUMENT error, not an INTERNAL one.
 TEST_CASE_FIXTURE(InternalServiceRpcTest, "ExecuteShardQuery_BadFilterIsInvalidArgument") {
   const auto collection = core::MakeCollectionId(77);
   REQUIRE(segment_store_

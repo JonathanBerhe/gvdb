@@ -181,8 +181,9 @@ class TieredSegmentManager : public ISegmentStore {
 
   // Deletes a segment from the object store, the manifest and the cache. A
   // stopped upload can leave files of a segment that is not in the manifest.
-  // `collection_id` names them, when the caller knows it.
-  void DeleteRemoteCopy(core::SegmentId id, std::optional<core::CollectionId> collection_id);
+  // `collection_id` names them, when the caller knows it. True when the
+  // manifest had the segment.
+  bool DeleteRemoteCopy(core::SegmentId id, std::optional<core::CollectionId> collection_id);
 
   // `ids` and the segments that `matches` accepts and that are only in object
   // storage.

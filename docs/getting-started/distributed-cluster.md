@@ -92,6 +92,7 @@ A collection has one shard by default. To spread its vectors over several data n
 - If a data node sends no heartbeat for 30 seconds, the coordinator gives each of its primary shards to a healthy replica. If that fails, or if no replica is healthy, the coordinator tries again at each health check (every 5 seconds). The shard takes no writes until then.
 - After a restart, the coordinator waits 5 minutes for the first heartbeat of each data node that has shards, because the data nodes can restart at the same time. Then it replaces the nodes that did not come back.
 - If a shard has fewer replicas than its collection asks for, the coordinator copies the shard to another healthy data node.
+- When a data node comes back and other nodes have its shards now, the coordinator deletes the old segments on that node. See [Leftover segments](../features/persistence.md#leftover-segments).
 - When a data node shuts down, the coordinator first gives each of its primary shards to a replica. The shard takes no writes while the replica gets the last changes. The proxy tries a write again for a short time, and then it returns an error, so your client must be able to repeat a write.
 
 ## Persistence and tiered storage
