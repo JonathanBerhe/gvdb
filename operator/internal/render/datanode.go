@@ -91,6 +91,7 @@ func DataNodeStatefulSet(cluster *gvdbv1alpha1.GVDBCluster, opts Options) *appsv
 			},
 			VolumeMounts: []corev1.VolumeMount{
 				{Name: "data", MountPath: "/data/gvdb/data_node"},
+				localBackupVolumeMount(),
 				{Name: "config", MountPath: "/etc/gvdb"},
 				internalTLSVolumeMount(),
 			},
@@ -128,20 +129,29 @@ func DataNodeStatefulSet(cluster *gvdbv1alpha1.GVDBCluster, opts Options) *appsv
 }
 
 // waitForCoordinator is the init container used by data-node, query-node, and
-// proxy pods. Matches the Helm chart init container.
+// proxy pods. Matches the Helm chart init container. nc needs the timeout: without
+// one it hangs for about two minutes on the address of a pod that is gone.
 func waitForCoordinator(cluster *gvdbv1alpha1.GVDBCluster, opts Options) corev1.Container {
 	return corev1.Container{
 		Name:            "wait-for-coordinator",
 		Image:           ImageRef(cluster, opts),
 		ImagePullPolicy: imagePullPolicy(cluster),
+		SecurityContext: cluster.Spec.Security.ContainerSecurityContext,
 		Command:         []string{"sh", "-c"},
 		Args: []string{fmt.Sprintf(`echo "Waiting for coordinator..."
-until nc -z %s %d; do
+until nc -z -w 2 %s %d; do
   sleep 2
 done
 echo "Coordinator is ready"
 `, CoordinatorHost(cluster), CoordinatorGRPCPort)},
 	}
+}
+
+// localBackupVolumeMount mounts the "backups" folder of the data volume at
+// LocalBackupDir. A data node writes the segments of a backup there, and the
+// coordinator writes the manifest.
+func localBackupVolumeMount() corev1.VolumeMount {
+	return corev1.VolumeMount{Name: "data", MountPath: LocalBackupDir, SubPath: "backups"}
 }
 
 // configVolume is the shared "config" volume backed by the server ConfigMap.

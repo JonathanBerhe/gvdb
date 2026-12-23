@@ -84,7 +84,7 @@ func (r *GVDBBackupReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err != nil {
 		return r.failBackup(ctx, &bkp, "ClusterNotFound", err.Error())
 	}
-	proxyAddr := proxyAddress(cluster)
+	proxyAddr := render.ProxyAddress(cluster)
 	cli, err := r.StatsPool.Get(proxyAddr)
 	if err != nil {
 		log.Error(err, "Dial proxy failed", "addr", proxyAddr)
@@ -231,17 +231,6 @@ func (r *GVDBBackupReconciler) failBackup(ctx context.Context,
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{}, nil
-}
-
-// proxyAddress reconstructs the cluster-local proxy DNS name. Same shape
-// the GVDBCluster reconciler uses to dial GetStats.
-func proxyAddress(cluster *gvdbv1alpha1.GVDBCluster) string {
-	return fmt.Sprintf("%s.%s.svc.%s:%d",
-		render.WorkloadName(cluster, render.ProxyComponent),
-		cluster.Namespace,
-		render.ClusterDomain(cluster),
-		render.ProxyGRPCPort,
-	)
 }
 
 // backupIdempotencyKey derives a stable id from CR identity. Reused as

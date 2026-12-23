@@ -20,6 +20,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -462,6 +463,83 @@ func TestImageRef_FallbackLadder(t *testing.T) {
 	// Both empty → "latest" sentinel (test-only path).
 	if got := ImageRef(c, Options{}); got != "gvdb:latest" {
 		t.Fatalf("final fallback: got %q", got)
+	}
+	// Without a registry, Kubernetes would pull docker.io/library/gvdb.
+	c.Spec.Image.Repository = ""
+	if got := ImageRef(c, Options{DefaultImageTag: "0.21.0"}); got != "ghcr.io/jonathanberhe/gvdb:0.21.0" {
+		t.Fatalf("default repository: got %q", got)
+	}
+}
+
+func TestProxyAddress_UsesTheServicePort(t *testing.T) {
+	c := testCluster("prod", "gvdb", 1, 1, 1)
+	if got, want := ProxyAddress(c), "prod-proxy.gvdb.svc.cluster.local:50050"; got != want {
+		t.Fatalf("default port: got %q, want %q", got, want)
+	}
+	c.Spec.Proxy.Service.Port = 443
+	if got, want := ProxyAddress(c), "prod-proxy.gvdb.svc.cluster.local:443"; got != want {
+		t.Fatalf("custom port: got %q, want %q", got, want)
+	}
+	if got := ProxyService(c).Spec.Ports[0].Port; got != 443 {
+		t.Fatalf("Service port: got %d, want 443", got)
+	}
+}
+
+// The coordinator writes the manifest of a local backup and the data node
+// writes the segments, so both need the folder on a volume that outlives the
+// pod.
+func TestLocalBackupDir_IsOnTheDataVolume(t *testing.T) {
+	c := testCluster("prod", "gvdb", 1, 1, 1)
+	if got := ConfigMap(c).Data["config.yaml"]; !strings.Contains(got, `local_backup_dir: "/data/gvdb/backups"`) {
+		t.Fatalf("ConfigMap without local_backup_dir:\n%s", got)
+	}
+	for _, sts := range []*appsv1.StatefulSet{
+		CoordinatorStatefulSet(c, Options{}), DataNodeStatefulSet(c, Options{}),
+	} {
+		found := false
+		for _, m := range sts.Spec.Template.Spec.Containers[0].VolumeMounts {
+			found = found || (m.Name == "data" && m.MountPath == LocalBackupDir && m.SubPath != "")
+		}
+		if !found {
+			t.Fatalf("%s does not mount %s from its data volume", sts.Name, LocalBackupDir)
+		}
+	}
+}
+
+// A namespace with the "restricted" pod security standard refuses a pod when
+// one of its containers, init containers included, has no security context.
+func TestContainerSecurityContext_OnEveryContainer(t *testing.T) {
+	c := testCluster("prod", "gvdb", 1, 1, 1)
+	want := &corev1.SecurityContext{RunAsNonRoot: ptr.To(true)}
+	c.Spec.Security.ContainerSecurityContext = want
+	for name, pod := range map[string]corev1.PodSpec{
+		"coordinator": CoordinatorStatefulSet(c, Options{}).Spec.Template.Spec,
+		"data-node":   DataNodeStatefulSet(c, Options{}).Spec.Template.Spec,
+		"query-node":  QueryNodeStatefulSet(c, Options{}).Spec.Template.Spec,
+		"proxy":       ProxyDeployment(c, Options{}).Spec.Template.Spec,
+	} {
+		for _, container := range append(pod.InitContainers, pod.Containers...) {
+			if container.SecurityContext != want {
+				t.Errorf("%s: container %s has no security context", name, container.Name)
+			}
+		}
+	}
+}
+
+// A name can still resolve to a pod that is gone, and nc without a timeout
+// hangs for about two minutes on each such address.
+func TestInitContainers_WaitWithATimeout(t *testing.T) {
+	c := testCluster("prod", "gvdb", 3, 1, 1)
+	for name, pod := range map[string]corev1.PodSpec{
+		"data-node":  DataNodeStatefulSet(c, Options{}).Spec.Template.Spec,
+		"query-node": QueryNodeStatefulSet(c, Options{}).Spec.Template.Spec,
+		"proxy":      ProxyDeployment(c, Options{}).Spec.Template.Spec,
+	} {
+		for _, container := range pod.InitContainers {
+			if !strings.Contains(strings.Join(container.Args, " "), "nc -z -w ") {
+				t.Errorf("%s: %s waits without a timeout: %q", name, container.Name, container.Args)
+			}
+		}
 	}
 }
 

@@ -52,9 +52,9 @@ type S3BackupTarget struct {
 // The path must lie under the server-side allowlist configured in
 // `StorageConfig.local_backup_dir`; the data-node rejects paths that escape it.
 type LocalBackupTarget struct {
-	// Path is the absolute filesystem path on the data-node pod (typically
-	// a PVC mount such as `/var/lib/gvdb/backups`). Must lie under the
-	// server-configured allowlist root.
+	// Path is the absolute filesystem path on the data-node pod. Must lie
+	// under the server-configured allowlist root, which is
+	// `/data/gvdb/backups` on a cluster of the operator.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:Pattern=`^/.+`
 	Path string `json:"path"`

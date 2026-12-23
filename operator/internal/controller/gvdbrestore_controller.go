@@ -25,6 +25,7 @@ import (
 
 	gvdbv1alpha1 "gvdb/operator/api/v1alpha1"
 	"gvdb/operator/internal/gvdbclient"
+	"gvdb/operator/internal/render"
 )
 
 const restorePollInterval = 5 * time.Second
@@ -73,7 +74,7 @@ func (r *GVDBRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if err != nil {
 		return r.failRestore(ctx, &rst, "ClusterNotFound", err.Error())
 	}
-	cli, err := r.StatsPool.Get(proxyAddress(cluster))
+	cli, err := r.StatsPool.Get(render.ProxyAddress(cluster))
 	if err != nil {
 		log.Error(err, "Dial proxy failed")
 		return ctrl.Result{RequeueAfter: restorePollInterval}, nil

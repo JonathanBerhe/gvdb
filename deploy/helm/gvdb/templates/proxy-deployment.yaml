@@ -64,7 +64,7 @@ spec:
           args:
             - |
               echo "Waiting for coordinator..."
-              until nc -z {{ include "gvdb.coordinator.host" . }} 50051; do
+              until nc -z -w 2 {{ include "gvdb.coordinator.host" . }} 50051; do
                 sleep 2
               done
               echo "Coordinator is ready"
@@ -75,7 +75,7 @@ spec:
           args:
             - |
               echo "Waiting for data node..."
-              until nc -z {{ include "gvdb.fullname" . }}-data-node-0.{{ include "gvdb.dataNode.serviceName" . }}.{{ .Release.Namespace }}.svc.cluster.local 50060; do
+              until nc -z -w 2 {{ include "gvdb.fullname" . }}-data-node-0.{{ include "gvdb.dataNode.serviceName" . }}.{{ .Release.Namespace }}.svc.cluster.local 50060; do
                 sleep 2
               done
               echo "Data node is ready"

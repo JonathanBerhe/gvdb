@@ -49,6 +49,10 @@ const finalizerName = "gvdb.io/finalizer"
 // reconciles and across operator-pod restarts.
 const fieldManager = "gvdb-operator"
 
+// applyRetryInterval is the time until the next try after the API server
+// refused an object of a cluster.
+const applyRetryInterval = 10 * time.Second
+
 // GVDBClusterReconciler reconciles a GVDBCluster object.
 type GVDBClusterReconciler struct {
 	client.Client
@@ -95,13 +99,7 @@ func (r *GVDBClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			}
 			// Drop pooled gRPC connections for this cluster so a renamed or
 			// recreated CR doesn't inherit stale dial state.
-			targets := append(render.CoordinatorPodAddresses(&cluster),
-				fmt.Sprintf("%s.%s.svc.%s:%d",
-					render.WorkloadName(&cluster, render.ProxyComponent),
-					cluster.Namespace,
-					render.ClusterDomain(&cluster),
-					render.ProxyGRPCPort,
-				))
+			targets := append(render.CoordinatorPodAddresses(&cluster), render.ProxyAddress(&cluster))
 			r.StatsPool.CloseClusterTargets(targets)
 			controllerutil.RemoveFinalizer(&cluster, finalizerName)
 			if err := r.Update(ctx, &cluster); err != nil {
@@ -147,7 +145,16 @@ func (r *GVDBClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 				Type: gvdbv1alpha1.ConditionAvailable, Status: metav1.ConditionFalse,
 				Reason: "ApplyFailed", Message: err.Error(),
 			})
-			return ctrl.Result{}, r.Status().Update(ctx, &cluster)
+			if cluster.Status.Phase == "" {
+				cluster.Status.Phase = gvdbv1alpha1.PhasePending
+			}
+			if err := r.Status().Update(ctx, &cluster); err != nil {
+				return ctrl.Result{}, err
+			}
+			// The cause is often outside the CR, for example cert-manager is
+			// not installed or its webhook does not answer yet. Nothing tells
+			// the operator when that changes, so it must try again.
+			return ctrl.Result{RequeueAfter: applyRetryInterval}, nil
 		}
 	}
 
@@ -1016,18 +1023,7 @@ func (r *GVDBClusterReconciler) refreshStats(
 ) {
 	log := logf.FromContext(ctx)
 
-	port := cluster.Spec.Proxy.Service.Port
-	if port == 0 {
-		port = render.ProxyGRPCPort
-	}
-	target := fmt.Sprintf("%s.%s.svc.%s:%d",
-		render.WorkloadName(cluster, render.ProxyComponent),
-		cluster.Namespace,
-		render.ClusterDomain(cluster),
-		port,
-	)
-
-	c, err := r.StatsPool.Get(target)
+	c, err := r.StatsPool.Get(render.ProxyAddress(cluster))
 	if err != nil {
 		log.V(1).Info("gvdbclient pool get failed", "err", err)
 		meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{

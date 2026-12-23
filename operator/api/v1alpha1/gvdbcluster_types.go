@@ -25,8 +25,8 @@ import (
 // ImageSpec selects the container image used for every GVDB workload in the
 // cluster. Mirrors the `image:` block in deploy/helm/gvdb/values.yaml.
 type ImageSpec struct {
-	// repository is the image repository, e.g. "ghcr.io/jonathanberhe/gvdb".
-	// +kubebuilder:default:=gvdb
+	// repository is the image repository. The default is the published image.
+	// +kubebuilder:default:="ghcr.io/jonathanberhe/gvdb"
 	// +optional
 	Repository string `json:"repository,omitempty"`
 
@@ -192,8 +192,8 @@ type QueryNodeSpec struct {
 
 // ProxyServiceSpec configures the proxy Service object.
 type ProxyServiceSpec struct {
-	// type is the Service type ("ClusterIP" or "NodePort").
-	// +kubebuilder:validation:Enum=ClusterIP;NodePort
+	// type is the Service type ("ClusterIP", "NodePort" or "LoadBalancer").
+	// +kubebuilder:validation:Enum=ClusterIP;NodePort;LoadBalancer
 	// +kubebuilder:default:=ClusterIP
 	// +optional
 	Type corev1.ServiceType `json:"type,omitempty"`

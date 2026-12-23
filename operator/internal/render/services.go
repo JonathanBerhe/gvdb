@@ -47,20 +47,24 @@ func QueryNodeService(cluster *gvdbv1alpha1.GVDBCluster) *corev1.Service {
 	})
 }
 
-// ProxyService renders the (optionally NodePort) ClusterIP service in front of
-// the proxy Deployment. Matches deploy/helm/gvdb/templates/proxy-service.yaml.
+// proxyServicePort returns the gRPC port of the proxy Service.
+func proxyServicePort(cluster *gvdbv1alpha1.GVDBCluster) int32 {
+	if port := cluster.Spec.Proxy.Service.Port; port != 0 {
+		return port
+	}
+	return ProxyGRPCPort
+}
+
+// ProxyService renders the service in front of the proxy Deployment. It is a
+// ClusterIP service unless the spec sets another type. Matches deploy/helm/gvdb/templates/proxy-service.yaml.
 func ProxyService(cluster *gvdbv1alpha1.GVDBCluster) *corev1.Service {
 	svcType := cluster.Spec.Proxy.Service.Type
 	if svcType == "" {
 		svcType = corev1.ServiceTypeClusterIP
 	}
-	port := cluster.Spec.Proxy.Service.Port
-	if port == 0 {
-		port = ProxyGRPCPort
-	}
 	grpc := corev1.ServicePort{
 		Name:       "grpc",
-		Port:       port,
+		Port:       proxyServicePort(cluster),
 		TargetPort: intstr.FromInt(ProxyGRPCPort),
 	}
 	if svcType == corev1.ServiceTypeNodePort && cluster.Spec.Proxy.Service.NodePort != 0 {

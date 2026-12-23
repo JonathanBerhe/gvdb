@@ -46,9 +46,9 @@ var (
 	setupLog = ctrl.Log.WithName("setup")
 
 	// operatorVersion is the GVDB image tag the reconciler falls back to when
-	// a GVDBCluster leaves spec.image.tag unset. Set via -ldflags at build
-	// time to stay in lockstep with GVDB core:
-	//   go build -ldflags '-X main.operatorVersion=$(VERSION)' ./cmd
+	// a GVDBCluster leaves spec.image.tag unset. The release workflow sets it
+	// with the VERSION build argument of the Dockerfile, to stay in lockstep
+	// with GVDB core.
 	operatorVersion = ""
 )
 
@@ -195,9 +195,8 @@ func main() {
 	if err := (&controller.GVDBClusterReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
-		// DefaultImageTag is overridden at build time via -ldflags
-		// '-X gvdb/operator/cmd/main.operatorVersion=<ver>' in CI.
-		// Unset here so `go run` falls through to "latest" in ImageRef.
+		// Empty in a build without VERSION, for example `go run`. ImageRef
+		// uses "latest" then.
 		DefaultImageTag: operatorVersion,
 		StatsPool:       pool,
 		APIReader:       mgr.GetAPIReader(),

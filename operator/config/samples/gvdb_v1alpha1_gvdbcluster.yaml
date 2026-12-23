@@ -6,18 +6,17 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: sample
 spec:
-  image:
-    repository: gvdb
-    # Tag is optional — falls back to the operator's release version.
-    tag: "0.20.0"
-    pullPolicy: IfNotPresent
+  # Without an image, the cluster runs ghcr.io/jonathanberhe/gvdb in the
+  # version of the operator.
   coordinator:
     # 1 for dev / single-node; 3 for Raft HA.
     replicas: 1
     storage:
       size: 1Gi
   dataNode:
-    replicas: 2
+    # A backup with a local target needs a cluster with one coordinator
+    # and one data node.
+    replicas: 1
     terminationGracePeriodSeconds: 60
     storage:
       size: 5Gi
