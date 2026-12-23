@@ -368,6 +368,28 @@ TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "The repair makes a replica equal t
   }
 }
 
+TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "A replica gets an index after its primary") {
+  const auto collection_id = coordinator_->CreateCollection(
+      "sealed", kDimension, core::MetricType::L2, core::IndexType::FLAT, /*replication_factor=*/2);
+  REQUIRE(collection_id.ok());
+  coordinator_->RunHealthCheckCycle();
+  auto [primary, replica] = StoresOf("sealed", 0);
+  const auto id = core::ShardSegmentId(*collection_id, 0);
+  REQUIRE(primary.WriteVectors(id, VectorsOf(1, 3), SequentialIds(3)).ok());
+  coordinator_->RunConsistencyCheck();
+  REQUIRE_EQ(ValuesOf(*replica.GetSegment(id).value()), ValuesOf(*primary.GetSegment(id).value()));
+
+  // No write comes after the index build.
+  core::IndexConfig config;
+  config.index_type = core::IndexType::FLAT;
+  config.dimension = kDimension;
+  REQUIRE(primary.SealSegment(id, config).ok());
+  coordinator_->RunConsistencyCheck();
+  const auto copy = replica.GetSegment(id).value();
+  CHECK(copy->HasIndex());
+  CHECK_EQ(ValuesOf(*copy), ValuesOf(*primary.GetSegment(id).value()));
+}
+
 // Each node is the primary of one shard and has the replica of the other one,
 // and both nodes make new segments because the old ones are full.
 TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "A copy never replaces a segment of another shard") {
