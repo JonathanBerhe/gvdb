@@ -37,7 +37,8 @@ class RequestGuard {
   [[nodiscard]] bool CanSee(const std::string& collection_name) const;
 
   // Check for a request on one collection. When the check passes, it also
-  // records the collection, and the item count when given, for the audit log.
+  // records the collection, and the item count when given, for the audit log
+  // and the metrics.
   [[nodiscard]] grpc::Status Authorize(auth::Permission permission,
                                        const std::string& collection_name,
                                        std::optional<size_t> item_count = std::nullopt) const;

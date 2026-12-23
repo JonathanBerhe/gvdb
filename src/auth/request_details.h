@@ -8,10 +8,11 @@
 
 namespace gvdb::auth {
 
-// Thread-local storage for audit enrichment fields.
-// Set by service handlers, read by the audit interceptor in PRE_SEND_STATUS.
-// Safe because gRPC sync server runs each unary/streaming RPC on a single thread.
-class AuditContext {
+// What a handler records about its request for the audit log and the metrics:
+// the collection, and the number of items. The interceptors read it when the
+// call ends. It is thread-local, because the sync server of gRPC runs a call
+// on one thread, from its first interceptor to its status.
+class RequestDetails {
  public:
   static void SetCollection(const std::string& name);
   static const std::string& GetCollection();

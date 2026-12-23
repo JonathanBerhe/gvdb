@@ -64,7 +64,8 @@ absl::StatusOr<std::shared_ptr<grpc::ServerCredentials>> MakeServerCredentials(
 absl::StatusOr<std::shared_ptr<const rpc::InternalTls>> LoadInternalTls(
     const rpc::InternalTlsFiles& files);
 
-// Starts a gRPC server with 256 MB message limits for large vector batches.
+// Starts a gRPC server with 256 MB message limits for large vector batches. It
+// counts each call of the client API in the metrics, after `interceptors`.
 absl::StatusOr<std::unique_ptr<grpc::Server>> StartGrpcServer(
     const std::string& bind_address, const std::vector<grpc::Service*>& services,
     std::shared_ptr<grpc::ServerCredentials> credentials, InterceptorFactories interceptors = {});

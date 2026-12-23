@@ -6,6 +6,7 @@ gvdb_add_test(rpc_tests DISCOVER
     replica_fallback_test.cpp
     auth_processor_test.cpp
     audit_interceptor_test.cpp
+    metrics_interceptor_test.cpp
     internal_tls_test.cpp
     routing_headers_test.cpp
     leader_channel_test.cpp

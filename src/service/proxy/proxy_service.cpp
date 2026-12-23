@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "absl/strings/str_cat.h"
+#include "auth/request_details.h"
 #include "common/logger.h"
 #include "core/status.h"
 #include "core/types.h"
@@ -202,6 +203,7 @@ grpc::Status ProxyService::StreamInsert(grpc::ServerContext* /*context*/,
     uint64_t inserted = 0;
     RETURN_IF_ERROR(InsertIntoShards(message, &routes, &inserted));
     total_inserted += inserted;
+    auth::RequestDetails::SetItemCount(static_cast<int64_t>(total_inserted));
   }
   response->set_inserted_count(total_inserted);
   response->set_message("Vectors inserted successfully");
@@ -326,7 +328,7 @@ grpc::Status ProxyService::Upsert(grpc::ServerContext* /*context*/,
 grpc::Status ProxyService::ListVectors(grpc::ServerContext* /*context*/,
                                        const proto::ListVectorsRequest* request,
                                        proto::ListVectorsResponse* response) {
-  RETURN_IF_ERROR(guard_.Check(auth::Permission::LIST_VECTORS, request->collection_name()));
+  RETURN_IF_ERROR(guard_.Authorize(auth::Permission::LIST_VECTORS, request->collection_name()));
 
   proto::internal::RouteQueryResponse routes;
   RETURN_IF_ERROR(rpc::QueryReadRoutes(coordinator_internal_client_.get(),

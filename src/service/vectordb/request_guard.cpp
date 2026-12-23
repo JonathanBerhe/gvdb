@@ -5,8 +5,8 @@
 
 #include <utility>
 
-#include "auth/audit_context.h"
 #include "auth/auth_context.h"
+#include "auth/request_details.h"
 #include "core/status.h"
 
 namespace gvdb::service {
@@ -53,8 +53,8 @@ grpc::Status RequestGuard::Authorize(auth::Permission permission,
                                      const std::string& collection_name,
                                      std::optional<size_t> item_count) const {
   RETURN_IF_ERROR(Check(permission, collection_name));
-  auth::AuditContext::SetCollection(collection_name);
-  if (item_count) auth::AuditContext::SetItemCount(static_cast<int64_t>(*item_count));
+  auth::RequestDetails::SetCollection(collection_name);
+  if (item_count) auth::RequestDetails::SetItemCount(static_cast<int64_t>(*item_count));
   return grpc::Status::OK;
 }
 

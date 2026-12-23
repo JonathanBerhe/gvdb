@@ -5,7 +5,6 @@
 
 #include <doctest/doctest.h>
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -16,7 +15,6 @@
 #include <thread>
 #include <utility>
 
-#include "common/metrics.h"
 #include "core/types.h"
 #include "index/index_factory.h"
 #include "storage/objstore/object_store.h"
@@ -24,6 +22,7 @@
 #include "storage/segment/segment_manager.h"
 #include "storage/segment/tiered_segment_manager.h"
 #include "support/held_index_builder.h"
+#include "support/metrics.h"
 #include "support/temp_dir.h"
 #include "support/vectors.h"
 #include "support/wait.h"
@@ -320,12 +319,9 @@ TEST_CASE_FIXTURE(IndexBuilderTest, "The build loop and the TTL sweep end soon a
 
 TEST_CASE_FIXTURE(IndexBuilderTest, "The metrics show how many segments wait for their index") {
   const auto exported = [] {
-    const auto families = common::MetricsRegistry::Instance().Collect();
-    const auto family =
-        std::ranges::find(families, "gvdb_index_builds_pending", &prometheus::MetricFamily::name);
-    REQUIRE(family != families.end());
-    REQUIRE_EQ(family->metric.size(), 1);
-    return family->metric[0].gauge.value;
+    const auto metric = test::FindMetric("gvdb_index_builds_pending");
+    REQUIRE(metric.has_value());
+    return metric->gauge.value;
   };
   CHECK_EQ(exported(), 0);
   builder_->Schedule(Growing(10), core::IndexType::FLAT);

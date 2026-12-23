@@ -2,7 +2,7 @@
 # and meta types, gRPC status mapping, channel arguments, the channel to the
 # leader of the coordinators, the primary term, collection id and shard index
 # headers, replica fallback, the mutual TLS of internal traffic (gRPC and the
-# TLS contexts of Raft), and the auth and audit server interceptors.
+# TLS contexts of Raft), and the server interceptors (auth, audit, metrics).
 gvdb_add_library(rpc
   SOURCES
     proto_conversions.cpp
@@ -16,6 +16,8 @@ gvdb_add_library(rpc
     replica_fallback.cpp
     interceptors/auth_processor.cpp
     interceptors/audit_interceptor.cpp
+    interceptors/call_names.cpp
+    interceptors/metrics_interceptor.cpp
   PUBLIC_DEPS
     gvdb::core
     gvdb::auth
