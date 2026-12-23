@@ -178,7 +178,7 @@ TEST_CASE_FIXTURE(VectorDBServiceDistributedTest, "MetadataCacheReusedOnSecondSe
   index_config.metric_type = core::MetricType::L2;
   auto index_result = index_factory_->CreateIndex(index_config);
   REQUIRE(index_result.ok());
-  auto seal_status = segment->Seal(index_result.value().release());
+  auto seal_status = segment->Seal(std::move(*index_result));
   REQUIRE(seal_status.ok());
 
   // First search - pulls metadata

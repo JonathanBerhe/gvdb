@@ -109,19 +109,7 @@ absl::StatusOr<core::SearchResult> Segment::Search(const core::Vector& query, in
   RETURN_IF_ERROR(CheckQueryDimension(query));
   std::shared_lock lock(mutex_);
 
-  if (state_ == core::SegmentState::GROWING) {
-    return BruteForceSearchUnlocked(query, k);
-  }
-
-  if (state_ != core::SegmentState::SEALED && state_ != core::SegmentState::FLUSHED) {
-    return absl::FailedPreconditionError(
-        absl::StrCat("Cannot search in segment state: ", static_cast<int>(state_)));
-  }
-
-  if (!index_) {
-    return absl::FailedPreconditionError(
-        absl::StrCat("Segment ", core::ToUInt64(id_), " has no index"));
-  }
+  if (!index_) return BruteForceSearchUnlocked(query, k);
 
   // Over-fetch to make up for the expired entries that the search drops.
   const int64_t now = NowEpochSeconds();
@@ -142,34 +130,16 @@ absl::StatusOr<core::SearchResult> Segment::SearchRange(const core::Vector& quer
 
   core::SearchResult result;
 
-  if (state_ == core::SegmentState::GROWING) {
-    // Brute-force range search for GROWING segments
-    for (size_t i = 0; i < vectors_.size(); ++i) {
-      float distance = ComputeDistance(query, vectors_[i]);
-      if (distance <= radius) {
-        result.entries.emplace_back(vector_ids_[i], distance);
-      }
-    }
-  } else if (state_ == core::SegmentState::SEALED || state_ == core::SegmentState::FLUSHED) {
-    if (!index_) {
-      return absl::FailedPreconditionError("Segment has no index");
-    }
-    // Use index range search if available, otherwise brute-force over vectors
-    auto index_result = index_->SearchRange(query, radius);
-    if (index_result.ok()) {
-      result = std::move(*index_result);
-    } else {
-      // Fallback: brute-force using stored vectors
-      for (size_t i = 0; i < vectors_.size(); ++i) {
-        float distance = ComputeDistance(query, vectors_[i]);
-        if (distance <= radius) {
-          result.entries.emplace_back(vector_ids_[i], distance);
-        }
-      }
-    }
+  // Some index types have no range search.
+  absl::StatusOr<core::SearchResult> indexed = absl::NotFoundError("no index");
+  if (index_) indexed = index_->SearchRange(query, radius);
+  if (indexed.ok()) {
+    result = std::move(*indexed);
   } else {
-    return absl::FailedPreconditionError(
-        absl::StrCat("Cannot search in segment state: ", static_cast<int>(state_)));
+    for (size_t i = 0; i < vectors_.size(); ++i) {
+      const float distance = ComputeDistance(query, vectors_[i]);
+      if (distance <= radius) result.entries.emplace_back(vector_ids_[i], distance);
+    }
   }
 
   // Drop the expired vectors, then keep the nearest max_results entries,
@@ -224,8 +194,8 @@ absl::StatusOr<core::SearchResult> Segment::SearchWithFilter(const core::Vector&
 
   int64_t now = NowEpochSeconds();
 
-  // For GROWING segments with brute-force search
-  if (state_ == core::SegmentState::GROWING) {
+  // Without an index, the search scans the vectors.
+  if (!index_) {
     if (vectors_.empty()) {
       return core::SearchResult{};
     }
@@ -270,17 +240,6 @@ absl::StatusOr<core::SearchResult> Segment::SearchWithFilter(const core::Vector&
     }
     SetExpiryUnlocked(result);
     return result;
-  }
-
-  // For SEALED segments with index
-  if (state_ != core::SegmentState::SEALED && state_ != core::SegmentState::FLUSHED) {
-    return absl::FailedPreconditionError(
-        absl::StrCat("Cannot search in segment state: ", static_cast<int>(state_)));
-  }
-
-  if (!index_) {
-    return absl::FailedPreconditionError(
-        absl::StrCat("Segment ", core::ToUInt64(id_), " has no index"));
   }
 
   // A scalar index can show that no vector matches.

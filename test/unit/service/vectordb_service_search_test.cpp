@@ -864,7 +864,7 @@ TEST_CASE_FIXTURE(HybridSearchTest, "HybridSearchReturnsTheErrorOfASegment") {
   REQUIRE(inner.ok());
   auto segment = segment_store_->GetSegment(segment_ids[0]).value_or(nullptr);
   REQUIRE(segment != nullptr);
-  REQUIRE(segment->Seal(new FailingSearchIndex(std::move(*inner))).ok());
+  REQUIRE(segment->Seal(std::make_unique<FailingSearchIndex>(std::move(*inner))).ok());
 
   auto request = MakeRequest();
   SetProtoVector({1, 0, 0, 0}, request.mutable_query_vector());

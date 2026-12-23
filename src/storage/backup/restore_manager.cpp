@@ -37,14 +37,9 @@ absl::Status AddRestoredSegment(std::unique_ptr<Segment> segment, core::SegmentI
     id = Segment::NewId();
   }
   segment->SetSegmentIdForRestore(id);
+  const bool growing = segment->GetState() == core::SegmentState::GROWING;
   RETURN_IF_ERROR(store.AddReplicatedSegment(std::move(segment)));
-
-  // A sealed segment becomes a growing one when its index cannot be built,
-  // so the state is read after the install.
-  const auto installed = store.GetSegment(id);
-  if (installed.ok() && (*installed)->GetState() == core::SegmentState::GROWING) {
-    return absl::OkStatus();
-  }
+  if (growing) return absl::OkStatus();
 
   // Persist non-growing restored segments on THIS node. Their pre-install
   // FLUSHED state referred to the source node's disk; without a local

@@ -122,7 +122,7 @@ absl::Status InternalService::InstallCopy(std::unique_ptr<storage::Segment> segm
   const auto installed = segment_store_->GetSegment(id);
   if (absl::IsNotFound(installed.status())) return absl::OkStatus();
   if (!installed.ok()) return installed.status();
-  if (!(*installed)->HasIndex()) return absl::OkStatus();
+  if ((*installed)->GetState() == core::SegmentState::GROWING) return absl::OkStatus();
   return segment_store_->FlushSegment(id);
 }
 

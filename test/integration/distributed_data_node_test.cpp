@@ -612,6 +612,58 @@ TEST_CASE_FIXTURE(DistributedDataNodeTest, "Only a replica takes a new copy of a
   }
 }
 
+TEST_CASE_FIXTURE(DistributedDataNodeTest, "A copy of a sealed segment works like the original") {
+  proto::internal::NodeInfo node;
+  node.set_node_id(200);
+  node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+  node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
+  node.set_grpc_address(StartSecondDataNode());
+  node_registry_->UpdateNode(node);
+
+  auto type = core::IndexType::FLAT;
+  bool has_index = true;
+  SUBCASE("FLAT") {}
+  SUBCASE("AUTO") { type = core::IndexType::AUTO; }
+  SUBCASE("A type that needs more vectors") {
+    type = core::IndexType::IVF_PQ;
+    has_index = false;
+  }
+  constexpr size_t kVectors = 20;
+  constexpr core::Dimension kDimension = 8;
+  const auto collection = core::MakeCollectionId(7);
+  const auto id = core::ShardSegmentId(collection, 0);
+  const auto vectors = RandomVectors(kVectors, kDimension);
+  REQUIRE(
+      dn_segment_store_->CreateSegmentWithId(id, collection, kDimension, core::MetricType::L2, type)
+          .ok());
+  REQUIRE(dn_segment_store_->WriteVectors(id, vectors, SequentialIds(kVectors)).ok());
+  REQUIRE(dn_segment_store_
+              ->SealSegment(id, core::ResolveAutoIndexConfig(core::IndexType::AUTO, kVectors,
+                                                             kDimension, core::MetricType::L2))
+              .ok());
+
+  const auto status =
+      coordinator_->ReplicateSegmentData(id, core::MakeNodeId(100), core::MakeNodeId(200));
+  INFO(status.message());
+  REQUIRE(status.ok());
+
+  storage::SegmentManager restarted((dir_ / "data_node_2").string(), index_factory_.get());
+  REQUIRE(restarted.LoadAllSegments().ok());
+  for (storage::ISegmentStore* store :
+       {dn2_segment_store_.get(), static_cast<storage::ISegmentStore*>(&restarted)}) {
+    CAPTURE(store == &restarted);
+    const auto copy = store->GetSegment(id).value_or(nullptr);
+    REQUIRE_NE(copy, nullptr);
+    CHECK_EQ(copy->HasIndex(), has_index);
+    CHECK_NE(copy->GetState(), core::SegmentState::GROWING);
+    const auto found = store->SearchCollection(collection, vectors[4], 1);
+    INFO(found.status().message());
+    REQUIRE(found.ok());
+    REQUIRE_EQ(found->entries.size(), 1);
+    CHECK_EQ(core::ToUInt64(found->entries[0].id), 5);
+  }
+}
+
 TEST_CASE_FIXTURE(DistributedDataNodeTest, "A segment of several megabytes moves between nodes") {
   // 6 MB of vectors. The gRPC default allows 4 MB in one message.
   constexpr core::Dimension kDimension = 1024;

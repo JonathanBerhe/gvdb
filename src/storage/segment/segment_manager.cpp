@@ -26,14 +26,12 @@ namespace gvdb::storage {
 
 namespace {
 
-// The type, dimension and metric of the segment, with the default
-// parameters of the index type.
-core::IndexConfig DefaultIndexConfig(const Segment& segment) {
-  core::IndexConfig config;
-  config.index_type = segment.GetIndexType();
-  config.dimension = segment.GetDimension();
-  config.metric_type = segment.GetMetric();
-  return config;
+// The index of a sealed segment, with the default parameters of its type. A
+// segment of a collection with the type AUTO keeps that type, so its number
+// of vectors gives the type of the index, as in the seal.
+core::IndexConfig IndexConfigOf(const Segment& segment) {
+  return core::ResolveAutoIndexConfig(segment.GetIndexType(), segment.GetVectorCount(),
+                                      segment.GetDimension(), segment.GetMetric());
 }
 
 // Reads the index file of a segment into `index` and makes sure that the
@@ -246,7 +244,7 @@ absl::Status SegmentManager::SealSegment(core::SegmentId id,
   }
 
   // Seal segment (transfers ownership of index to segment)
-  return segment->Seal(index_result.value().release());
+  return segment->Seal(std::move(*index_result));
 }
 
 absl::Status SegmentManager::FlushSegment(core::SegmentId id) {
@@ -308,7 +306,7 @@ void SegmentManager::LoadSavedIndex(Segment& segment) {
   if (!index_factory_ || segment.GetVectorCount() == 0 || !std::filesystem::exists(path, ec)) {
     return;
   }
-  auto index = index_factory_->CreateIndex(DefaultIndexConfig(segment));
+  auto index = index_factory_->CreateIndex(IndexConfigOf(segment));
   auto status = index.ok() ? ReadIndexFile(path, segment, **index) : index.status();
   if (!status.ok()) {
     common::Logger::Instance().Warn("Cannot use the saved index of segment {}, building it: {}",
@@ -330,21 +328,12 @@ void SegmentManager::RebuildIndexIfMissing(Segment* segment) {
     return;
   }
 
-  auto index_result = index_factory_->CreateIndex(DefaultIndexConfig(*segment));
-  if (!index_result.ok()) {
-    common::Logger::Instance().Warn("Failed to create index for segment {}: {}",
-                                    core::ToUInt64(segment->GetId()),
-                                    index_result.status().message());
-    return;
-  }
-
-  // Seal rebuilds the index from the in-memory vectors. Temporarily set
-  // state to GROWING so Seal accepts it, then Seal restores SEALED.
-  segment->state_ = core::SegmentState::GROWING;
-  auto seal_status = segment->Seal(index_result.value().release());
-  if (!seal_status.ok()) {
-    common::Logger::Instance().Warn("Failed to rebuild index for segment {}: {}",
-                                    core::ToUInt64(segment->GetId()), seal_status.message());
+  auto index = index_factory_->CreateIndex(IndexConfigOf(*segment));
+  const auto status = index.ok() ? segment->BuildMissingIndex(std::move(*index)) : index.status();
+  if (!status.ok()) {
+    common::Logger::Instance().Warn(
+        "Cannot build the index of segment {}, so each search scans its {} vectors: {}",
+        core::ToUInt64(segment->GetId()), segment->GetVectorCount(), status.message());
   }
 }
 
@@ -456,8 +445,7 @@ absl::Status SegmentManager::ReplaceSegment(std::unique_ptr<Segment> copy,
   const auto collection_id = segment->GetCollectionId();
 
   // Segments arriving from restore staging (SegmentExporter::Import) or a
-  // sealed-layout deserialization carry vectors but no live index; without a
-  // rebuild every search against them fails with "has no index".
+  // sealed-layout deserialization carry vectors but no live index.
   RebuildIndexIfMissing(segment.get());
 
   // The log of a large segment takes time, so the store writes it without the
