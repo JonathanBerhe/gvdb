@@ -8,6 +8,8 @@
 #include <cstddef>
 #include <limits>
 
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "core/types.h"
 
 namespace gvdb::core {
@@ -59,8 +61,18 @@ struct IndexConfig {
   // General parameters
   bool use_gpu = false;  // Use GPU acceleration if available
 
-  // Validation
-  [[nodiscard]] bool IsValid() const { return dimension > 0; }
+  // INVALID_ARGUMENT when no index of this type can hold vectors of this
+  // dimension.
+  [[nodiscard]] absl::Status Validate() const {
+    if (dimension <= 0) return absl::InvalidArgumentError("The dimension must be positive");
+    // PQ cuts each vector into pq_m parts of the same length.
+    const int parts = ivf_params.pq_m;
+    if (index_type == IndexType::IVF_PQ && (parts <= 0 || dimension % parts != 0)) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "IVF_PQ needs a dimension that is a multiple of ", parts, ", got ", dimension));
+    }
+    return absl::OkStatus();
+  }
 };
 
 // ============================================================================

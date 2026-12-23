@@ -111,8 +111,13 @@ absl::StatusOr<std::unique_ptr<core::IVectorIndex>> IndexFactory::CreateIVFIndex
     return absl::InvalidArgumentError("nprobe must be positive");
   }
 
-  return std::make_unique<FaissIVFIndex>(dimension, metric, nlist, nprobe, quantization, pq_m,
-                                         pq_nbits);
+  // FAISS throws when it cannot use the parameters.
+  return ExecuteFaissOperationWithReturn<std::unique_ptr<core::IVectorIndex>>(
+      [&] {
+        return std::make_unique<FaissIVFIndex>(dimension, metric, nlist, nprobe, quantization, pq_m,
+                                               pq_nbits);
+      },
+      "CreateIVFIndex");
 }
 
 absl::StatusOr<std::unique_ptr<core::IVectorIndex>> IndexFactory::CreateTurboQuantIndex(
@@ -154,9 +159,7 @@ bool IndexFactory::IsGPUAvailable() {
 }
 
 absl::Status IndexFactory::ValidateConfig(const core::IndexConfig& config) {
-  if (!config.IsValid()) {
-    return absl::InvalidArgumentError("Invalid index configuration");
-  }
+  RETURN_IF_ERROR(config.Validate());
 
   if (config.use_gpu && !IsGPUAvailable()) {
     return absl::UnavailableError("GPU requested but not available");

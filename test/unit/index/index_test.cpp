@@ -337,6 +337,21 @@ TEST_CASE("IVFPQIndexTest - CreateAndVerifyType") {
   CHECK_EQ(index->GetMetricType(), core::MetricType::L2);
 }
 
+TEST_CASE("IVFPQIndexTest - A dimension that PQ cannot cut into equal parts is an error") {
+  core::IndexConfig config;
+  config.index_type = core::IndexType::IVF_PQ;
+  config.metric_type = core::MetricType::L2;
+  config.dimension = 100;
+  CHECK(absl::IsInvalidArgument(IndexFactory().CreateIndex(config).status()));
+  config.dimension = 104;
+  CHECK(IndexFactory().CreateIndex(config).ok());
+
+  // FAISS refuses it too, with an exception.
+  const auto index =
+      IndexFactory::CreateIVFIndex(100, core::MetricType::L2, 10, IVFQuantizationType::PQ);
+  CHECK(absl::IsInternal(index.status()));
+}
+
 TEST_CASE("IVFPQIndexTest - BuildAndSearch") {
   // Use dimension 16 (divisible by M=8)
   // Create index with 6 bits PQ (requires 39*64=2496 points vs 8 bits requiring 39*256=9984)
