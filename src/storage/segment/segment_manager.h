@@ -93,6 +93,9 @@ class SegmentManager : public ISegmentStore {
                                           const std::vector<core::Vector>& vectors,
                                           const std::vector<core::VectorId>& ids) override;
 
+  [[nodiscard]] absl::Status ChangeSegment(
+      core::SegmentId id, absl::FunctionRef<absl::Status(Segment&)> change) override;
+
   // ========== Active Segment Rotation ==========
 
   void SetSealCallback(SealCallback callback) override;

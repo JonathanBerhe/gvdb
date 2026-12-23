@@ -4,6 +4,8 @@
 // Segment searches: brute force, filtered, range and hybrid.
 
 #include <algorithm>
+#include <iterator>
+#include <limits>
 #include <mutex>
 #include <utility>
 #include "absl/functional/function_ref.h"
@@ -45,6 +47,20 @@ absl::StatusOr<core::SearchResult> SearchKeeping(
   }
 }
 
+bool IsNearer(const core::SearchResultEntry& a, const core::SearchResultEntry& b) {
+  return a.distance < b.distance;
+}
+
+// Adds the entries of `other` to `result` and keeps the nearest `count`. Both
+// have the nearest entry first.
+void Merge(core::SearchResult other, size_t count, core::SearchResult& result) {
+  const auto middle = static_cast<std::ptrdiff_t>(result.Size());
+  std::ranges::move(other.entries, std::back_inserter(result.entries));
+  std::ranges::inplace_merge(result.entries, result.entries.begin() + middle, IsNearer);
+  if (result.Size() > count) result.entries.resize(count);
+  result.ExpireAt(other.expires_at);
+}
+
 }  // namespace
 
 float Segment::ComputeDistance(const core::Vector& a, const core::Vector& b) const {
@@ -79,16 +95,13 @@ absl::StatusOr<core::SearchResult> Segment::BruteForceSearchUnlocked(const core:
 
   int64_t now = NowEpochSeconds();
   for (size_t i = 0; i < vectors_.size(); ++i) {
-    if (IsExpired(core::ToUInt64(vector_ids_[i]), now)) continue;
+    if (IsGone(vector_ids_[i], now)) continue;
     float distance = ComputeDistance(query, vectors_[i]);
     results.emplace_back(vector_ids_[i], distance);
   }
 
   int actual_k = std::min(k, static_cast<int>(results.size()));
-  std::partial_sort(results.begin(), results.begin() + actual_k, results.end(),
-                    [](const core::SearchResultEntry& a, const core::SearchResultEntry& b) {
-                      return a.distance < b.distance;
-                    });
+  std::partial_sort(results.begin(), results.begin() + actual_k, results.end(), IsNearer);
   results.resize(actual_k);
 
   core::SearchResult result;
@@ -108,15 +121,22 @@ absl::Status Segment::CheckQueryDimension(const core::Vector& query) const {
 absl::StatusOr<core::SearchResult> Segment::Search(const core::Vector& query, int k) const {
   RETURN_IF_ERROR(CheckQueryDimension(query));
   std::shared_lock lock(mutex_);
+  auto result = SearchBase(query, k);
+  if (!result.ok() || patch_ == nullptr) return result;
+  ASSIGN_OR_RETURN(auto patched, patch_->Search(query, k));
+  Merge(std::move(patched), static_cast<size_t>(std::max(k, 0)), *result);
+  return result;
+}
 
+absl::StatusOr<core::SearchResult> Segment::SearchBase(const core::Vector& query, int k) const {
   if (!index_) return BruteForceSearchUnlocked(query, k);
 
-  // Over-fetch to make up for the expired entries that the search drops.
+  // Over-fetch to make up for the entries that the search drops.
   const int64_t now = NowEpochSeconds();
   auto result = SearchKeeping(
       k, k * 2, static_cast<int>(index_->GetVectorCount()),
       [&](int fetch) { return index_->Search(query, fetch); },
-      [this, now](uint64_t id) { return !IsExpired(id, now); });
+      [this, now](uint64_t id) { return !IsGone(core::MakeVectorId(id), now); });
   if (result.ok()) SetExpiryUnlocked(*result);
   return result;
 }
@@ -127,7 +147,17 @@ absl::StatusOr<core::SearchResult> Segment::SearchRange(const core::Vector& quer
                                                         size_t max_results) const {
   RETURN_IF_ERROR(CheckQueryDimension(query));
   std::shared_lock lock(mutex_);
+  auto result = SearchBaseRange(query, radius);
+  const size_t count = max_results > 0 ? max_results : std::numeric_limits<size_t>::max();
+  if (result.Size() > count) result.entries.resize(count);
+  if (patch_ != nullptr) {
+    ASSIGN_OR_RETURN(auto patched, patch_->SearchRange(query, radius, max_results));
+    Merge(std::move(patched), count, result);
+  }
+  return result;
+}
 
+core::SearchResult Segment::SearchBaseRange(const core::Vector& query, float radius) const {
   core::SearchResult result;
 
   // Some index types have no range search.
@@ -142,16 +172,10 @@ absl::StatusOr<core::SearchResult> Segment::SearchRange(const core::Vector& quer
     }
   }
 
-  // Drop the expired vectors, then keep the nearest max_results entries,
-  // closest first.
   const int64_t now = NowEpochSeconds();
-  std::erase_if(result.entries, [this, now](const core::SearchResultEntry& e) {
-    return IsExpired(core::ToUInt64(e.id), now);
-  });
-  std::ranges::sort(result.entries,
-                    [](const auto& a, const auto& b) { return a.distance < b.distance; });
-  if (max_results > 0 && result.entries.size() > max_results) result.entries.resize(max_results);
-
+  std::erase_if(result.entries,
+                [this, now](const core::SearchResultEntry& e) { return IsGone(e.id, now); });
+  std::ranges::sort(result.entries, IsNearer);
   return result;
 }
 
@@ -159,25 +183,20 @@ absl::StatusOr<core::SearchResult> Segment::SearchRangeWithFilter(const core::Ve
                                                                   float radius,
                                                                   const core::FilterNode& filter,
                                                                   size_t max_results) const {
-  // Get range results first
-  auto range_result = SearchRange(query, radius, 0);  // No limit for pre-filter
-  if (!range_result.ok()) {
-    return range_result.status();
-  }
-
-  // Post-filter
+  RETURN_IF_ERROR(CheckQueryDimension(query));
   std::shared_lock lock(mutex_);
+  const size_t count = max_results > 0 ? max_results : std::numeric_limits<size_t>::max();
   core::SearchResult filtered;
-  for (const auto& entry : range_result->entries) {
+  for (const auto& entry : SearchBaseRange(query, radius).entries) {
+    if (filtered.Size() >= count) break;
     auto it = metadata_map_.find(core::ToUInt64(entry.id));
-    if (it != metadata_map_.end() && filter.Evaluate(it->second)) {
-      filtered.entries.push_back(entry);
-      if (max_results > 0 && filtered.entries.size() >= max_results) {
-        break;
-      }
-    }
+    if (it != metadata_map_.end() && filter.Evaluate(it->second)) filtered.entries.push_back(entry);
   }
-
+  if (patch_ != nullptr) {
+    ASSIGN_OR_RETURN(auto patched,
+                     patch_->SearchRangeWithFilter(query, radius, filter, max_results));
+    Merge(std::move(patched), count, filtered);
+  }
   return filtered;
 }
 
@@ -185,7 +204,15 @@ absl::StatusOr<core::SearchResult> Segment::SearchWithFilter(const core::Vector&
                                                              const core::FilterNode& filter) const {
   RETURN_IF_ERROR(CheckQueryDimension(query));
   std::shared_lock lock(mutex_);
+  auto result = SearchBaseWithFilter(query, k, filter);
+  if (!result.ok() || patch_ == nullptr) return result;
+  ASSIGN_OR_RETURN(auto patched, patch_->SearchWithFilter(query, k, filter));
+  Merge(std::move(patched), static_cast<size_t>(std::max(k, 0)), *result);
+  return result;
+}
 
+absl::StatusOr<core::SearchResult> Segment::SearchBaseWithFilter(
+    const core::Vector& query, int k, const core::FilterNode& filter) const {
   // Try to use scalar indexes to narrow the candidate set
   std::optional<VectorIdSet> indexed_candidates;
   if (scalar_indexes_.HasIndexes()) {
@@ -206,7 +233,7 @@ absl::StatusOr<core::SearchResult> Segment::SearchWithFilter(const core::Vector&
     for (size_t i = 0; i < vectors_.size(); ++i) {
       uint64_t id_uint = core::ToUInt64(vector_ids_[i]);
 
-      if (IsExpired(id_uint, now)) continue;
+      if (IsGone(vector_ids_[i], now)) continue;
 
       // Fast path: scalar index pre-filter
       if (indexed_candidates) {
@@ -230,9 +257,9 @@ absl::StatusOr<core::SearchResult> Segment::SearchWithFilter(const core::Vector&
       results.emplace_back(vector_ids_[i], distance);
     }
 
-    std::partial_sort(
-        results.begin(), results.begin() + std::min(k, static_cast<int>(results.size())),
-        results.end(), [](const auto& a, const auto& b) { return a.distance < b.distance; });
+    std::partial_sort(results.begin(),
+                      results.begin() + std::min(k, static_cast<int>(results.size())),
+                      results.end(), IsNearer);
 
     core::SearchResult result(k);
     for (int i = 0; i < std::min(k, static_cast<int>(results.size())); ++i) {
@@ -254,7 +281,7 @@ absl::StatusOr<core::SearchResult> Segment::SearchWithFilter(const core::Vector&
       k, k * 10, static_cast<int>(index_->GetVectorCount()),
       [&](int fetch) { return index_->Search(query, fetch); },
       [&](uint64_t id) {
-        if (IsExpired(id, now)) return false;
+        if (IsGone(core::MakeVectorId(id), now)) return false;
         // Fast path: check scalar index first
         if (indexed_candidates && !indexed_candidates->contains(id)) return false;
         // Full filter evaluation (for partial index coverage or unindexed predicates)
@@ -272,12 +299,23 @@ absl::StatusOr<core::HybridCandidates> Segment::SearchHybrid(const core::Vector*
                                                              const core::FilterNode* filter) const {
   if (dense_query != nullptr) RETURN_IF_ERROR(CheckQueryDimension(*dense_query));
   std::shared_lock lock(mutex_);
+  auto candidates = SearchBaseHybrid(dense_query, text_query, sparse_query, count, filter);
+  if (!candidates.ok() || patch_ == nullptr) return candidates;
+  ASSIGN_OR_RETURN(const auto patched,
+                   patch_->SearchHybrid(dense_query, text_query, sparse_query, count, filter));
+  candidates->Append(patched);
+  candidates->KeepBest(count);
+  return candidates;
+}
 
+absl::StatusOr<core::HybridCandidates> Segment::SearchBaseHybrid(
+    const core::Vector* dense_query, const TextQuery* text_query,
+    const core::SparseVector* sparse_query, size_t count, const core::FilterNode* filter) const {
   // A query searches further when the filter passes few of its first
   // candidates, so a selective filter still gets `count` of them.
   const int64_t now = NowEpochSeconds();
   const auto keep = [&](uint64_t id) {
-    if (IsExpired(id, now)) return false;
+    if (IsGone(core::MakeVectorId(id), now)) return false;
     if (!filter) return true;
     auto it = metadata_map_.find(id);
     return it != metadata_map_.end() && filter->Evaluate(it->second);

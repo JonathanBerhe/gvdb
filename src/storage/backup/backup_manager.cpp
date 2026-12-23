@@ -87,7 +87,23 @@ absl::StatusOr<BackupManager::ResolvedTarget> BackupManager::ResolveTarget(
   return absl::InvalidArgumentError("Unknown BackupTarget variant");
 }
 
-absl::StatusOr<BackupManager::ShardSegments> BackupManager::SnapshotGrowingSegments(
+absl::StatusOr<BackupManager::ChangingPart> BackupManager::CopyChangingPart(
+    const Segment& segment, const std::filesystem::path& folder) {
+  ChangingPart part{.vector_count = segment.GetVectorCount()};
+  const auto changes = folder / absl::StrCat("changes_", core::ToUInt64(segment.GetId()), ".log");
+  const auto copied = segment.CopyChanges(changes.string());
+  // The segment is growing, or the flush that follows its index build did not
+  // run yet.
+  if (absl::IsNotFound(copied.status())) {
+    ASSIGN_OR_RETURN(part.snapshot, SegmentExporter::Snapshot(segment, folder));
+    return part;
+  }
+  if (!copied.ok()) return copied.status();
+  if (*copied) part.changes = changes;
+  return part;
+}
+
+absl::StatusOr<BackupManager::ShardSegments> BackupManager::CopyChangingParts(
     core::CollectionId collection_id, core::ShardId shard_id, ISegmentStore& segment_store,
     const std::filesystem::path& folder) {
   const uint32_t shard = core::ToUInt16(shard_id);
@@ -95,15 +111,15 @@ absl::StatusOr<BackupManager::ShardSegments> BackupManager::SnapshotGrowingSegme
   ASSIGN_OR_RETURN(const auto pause, write_gate_.PauseWrites(shard, opts_.running_write_limit));
   for (const auto& summary : segment_store.ListSegments()) {
     if (summary.collection_id != collection_id || summary.shard_index != shard) continue;
-    if (!summary.growing) {
+    if (summary.only_remote) {
       segments.emplace(summary.segment_id, std::nullopt);
       continue;
     }
     const auto segment = segment_store.GetSegment(summary.segment_id);
     if (absl::IsNotFound(segment.status())) continue;
     if (!segment.ok()) return segment.status();
-    ASSIGN_OR_RETURN(auto snapshot, SegmentExporter::Snapshot(**segment, folder));
-    segments.emplace(summary.segment_id, std::move(snapshot));
+    ASSIGN_OR_RETURN(auto part, CopyChangingPart(**segment, folder));
+    segments.emplace(summary.segment_id, std::move(part));
   }
   return segments;
 }
@@ -142,20 +158,29 @@ absl::StatusOr<ShardBackupResult> BackupManager::RunShardBackup(
     std::error_code ec;
     std::filesystem::remove_all(folder, ec);
   };
+  std::error_code ec;
+  std::filesystem::create_directories(folder, ec);
+  if (ec) {
+    return absl::InternalError(
+        absl::StrCat("Cannot create the folder ", folder.string(), ": ", ec.message()));
+  }
   ASSIGN_OR_RETURN(auto segments,
-                   SnapshotGrowingSegments(collection_id, shard_id, *segment_store, folder));
+                   CopyChangingParts(collection_id, shard_id, *segment_store, folder));
 
-  for (auto& [segment_id, exported] : segments) {
+  for (auto& [segment_id, part] : segments) {
+    std::optional<SegmentExport> exported;
+    if (part) exported = std::move(part->snapshot);
     if (!exported) {
       const auto segment = segment_store->GetSegment(segment_id);
       if (absl::IsNotFound(segment.status())) continue;
       // A backup without the segment would look complete.
       if (!segment.ok()) return segment.status();
-      auto files = SegmentExporter::ExportFlushed(**segment, opts_.flushed_segments_root);
-      // The flush that follows the index build did not run yet.
-      if (absl::IsNotFound(files.status())) files = SegmentExporter::Snapshot(**segment, folder);
-      if (!files.ok()) return files.status();
-      exported = std::move(*files);
+      if (!part) {
+        ASSIGN_OR_RETURN(part, CopyChangingPart(**segment, folder));
+      }
+      ASSIGN_OR_RETURN(exported, SegmentExporter::ExportFlushed(
+                                     **segment, opts_.flushed_segments_root, part->changes));
+      exported->vector_count = part->vector_count;
     }
 
     const uint64_t id = core::ToUInt64(segment_id);

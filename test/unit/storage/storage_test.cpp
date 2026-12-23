@@ -8,7 +8,6 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
-#include <latch>
 #include <memory>
 #include <numbers>
 #include <ranges>
@@ -31,6 +30,7 @@
 #include "support/failing_index_factory.h"
 #include "support/temp_dir.h"
 #include "support/vectors.h"
+#include "support/waiting_index.h"
 
 namespace {
 
@@ -67,22 +67,6 @@ void SetExpiry(storage::Segment& segment, core::VectorId id, int64_t expiry) {
                              {{core::ToUInt64(id), expiry}})
               .ok());
 }
-
-// An index whose build waits until the test lets it go on.
-class WaitingIndex : public index::turboquant::TurboQuantIndex {
- public:
-  using TurboQuantIndex::TurboQuantIndex;
-
-  absl::Status Build(const std::vector<core::Vector>& vectors,
-                     const std::vector<core::VectorId>& ids) override {
-    started.count_down();
-    go_on.wait();
-    return TurboQuantIndex::Build(vectors, ids);
-  }
-
-  std::latch started{1};
-  std::latch go_on{1};
-};
 
 // Test fixture for storage tests
 class StorageTest {
@@ -190,7 +174,7 @@ TEST_CASE_FIXTURE(StorageTest, "Readers do not wait for an index build") {
     });
   };
 
-  auto owned = std::make_unique<WaitingIndex>(dimension_, metric_);
+  auto owned = std::make_unique<test::WaitingIndex>(dimension_, metric_);
   auto* index = owned.get();
   std::thread seal([&] { CHECK(segment.Seal(std::move(owned)).ok()); });
   index->started.wait();
@@ -199,11 +183,10 @@ TEST_CASE_FIXTURE(StorageTest, "Readers do not wait for an index build") {
   CHECK(finds_each_vector());
   CHECK_FALSE(segment.HasIndex());
   CHECK_EQ(segment.GetState(), core::SegmentState::SEALING);
-  // The build reads the vectors, so no write can change them.
+  // The build reads the vectors, so it takes no new ones.
   CHECK_FALSE(segment.CanAcceptWrites());
   CHECK(absl::IsFailedPrecondition(
       segment.AddVectors(CreateTestVectors(1), CreateTestVectorIds(1, 11))));
-  CHECK(absl::IsFailedPrecondition(segment.DeleteVectors({ids[0]}).status()));
   const auto bytes = segment.SerializeToBytes();
   REQUIRE(bytes.ok());
   const auto copy = storage::Segment::DeserializeFromBytes(*bytes);
@@ -917,32 +900,6 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentDeleteVectorsAllNotFound") {
   CHECK_EQ(segment.GetVectorCount(), 3);  // No vectors deleted
 }
 
-TEST_CASE_FIXTURE(StorageTest, "SegmentDeleteVectorsSealedState") {
-  auto segment_id = core::MakeSegmentId(1);
-  storage::Segment segment(segment_id, collection_id_, dimension_, metric_);
-
-  // Insert vectors
-  auto vectors = CreateTestVectors(3);
-  auto ids = CreateTestVectorIds(3);
-  REQUIRE(segment.AddVectors(vectors, ids).ok());
-
-  // Seal the segment
-  core::IndexConfig config;
-  config.index_type = core::IndexType::FLAT;
-  config.dimension = dimension_;
-  config.metric_type = metric_;
-
-  auto index_result = index_factory_->CreateIndex(config);
-  REQUIRE(index_result.ok());
-  REQUIRE(segment.Seal(std::move(*index_result)).ok());
-
-  // Try to delete from sealed segment - should fail
-  auto result = segment.DeleteVectors({ids[0]});
-
-  CHECK_FALSE(result.ok());
-  CHECK_EQ(result.status().code(), absl::StatusCode::kFailedPrecondition);
-}
-
 // ============================================================================
 // UpdateMetadata Tests
 // ============================================================================
@@ -1051,35 +1008,6 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentUpdateMetadataNotFound") {
 
   CHECK_FALSE(status.ok());
   CHECK_EQ(status.code(), absl::StatusCode::kNotFound);
-}
-
-TEST_CASE_FIXTURE(StorageTest, "SegmentUpdateMetadataSealedState") {
-  auto segment_id = core::MakeSegmentId(1);
-  storage::Segment segment(segment_id, collection_id_, dimension_, metric_);
-
-  // Insert vector
-  auto vectors = CreateTestVectors(1);
-  auto ids = CreateTestVectorIds(1);
-  REQUIRE(segment.AddVectors(vectors, ids).ok());
-
-  // Seal the segment
-  core::IndexConfig config;
-  config.index_type = core::IndexType::FLAT;
-  config.dimension = dimension_;
-  config.metric_type = metric_;
-
-  auto index_result = index_factory_->CreateIndex(config);
-  REQUIRE(index_result.ok());
-  REQUIRE(segment.Seal(std::move(*index_result)).ok());
-
-  // Try to update metadata in sealed segment
-  core::Metadata metadata;
-  metadata["price"] = core::MetadataValue(100.0);
-
-  auto status = segment.UpdateMetadata(ids[0], metadata, false);
-
-  CHECK_FALSE(status.ok());
-  CHECK_EQ(status.code(), absl::StatusCode::kFailedPrecondition);
 }
 
 // A filtered search on a growing segment takes its candidates from the scalar
@@ -1463,6 +1391,8 @@ TEST_CASE_FIXTURE(StorageTest, "A load reads the saved index and builds only a m
     REQUIRE(store.WriteVectors(id, CreateTestVectors(20), test::SequentialIds(20)).ok());
     REQUIRE(store.SealSegment(id, config).ok());
     REQUIRE(store.FlushSegment(id).ok());
+    // The index still has the vector that goes away.
+    REQUIRE(store.GetSegment(id).value()->DeleteVectors({core::MakeVectorId(1)}).ok());
   }
   REQUIRE_EQ(factory.builds, 1);
 
@@ -1481,6 +1411,7 @@ TEST_CASE_FIXTURE(StorageTest, "A load reads the saved index and builds only a m
     REQUIRE_NE(segment, nullptr);
     CHECK(segment->HasIndex());
     CHECK(segment->GetState() == core::SegmentState::SEALED);
+    CHECK_EQ(segment->GetVectorCount(), 19);
   }
 }
 
@@ -2520,7 +2451,7 @@ TEST_CASE_FIXTURE(RotationTest, "Two stores never give the same id to a new segm
 TEST_CASE_FIXTURE(RotationTest, "Only one write waits for the index build of a full segment") {
   const auto full = *manager_->CreateSegment(collection_id_, dimension_, metric_);
   REQUIRE(manager_->WriteVectors(full, MakeVectors(64), MakeIds(64)).ok());
-  auto owned = std::make_unique<WaitingIndex>(dimension_, metric_);
+  auto owned = std::make_unique<test::WaitingIndex>(dimension_, metric_);
   auto* index = owned.get();
   int seals = 0;
   manager_->SetSealCallback([&](core::SegmentId id, core::IndexType) {

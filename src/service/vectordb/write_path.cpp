@@ -366,8 +366,7 @@ grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
     }
   }
 
-  const std::scoped_lock lock(upsert_mutexes_[std::hash<std::string>{}(request.collection_name()) %
-                                              upsert_mutexes_.size()]);
+  const std::scoped_lock lock(ChangeMutex(request.collection_name()));
 
   auto segments_result = locator_.CollectionSegments(request.collection_name());
   if (!segments_result.ok()) {
@@ -392,15 +391,7 @@ grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
   }
   std::unordered_map<uint64_t, size_t> owners;
   for (size_t s = 0; s < segments.size() && !missing.empty(); ++s) {
-    const auto& segment = segments[s];
-    const auto held = segment->HeldIds(missing);
-    if (held.empty()) continue;
-    if (segment->GetState() != core::SegmentState::GROWING) {
-      return rpc::ToGrpcStatus(absl::FailedPreconditionError(
-          absl::StrCat("Cannot upsert vector ", core::ToUInt64(held.front()), ": segment ",
-                       core::ToUInt64(segment->GetId()), " holds it, and that segment is sealed")));
-    }
-    for (const auto& id : held) {
+    for (const auto& id : segments[s]->HeldIds(missing)) {
       owners[core::ToUInt64(id)] = s;
       missing.erase(core::ToUInt64(id));
     }
@@ -490,9 +481,10 @@ grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
 
   for (size_t s = 0; s < segments.size(); ++s) {
     if (updates[s].ids.empty()) continue;
-    if (auto status = write_batch(*segments[s], updates[s]); !status.ok()) {
-      return rpc::ToGrpcStatus(status);
-    }
+    const auto status = segment_store_->ChangeSegment(
+        segments[s]->GetId(),
+        [&](storage::Segment& segment) { return write_batch(segment, updates[s]); });
+    if (!status.ok()) return rpc::ToGrpcStatus(status);
   }
   for (const auto& new_batch : new_batches) {
     Batch batch;
@@ -508,6 +500,8 @@ grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
 }
 
 grpc::Status WritePath::Delete(const proto::DeleteRequest& request, DeleteOutcome* outcome) {
+  const std::scoped_lock lock(ChangeMutex(request.collection_name()));
+
   // A vector may live in any segment of the collection, so route each id to
   // the segment that actually holds it rather than the resolver's active one.
   auto segments_result = locator_.CollectionSegments(request.collection_name());
@@ -529,18 +523,17 @@ grpc::Status WritePath::Delete(const proto::DeleteRequest& request, DeleteOutcom
   for (const auto& segment : segments) {
     if (remaining.empty()) break;
 
-    // Only touch this segment for the ids it holds. Locating first keeps the
-    // segment's own state rule intact: an id that lives in a sealed segment
-    // routes here and DeleteVectors returns its FailedPrecondition error
-    // rather than being silently reported as not found.
+    // Only touch this segment for the ids it holds.
     auto present = segment->GetVectors(remaining, /*include_metadata=*/false);
     if (present.found_ids.empty()) continue;
 
-    auto result = segment->DeleteVectors(present.found_ids);
-    if (!result.ok()) {
-      return rpc::ToGrpcStatus(result.status());
-    }
-    deleted_count += result->deleted_count;
+    const auto status = segment_store_->ChangeSegment(
+        segment->GetId(), [&](storage::Segment& holder) -> absl::Status {
+          ASSIGN_OR_RETURN(const auto deleted, holder.DeleteVectors(present.found_ids));
+          deleted_count += deleted.deleted_count;
+          return absl::OkStatus();
+        });
+    if (!status.ok()) return rpc::ToGrpcStatus(status);
 
     std::unordered_set<uint64_t> just_deleted;
     just_deleted.reserve(present.found_ids.size());
@@ -564,6 +557,8 @@ grpc::Status WritePath::Delete(const proto::DeleteRequest& request, DeleteOutcom
 
 grpc::Status WritePath::UpdateMetadata(const proto::UpdateMetadataRequest& request,
                                        proto::UpdateMetadataResponse* response) {
+  const std::scoped_lock lock(ChangeMutex(request.collection_name()));
+
   auto segments_result = locator_.CollectionSegments(request.collection_name());
   if (!segments_result.ok()) {
     return rpc::ToGrpcStatus(segments_result.status());
@@ -577,11 +572,7 @@ grpc::Status WritePath::UpdateMetadata(const proto::UpdateMetadataRequest& reque
 
   auto vector_id = core::MakeVectorId(request.id());
 
-  // Find the segment that actually holds the id, then apply the update there.
-  // Locating first (state-independent) rather than trying each segment blindly
-  // keeps a sealed segment's own FailedPrecondition error attached to the
-  // segment that owns the id, and avoids a sealed segment that lacks the id
-  // masking a later growing segment that has it.
+  // Find the segment that holds the id, then apply the update there.
   std::shared_ptr<storage::Segment> owner;
   for (const auto& segment : segments) {
     auto present = segment->GetVectors({vector_id}, /*include_metadata=*/false);
@@ -600,7 +591,9 @@ grpc::Status WritePath::UpdateMetadata(const proto::UpdateMetadataRequest& reque
   }
 
   // A failed update changes nothing.
-  auto status = owner->UpdateMetadata(vector_id, *metadata_result, request.merge());
+  const auto status = segment_store_->ChangeSegment(owner->GetId(), [&](storage::Segment& segment) {
+    return segment.UpdateMetadata(vector_id, *metadata_result, request.merge());
+  });
   if (!status.ok()) {
     response->set_updated(false);
     response->set_message(std::string(status.message()));

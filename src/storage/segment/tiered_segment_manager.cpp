@@ -24,13 +24,15 @@ TieredSegmentManager::TieredSegmentManager(std::unique_ptr<SegmentManager> local
                                            std::unique_ptr<IObjectStore> object_store,
                                            std::unique_ptr<SegmentCache> cache, std::string prefix,
                                            int upload_threads,
-                                           std::chrono::milliseconds retry_base_delay)
+                                           std::chrono::milliseconds retry_base_delay,
+                                           std::chrono::milliseconds changes_upload_delay)
     : local_(std::move(local)),
       object_store_(std::move(object_store)),
       cache_(std::move(cache)),
       prefix_(std::move(prefix)),
       upload_pool_(std::make_unique<common::ThreadPool>(std::max(1, upload_threads))),
-      retry_base_delay_(retry_base_delay) {
+      retry_base_delay_(retry_base_delay),
+      changes_upload_delay_(changes_upload_delay) {
   retry_thread_ = std::thread([this]() { RetryLoop(); });
 }
 
@@ -110,7 +112,7 @@ absl::Status TieredSegmentManager::FlushSegment(core::SegmentId id) {
   RETURN_IF_ERROR(local_->FlushSegment(id));
 
   // 2. Async upload to object storage. A failed upload is not dropped: RunUpload
-  //    records it in failed_uploads_ and the retry thread re-drives it.
+  //    records it in waiting_uploads_ and the retry thread re-drives it.
   auto seg_id = id;
   {
     std::scoped_lock lock(upload_mutex_);
@@ -142,11 +144,11 @@ bool TieredSegmentManager::StopUploads(core::SegmentId id) {
   const auto seg_key = core::ToUInt64(id);
   std::unique_lock lock(upload_mutex_);
   dropping_.insert(seg_key);
-  const bool failed = failed_uploads_.erase(seg_key) > 0;
-  if (failed) UpdateFailedUploadsMetricLocked();
+  const bool waited = waiting_uploads_.erase(seg_key) > 0;
+  if (waited) UpdateFailedUploadsMetricLocked();
   const bool running = uploading_.contains(seg_key);
   upload_done_cv_.wait(lock, [&] { return !uploading_.contains(seg_key); });
-  return failed || running;
+  return waited || running;
 }
 
 void TieredSegmentManager::AllowUploads(core::SegmentId id) {
@@ -235,6 +237,22 @@ absl::Status TieredSegmentManager::WriteVectors(core::SegmentId segment_id,
                                                 const std::vector<core::Vector>& vectors,
                                                 const std::vector<core::VectorId>& ids) {
   return local_->WriteVectors(segment_id, vectors, ids);
+}
+
+absl::Status TieredSegmentManager::ChangeSegment(core::SegmentId id,
+                                                 absl::FunctionRef<absl::Status(Segment&)> change) {
+  while (true) {
+    // Loads a segment that is only in object storage.
+    RETURN_IF_ERROR(GetSegment(id).status());
+    // No eviction can drop the segment before UploadChanges.
+    const std::scoped_lock lock(FolderMutex(id));
+    const auto segment = local_->GetSegment(id);
+    // An eviction dropped it before the lock.
+    if (!segment.ok()) continue;
+    const auto status = local_->ChangeSegment(id, change);
+    UploadChanges(id, (*segment)->GetVersion());
+    return status;
+  }
 }
 
 // ============================================================================
@@ -341,7 +359,8 @@ std::vector<ISegmentStore::SegmentSummary> TieredSegmentManager::ListSegments() 
                          .shard_index = info.shard_index,
                          .vectors = info.vector_count,
                          .version = info.version,
-                         .first_version = info.first_version});
+                         .first_version = info.first_version,
+                         .only_remote = true});
   }
   return summaries;
 }

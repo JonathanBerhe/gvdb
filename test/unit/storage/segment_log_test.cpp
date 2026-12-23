@@ -610,7 +610,12 @@ TEST_CASE("A log does not grow without limit when the same vectors change") {
   constexpr core::Dimension kWide = 1024;
   constexpr uint64_t kVectors = 1000;
   constexpr uint64_t kRounds = 20;
-  const std::string log_path = (dir / "segment_1000/wal.log").string();
+  bool sealed = false;
+  bool flushed = false;
+  SUBCASE("a growing segment") {}
+  SUBCASE("a sealed segment that is not on the disk yet") { sealed = true; }
+  SUBCASE("a flushed segment") { sealed = flushed = true; }
+  const auto log_path = dir / "segment_1000" / (flushed ? "changes.log" : "wal.log");
 
   auto store = std::make_unique<SegmentManager>(dir.path().string(), &index_factory);
   REQUIRE(store
@@ -627,10 +632,19 @@ TEST_CASE("A log does not grow without limit when the same vectors change") {
     const core::Vector vector(std::vector<float>(kWide, static_cast<float>(round)));
     const std::vector<core::Vector> vectors(kVectors, vector);
     REQUIRE(store->GetSegment(kSegment).value()->UpsertVectors(vectors, ids, {}).ok());
+    if (sealed && round == 1) {
+      core::IndexConfig flat;
+      flat.index_type = core::IndexType::FLAT;
+      flat.dimension = kWide;
+      REQUIRE(store->SealSegment(kSegment, flat).ok());
+      if (flushed) REQUIRE(store->FlushSegment(kSegment).ok());
+      continue;
+    }
     CHECK_LT(fs::file_size(log_path), SegmentLog::kMinRewriteBytes + 2 * round_bytes);
   }
-  // The log was rewritten at round 17: one round, and then the last three.
-  CHECK_LT(fs::file_size(log_path), 6 * round_bytes);
+  // The log was rewritten when it had 17 rounds: one round, and then the last
+  // ones.
+  CHECK_LT(fs::file_size(log_path), 4 * round_bytes + round_bytes / 2);
 
   store = std::make_unique<SegmentManager>(dir.path().string(), &index_factory);
   REQUIRE(store->LoadAllSegments().ok());

@@ -97,7 +97,7 @@ The BM25 score of a document uses the word statistics of its segment, not of the
 
 Each segment keeps one BM25 index in memory for each `text_field` that a search named, and one index for its sparse vectors. The first search that needs an index builds it, so this search is slower than the next ones.
 
-Each write to a segment drops its indexes, and the next hybrid search builds them again. A sealed segment does not change, so it builds each index only once while it is loaded.
+Each write to a growing segment drops its indexes, and the next hybrid search builds them again. A sealed segment builds each index only once while it is loaded. After a change of a sealed segment, the next hybrid search builds only the index of its replaced vectors.
 
 ## Return shape
 

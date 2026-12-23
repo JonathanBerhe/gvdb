@@ -22,6 +22,7 @@ struct ManifestEntry {
   uint64_t vector_count = 0;
   uint64_t version = 0;        // Segment::GetVersion
   uint64_t first_version = 0;  // Segment::GetFirstVersion
+  uint64_t base_version = 0;   // Segment::GetBaseVersion
   uint64_t size_bytes = 0;
   std::string uploaded_at;  // ISO 8601
 };

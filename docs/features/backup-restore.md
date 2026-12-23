@@ -187,8 +187,9 @@ collection.
 - **Writes wait for a short time, one shard at a time.** The node waits for
   the running writes to the shard, and then copies the growing segments of
   the shard to `<data_dir>/tmp/backup`. New writes to the shard wait until
-  this copy is complete. Sealed segments never change, so the node uploads
-  them without a copy.
+  this copy is complete. The files of a flushed segment do not change, so the
+  node uploads them without a copy. It copies only the file with the later
+  changes of the segment.
 - **A long write can stop a backup.** If a write to the shard still runs
   after 20 seconds, the backup fails and writes continue. Start the backup
   again.

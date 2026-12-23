@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/function_ref.h"
 #include "core/filter.h"
@@ -39,6 +40,9 @@ class Segment;
 // ============================================================================
 // A segment represents a unit of data storage that goes through lifecycle:
 // GROWING -> SEALING -> SEALED -> (optionally) FLUSHED
+//
+// Only a GROWING segment takes new vectors. In every state, a client can
+// delete, replace and update the vectors that the segment has.
 //
 // Thread-safety: All operations are thread-safe using shared_mutex
 class Segment {
@@ -91,7 +95,7 @@ class Segment {
   // does not count. It reads the segment once for any number of ids.
   [[nodiscard]] std::vector<core::VectorId> HeldIds(const std::unordered_set<uint64_t>& ids) const;
 
-  // Delete vectors by ID (only valid for GROWING state)
+  // Delete vectors by ID
   struct DeleteVectorsResult {
     uint64_t deleted_count = 0;
     std::vector<core::VectorId> not_found_ids{};
@@ -99,7 +103,7 @@ class Segment {
   [[nodiscard]] absl::StatusOr<DeleteVectorsResult> DeleteVectors(
       const std::vector<core::VectorId>& ids);
 
-  // Update metadata for a vector (only valid for GROWING state)
+  // Update metadata for a vector
   [[nodiscard]] absl::Status UpdateMetadata(core::VectorId id, const core::Metadata& metadata,
                                             bool merge);
 
@@ -127,9 +131,9 @@ class Segment {
       const core::SparseVector* sparse_query, size_t count,
       const core::FilterNode* filter = nullptr) const;
 
-  // Upsert: insert or replace vector (only valid for GROWING state). A
-  // replaced vector loses its old metadata, sparse vector and expiry time, and
-  // takes the ones of the call.
+  // Upsert: insert or replace vector. A replaced vector loses its old
+  // metadata, sparse vector and expiry time, and takes the ones of the call.
+  // FailedPrecondition for a new vector when the state is not GROWING.
   struct UpsertResult {
     uint64_t inserted_count = 0;
     uint64_t updated_count = 0;
@@ -167,9 +171,9 @@ class Segment {
       const std::unordered_map<uint64_t, int64_t>& expiry_entries = {});
 
   // Seal the segment (transition from GROWING to SEALED)
-  // This builds the index and makes the segment immutable. The segment is
-  // SEALING during the build: it refuses changes, and each search scans the
-  // vectors. After an error the segment is GROWING again.
+  // This builds the index. The segment is SEALING during the build: it takes no
+  // new vectors, and each search scans the vectors. After an error the segment
+  // is GROWING again.
   [[nodiscard]] absl::Status Seal(std::unique_ptr<core::IVectorIndex> index);
 
   // Builds the index of a sealed segment that came without one, from another
@@ -180,7 +184,14 @@ class Segment {
   // Flush segment data to persistent storage: the index, a small text file
   // with the index type, and vectors.bin in the byte format of
   // SerializeToBytes (vectors, ids, metadata, sparse vectors, expiry times).
+  // They have the segment as the index build found it. The file changes.log has
+  // the later changes. A flushed segment without changes does not have it.
   [[nodiscard]] absl::Status Flush(const std::string& base_path);
+
+  // Writes a copy of changes.log to `path`, for a backup. False when the segment
+  // is flushed and has no changes, so there is no file. NotFound when the
+  // segment is not flushed.
+  [[nodiscard]] absl::StatusOr<bool> CopyChanges(const std::string& path) const;
 
   // Make a growing segment again from its log, <base_path>/segment_<id>/wal.log.
   // The segment keeps the log for its next changes.
@@ -193,7 +204,7 @@ class Segment {
 
   // ========== Serialization for Replication and Flush ==========
 
-  // Serialize segment data to bytes (for network transfer)
+  // Serialize segment data to bytes (for network transfer), with all changes
   [[nodiscard]] absl::StatusOr<std::string> SerializeToBytes() const;
 
   // Deserialize segment data from bytes and create segment
@@ -232,6 +243,9 @@ class Segment {
   [[nodiscard]] core::MetricType GetMetric() const { return metric_; }
   [[nodiscard]] core::IndexType GetIndexType() const { return index_type_; }
   [[nodiscard]] size_t GetVectorCount() const { return vector_count_.load(); }
+  // The number of vectors that an index of this segment has. It counts the
+  // vectors that a change deleted or replaced after the seal.
+  [[nodiscard]] size_t GetIndexedCount() const;
   // A number that each change of the content replaces with a greater one. A
   // copy of the segment has the same version, so two copies with the same
   // version have the same content, and the copy with the greater version has
@@ -241,6 +255,9 @@ class Segment {
   // The version of the first change. It stays the same in each copy. A segment
   // has no data from before it.
   [[nodiscard]] uint64_t GetFirstVersion() const { return first_version_.load(); }
+  // The version of a sealed segment at its seal. The files of a flush have this
+  // version, apart from changes.log.
+  [[nodiscard]] uint64_t GetBaseVersion() const { return base_version_.load(); }
   // The version of a change at the time `now`, after the version `version`.
   static uint64_t NextVersion(uint64_t version, std::chrono::system_clock::time_point now);
   // The lowest version of a change at the time `time`.
@@ -276,27 +293,47 @@ class Segment {
   friend class SegmentManager;
 
  private:
-  // Writes the byte format of SerializeToBytes to `out`. The caller holds
-  // mutex_.
-  void WriteBytes(std::ostream& out) const;
+  // What a file or a copy of a segment has.
+  enum class Content : uint8_t {
+    kAll,      // the segment with all changes
+    kBase,     // a sealed segment without the changes after its seal
+    kChanges,  // only these changes
+  };
+
+  // Writes the byte format of SerializeToBytes to `out`, with kAll or kBase.
+  // The caller holds mutex_, or the content is kBase.
+  void WriteBytes(std::ostream& out, Content content) const;
 
   // Makes a log at `path` with the content of the segment. From then on, each
   // change goes to the log before it goes to memory, and a change that the
   // log cannot take is not made.
   [[nodiscard]] absl::Status StartLog(const std::string& path);
+  // `content` is kAll or kChanges.
   [[nodiscard]] absl::StatusOr<std::shared_ptr<SegmentLog>> WriteLogUnlocked(
-      const std::string& path) const;
+      const std::string& path, Content content) const;
+
+  // Gives the vectors of the segment without the ones in patch_ to `visit`, in
+  // changes of this kind and of at most 1024 vectors. The caller holds the lock.
+  [[nodiscard]] absl::Status VisitVectorsUnlocked(
+      SegmentChangeKind kind, absl::FunctionRef<absl::Status(SegmentChange)> visit) const;
+
+  // Reads changes.log in the folder of a flushed segment.
+  [[nodiscard]] absl::Status LoadChanges();
 
   // The log, or null for a segment without one.
   [[nodiscard]] std::shared_ptr<SegmentLog> GetLog() const;
 
-  // Deletes the log file. The segment is flushed or dropped.
+  // Deletes the log of a segment that is not flushed, because the segment is
+  // dropped. From then on, the segment does not use its files.
   void DeleteLog();
 
-  // A copy that replaces this segment gives its own log the path of this one.
-  // No write uses the path while `take_path` runs, and none does after it. If
-  // it fails, this segment keeps its log.
-  [[nodiscard]] absl::Status HandOverLog(absl::FunctionRef<absl::Status()> take_path);
+  // From now on, the segment does not use its files. They stay on the disk.
+  void ForgetFiles();
+
+  // A copy that replaces this segment takes the folder of this one. No write
+  // uses the folder while `take_folder` runs, and none does after it. If it
+  // fails, this segment keeps its files.
+  [[nodiscard]] absl::Status HandOverFolder(absl::FunctionRef<absl::Status()> take_folder);
 
   // Segment identification
   core::SegmentId id_;
@@ -314,16 +351,28 @@ class Segment {
   // Changes only under the lock.
   std::atomic<core::SegmentState> state_{core::SegmentState::GROWING};
 
-  // Vector storage (for GROWING state)
+  // Vector storage. When the segment is not GROWING, these vectors, the maps
+  // with their metadata, sparse vectors and expiry times, and the index are
+  // the base of the segment. The base never changes, so an index build and a
+  // flush read it without the lock. The later changes are in hidden_ and patch_.
   std::vector<core::Vector> vectors_;
   std::vector<core::VectorId> vector_ids_;
   // Where the vectors of an id are in vectors_. Inserts can store an id more
   // than once.
   absl::flat_hash_map<core::VectorId, absl::InlinedVector<size_t, 1>> positions_;
-  // The size of vectors_. Every change of vectors_ updates it.
+  // The vectors of the base that a change deleted or replaced.
+  absl::flat_hash_set<core::VectorId> hidden_;
+  // The number of vectors that hidden_ hides.
+  size_t hidden_count_{0};
+  // The new values of replaced vectors, as a growing segment without a log.
+  // Null before the first one.
+  std::unique_ptr<Segment> patch_;
+
+  // The number of vectors, without the hidden ones. Every change updates it.
   std::atomic<size_t> vector_count_{0};
   std::atomic<uint64_t> version_{0};
   std::atomic<uint64_t> first_version_{0};
+  std::atomic<uint64_t> base_version_{0};
   size_t memory_usage_{0};
   size_t max_segment_size_;
 
@@ -344,9 +393,12 @@ class Segment {
   // Scalar indexes on metadata fields (built incrementally + during seal)
   ScalarIndexSet scalar_indexes_;
 
-  // The changes on disk while the segment grows. Null for a segment that is
-  // not in a store that keeps logs, and for a flushed segment.
+  // The changes on disk: all of them before the flush, and then the ones after
+  // the seal. Null for a segment that is not in a store that keeps logs, and for
+  // a flushed segment without changes.
   std::shared_ptr<SegmentLog> log_;
+  // The folder with the files of a flushed segment, or empty.
+  std::string flushed_folder_;
 
   // Helper methods
   [[nodiscard]] bool IsFull() const;
@@ -361,15 +413,25 @@ class Segment {
   // A load refuses metadata that is not valid, so no write can accept it.
   [[nodiscard]] static absl::Status ValidateMetadataList(std::span<const core::Metadata> metadata);
 
-  // Every change of a growing segment has three steps: make sure that the
-  // change is possible, write it to the log, apply it in memory. The caller
-  // of these functions holds unique_lock.
+  // This segment or patch_, the one that has the current value of the id. Null
+  // when the segment does not have the id. The caller holds the lock.
+  [[nodiscard]] const Segment* PartWithUnlocked(core::VectorId id) const;
+
+  // Every change of a segment has three steps: make sure that the change is
+  // possible, write it to the log, apply it in memory. The caller of these
+  // functions holds unique_lock.
   //
   // CommitUnlocked does the last two steps, and it gives a change without a
   // version a new one. ApplyUnlocked only does the last step, and it cannot
   // fail, so a load from the log uses it too.
   [[nodiscard]] absl::Status CommitUnlocked(SegmentChange change);
   void ApplyUnlocked(const SegmentChange& change);
+  // The last step for a segment that is not GROWING. The change deletes or
+  // replaces vectors.
+  void PatchUnlocked(const SegmentChange& change);
+  // Moves the changes in hidden_ and patch_ to the vectors, because the segment
+  // is GROWING again.
+  void MergePatchUnlocked();
   void InsertUnlocked(const SegmentChange& change);
   void RemoveUnlocked(std::span<const core::VectorId> ids);
 
@@ -394,6 +456,21 @@ class Segment {
   // InvalidArgument when `query` has another dimension than the segment. A
   // search checks it first: an index reads as many values as its dimension.
   [[nodiscard]] absl::Status CheckQueryDimension(const core::Vector& query) const;
+
+  // The searches without the values in patch_. The caller holds the lock.
+  [[nodiscard]] absl::StatusOr<core::SearchResult> SearchBase(const core::Vector& query,
+                                                              int k) const;
+  [[nodiscard]] absl::StatusOr<core::SearchResult> SearchBaseWithFilter(
+      const core::Vector& query, int k, const core::FilterNode& filter) const;
+  [[nodiscard]] core::SearchResult SearchBaseRange(const core::Vector& query, float radius) const;
+  [[nodiscard]] absl::StatusOr<core::HybridCandidates> SearchBaseHybrid(
+      const core::Vector* dense_query, const TextQuery* text_query,
+      const core::SparseVector* sparse_query, size_t count, const core::FilterNode* filter) const;
+
+  // Whether no search finds this vector of the base.
+  [[nodiscard]] bool IsGone(core::VectorId id, int64_t now) const {
+    return (!hidden_.empty() && hidden_.contains(id)) || IsExpired(core::ToUInt64(id), now);
+  }
 
   // Compute distance between two vectors using the segment's metric
   [[nodiscard]] float ComputeDistance(const core::Vector& a, const core::Vector& b) const;
