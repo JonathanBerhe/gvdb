@@ -147,6 +147,28 @@ std::unique_ptr<proto::VectorDBService::Stub> ClusterClient(const std::string& a
   return proto::VectorDBService::NewStub(ClusterTls()->MakeChannel(address));
 }
 
+// The paths of the five programs.
+const std::vector<std::string> kPrograms = {GVDB_SINGLE_NODE_BIN, GVDB_COORDINATOR_BIN,
+                                            GVDB_DATA_NODE_BIN, GVDB_QUERY_NODE_BIN,
+                                            GVDB_PROXY_BIN};
+
+// True when a TCP connection to `port` on this machine succeeds within 30 s.
+bool Accepts(int port) {
+  return WaitFor(
+      [&] {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        REQUIRE(fd >= 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        const bool connected = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
+        ::close(fd);
+        return connected;
+      },
+      seconds(30), std::chrono::milliseconds(100));
+}
+
 // The API key of the admin role in WriteClusterConfig.
 constexpr char kAdminKey[] = "programs-test-admin-key";
 
@@ -295,8 +317,7 @@ TEST_CASE(
     "Every server program exits with 0 after --help and with 1 after an unknown flag or a bad "
     "value") {
   ScopedTempDir dir("gvdb_programs");
-  for (const std::string path : {GVDB_SINGLE_NODE_BIN, GVDB_COORDINATOR_BIN, GVDB_DATA_NODE_BIN,
-                                 GVDB_QUERY_NODE_BIN, GVDB_PROXY_BIN}) {
+  for (const auto& path : kPrograms) {
     CAPTURE(path);
     Program help(path, {"--help"}, dir / "help.log");
     CHECK_EQ(help.Wait(), 0);
@@ -322,8 +343,7 @@ TEST_CASE("Every server program with --config exits with 1 when the file does no
     std::ofstream out(config);
     out << "server: [not closed\n";
   }
-  for (const std::string path : {GVDB_SINGLE_NODE_BIN, GVDB_COORDINATOR_BIN, GVDB_DATA_NODE_BIN,
-                                 GVDB_QUERY_NODE_BIN, GVDB_PROXY_BIN}) {
+  for (const auto& path : kPrograms) {
     CAPTURE(path);
     std::vector<std::string> args = {"--config", config.string(), "--data-dir",
                                      (dir.path() / "data").string()};
@@ -457,6 +477,80 @@ TEST_CASE("The single node with tiered storage keeps its vectors over a SIGTERM 
   auto client = Client(LocalAddress(port));
   INFO("single node log:\n" << single_node.Log());
   CHECK_EQ(Search(*client, "smoke"), std::vector<uint64_t>{1, 3, 4, 5});
+}
+
+TEST_CASE("The single node takes its address and its metrics port from the configuration") {
+  ScopedTempDir dir("gvdb_single_node_config");
+  const int port = FreePort();
+  const int metrics_port = FreePort();
+  const auto config_file = dir / "gvdb.yaml";
+  std::ofstream(config_file) << "server:\n"
+                             << "  bind_address: 127.0.0.1\n"
+                             << "  grpc_port: " << port << "\n"
+                             << "  metrics_port: " << metrics_port << "\n"
+                             << "storage:\n"
+                             << "  data_dir: " << (dir / "data").string() << "\n";
+  Program single_node(GVDB_SINGLE_NODE_BIN, {"--config", config_file.string()},
+                      dir / "single_node.log");
+  INFO("single node log:\n" << single_node.Log());
+  CHECK(Serves(LocalAddress(port)));
+  CHECK(Accepts(metrics_port));
+  CHECK(single_node.Log().contains("gRPC Service: " + LocalAddress(port)));
+}
+
+TEST_CASE("The coordinator uses the Raft timeouts of its configuration") {
+  ScopedTempDir dir("gvdb_coordinator_raft");
+  const auto config_file = WriteClusterConfig(dir);
+  std::ofstream(config_file, std::ios::app) << "consensus:\n"
+                                            << "  election_timeout_ms: 700\n"
+                                            << "  heartbeat_interval_ms: 300\n";
+  const std::string raft_address = LocalAddress(FreePort());
+  Program coordinator(GVDB_COORDINATOR_BIN,
+                      {"--config", config_file.string(), "--data-dir", (dir / "data").string(),
+                       "--bind-address", LocalAddress(FreePort()), "--raft-address", raft_address,
+                       "--raft-peers", "1:" + raft_address},
+                      dir / "coordinator.log");
+  CHECK(WaitFor(
+      [&] {
+        return coordinator.Log().contains("election_timeout_ms=700, heartbeat_interval_ms=300");
+      },
+      seconds(30), std::chrono::milliseconds(50)));
+  INFO("coordinator log:\n" << coordinator.Log());
+}
+
+// The console and the log file of each program follow the logging block.
+TEST_CASE("Every server program uses the logging block of its configuration") {
+  ScopedTempDir dir("gvdb_programs_logging");
+  const auto& files = ClusterTlsFiles();
+  for (const auto& path : kPrograms) {
+    CAPTURE(path);
+    const std::string name = std::filesystem::path(path).filename().string();
+    const auto log_file = dir / (name + "-configured.log");
+    const auto config_file = dir / (name + ".yaml");
+    std::ofstream(config_file) << "logging:\n"
+                               << "  console_enabled: false\n"
+                               << "  file_path: " << log_file.string() << "\n"
+                               << "cluster:\n"
+                               << "  internal_tls:\n"
+                               << "    ca_cert_path: " << files.ca_cert_path << "\n"
+                               << "    cert_path: " << files.cert_path << "\n"
+                               << "    key_path: " << files.key_path << "\n";
+    std::vector<std::string> args = {"--config", config_file.string(), "--data-dir",
+                                     (dir / name).string()};
+    if (path == GVDB_SINGLE_NODE_BIN) {
+      args.insert(args.end(), {"--port", std::to_string(FreePort())});
+    } else {
+      args.insert(args.end(), {"--bind-address", LocalAddress(FreePort())});
+    }
+    if (path == GVDB_PROXY_BIN) args.insert(args.end(), {"--coordinators", "127.0.0.1:1"});
+    Program program(path, args, dir / (name + "-console.log"));
+    // The banner is not a log line, so it is on the console.
+    CHECK(WaitFor([&] { return program.Log().contains("Press Ctrl+C"); }, seconds(30),
+                  std::chrono::milliseconds(50)));
+    INFO("console:\n" << program.Log());
+    CHECK(std::filesystem::exists(log_file));
+    CHECK_FALSE(program.Log().contains("[info]"));
+  }
 }
 
 // The proxy sends writes to the data nodes and reads to the query nodes,

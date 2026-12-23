@@ -7,12 +7,13 @@
 
 namespace gvdb::rpc {
 
-// The largest gRPC message that a GVDB server or an internal channel accepts.
-// The gRPC default for a received message is 4 MB.
+// The largest gRPC message that an internal channel accepts. The gRPC default
+// is 4 MB. The limit of a server is server.max_message_size_mb.
 inline constexpr int kMaxMessageBytes = 256 * 1024 * 1024;
 
 // A segment can be larger than one message, so it travels as a stream of
-// SegmentPart messages with at most this many bytes of data each.
-inline constexpr std::size_t kSegmentPartBytes = std::size_t{1024} * 1024;
+// SegmentPart messages with at most this many bytes of data each. A server can
+// have a message limit of 1 MB, so a part is smaller than that.
+inline constexpr std::size_t kSegmentPartBytes = std::size_t{512} * 1024;
 
 }  // namespace gvdb::rpc

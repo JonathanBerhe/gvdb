@@ -48,11 +48,8 @@ server:
         collections: ["*"]
 consensus:
   node_id: 1
-  single_node_mode: true
 logging:
   level: info
-index:
-  default_index_type: flat
 """
 
 

@@ -76,31 +76,15 @@ spec:
               config:
                 description: config is the server-side GVDB configuration file contents.
                 properties:
-                  index:
-                    description: IndexConfig mirrors the `index:` section of the ConfigMap.
-                    properties:
-                      defaultIndexType:
-                        default: HNSW
-                        type: string
-                      hnswEfConstruction:
-                        default: 200
-                        format: int32
-                        type: integer
-                      hnswEfSearch:
-                        default: 100
-                        format: int32
-                        type: integer
-                      hnswM:
-                        default: 16
-                        format: int32
-                        type: integer
-                    type: object
                   logging:
                     description: LoggingConfig mirrors the `logging:` section of the
                       ConfigMap.
                     properties:
                       consoleEnabled:
                         default: true
+                        description: |-
+                          consoleEnabled writes the log to the console, where kubectl logs reads
+                          it. A pointer, because false differs from a field that is not set.
                         type: boolean
                       fileEnabled:
                         default: false
@@ -132,19 +116,8 @@ spec:
                     description: StorageConfig mirrors the `storage:` section of the
                       ConfigMap.
                     properties:
-                      compactionThreads:
-                        default: 2
-                        format: int32
-                        type: integer
-                      enableCompression:
-                        default: true
-                        type: boolean
                       segmentMaxSizeMb:
                         default: 512
-                        format: int32
-                        type: integer
-                      walBufferSizeMb:
-                        default: 64
                         format: int32
                         type: integer
                     type: object

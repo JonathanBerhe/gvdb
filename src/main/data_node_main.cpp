@@ -46,12 +46,12 @@ struct Args {
 
 absl::Status Run(const Args& args) {
   server::InstallSignalHandlers();
-  server::StartLogging(args.data_dir, "data_node.log");
+  ASSIGN_OR_RETURN(const config::GVDBConfig config, server::LoadConfig(args.config_file));
+  server::StartLogging(config.logging, args.data_dir, "data_node.log");
   common::Logger::Instance().Info("Starting GVDB Data Node (ID: {})", args.node_id);
   const int metrics_port = 9100 + (args.node_id - 100);
   server::StartMetricsServer(metrics_port);
 
-  ASSIGN_OR_RETURN(const config::GVDBConfig config, server::LoadConfig(args.config_file));
   ASSIGN_OR_RETURN(auto internal_tls, server::LoadInternalTls(config.cluster.internal_tls));
   const bool in_cluster = !args.coordinators.empty();
 
@@ -102,7 +102,8 @@ absl::Status Run(const Args& args) {
   server::AddAuditInterceptor(config.logging.audit, interceptors);
   ASSIGN_OR_RETURN(
       auto grpc_server,
-      server::StartGrpcServer(args.bind_address, {internal_service.get(), vectordb_service.get()},
+      server::StartGrpcServer(args.bind_address, config.server,
+                              {internal_service.get(), vectordb_service.get()},
                               internal_tls->ServerCredentials(), std::move(interceptors)));
 
   server::BackgroundThreads background(server::ShutdownFlag());

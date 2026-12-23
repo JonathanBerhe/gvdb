@@ -223,6 +223,17 @@ TEST_CASE("RaftNode Start fails when coordinator gRPC peers are set without a pe
   CHECK_FALSE((*node)->IsRunning());
 }
 
+TEST_CASE("RaftNode::Create refuses an election timeout that is not above the heartbeat interval") {
+  const RaftTls tls = cluster::MakeRaftTls(gvdb::test::ClusterTls());
+  RaftConfig config;
+  config.node_id = 1;
+  CHECK(RaftNode::Create(config, tls).ok());
+  config.heartbeat_interval_ms = config.election_timeout_ms;
+  CHECK_EQ(RaftNode::Create(config, tls).status().code(), absl::StatusCode::kInvalidArgument);
+  config.heartbeat_interval_ms = 0;
+  CHECK_EQ(RaftNode::Create(config, tls).status().code(), absl::StatusCode::kInvalidArgument);
+}
+
 TEST_CASE("RaftNode::Create refuses a node without TLS or without an id") {
   const RaftTls tls = cluster::MakeRaftTls(gvdb::test::ClusterTls());
   RaftConfig config;

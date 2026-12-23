@@ -8,7 +8,7 @@ Each program has a `/metrics` endpoint on its own port:
 
 | Program | Port | Notes |
 |----------|------|-------|
-| single node | `9090` | |
+| single node | `9090` | Change it with `server.metrics_port` in the configuration file |
 | coordinator | `9090 + node_id` (e.g. `9091` for `node_id=1`) | Per-replica; HA Raft cluster has one port per coordinator |
 | proxy | `9050` | Fixed |
 | data-node | `9100 + (node_id - 100)` (e.g. `9101` for `node_id=101`) | Per-replica |

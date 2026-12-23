@@ -58,6 +58,24 @@ namespace {
 using gvdb::test::ScopedTempDir;
 using gvdb::test::WaitFor;
 
+// Returns a TCP socket that is bound to `port` on every IPv4 address, or -1.
+// With port 0, the operating system picks the port.
+int BindSocket(int port) {
+  const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) return -1;
+  const int on = 1;
+  ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  addr.sin_port = htons(static_cast<uint16_t>(port));
+  if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    return -1;
+  }
+  return fd;
+}
+
 // Returns `count` distinct TCP ports that are free on every IPv4 address
 // when the function returns. The operating system picks them (bind to port
 // 0), so two test processes that run at the same time get different ports.
@@ -73,18 +91,12 @@ std::vector<int> PickFreePorts(size_t count) {
   std::vector<int> fds;
   std::vector<int> ports;
   while (ports.size() < count) {
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    const int fd = BindSocket(0);
     if (fd < 0) break;
     fds.push_back(fd);
     sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = 0;
     socklen_t len = sizeof(addr);
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
-      break;
-    }
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) break;
     ports.push_back(ntohs(addr.sin_port));
   }
   // Each socket stays open until all ports are picked, so the ports differ.
@@ -121,6 +133,7 @@ struct ClusterLayout {
   std::vector<std::string> coordinator_grpc_peers;  // "host:port"
   std::vector<int> raft_ports;                      // [node_id - 1]
   std::vector<int> grpc_ports;                      // [node_id - 1]
+  int heartbeat_interval_ms = 100;
 };
 
 ClusterLayout MakeLayout(int count) {
@@ -158,6 +171,8 @@ std::unique_ptr<TestCoordinator> StartCoordinator(
   cfg.peers = layout.raft_peers;
   cfg.coordinator_grpc_peers = layout.coordinator_grpc_peers;
   cfg.data_dir = c->data_dir.string();
+  cfg.heartbeat_interval_ms = layout.heartbeat_interval_ms;
+  cfg.election_timeout_ms = 2 * layout.heartbeat_interval_ms;
 
   auto created = RaftNode::Create(cfg, cluster::MakeRaftTls(tls),
                                   std::make_shared<cluster::GrpcRaftPeerClient>(tls));
@@ -812,6 +827,32 @@ TEST_CASE_FIXTURE(RaftAutoJoinFixture, "GhostPeerCleanupAfterHardKill") {
 
   // And the existing leader stays leader (no election churn induced).
   CHECK(leader->raft->IsLeader());
+}
+
+TEST_CASE_FIXTURE(RaftAutoJoinFixture,
+                  "A node that does not answer leaves a group with a slow heartbeat") {
+  auto layout = MakeLayout(/*count=*/3);
+  layout.heartbeat_interval_ms = 600;
+  StartAll(layout);
+  // The leader has no open change of the group after this write.
+  WriteDocument("before");
+  auto* leader = AgreedLeader(coords_);
+  REQUIRE(leader != nullptr);
+  auto& silent = coords_[leader->node_id == 1 ? 1 : 0];
+  const int silent_id = silent->node_id;
+  ShutdownCoordinator(silent.get());
+  // Takes connections and never answers. Without it, the connection fails, and
+  // the leader does not wait for the node.
+  const int listener = BindSocket(silent->raft_port);
+  REQUIRE(listener >= 0);
+  REQUIRE(::listen(listener, 16) == 0);
+
+  // The first answer counts, because a caller sees an error otherwise.
+  const auto status = leader->raft->RemovePeer(silent_id);
+  ::close(listener);
+  INFO(status.ToString());
+  CHECK(status.ok());
+  CHECK_FALSE(leader->raft->HasMember(silent_id));
 }
 
 TEST_CASE_FIXTURE(RaftAutoJoinFixture, "TransferLeadershipBeforeScaleDown") {

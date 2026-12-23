@@ -58,15 +58,14 @@ struct Args {
 
 absl::Status Run(const Args& args) {
   server::InstallSignalHandlers();
-  server::StartLogging(args.data_dir, "coordinator.log");
+  ASSIGN_OR_RETURN(const config::GVDBConfig config, server::LoadConfig(args.config_file));
+  server::StartLogging(config.logging, args.data_dir, "coordinator.log");
   common::Logger::Instance().Info("Starting GVDB Coordinator Node");
   common::Logger::Instance().Info("  Node ID: {}, declared Raft peers: {}", args.node_id,
                                   args.raft_peers.size());
   const int metrics_port = 9090 + args.node_id;
   server::StartMetricsServer(metrics_port);
 
-  // A configuration that does not load stops the program before Raft starts.
-  ASSIGN_OR_RETURN(const config::GVDBConfig config, server::LoadConfig(args.config_file));
   ASSIGN_OR_RETURN(auto internal_tls, server::LoadInternalTls(config.cluster.internal_tls));
   // Clients reach a cluster through the proxy, which checks their API keys.
   // The coordinator serves only the other cluster processes, with the mutual
@@ -89,6 +88,8 @@ absl::Status Run(const Args& args) {
   raft_config.peers = args.raft_peers;
   raft_config.coordinator_grpc_peers = args.coordinator_grpc_peers;
   raft_config.data_dir = args.data_dir + "/raft";
+  raft_config.election_timeout_ms = config.consensus.election_timeout_ms;
+  raft_config.heartbeat_interval_ms = config.consensus.heartbeat_interval_ms;
   ASSIGN_OR_RETURN(const std::shared_ptr<consensus::RaftNode> raft_node,
                    server::StartRaft(raft_config, internal_tls));
   server::WaitForLeaderElection(*raft_node, std::chrono::seconds(60));
@@ -163,7 +164,8 @@ absl::Status Run(const Args& args) {
   grpc::EnableDefaultHealthCheckService(true);
   ASSIGN_OR_RETURN(
       auto grpc_server,
-      server::StartGrpcServer(args.bind_address, {internal_service.get(), vectordb_service.get()},
+      server::StartGrpcServer(args.bind_address, config.server,
+                              {internal_service.get(), vectordb_service.get()},
                               internal_tls->ServerCredentials(), std::move(interceptors)));
 
   server::PrintBanner("GVDB Coordinator Node",

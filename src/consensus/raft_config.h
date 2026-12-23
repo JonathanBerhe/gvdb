@@ -38,6 +38,12 @@ struct RaftConfig {
 
   // Data directory
   std::string data_dir = "/tmp/gvdb/raft";  // Directory for Raft logs and snapshots
+
+  // A follower starts an election when it hears nothing from the leader for
+  // a random time between election_timeout_ms and twice that value. The
+  // leader sends a heartbeat every heartbeat_interval_ms.
+  int election_timeout_ms = 200;
+  int heartbeat_interval_ms = 100;
 };
 
 // The mutual TLS of the Raft traffic between the coordinators. NuRaft calls

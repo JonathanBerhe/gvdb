@@ -33,6 +33,13 @@ absl::StatusOr<std::unique_ptr<RaftNode>> RaftNode::Create(
     return absl::InvalidArgumentError(
         "A Raft node needs TLS contexts: Raft traffic uses only mutual TLS");
   }
+  if (config.heartbeat_interval_ms <= 0 ||
+      config.election_timeout_ms <= config.heartbeat_interval_ms) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("The election timeout (", config.election_timeout_ms,
+                     " ms) must be greater than the heartbeat interval (",
+                     config.heartbeat_interval_ms, " ms), and both greater than 0"));
+  }
   return std::unique_ptr<RaftNode>(new RaftNode(config, std::move(tls), std::move(peer_client)));
 }
 
@@ -283,11 +290,14 @@ absl::Status RaftNode::RemovePeer(int32_t node_id) {
   RETURN_IF_ERROR(MapNuRaftCode(result->get_result_code(), "RemovePeer"));
   // NuRaft answers when it told the node to leave. The group changes later,
   // and it needs the node for a majority until then.
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  // It waits 5 heartbeats for a node that does not answer.
+  const auto timeout = std::max(std::chrono::milliseconds(2000),
+                                std::chrono::milliseconds(config_.heartbeat_interval_ms) * 10);
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
   while (HasMember(node_id)) {
     if (std::chrono::steady_clock::now() >= deadline) {
-      return absl::DeadlineExceededError(
-          absl::StrCat("RemovePeer: node ", node_id, " is still in the group after 2s"));
+      return absl::DeadlineExceededError(absl::StrCat(
+          "RemovePeer: node ", node_id, " is still in the group after ", timeout.count(), "ms"));
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
@@ -347,12 +357,13 @@ absl::Status RaftNode::YieldLeadership(int32_t target_node_id) {
   // synthesize success by polling get_leader() with a bounded deadline.
   server->yield_leadership(/*immediate_yield=*/false, target_node_id);
 
-  // Poll every 100ms up to 3s. Typical transfer commits in 200-500ms
-  // on localhost; 3s covers NuRaft's election timeout window
-  //.
-  constexpr auto kTransferTimeout = std::chrono::seconds(3);
+  // Poll every 100ms for at least 3s. A typical transfer commits in
+  // 200-500ms on localhost. Longer election timeouts get more time, because
+  // the target needs an election to become leader.
+  const auto transfer_timeout = std::max(
+      std::chrono::milliseconds(3000), std::chrono::milliseconds(config_.election_timeout_ms) * 5);
   constexpr auto kPollInterval = std::chrono::milliseconds(100);
-  const auto deadline = std::chrono::steady_clock::now() + kTransferTimeout;
+  const auto deadline = std::chrono::steady_clock::now() + transfer_timeout;
   while (std::chrono::steady_clock::now() < deadline) {
     if (server->get_leader() == target_node_id) {
       common::Logger::Instance().Info("YieldLeadership: target {} is now leader", target_node_id);
@@ -362,7 +373,7 @@ absl::Status RaftNode::YieldLeadership(int32_t target_node_id) {
   }
   return absl::DeadlineExceededError(
       absl::StrCat("YieldLeadership: target ", target_node_id, " did not become leader within ",
-                   kTransferTimeout.count(), "s (current leader=", server->get_leader(), ")"));
+                   transfer_timeout.count(), "ms (current leader=", server->get_leader(), ")"));
 }
 
 absl::Status RaftNode::OpenState() {
@@ -420,9 +431,9 @@ absl::Status RaftNode::InitializeNuRaft() {
 
   // Create Raft parameters
   nuraft::raft_params params;
-  params.heart_beat_interval_ = 100;           // 100ms heartbeat
-  params.election_timeout_lower_bound_ = 200;  // 200ms min election timeout
-  params.election_timeout_upper_bound_ = 400;  // 400ms max election timeout
+  params.heart_beat_interval_ = config_.heartbeat_interval_ms;
+  params.election_timeout_lower_bound_ = config_.election_timeout_ms;
+  params.election_timeout_upper_bound_ = config_.election_timeout_ms * 2;
   // Each log entry is a whole document, so the log stays short.
   params.snapshot_distance_ = 100;                        // Create a snapshot every 100 entries
   params.reserved_log_items_ = 100;                       // Entries that stay after a snapshot
@@ -455,8 +466,11 @@ absl::Status RaftNode::InitializeNuRaft() {
     raft_server_ = std::move(server);
   }
 
-  common::Logger::Instance().Info("NuRaft initialized successfully (node_id={}, endpoint={})",
-                                  config_.node_id, config_.listen_address);
+  common::Logger::Instance().Info(
+      "NuRaft initialized successfully (node_id={}, endpoint={}, election_timeout_ms={}, "
+      "heartbeat_interval_ms={})",
+      config_.node_id, config_.listen_address, params.election_timeout_lower_bound_,
+      params.heart_beat_interval_);
   return absl::OkStatus();
 }
 

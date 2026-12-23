@@ -285,37 +285,6 @@ type StorageConfig struct {
 	// +kubebuilder:default:=512
 	// +optional
 	SegmentMaxSizeMb int32 `json:"segmentMaxSizeMb,omitempty"`
-
-	// +kubebuilder:default:=64
-	// +optional
-	WalBufferSizeMb int32 `json:"walBufferSizeMb,omitempty"`
-
-	// +kubebuilder:default:=true
-	// +optional
-	EnableCompression bool `json:"enableCompression,omitempty"`
-
-	// +kubebuilder:default:=2
-	// +optional
-	CompactionThreads int32 `json:"compactionThreads,omitempty"`
-}
-
-// IndexConfig mirrors the `index:` section of the ConfigMap.
-type IndexConfig struct {
-	// +kubebuilder:default:="HNSW"
-	// +optional
-	DefaultIndexType string `json:"defaultIndexType,omitempty"`
-
-	// +kubebuilder:default:=16
-	// +optional
-	HnswM int32 `json:"hnswM,omitempty"`
-
-	// +kubebuilder:default:=200
-	// +optional
-	HnswEfConstruction int32 `json:"hnswEfConstruction,omitempty"`
-
-	// +kubebuilder:default:=100
-	// +optional
-	HnswEfSearch int32 `json:"hnswEfSearch,omitempty"`
 }
 
 // LoggingConfig mirrors the `logging:` section of the ConfigMap.
@@ -325,9 +294,11 @@ type LoggingConfig struct {
 	// +optional
 	Level string `json:"level,omitempty"`
 
+	// consoleEnabled writes the log to the console, where kubectl logs reads
+	// it. A pointer, because false differs from a field that is not set.
 	// +kubebuilder:default:=true
 	// +optional
-	ConsoleEnabled bool `json:"consoleEnabled,omitempty"`
+	ConsoleEnabled *bool `json:"consoleEnabled,omitempty"`
 
 	// +kubebuilder:default:=false
 	// +optional
@@ -342,9 +313,6 @@ type ConfigSpec struct {
 
 	// +optional
 	Storage StorageConfig `json:"storage,omitempty"`
-
-	// +optional
-	Index IndexConfig `json:"index,omitempty"`
 
 	// +optional
 	Logging LoggingConfig `json:"logging,omitempty"`

@@ -47,8 +47,9 @@ class RequestMetricsTest {
     // The caller of StartGrpcServer picks the address, so a socket file in the
     // folder of the test stands in for a free port.
     const std::string address = "unix:" + (test_dir_ / "s").string();
-    auto server = server::StartGrpcServer(
-        address, {service_.get()}, grpc::InsecureServerCredentials(), std::move(interceptors));
+    auto server =
+        server::StartGrpcServer(address, config::ServerConfig{}, {service_.get()},
+                                grpc::InsecureServerCredentials(), std::move(interceptors));
     REQUIRE(server.ok());
     server_ = std::move(*server);
     stub_ = proto::VectorDBService::NewStub(

@@ -5,3 +5,5 @@ gvdb_add_test(config_tests DISCOVER
     config_test.cpp
   DEPS gvdb::auth gvdb::config gvdb::core
   TIMEOUT 30 LABELS unit)
+target_compile_definitions(config_tests PRIVATE
+  GVDB_EXAMPLE_CONFIG="${PROJECT_SOURCE_DIR}/config.example.yaml")

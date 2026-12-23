@@ -4,6 +4,7 @@ gvdb_add_test(server_tests DISCOVER
   SOURCES
     server_background_threads_test.cpp
     server_builders_test.cpp
+    server_config_test.cpp
     server_drain_test.cpp
     server_flags_test.cpp
     server_request_metrics_test.cpp

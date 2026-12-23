@@ -358,13 +358,15 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "A segment travels in parts") {
   INFO(fetched.status.error_message());
   REQUIRE(fetched.status.ok());
   auto& parts = fetched.parts;
-  REQUIRE_EQ(parts.size(), 4);
+  REQUIRE_EQ(parts.size(), 7);
   CHECK_EQ(parts[0].segment_info().segment_id(), 900);
   CHECK_EQ(parts[0].segment_info().collection_id(), 4);
   CHECK_EQ(parts[0].segment_info().vector_count(), kVectors);
   size_t bytes = 0;
   for (const auto& part : parts) {
     CHECK_LE(part.data().size(), rpc::kSegmentPartBytes);
+    // The smallest message limit that a server can have is 1 MB.
+    CHECK_LE(part.ByteSizeLong(), 1024 * 1024);
     bytes += part.data().size();
   }
   CHECK_EQ(parts[0].total_bytes(), bytes);
