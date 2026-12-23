@@ -27,6 +27,7 @@
 #include "storage/backup/restore_manager.h"
 #include "storage/objstore/object_store.h"
 #include "support/fake_streams.h"
+#include "support/node_info.h"
 #include "support/temp_dir.h"
 #include "support/wait.h"
 
@@ -212,23 +213,8 @@ struct CoordinatorBackupFixture {
                                                          .backup_manager = backup_manager,
                                                          .restore_manager = restore_manager});
 
-    // Register through the coordinator so ShardManager's hash ring is
-    // populated, otherwise AssignShard falls back to a degenerate
-    // HashKey that collides for small num_shards and produces a single
-    // shard_id for multi-shard collections.
-    meta::NodeInfo info1;
-    info1.node_id = core::MakeNodeId(1);
-    info1.type = meta::NodeType::DATA_NODE;
-    info1.status = meta::NodeStatus::HEALTHY;
-    info1.address = "node1:50051";
-    REQUIRE(coordinator->RegisterNode(info1).ok());
-
-    meta::NodeInfo info2;
-    info2.node_id = core::MakeNodeId(2);
-    info2.type = meta::NodeType::DATA_NODE;
-    info2.status = meta::NodeStatus::HEALTHY;
-    info2.address = "node2:50051";
-    REQUIRE(coordinator->RegisterNode(info2).ok());
+    node_registry->UpdateNode(gvdb::test::DataNodeInfo(1, "node1:50051"));
+    node_registry->UpdateNode(gvdb::test::DataNodeInfo(2, "node2:50051"));
   }
 };
 

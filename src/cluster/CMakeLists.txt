@@ -4,7 +4,8 @@
 #                 gRPC client that Raft uses to reach the other coordinators
 #   datanode/     the index build queue, the heartbeat, the primary-term
 #                 tracker and the backup write fence of a data node
-#   shard_manager the shard map that both roles use
+#   shard_manager  the shard map that both roles use
+#   rebalance_plan picks the shards that move to another data node
 gvdb_add_library(cluster
   SOURCES
     coordinator/coordinator.cpp
@@ -25,6 +26,7 @@ gvdb_add_library(cluster
     datanode/primary_term_tracker.cpp
     datanode/shard_write_gate.cpp
     datanode/vector_counts.cpp
+    rebalance_plan.cpp
     shard_manager.cpp
   PUBLIC_DEPS
     gvdb::core

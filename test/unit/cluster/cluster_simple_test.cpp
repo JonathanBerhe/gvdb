@@ -18,6 +18,7 @@
 #include "core/types.h"
 #include "internal.grpc.pb.h"
 #include "support/fake_streams.h"
+#include "support/node_info.h"
 #include "support/temp_dir.h"
 #include "support/wait.h"
 
@@ -49,27 +50,9 @@ TEST_CASE_FIXTURE(ShardManagerTest, "AssignShardConsistency") {
   CHECK_EQ(shard1, shard2);
 }
 
-TEST_CASE_FIXTURE(ShardManagerTest, "ShardManager RegisterNode") {
-  core::NodeId node1 = core::MakeNodeId(1);
-  core::NodeId node2 = core::MakeNodeId(2);
-
-  auto status1 = shard_manager_->RegisterNode(node1);
-  CHECK(status1.ok());
-
-  auto status2 = shard_manager_->RegisterNode(node2);
-  CHECK(status2.ok());
-
-  // Duplicate registration should fail
-  auto status3 = shard_manager_->RegisterNode(node1);
-  CHECK_FALSE(status3.ok());
-}
-
 TEST_CASE_FIXTURE(ShardManagerTest, "ShardToNodeMapping") {
   core::NodeId node1 = core::MakeNodeId(1);
   core::NodeId node2 = core::MakeNodeId(2);
-
-  (void)shard_manager_->RegisterNode(node1);
-  (void)shard_manager_->RegisterNode(node2);
 
   core::ShardId shard = core::MakeShardId(0);
 
@@ -93,20 +76,6 @@ TEST_CASE_FIXTURE(ShardManagerTest, "ShardToNodeMapping") {
   CHECK_EQ((*replicas_result)[0], node2);
 }
 
-TEST_CASE_FIXTURE(ShardManagerTest, "UpdateShardMetrics") {
-  core::ShardId shard = core::MakeShardId(0);
-
-  auto status = shard_manager_->UpdateShardMetrics(shard, size_t{1024} * 1024, 1000, 5000);
-  CHECK(status.ok());
-
-  auto shards = shard_manager_->GetAllShards();
-  auto info = std::ranges::find_if(shards, [&](const ShardInfo& s) { return s.shard_id == shard; });
-  REQUIRE(info != shards.end());
-  CHECK_EQ(info->data_size_bytes, 1024 * 1024);
-  CHECK_EQ(info->vector_count, 1000);
-  CHECK_EQ(info->query_count, 5000);
-}
-
 // ============================================================================
 // Coordinator Tests
 // ============================================================================
@@ -122,22 +91,6 @@ class CoordinatorTest {
   std::shared_ptr<NodeRegistry> node_registry_;
   std::unique_ptr<Coordinator> coordinator_;
 };
-
-TEST_CASE_FIXTURE(CoordinatorTest, "Coordinator RegisterNode") {
-  meta::NodeInfo node_info;
-  node_info.node_id = core::MakeNodeId(1);
-  node_info.type = meta::NodeType::QUERY_NODE;
-  node_info.status = meta::NodeStatus::HEALTHY;
-  node_info.address = "localhost:50051";
-
-  auto status = coordinator_->RegisterNode(node_info);
-  CHECK(status.ok());
-
-  // Verify node was registered
-  RegisteredNode reg;
-  REQUIRE(node_registry_->GetNode(1, &reg));
-  CHECK_EQ(reg.info.grpc_address(), "localhost:50051");
-}
 
 TEST_CASE_FIXTURE(CoordinatorTest, "CreateCollection") {
   // Register a data node via NodeRegistry (production flow)
@@ -331,47 +284,13 @@ TEST_CASE_FIXTURE(CoordinatorTest, "AssignShardsFailsWithoutDataNodes") {
 }
 
 TEST_CASE_FIXTURE(CoordinatorTest, "HandleFailedNodePromotesReplica") {
-  // Register two data nodes in shard manager and node registry
   core::NodeId primary_id = core::MakeNodeId(1);
   core::NodeId replica_id = core::MakeNodeId(2);
 
-  meta::NodeInfo primary_info;
-  primary_info.node_id = primary_id;
-  primary_info.type = meta::NodeType::DATA_NODE;
-  primary_info.status = meta::NodeStatus::HEALTHY;
-  primary_info.address = "localhost:50051";
-  REQUIRE(coordinator_->RegisterNode(primary_info).ok());
-
-  meta::NodeInfo replica_info;
-  replica_info.node_id = replica_id;
-  replica_info.type = meta::NodeType::DATA_NODE;
-  replica_info.status = meta::NodeStatus::HEALTHY;
-  replica_info.address = "localhost:50052";
-  REQUIRE(coordinator_->RegisterNode(replica_info).ok());
-
-  // Create a collection (will assign shards with replication_factor=1 by default)
-  auto coll_result = coordinator_->CreateCollection("test_failover", 64, core::MetricType::L2,
-                                                    core::IndexType::FLAT, 1);
-  REQUIRE(coll_result.ok());
-
-  // Get shard info from the collection metadata
-  auto metadata = coordinator_->GetCollectionMetadata("test_failover");
-  REQUIRE(metadata.ok());
-  REQUIRE_FALSE(metadata->shard_ids.empty());
-
-  // Manually set up a shard with primary=node1 and replica=node2
-  // to test failover behavior
-  // Access the shared shard_manager through creating a new coordinator is not
-  // possible, but we registered both nodes. Manually add replica to shard.
   auto shard_manager = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
   auto node_registry = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
   auto coord = std::make_unique<Coordinator>(shard_manager, node_registry);
 
-  // Register nodes with shard manager
-  REQUIRE(shard_manager->RegisterNode(primary_id).ok());
-  REQUIRE(shard_manager->RegisterNode(replica_id).ok());
-
-  // Register nodes with node registry (as healthy)
   proto::internal::NodeInfo proto_primary;
   proto_primary.set_node_id(1);
   proto_primary.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
@@ -396,11 +315,6 @@ TEST_CASE_FIXTURE(CoordinatorTest, "HandleFailedNodePromotesReplica") {
   REQUIRE(primary_before.ok());
   CHECK_EQ(*primary_before, primary_id);
 
-  // Register the failing primary in the coordinator's known-nodes set so we
-  // can verify it is pruned on failure.
-  coord->DetectNewDataNodes();
-  REQUIRE(coord->KnownDataNodesForTesting().count(primary_id) == 1);
-
   // Handle failure of the primary node
   coord->HandleFailedNode(primary_id);
 
@@ -408,9 +322,6 @@ TEST_CASE_FIXTURE(CoordinatorTest, "HandleFailedNodePromotesReplica") {
   auto primary_after = shard_manager->GetPrimaryNode(test_shard);
   REQUIRE(primary_after.ok());
   CHECK_EQ(*primary_after, replica_id);
-
-  // Failed node must be pruned so a rejoin is detected as a scale-up.
-  CHECK(coord->KnownDataNodesForTesting().count(primary_id) == 0);
 }
 
 TEST_CASE_FIXTURE(CoordinatorTest, "HandleFailedNodeNoReplicaLeavesOrphan") {
@@ -420,7 +331,6 @@ TEST_CASE_FIXTURE(CoordinatorTest, "HandleFailedNodeNoReplicaLeavesOrphan") {
   auto coord = std::make_unique<Coordinator>(shard_manager, node_registry);
 
   core::NodeId primary_id = core::MakeNodeId(1);
-  REQUIRE(shard_manager->RegisterNode(primary_id).ok());
 
   proto::internal::NodeInfo proto_node;
   proto_node.set_node_id(1);
@@ -438,23 +348,13 @@ TEST_CASE_FIXTURE(CoordinatorTest, "HandleFailedNodeNoReplicaLeavesOrphan") {
   REQUIRE(primary_before.ok());
   CHECK_EQ(*primary_before, primary_id);
 
-  // Register the failing node in the coordinator's known-nodes set so we
-  // can verify it is pruned on failure.
-  coord->DetectNewDataNodes();
-  REQUIRE(coord->KnownDataNodesForTesting().count(primary_id) == 1);
-
   // Handle failure - no replicas available to promote
   coord->HandleFailedNode(primary_id);
 
-  // After HandleFailedNode, the node is unregistered from shard manager.
-  // The shard's primary was node 1, but since there was no replica to promote,
-  // the primary remains as node 1 (orphaned shard).
+  // There was no replica to promote, so the primary remains node 1.
   auto primary_after = shard_manager->GetPrimaryNode(test_shard);
   REQUIRE(primary_after.ok());
   CHECK_EQ(*primary_after, primary_id);
-
-  // Failed node must be pruned so a rejoin is detected as a scale-up.
-  CHECK(coord->KnownDataNodesForTesting().count(primary_id) == 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -470,8 +370,6 @@ TEST_CASE_FIXTURE(CoordinatorTest, "HandleDrainingNodePromotesReplica") {
 
   core::NodeId primary_id = core::MakeNodeId(1);
   core::NodeId replica_id = core::MakeNodeId(2);
-  REQUIRE(shard_manager->RegisterNode(primary_id).ok());
-  REQUIRE(shard_manager->RegisterNode(replica_id).ok());
 
   proto::internal::NodeInfo proto_primary;
   proto_primary.set_node_id(1);
@@ -511,8 +409,6 @@ TEST_CASE_FIXTURE(CoordinatorTest, "HandleDrainingNodeDropsReplicaEntry") {
 
   core::NodeId primary_id = core::MakeNodeId(1);
   core::NodeId replica_id = core::MakeNodeId(2);
-  REQUIRE(shard_manager->RegisterNode(primary_id).ok());
-  REQUIRE(shard_manager->RegisterNode(replica_id).ok());
 
   proto::internal::NodeInfo proto_primary;
   proto_primary.set_node_id(1);
@@ -560,7 +456,6 @@ TEST_CASE_FIXTURE(CoordinatorTest, "HandleDrainingNodeNoReplicaLeavesShardInPlac
   auto coord = std::make_unique<Coordinator>(shard_manager, node_registry);
 
   core::NodeId primary_id = core::MakeNodeId(1);
-  REQUIRE(shard_manager->RegisterNode(primary_id).ok());
 
   proto::internal::NodeInfo proto_primary;
   proto_primary.set_node_id(1);
@@ -584,191 +479,8 @@ TEST_CASE_FIXTURE(CoordinatorTest, "HandleDrainingNodeNoReplicaLeavesShardInPlac
   CHECK(!remaining.empty());
 }
 
-// ---------------------------------------------------------------------------
-// Auto-rebalance on node join: Coordinator::DetectNewDataNodes
-// ---------------------------------------------------------------------------
-
-// Calling DetectNewDataNodes twice with no changes is idempotent, no new
-// entries.
-TEST_CASE_FIXTURE(CoordinatorTest, "DetectNewDataNodesIsIdempotentWithoutNewJoin") {
-  auto shard_manager = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
-  auto node_registry = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
-  auto coord = std::make_unique<Coordinator>(shard_manager, node_registry);
-
-  proto::internal::NodeInfo n;
-  n.set_node_id(101);
-  n.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
-  n.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
-  n.set_grpc_address("localhost:50060");
-  node_registry->UpdateNode(n);
-
-  coord->DetectNewDataNodes();
-  coord->DetectNewDataNodes();  // no change
-
-  CHECK_EQ(coord->KnownDataNodesForTesting().size(), 1);
-}
-
-// A DRAINING node is not counted as "newly joined", it's leaving, not
-// arriving.
-TEST_CASE_FIXTURE(CoordinatorTest, "DetectNewDataNodesSkipsDrainingNodes") {
-  auto shard_manager = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
-  auto node_registry = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
-  auto coord = std::make_unique<Coordinator>(shard_manager, node_registry);
-
-  proto::internal::NodeInfo ready;
-  ready.set_node_id(101);
-  ready.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
-  ready.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
-  ready.set_grpc_address("localhost:50060");
-  node_registry->UpdateNode(ready);
-
-  proto::internal::NodeInfo draining;
-  draining.set_node_id(102);
-  draining.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
-  draining.set_status(proto::internal::NodeStatus::NODE_STATUS_DRAINING);
-  draining.set_grpc_address("localhost:50061");
-  node_registry->UpdateNode(draining);
-
-  coord->DetectNewDataNodes();
-
-  auto known = coord->KnownDataNodesForTesting();
-  REQUIRE_EQ(known.size(), 1);
-  CHECK(known.count(core::MakeNodeId(101)) == 1);
-  CHECK(known.count(core::MakeNodeId(102)) == 0);
-}
-
-// With a client_factory_ wired in, DetectNewDataNodes actually spawns the
-// rebalance worker, records the result, and allows subsequent triggers only
-// after it finishes. The NullInternalServiceClientFactory is sufficient:
-// ExecuteRebalancePlan returns cleanly when there is nothing to rebalance.
-TEST_CASE_FIXTURE(CoordinatorTest, "DetectNewDataNodesSpawnsWorkerWhenClientFactoryPresent") {
-  auto shard_manager = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
-  auto node_registry = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
-  auto client_factory = std::make_shared<NullInternalServiceClientFactory>();
-  AutoRebalanceConfig cfg;
-  cfg.debounce = std::chrono::seconds(0);  // tests disable debounce
-  auto coord = std::make_unique<Coordinator>(
-      shard_manager, node_registry,
-      CoordinatorOptions{.client_factory = client_factory, .auto_rebalance = cfg});
-
-  proto::internal::NodeInfo n;
-  n.set_node_id(101);
-  n.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
-  n.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
-  n.set_grpc_address("localhost:50060");
-  node_registry->UpdateNode(n);
-
-  REQUIRE_FALSE(coord->GetLastAutoRebalance().has_value());
-  coord->DetectNewDataNodes();
-
-  // Wait for the detached worker to finish (bounded).
-  REQUIRE(coord->WaitForAutoRebalanceIdleForTesting(std::chrono::seconds(5)));
-
-  auto last = coord->GetLastAutoRebalance();
-  REQUIRE(last.has_value());
-  CHECK(last->status.ok());
-  // No shards registered → plan is empty → 0 moves completed.
-  CHECK_EQ(last->moves, 0u);
-}
-
-TEST_CASE_FIXTURE(CoordinatorTest, "A coordinator stops while a rebalance runs") {
-  proto::internal::NodeInfo node;
-  node.set_node_id(101);
-  node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
-  node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
-  node.set_grpc_address("localhost:50060");
-  // The worker records its result while the coordinator waits for its end. The
-  // two race, so the test does this more than once.
-  for (int i = 0; i < 20; ++i) {
-    auto node_registry = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
-    node_registry->UpdateNode(node);
-    Coordinator coordinator(
-        std::make_shared<ShardManager>(16, ShardingStrategy::HASH), node_registry,
-        CoordinatorOptions{.client_factory = std::make_shared<NullInternalServiceClientFactory>()});
-    coordinator.DetectNewDataNodes();
-    CHECK(coordinator.Shutdown().ok());
-    CHECK(coordinator.GetLastAutoRebalance().has_value());
-  }
-}
-
-// Debounce: with the debounce window set to a large value, a second call
-// immediately after the first is suppressed, no new worker spawns.
-TEST_CASE_FIXTURE(CoordinatorTest, "DetectNewDataNodesDebouncesSecondCall") {
-  auto shard_manager = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
-  auto node_registry = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
-  auto client_factory = std::make_shared<NullInternalServiceClientFactory>();
-  AutoRebalanceConfig cfg;
-  cfg.debounce = std::chrono::hours(1);  // effectively suppress follow-ups
-  auto coord = std::make_unique<Coordinator>(
-      shard_manager, node_registry,
-      CoordinatorOptions{.client_factory = client_factory, .auto_rebalance = cfg});
-
-  proto::internal::NodeInfo a;
-  a.set_node_id(101);
-  a.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
-  a.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
-  a.set_grpc_address("localhost:50060");
-  node_registry->UpdateNode(a);
-
-  coord->DetectNewDataNodes();
-  REQUIRE(coord->WaitForAutoRebalanceIdleForTesting(std::chrono::seconds(5)));
-  auto after_first = coord->GetLastAutoRebalance();
-  REQUIRE(after_first.has_value());
-
-  // Add a second node; the debounce window should prevent a second
-  // rebalance from running.
-  proto::internal::NodeInfo b;
-  b.set_node_id(102);
-  b.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
-  b.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
-  b.set_grpc_address("localhost:50061");
-  node_registry->UpdateNode(b);
-
-  coord->DetectNewDataNodes();
-
-  // The GetLastAutoRebalance snapshot must not have advanced, the second
-  // call was debounced, so no new worker completed.
-  auto after_second = coord->GetLastAutoRebalance();
-  REQUIRE(after_second.has_value());
-  CHECK_EQ(after_first->completed_at, after_second->completed_at);
-
-  // Both nodes still tracked, though.
-  CHECK_EQ(coord->KnownDataNodesForTesting().size(), 2);
-}
-
-// Pruning: when a node finishes draining and is unregistered, the known
-// set forgets it so a rejoin (same id) is detected as a fresh scale-up.
-TEST_CASE_FIXTURE(CoordinatorTest, "DetectNewDataNodesPrunesOnDrainCompletion") {
-  auto shard_manager = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
-  auto node_registry = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
-  auto coord = std::make_unique<Coordinator>(shard_manager, node_registry);
-
-  core::NodeId id = core::MakeNodeId(101);
-  REQUIRE(shard_manager->RegisterNode(id).ok());
-
-  proto::internal::NodeInfo n;
-  n.set_node_id(101);
-  n.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
-  n.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
-  n.set_grpc_address("localhost:50060");
-  node_registry->UpdateNode(n);
-
-  coord->DetectNewDataNodes();
-  REQUIRE_EQ(coord->KnownDataNodesForTesting().size(), 1);
-
-  // Node transitions to DRAINING and the drain path completes (no shards to
-  // migrate, so HandleDrainingNode unregisters immediately).
-  n.set_status(proto::internal::NodeStatus::NODE_STATUS_DRAINING);
-  node_registry->UpdateNode(n);
-  coord->HandleDrainingNode(id);
-
-  // Known set must no longer contain the drained node.
-  auto known_after = coord->KnownDataNodesForTesting();
-  CHECK(known_after.count(id) == 0);
-}
-
 // Idempotency: calling HandleDrainingNode twice after full migration is a
-// no-op (the second call finds no shards and silently unregisters again).
+// no-op (the second call finds no shards).
 TEST_CASE_FIXTURE(CoordinatorTest, "HandleDrainingNodeIsIdempotent") {
   auto shard_manager = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
   auto node_registry = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
@@ -776,8 +488,6 @@ TEST_CASE_FIXTURE(CoordinatorTest, "HandleDrainingNodeIsIdempotent") {
 
   core::NodeId primary_id = core::MakeNodeId(1);
   core::NodeId replica_id = core::MakeNodeId(2);
-  REQUIRE(shard_manager->RegisterNode(primary_id).ok());
-  REQUIRE(shard_manager->RegisterNode(replica_id).ok());
 
   proto::internal::NodeInfo proto_replica;
   proto_replica.set_node_id(2);
@@ -867,12 +577,7 @@ TEST_CASE_FIXTURE(CoordinatorTest, "RegistryPersistsAcrossRestart") {
       std::make_unique<Coordinator>(std::make_shared<ShardManager>(16, ShardingStrategy::HASH),
                                     node_registry_, CoordinatorOptions{.registry_dir = reg_dir});
 
-  meta::NodeInfo node_info;
-  node_info.node_id = core::MakeNodeId(1);
-  node_info.type = meta::NodeType::DATA_NODE;
-  node_info.status = meta::NodeStatus::HEALTHY;
-  node_info.address = "localhost:50051";
-  REQUIRE(coordinator_->RegisterNode(node_info).ok());
+  node_registry_->UpdateNode(test::DataNodeInfo(1, "localhost:50051"));
 
   // First boot: no file yet is not an error.
   REQUIRE(coordinator_->LoadRegistry().ok());
@@ -914,7 +619,7 @@ TEST_CASE_FIXTURE(CoordinatorTest, "RegistryPersistsAcrossRestart") {
   CHECK_GT(restored_view->term, 0);
 
   // New collections must not collide with restored ids.
-  REQUIRE(restarted.RegisterNode(node_info).ok());
+  node_registry2->UpdateNode(test::DataNodeInfo(1, "localhost:50051"));
   auto id3 =
       restarted.CreateCollection("persist_c", 32, core::MetricType::L2, core::IndexType::FLAT, 1);
   REQUIRE(id3.ok());
@@ -961,12 +666,15 @@ class MockClient : public IInternalServiceClient {
 
   // The segments of the node by id, with their collection. ListSegments
   // reports them when `list_stored` is set. A segment without an entry in
-  // `versions` has the version in `version`. A create or a delete fails with
+  // `versions` has the version in `version`, and one without an entry in
+  // `vector_counts` has no vectors. A create or a delete fails with
   // the status in the shared `create_status` and `delete_status`.
   bool list_stored = false;
   std::shared_ptr<std::map<uint64_t, uint32_t>> stored =
       std::make_shared<std::map<uint64_t, uint32_t>>();
   std::shared_ptr<std::map<uint64_t, uint64_t>> versions =
+      std::make_shared<std::map<uint64_t, uint64_t>>();
+  std::shared_ptr<std::map<uint64_t, uint64_t>> vector_counts =
       std::make_shared<std::map<uint64_t, uint64_t>>();
   std::shared_ptr<grpc::Status> create_status = std::make_shared<grpc::Status>();
   std::shared_ptr<grpc::Status> delete_status = std::make_shared<grpc::Status>();
@@ -1027,6 +735,8 @@ class MockClient : public IInternalServiceClient {
         info->set_collection_id(collection_id);
         info->set_shard_id(shard);
         info->set_version(own_version == versions->end() ? version : own_version->second);
+        const auto vectors = vector_counts->find(segment_id);
+        if (vectors != vector_counts->end()) info->set_vector_count(vectors->second);
       }
       return grpc::Status::OK;
     }
@@ -1246,14 +956,10 @@ class CollectionSegmentsTest {
     coordinator_ = std::make_unique<Coordinator>(shard_manager_, node_registry_,
                                                  CoordinatorOptions{.client_factory = factory_});
     for (uint32_t id = 1; id <= 2; ++id) {
-      meta::NodeInfo info;
-      info.node_id = core::MakeNodeId(id);
-      info.type = meta::NodeType::DATA_NODE;
-      info.status = meta::NodeStatus::HEALTHY;
-      info.address = "node" + std::to_string(id) + ":50051";
+      const auto info = test::DataNodeInfo(id, "node" + std::to_string(id) + ":50051");
       nodes_[id - 1].list_stored = true;
-      factory_->client_map[info.address] = &nodes_[id - 1];
-      REQUIRE(coordinator_->RegisterNode(info).ok());
+      factory_->client_map[info.grpc_address()] = &nodes_[id - 1];
+      node_registry_->UpdateNode(info);
     }
   }
 
@@ -1726,70 +1432,223 @@ TEST_CASE_FIXTURE(LostNodeTest, "The coordinator tries a failed delete again") {
   CHECK(Stored(primary_).empty());
 }
 
-// Three data nodes and a collection of one shard S. S has its primary on
-// node 2 and a replica on node 1. Node 1 also holds shards A and B, so it
-// carries 800 of the load of 1200 and node 3 carries none. The rebalance
-// plan then has one move: the replica of S from node 1 to node 3. Node 1 has
-// two segments of S, because the first one was full.
-class RebalanceMoveTest {
+// Data nodes that join the cluster one by one, and the coordinator that moves
+// shards between them.
+class RebalanceTest {
  public:
-  RebalanceMoveTest() {
-    shard_manager_ = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
-    node_registry_ = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
-    factory_ = std::make_shared<MockClientFactory>();
-    coordinator_ = std::make_unique<Coordinator>(
-        shard_manager_, node_registry_,
-        CoordinatorOptions{.client_factory = factory_,
-                           .leftover_time = std::chrono::milliseconds(0)});
-    // RegisterNode adds each node to the shard manager and the node registry.
-    for (uint32_t id = 1; id <= 3; ++id) {
-      meta::NodeInfo info;
-      info.node_id = core::MakeNodeId(id);
-      info.type = meta::NodeType::DATA_NODE;
-      info.status = meta::NodeStatus::HEALTHY;
-      info.address = "node" + std::to_string(id) + ":50051";
-      mocks_[id - 1].list_stored = true;
-      factory_->client_map[info.address] = &mocks_[id - 1];
-      REQUIRE(coordinator_->RegisterNode(info).ok());
-    }
-    REQUIRE(
-        coordinator_->CreateCollection("moved", 4, core::MetricType::L2, core::IndexType::FLAT, 1)
-            .ok());
-    auto metadata = coordinator_->GetCollectionMetadata("moved");
-    REQUIRE(metadata.ok());
-    REQUIRE_EQ(metadata->shard_ids.size(), 1);
-    shard_ = metadata->shard_ids[0];
-    const uint32_t collection = core::ToUInt32(metadata->collection_id);
-    for (auto& mock : mocks_) mock.stored->clear();
-    *mocks_[0].stored = {
-        {core::ToUInt64(core::ShardSegmentId(metadata->collection_id, 0)), collection},
-        {900, collection}};
-    *mocks_[1].stored = *mocks_[0].stored;
+  RebalanceTest() { Restart({}); }
 
+  // Makes a new coordinator for the same data nodes and the same shard map.
+  void Restart(CoordinatorOptions options) {
+    coordinator_.reset();
+    options.client_factory = factory_;
+    options.leftover_time = std::chrono::milliseconds(0);
+    coordinator_ = std::make_unique<Coordinator>(shard_manager_, node_registry_, options);
+  }
+
+  // The data node starts, or it changes its status.
+  void Join(uint32_t id,
+            proto::internal::NodeStatus status = proto::internal::NodeStatus::NODE_STATUS_READY) {
+    const auto info = test::DataNodeInfo(id, "node" + std::to_string(id) + ":50051", status);
+    Mock(id).list_stored = true;
+    factory_->client_map[info.grpc_address()] = &Mock(id);
+    node_registry_->UpdateNode(info);
+  }
+
+  void Create(const std::string& name, size_t replication_factor, size_t num_shards) {
+    REQUIRE(coordinator_
+                ->CreateCollection(name, 4, core::MetricType::L2, core::IndexType::FLAT,
+                                   replication_factor, num_shards)
+                .ok());
+  }
+
+  MockClient& Mock(uint32_t id) { return mocks_.at(id - 1); }
+
+  // The number of primaries of each data node.
+  std::vector<size_t> Primaries() const {
+    std::vector<size_t> counts(mocks_.size());
+    for (const auto& shard : shard_manager_->GetAllShards()) {
+      if (shard.primary_node == core::kInvalidNodeId) continue;
+      ++counts.at(core::ToUInt32(shard.primary_node) - 1);
+    }
+    return counts;
+  }
+
+  std::shared_ptr<ShardManager> shard_manager_ =
+      std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
+  std::shared_ptr<NodeRegistry> node_registry_ =
+      std::make_shared<NodeRegistry>(std::chrono::seconds(30));
+  std::shared_ptr<MockClientFactory> factory_ = std::make_shared<MockClientFactory>();
+  std::array<MockClient, 3> mocks_;
+  std::unique_ptr<Coordinator> coordinator_;
+};
+
+TEST_CASE_FIXTURE(RebalanceTest, "A new data node gets shards") {
+  Join(1);
+  Create("first", 1, 8);
+  // Another collection uses the same shards.
+  Create("second", 1, 4);
+  CHECK_EQ(Primaries(), std::vector<size_t>{8, 0, 0});
+  CHECK_EQ(coordinator_->RebalanceShards().moves, 0);
+  CHECK_EQ(coordinator_->LastRebalanceUnixMs(), 0);
+
+  Join(2);
+  const auto result = coordinator_->RebalanceShards();
+  CHECK(result.status.ok());
+  CHECK_EQ(result.moves, 4);
+  CHECK_EQ(Primaries(), std::vector<size_t>{4, 4, 0});
+  CHECK_GT(coordinator_->LastRebalanceUnixMs(), 0);
+  // Each swap copies the shard before and after the pause of the primary.
+  for (const auto& shard : shard_manager_->GetShardsForNode(core::MakeNodeId(2))) {
+    const size_t collections = core::ToUInt16(shard.shard_id) < 4 ? 2 : 1;
+    const auto segment = core::ToUInt64(
+        core::ShardSegmentId(core::MakeCollectionId(1), core::ToUInt16(shard.shard_id)));
+    CHECK_EQ(std::ranges::count(*Mock(1).sent, segment), 2);
+    if (collections == 1) continue;
+    const auto second = core::ToUInt64(
+        core::ShardSegmentId(core::MakeCollectionId(2), core::ToUInt16(shard.shard_id)));
+    CHECK_EQ(std::ranges::count(*Mock(1).sent, second), 2);
+  }
+
+  Join(3);
+  while (coordinator_->RebalanceShards().moves > 0) {
+  }
+  auto primaries = Primaries();
+  std::ranges::sort(primaries);
+  CHECK_EQ(primaries, std::vector<size_t>{2, 3, 3});
+}
+
+TEST_CASE_FIXTURE(RebalanceTest, "A rebalance counts the vectors of each shard") {
+  Join(1);
+  Create("vectors", 1, 4);
+  // Shard 2 has 16 MiB. The other shards have no vectors.
+  const auto large = core::ToUInt64(core::ShardSegmentId(core::MakeCollectionId(1), 2));
+  (*Mock(1).vector_counts)[large] = uint64_t{1024} * 1024;
+  Join(2);
+  CHECK_EQ(coordinator_->RebalanceShards().moves, 1);
+  CHECK_EQ(Primaries(), std::vector<size_t>{3, 1, 0});
+  CHECK_EQ(shard_manager_->GetPrimaryNode(core::MakeShardId(2)).value(), core::MakeNodeId(2));
+}
+
+TEST_CASE_FIXTURE(RebalanceTest, "A rebalance counts a shard only on its primary") {
+  Join(1);
+  Join(2);
+  Create("vectors", 1, 8);
+  // The other node still has an old segment of shard 0.
+  const auto old = core::ToUInt64(core::ShardSegmentId(core::MakeCollectionId(1), 0));
+  const auto primary = shard_manager_->GetPrimaryNode(core::MakeShardId(0)).value();
+  auto& other = Mock(primary == core::MakeNodeId(1) ? 2 : 1);
+  (*other.stored)[old] = 1;
+  (*other.vector_counts)[old] = uint64_t{1024} * 1024;
+  CHECK_EQ(coordinator_->RebalanceShards().moves, 0);
+}
+
+TEST_CASE_FIXTURE(RebalanceTest, "No shard moves while a data node with shards is away") {
+  Join(1);
+  Join(2);
+  Create("vectors", 1, 8);
+  Join(1, proto::internal::NodeStatus::NODE_STATUS_DRAINING);
+  Join(3);
+  CHECK(coordinator_->RebalanceShards().status.ok());
+  CHECK_EQ(Primaries(), std::vector<size_t>{4, 4, 0});
+
+  Join(1);
+  CHECK_GT(coordinator_->RebalanceShards().moves, 0);
+}
+
+TEST_CASE_FIXTURE(RebalanceTest, "A rebalance fails when it does not know the sizes") {
+  Join(1);
+  Create("vectors", 1, 4);
+  Join(2);
+  *Mock(1).list_fails = true;
+  const auto result = coordinator_->RebalanceShards();
+  CHECK(absl::IsUnavailable(result.status));
+  CHECK_EQ(Primaries(), std::vector<size_t>{4, 0, 0});
+
+  *Mock(1).list_fails = false;
+  CHECK_EQ(coordinator_->RebalanceShards().moves, 2);
+}
+
+TEST_CASE_FIXTURE(RebalanceTest, "A rebalance goes on after a move that fails") {
+  Join(1);
+  Create("vectors", 1, 4);
+  Join(2);
+  *Mock(2).promote_status = grpc::Status(grpc::StatusCode::UNAVAILABLE, "down");
+  const auto result = coordinator_->RebalanceShards();
+  CHECK_FALSE(result.status.ok());
+  CHECK_EQ(result.moves, 0);
+  CHECK_EQ(Primaries(), std::vector<size_t>{4, 0, 0});
+  // The plan has two moves. Each one sent its shard before the pause and after.
+  CHECK_EQ(Mock(1).sent->size(), 4);
+}
+
+TEST_CASE_FIXTURE(RebalanceTest, "The leader rebalances without a request") {
+  std::atomic<bool> leader{false};
+  Restart({.is_leader = [&leader] { return leader.load(); },
+           .rebalance_interval = std::chrono::milliseconds(1)});
+  Join(1);
+  Create("vectors", 1, 8);
+  Join(2);
+  REQUIRE(coordinator_->Start("localhost:0").ok());
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  CHECK_EQ(Primaries(), std::vector<size_t>{8, 0, 0});
+
+  leader = true;
+  CHECK(test::WaitFor([&] { return Primaries() == std::vector<size_t>{4, 4, 0}; }));
+  CHECK(coordinator_->Shutdown().ok());
+}
+
+TEST_CASE_FIXTURE(RebalanceTest, "A coordinator that stops does not wait for the whole plan") {
+  Restart({.rebalance_interval = std::chrono::milliseconds(1)});
+  Join(1);
+  Create("vectors", 1, 8);
+  Join(2);
+  std::atomic<bool> moving{false};
+  std::atomic<bool> stopping{false};
+  *Mock(1).on_pause = [&] {
+    moving = true;
+    test::WaitFor([&] { return stopping.load(); });
+    // Shutdown() sets its flag directly after the test set this one.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  };
+  REQUIRE(coordinator_->Start("localhost:0").ok());
+  REQUIRE(test::WaitFor([&] { return moving.load(); }));
+  stopping = true;
+  CHECK(coordinator_->Shutdown().ok());
+  // The plan has four moves.
+  CHECK_EQ(Primaries(), std::vector<size_t>{7, 1, 0});
+}
+
+// Shard S has its primary on node 2 and a replica on node 1, and it has most
+// of the data. Node 1 also has the primaries of two small shards. The best move
+// is the replica of S from node 1 to node 3. Node 1 has two segments of S,
+// because the first one was full.
+class ReplicaMoveTest : public RebalanceTest {
+ public:
+  ReplicaMoveTest() {
+    for (uint32_t id = 1; id <= 3; ++id) Join(id);
+    Create("moved", 2, 1);
+    Create("no_replicas", 1, 3);
     REQUIRE(shard_manager_->SetPrimaryNode(shard_, node2_).ok());
-    auto replicas = shard_manager_->GetReplicaNodes(shard_);
-    REQUIRE(replicas.ok());
-    for (const auto& replica : *replicas) {
+    for (const auto& replica : Replicas()) {
       REQUIRE(shard_manager_->RemoveReplica(shard_, replica).ok());
     }
     REQUIRE(shard_manager_->AddReplica(shard_, node1_).ok());
-    REQUIRE(shard_manager_->UpdateShardMetrics(shard_, 400, 1, 0).ok());
-
-    int other_shards = 0;
-    for (uint16_t i = 0; i < 16 && other_shards < 2; ++i) {
-      const auto other = core::MakeShardId(i);
-      if (other == shard_) continue;
-      REQUIRE(shard_manager_->SetPrimaryNode(other, node1_).ok());
-      REQUIRE(shard_manager_->UpdateShardMetrics(other, 300, 1, 0).ok());
-      ++other_shards;
+    for (uint16_t other : {1, 2}) {
+      REQUIRE(shard_manager_->SetPrimaryNode(core::MakeShardId(other), node1_).ok());
     }
+
+    const auto first = core::ToUInt64(core::ShardSegmentId(core::MakeCollectionId(1), 0));
+    const auto other = core::ToUInt64(core::ShardSegmentId(core::MakeCollectionId(2), 0));
+    for (auto& mock : mocks_) mock.stored->clear();
+    *Mock(1).stored = {{first, 1}, {900, 1}};
+    *Mock(2).stored = {{first, 1}, {900, 1}, {other, 2}};
+    (*Mock(2).vector_counts)[first] = uint64_t{1024} * 1024;
   }
 
   // The replica nodes of S.
   std::vector<core::NodeId> Replicas() const {
-    auto replicas = shard_manager_->GetReplicaNodes(shard_);
-    REQUIRE(replicas.ok());
-    return *replicas;
+    return shard_manager_->GetReplicaNodes(shard_).value();
   }
 
   bool HasReplica(core::NodeId node) const { return std::ranges::contains(Replicas(), node); }
@@ -1797,173 +1656,56 @@ class RebalanceMoveTest {
   const core::NodeId node1_ = core::MakeNodeId(1);
   const core::NodeId node2_ = core::MakeNodeId(2);
   const core::NodeId node3_ = core::MakeNodeId(3);
-  std::shared_ptr<ShardManager> shard_manager_;
-  std::shared_ptr<NodeRegistry> node_registry_;
-  std::shared_ptr<MockClientFactory> factory_;
-  MockClient mocks_[3];
-  std::unique_ptr<Coordinator> coordinator_;
-  core::ShardId shard_{};
+  const core::ShardId shard_ = core::MakeShardId(0);
 };
 
-TEST_CASE_FIXTURE(RebalanceMoveTest,
-                  "A rebalance move gives the replica of a shard to another node") {
-  auto moves = coordinator_->ExecuteRebalancePlan(core::CollectionId(0));
-  REQUIRE(moves.ok());
-  CHECK_EQ(*moves, 1);
-  CHECK(HasReplica(node3_));
-  CHECK_FALSE(HasReplica(node1_));
-  CHECK_EQ(mocks_[2].copies->size(), 2);
-  CHECK_EQ(shard_manager_->GetShardState(shard_).value(), ShardState::ACTIVE);
+TEST_CASE_FIXTURE(ReplicaMoveTest, "A rebalance gives the replica of a shard to another node") {
+  const auto result = coordinator_->RebalanceShards();
+  CHECK(result.status.ok());
+  CHECK_EQ(result.moves, 1);
+  CHECK_EQ(Replicas(), std::vector<core::NodeId>{node3_});
+  // The primary sends the data. A collection without replicas stays there.
+  CHECK_EQ(Mock(3).copies->size(), 2);
+  CHECK_EQ(Mock(2).sent->size(), 2);
+  CHECK(Mock(1).sent->empty());
 
   // A search that got its route before the move still reads node 1.
-  CHECK_EQ(mocks_[0].stored->size(), 2);
+  CHECK_EQ(Mock(1).stored->size(), 2);
   coordinator_->DeleteLeftoverSegments();
-  CHECK(mocks_[0].stored->empty());
-  CHECK_EQ(mocks_[1].stored->size(), 2);
+  CHECK(Mock(1).stored->empty());
+  CHECK_EQ(Mock(2).stored->size(), 3);
 }
 
-TEST_CASE_FIXTURE(RebalanceMoveTest, "A move keeps the segments that it copied until its end") {
+TEST_CASE_FIXTURE(ReplicaMoveTest, "A move keeps the segments that it copied until its end") {
   // The shard map names node 3 only after the last copy.
-  *mocks_[2].on_replicate = [this] {
-    *mocks_[2].stored = *mocks_[1].stored;
+  *Mock(3).on_replicate = [this] {
+    *Mock(3).stored = *Mock(1).stored;
     std::thread([this] { coordinator_->DeleteLeftoverSegments(); }).join();
   };
-  REQUIRE_EQ(coordinator_->ExecuteRebalancePlan(core::CollectionId(0)).value(), 1);
+  REQUIRE_EQ(coordinator_->RebalanceShards().moves, 1);
   REQUIRE(HasReplica(node3_));
   coordinator_->DeleteLeftoverSegments();
-  CHECK_EQ(mocks_[2].stored->size(), 2);
+  CHECK_EQ(Mock(3).stored->size(), 2);
 }
 
 // The shard map changes while node 3 copies the segment, and then refuses
 // the step of the move. The move stops, and node 1 keeps its segment.
-TEST_CASE_FIXTURE(RebalanceMoveTest, "A rebalance move stops when the shard map refuses a step") {
+TEST_CASE_FIXTURE(ReplicaMoveTest, "A rebalance move stops when the shard map refuses a step") {
   SUBCASE("Node 3 is already a replica") {
-    *mocks_[2].on_replicate = [this] {
+    *Mock(3).on_replicate = [this] {
       if (!HasReplica(node3_)) REQUIRE(shard_manager_->AddReplica(shard_, node3_).ok());
     };
   }
   SUBCASE("Node 1 is no longer a replica") {
-    *mocks_[2].on_replicate = [this] {
+    *Mock(3).on_replicate = [this] {
       if (HasReplica(node1_)) REQUIRE(shard_manager_->RemoveReplica(shard_, node1_).ok());
     };
   }
 
-  auto moves = coordinator_->ExecuteRebalancePlan(core::CollectionId(0));
-  REQUIRE(moves.ok());
-  CHECK_EQ(*moves, 0);
-  CHECK_EQ(mocks_[0].delete_segment_calls->load(), 0);
-  CHECK_EQ(shard_manager_->GetShardState(shard_).value(), ShardState::ACTIVE);
-}
-
-TEST_CASE_FIXTURE(ShardManagerTest, "CalculateRebalancePlan_Balanced_NoMoves") {
-  core::NodeId n1 = core::MakeNodeId(1);
-  core::NodeId n2 = core::MakeNodeId(2);
-  core::NodeId n3 = core::MakeNodeId(3);
-  REQUIRE(shard_manager_->RegisterNode(n1).ok());
-  REQUIRE(shard_manager_->RegisterNode(n2).ok());
-  REQUIRE(shard_manager_->RegisterNode(n3).ok());
-
-  // Assign 6 shards evenly: 2 per node, equal size
-  for (int i = 0; i < 6; ++i) {
-    auto sid = core::MakeShardId(i);
-    core::NodeId primary = (i < 2) ? n1 : (i < 4) ? n2 : n3;
-    REQUIRE(shard_manager_->SetPrimaryNode(sid, primary).ok());
-    REQUIRE(shard_manager_->UpdateShardMetrics(sid, 1000, 100, 50).ok());
-  }
-
-  auto moves = shard_manager_->CalculateRebalancePlan();
-  CHECK(moves.empty());
-}
-
-TEST_CASE_FIXTURE(ShardManagerTest, "CalculateRebalancePlan_Imbalanced_GeneratesMoves") {
-  core::NodeId n1 = core::MakeNodeId(1);
-  core::NodeId n2 = core::MakeNodeId(2);
-  core::NodeId n3 = core::MakeNodeId(3);
-  REQUIRE(shard_manager_->RegisterNode(n1).ok());
-  REQUIRE(shard_manager_->RegisterNode(n2).ok());
-  REQUIRE(shard_manager_->RegisterNode(n3).ok());
-
-  // Overload node 1: 4 shards with large data, nodes 2 and 3 have 1 small shard each
-  for (int i = 0; i < 4; ++i) {
-    auto sid = core::MakeShardId(i);
-    REQUIRE(shard_manager_->SetPrimaryNode(sid, n1).ok());
-    REQUIRE(shard_manager_->UpdateShardMetrics(sid, 10000, 1000, 500).ok());
-  }
-  auto sid4 = core::MakeShardId(4);
-  REQUIRE(shard_manager_->SetPrimaryNode(sid4, n2).ok());
-  REQUIRE(shard_manager_->UpdateShardMetrics(sid4, 1000, 100, 50).ok());
-
-  auto sid5 = core::MakeShardId(5);
-  REQUIRE(shard_manager_->SetPrimaryNode(sid5, n3).ok());
-  REQUIRE(shard_manager_->UpdateShardMetrics(sid5, 1000, 100, 50).ok());
-
-  auto moves = shard_manager_->CalculateRebalancePlan();
-  CHECK(moves.size() > 0);
-
-  // All moves should be from node 1 (the overloaded node)
-  for (const auto& move : moves) {
-    CHECK_EQ(move.source_node, n1);
-    bool valid_target = (move.target_node == n2 || move.target_node == n3);
-    CHECK(valid_target);
-  }
-}
-
-TEST_CASE_FIXTURE(ShardManagerTest, "CalculateRebalancePlan_SingleNode_NoMoves") {
-  core::NodeId n1 = core::MakeNodeId(1);
-  REQUIRE(shard_manager_->RegisterNode(n1).ok());
-
-  auto sid = core::MakeShardId(0);
-  REQUIRE(shard_manager_->SetPrimaryNode(sid, n1).ok());
-  REQUIRE(shard_manager_->UpdateShardMetrics(sid, 10000, 1000, 500).ok());
-
-  auto moves = shard_manager_->CalculateRebalancePlan();
-  CHECK(moves.empty());
-}
-
-TEST_CASE_FIXTURE(ShardManagerTest, "CalculateRebalancePlan_SkipsMigratingShards") {
-  core::NodeId n1 = core::MakeNodeId(1);
-  core::NodeId n2 = core::MakeNodeId(2);
-  REQUIRE(shard_manager_->RegisterNode(n1).ok());
-  REQUIRE(shard_manager_->RegisterNode(n2).ok());
-
-  // All shards on node 1, heavily imbalanced
-  for (int i = 0; i < 4; ++i) {
-    auto sid = core::MakeShardId(i);
-    REQUIRE(shard_manager_->SetPrimaryNode(sid, n1).ok());
-    REQUIRE(shard_manager_->UpdateShardMetrics(sid, 10000, 1000, 500).ok());
-  }
-
-  // Give node 2 a small shard so total_load > 0 independent of MIGRATING
-  // state (isolates the MIGRATING skip from the early-return-on-zero-load path)
-  auto sid_n2 = core::MakeShardId(10);
-  REQUIRE(shard_manager_->SetPrimaryNode(sid_n2, n2).ok());
-  REQUIRE(shard_manager_->UpdateShardMetrics(sid_n2, 1000, 100, 50).ok());
-
-  // Set node 1's shards to MIGRATING
-  for (int i = 0; i < 4; ++i) {
-    REQUIRE(shard_manager_->SetShardState(core::MakeShardId(i), ShardState::MIGRATING).ok());
-  }
-
-  auto moves = shard_manager_->CalculateRebalancePlan();
-  CHECK(moves.empty());
-}
-
-TEST_CASE_FIXTURE(ShardManagerTest, "SetShardState_Transitions") {
-  auto sid = core::MakeShardId(0);
-
-  auto initial = shard_manager_->GetShardState(sid);
-  REQUIRE(initial.ok());
-  CHECK_EQ(*initial, ShardState::ACTIVE);
-
-  REQUIRE(shard_manager_->SetShardState(sid, ShardState::MIGRATING).ok());
-  auto migrating = shard_manager_->GetShardState(sid);
-  REQUIRE(migrating.ok());
-  CHECK_EQ(*migrating, ShardState::MIGRATING);
-
-  REQUIRE(shard_manager_->SetShardState(sid, ShardState::ACTIVE).ok());
-  auto active = shard_manager_->GetShardState(sid);
-  REQUIRE(active.ok());
-  CHECK_EQ(*active, ShardState::ACTIVE);
+  const auto result = coordinator_->RebalanceShards();
+  CHECK_FALSE(result.status.ok());
+  CHECK_EQ(result.moves, 0);
+  CHECK_EQ(Mock(1).delete_segment_calls->load(), 0);
 }
 
 TEST_CASE_FIXTURE(ShardManagerTest, "The primary of a shard is not one of its replicas") {
@@ -1977,20 +1719,6 @@ TEST_CASE_FIXTURE(ShardManagerTest, "The primary of a shard is not one of its re
   SUBCASE("at the next term") { REQUIRE(shard_manager_->SetPrimaryNode(shard, node2).ok()); }
   SUBCASE("at a given term") { REQUIRE(shard_manager_->SetPrimaryNode(shard, node2, 9).ok()); }
   CHECK(shard_manager_->GetReplicaNodes(shard).value().empty());
-}
-
-TEST_CASE_FIXTURE(ShardManagerTest, "SetShardState_NotFound") {
-  auto bad_sid = core::MakeShardId(9999);
-  auto status = shard_manager_->SetShardState(bad_sid, ShardState::MIGRATING);
-  CHECK_FALSE(status.ok());
-  CHECK(absl::IsNotFound(status));
-}
-
-TEST_CASE_FIXTURE(ShardManagerTest, "GetShardState_NotFound") {
-  auto bad_sid = core::MakeShardId(9999);
-  auto result = shard_manager_->GetShardState(bad_sid);
-  CHECK_FALSE(result.ok());
-  CHECK(absl::IsNotFound(result.status()));
 }
 
 // The health-check loop that Coordinator::Start runs acts only on the Raft
@@ -2052,7 +1780,6 @@ TEST_CASE("Coordinator handles each failure of a node once") {
     registry->UpdateNode(node);
   };
   for (uint32_t id : {1U, 2U, 3U}) {
-    REQUIRE(shards->RegisterNode(core::MakeNodeId(id)).ok());
     heartbeat(id);
   }
   const core::ShardId first = core::MakeShardId(0);
@@ -2088,7 +1815,6 @@ TEST_CASE("Coordinator handles each failure of a node once") {
   leader = false;
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
   heartbeat(1);
-  REQUIRE(shards->RegisterNode(core::MakeNodeId(1)).ok());
   REQUIRE(shards->SetPrimaryNode(second, core::MakeNodeId(1)).ok());
   REQUIRE(shards->AddReplica(second, core::MakeNodeId(3)).ok());
 

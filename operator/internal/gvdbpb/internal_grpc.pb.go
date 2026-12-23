@@ -23,7 +23,6 @@ const _ = grpc.SupportPackageIsVersion9
 
 const (
 	InternalService_GetShardAssignments_FullMethodName     = "/gvdb.proto.internal.InternalService/GetShardAssignments"
-	InternalService_RebalanceShards_FullMethodName         = "/gvdb.proto.internal.InternalService/RebalanceShards"
 	InternalService_ReplicateSegment_FullMethodName        = "/gvdb.proto.internal.InternalService/ReplicateSegment"
 	InternalService_GetSegment_FullMethodName              = "/gvdb.proto.internal.InternalService/GetSegment"
 	InternalService_ListSegments_FullMethodName            = "/gvdb.proto.internal.InternalService/ListSegments"
@@ -54,7 +53,6 @@ const (
 type InternalServiceClient interface {
 	// Shard management (Coordinator → Data/Query Nodes)
 	GetShardAssignments(ctx context.Context, in *GetShardAssignmentsRequest, opts ...grpc.CallOption) (*GetShardAssignmentsResponse, error)
-	RebalanceShards(ctx context.Context, in *RebalanceShardsRequest, opts ...grpc.CallOption) (*RebalanceShardsResponse, error)
 	// Segment replication (Coordinator → Data Nodes). The coordinator reads the
 	// parts of a segment from one data node and writes them to another one.
 	ReplicateSegment(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[SegmentPart, ReplicateSegmentResponse], error)
@@ -109,16 +107,6 @@ func (c *internalServiceClient) GetShardAssignments(ctx context.Context, in *Get
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetShardAssignmentsResponse)
 	err := c.cc.Invoke(ctx, InternalService_GetShardAssignments_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *internalServiceClient) RebalanceShards(ctx context.Context, in *RebalanceShardsRequest, opts ...grpc.CallOption) (*RebalanceShardsResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(RebalanceShardsResponse)
-	err := c.cc.Invoke(ctx, InternalService_RebalanceShards_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -363,7 +351,6 @@ func (c *internalServiceClient) UnfreezeWrites(ctx context.Context, in *Unfreeze
 type InternalServiceServer interface {
 	// Shard management (Coordinator → Data/Query Nodes)
 	GetShardAssignments(context.Context, *GetShardAssignmentsRequest) (*GetShardAssignmentsResponse, error)
-	RebalanceShards(context.Context, *RebalanceShardsRequest) (*RebalanceShardsResponse, error)
 	// Segment replication (Coordinator → Data Nodes). The coordinator reads the
 	// parts of a segment from one data node and writes them to another one.
 	ReplicateSegment(grpc.ClientStreamingServer[SegmentPart, ReplicateSegmentResponse]) error
@@ -416,9 +403,6 @@ type UnimplementedInternalServiceServer struct{}
 
 func (UnimplementedInternalServiceServer) GetShardAssignments(context.Context, *GetShardAssignmentsRequest) (*GetShardAssignmentsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetShardAssignments not implemented")
-}
-func (UnimplementedInternalServiceServer) RebalanceShards(context.Context, *RebalanceShardsRequest) (*RebalanceShardsResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method RebalanceShards not implemented")
 }
 func (UnimplementedInternalServiceServer) ReplicateSegment(grpc.ClientStreamingServer[SegmentPart, ReplicateSegmentResponse]) error {
 	return status.Error(codes.Unimplemented, "method ReplicateSegment not implemented")
@@ -521,24 +505,6 @@ func _InternalService_GetShardAssignments_Handler(srv interface{}, ctx context.C
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(InternalServiceServer).GetShardAssignments(ctx, req.(*GetShardAssignmentsRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _InternalService_RebalanceShards_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(RebalanceShardsRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(InternalServiceServer).RebalanceShards(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: InternalService_RebalanceShards_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(InternalServiceServer).RebalanceShards(ctx, req.(*RebalanceShardsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -931,10 +897,6 @@ var InternalService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetShardAssignments",
 			Handler:    _InternalService_GetShardAssignments_Handler,
-		},
-		{
-			MethodName: "RebalanceShards",
-			Handler:    _InternalService_RebalanceShards_Handler,
 		},
 		{
 			MethodName: "ListSegments",

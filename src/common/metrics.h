@@ -130,35 +130,19 @@ class MetricsRegistry {
   void SetPendingFailedUploads(uint64_t count);
 
   // ============================================================================
-  // Auto-Rebalance Metrics
+  // Rebalance Metrics
   // ============================================================================
 
   /**
-   * @brief Increment the counter for auto-rebalance attempts that passed
-   *        the new-node + debounce + overlap-guard checks and scheduled a
-   *        worker thread.
+   * @brief Add to the counter of shards that a rebalance moved to another data
+   *        node.
    */
-  void IncAutoRebalanceTriggered();
+  void AddRebalanceMoves(uint64_t moves);
 
   /**
-   * @brief Increment the counter for auto-rebalance attempts that were
-   *        suppressed because the debounce window had not elapsed or a
-   *        prior worker was still in flight.
+   * @brief Increment the counter of rebalances that ended with an error.
    */
-  void IncAutoRebalanceDebounced();
-
-  /**
-   * @brief Add to the counter of shard moves successfully completed by
-   *        auto-rebalance. One successful ExecuteRebalancePlan may move
-   *        multiple shards.
-   */
-  void AddAutoRebalanceMovesCompleted(uint64_t moves);
-
-  /**
-   * @brief Increment the counter of auto-rebalance workers that returned
-   *        a non-OK status.
-   */
-  void IncAutoRebalanceFailures();
+  void IncRebalanceFailures();
 
   // ============================================================================
   // Read Replica Fallback Metrics
@@ -227,10 +211,8 @@ class MetricsRegistry {
   prometheus::Family<prometheus::Gauge>* tiered_upload_failed_pending_;
 
   // Auto-rebalance counters
-  prometheus::Family<prometheus::Counter>* auto_rebalance_triggered_;
-  prometheus::Family<prometheus::Counter>* auto_rebalance_debounced_;
-  prometheus::Family<prometheus::Counter>* auto_rebalance_moves_completed_;
-  prometheus::Family<prometheus::Counter>* auto_rebalance_failures_;
+  prometheus::Family<prometheus::Counter>* rebalance_moves_;
+  prometheus::Family<prometheus::Counter>* rebalance_failures_;
 
   // Read replica-fallback observability: how often the proxy / query-node
   // had to skip past an unreachable target, and how often the entire

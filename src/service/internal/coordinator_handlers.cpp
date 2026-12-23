@@ -50,36 +50,6 @@ grpc::Status InternalService::GetShardAssignments(
   }
 }
 
-grpc::Status InternalService::RebalanceShards(
-    grpc::ServerContext* /*context*/, const proto::internal::RebalanceShardsRequest* request,
-    proto::internal::RebalanceShardsResponse* response) {
-  try {
-    uint32_t collection_id = request->collection_id();
-    common::Logger::Instance().Info("RebalanceShards: collection={}", collection_id);
-
-    if (!coordinator_) {
-      return grpc::Status(grpc::StatusCode::FAILED_PRECONDITION,
-                          "RebalanceShards requires coordinator");
-    }
-
-    auto cid = core::CollectionId(collection_id);
-    auto result = coordinator_->ExecuteRebalancePlan(cid);
-    if (!result.ok()) {
-      response->set_shards_moved(0);
-      response->set_message(std::string(result.status().message()));
-      return grpc::Status::OK;
-    }
-
-    response->set_shards_moved(*result);
-    response->set_message(absl::StrFormat("Rebalanced %d shards", *result));
-    return grpc::Status::OK;
-
-  } catch (const std::exception& e) {
-    common::Logger::Instance().Error("RebalanceShards failed: {}", e.what());
-    return grpc::Status(grpc::StatusCode::INTERNAL, e.what());
-  }
-}
-
 // =============================================================================
 // Collection Metadata
 // =============================================================================
@@ -382,17 +352,8 @@ grpc::Status InternalService::GetClusterHealth(
       response->set_cluster_status("healthy");
     }
 
-    // Populate last_rebalance_unix_ms from the coordinator's tracked state
-    // so the operator can surface status.lastRebalance.
-    // Zero when no rebalance has fired on this coordinator's watch. The
-    // value is captured at rebalance completion (wall-clock) rather than
-    // reconstructed from a monotonic clock here: that reconstruction was
-    // the old approach and broke under NTP steps and process restarts.
     if (coordinator_) {
-      auto last = coordinator_->GetLastAutoRebalance();
-      if (last && last->completed_unix_ms > 0) {
-        response->set_last_rebalance_unix_ms(last->completed_unix_ms);
-      }
+      response->set_last_rebalance_unix_ms(coordinator_->LastRebalanceUnixMs());
     }
 
     return grpc::Status::OK;

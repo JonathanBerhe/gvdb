@@ -6,7 +6,6 @@
 #include <functional>
 #include <map>
 #include <memory>
-#include <set>
 #include <shared_mutex>
 #include <vector>
 #include "absl/status/status.h"
@@ -15,20 +14,11 @@
 
 namespace gvdb::cluster {
 
-// Shard state during lifecycle
-enum class ShardState {
-  ACTIVE,     // Normal operation
-  MIGRATING,  // Moving to different node
-  SPLITTING,  // Being split into multiple shards
-  MERGING     // Being merged with another shard
-};
-
 // Information about a single shard assignment
 struct ShardInfo {
   core::ShardId shard_id{core::kInvalidShardId};
   core::NodeId primary_node{core::kInvalidNodeId};
   std::vector<core::NodeId> replica_nodes;
-  ShardState state{ShardState::ACTIVE};
 
   // Monotonic generation number, bumped on every primary change. Anchors
   // write linearizability across primary swaps: the proxy stamps
@@ -38,11 +28,6 @@ struct ShardInfo {
   // the old primary just before a swap would commit silently and leak
   // out of consensus.
   uint64_t primary_term{0};
-
-  // Metrics for rebalancing decisions
-  size_t data_size_bytes{0};
-  size_t vector_count{0};
-  uint64_t query_count{0};
 
   // Range: which vectors belong to this shard
   // For simple hash-based sharding, this can be empty
@@ -61,7 +46,7 @@ enum class ShardingStrategy {
   ROUND_ROBIN  // Simple round-robin assignment
 };
 
-// Shard manager handles shard distribution and rebalancing
+// The shard map: which data nodes have each shard
 class ShardManager {
  public:
   ShardManager(size_t num_shards, ShardingStrategy strategy);
@@ -106,31 +91,7 @@ class ShardManager {
   absl::Status AddReplica(core::ShardId shard_id, core::NodeId node_id);
   absl::Status RemoveReplica(core::ShardId shard_id, core::NodeId node_id);
 
-  // Node management
-  absl::Status RegisterNode(core::NodeId node_id);
-  absl::Status UnregisterNode(core::NodeId node_id, bool graceful);
-  std::vector<core::NodeId> GetAllNodes() const;
-
-  // Shard state management
-  absl::Status SetShardState(core::ShardId shard_id, ShardState state);
-  absl::StatusOr<ShardState> GetShardState(core::ShardId shard_id) const;
-
-  // Rebalancing
-  struct RebalanceMove {
-    core::ShardId shard_id;
-    core::NodeId source_node;
-    core::NodeId target_node;
-    bool is_primary;  // true if moving primary, false if replica
-  };
-
-  std::vector<RebalanceMove> CalculateRebalancePlan();
-
-  // Metrics
   size_t GetTotalShards() const { return num_shards_; }
-
-  // Update shard metrics (called by nodes)
-  absl::Status UpdateShardMetrics(core::ShardId shard_id, size_t data_size, size_t vector_count,
-                                  uint64_t query_count);
 
  private:
   size_t num_shards_;
@@ -139,10 +100,6 @@ class ShardManager {
   // Shard information (shard_id -> ShardInfo)
   mutable std::shared_mutex shard_mutex_;
   std::map<core::ShardId, ShardInfo> shards_;
-
-  // Nodes with shard assignments (not all cluster nodes, see NodeRegistry for that)
-  mutable std::shared_mutex node_mutex_;
-  std::set<core::NodeId> assigned_nodes_;
 
   // Hashing
   size_t HashKey(uint64_t key) const;

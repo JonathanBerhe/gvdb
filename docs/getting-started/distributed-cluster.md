@@ -78,13 +78,23 @@ helm upgrade gvdb oci://ghcr.io/jonathanberhe/charts/gvdb \
 
 ## Sharding
 
-Collections are distributed across data nodes using consistent hashing (150 virtual nodes). No manual shard configuration — the coordinator assigns shards on collection creation and rebalances when nodes join or leave.
+The cluster has a fixed number of shards, and each shard has one primary data node. When you create a collection, the coordinator spreads its shards over the healthy data nodes. You do not configure this.
 
 A collection has one shard by default. To spread its vectors over several data nodes, set `num_shards` when you create it. The proxy then splits each get, list and write by shard and merges the answers. A query node does the same for each search.
 
 - A get, a list, a search, a range search or a hybrid search needs an answer from each shard that it reads. If the primary data node of a shard does not answer within 2 seconds, the request goes to a replica. If no data node of a shard answers, the request fails, because a result without that shard looks complete. The time limit for each shard is 5 seconds for a get or a list and 10 seconds for a search.
 - A write to several shards is not atomic. If some shards fail, the other shards keep their part, and the error message says how many shards failed. You can send the same `upsert` or `delete` again. An `insert` fails with `INTERNAL` in this case, because a second `insert` adds the written vectors twice.
 - The limits of a request (50,000 vectors in an `insert`, 10,000 IDs in a `get` or a `delete`) count the whole request, not the part of one shard.
+
+### Rebalance
+
+Every 60 seconds, the coordinator compares the data nodes and moves shards from the nodes with more data to the ones with less. A new data node gets its first shards in this way.
+
+- The load of a node is the size of the vectors in its shards. A replica counts half, because it takes no writes from clients. Each shard counts at least 1 MiB, so empty shards also spread over the nodes.
+- Shards move only when the load of a node is more than 20% away from the average. A shard does not move if the new node then has almost the load that the old one had. One very large shard thus stays where it is.
+- One rebalance moves at most 4 shards. Searches continue during a move. The shard takes no writes while the new primary gets the last changes.
+- No shard moves while a data node that has shards is not available.
+- The metrics `gvdb_rebalance_moves_total` and `gvdb_rebalance_failures_total` of the coordinator count the moved shards and the rebalances with an error.
 
 ## Replication and fault tolerance
 

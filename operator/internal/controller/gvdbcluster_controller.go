@@ -921,13 +921,6 @@ func (r *GVDBClusterReconciler) callTransferLeadershipOnLeader(
 // see operator/internal/render/datanode.go.
 const datanodeScaleFieldManager = "gvdb-operator-datanode-scale"
 
-// DataNodeScaleLastRebalanceAnnotation records the last time the data-node
-// scale reconciler triggered RebalanceShards. The rebalance-quiescence gate
-// uses max(annotation, clusterHealth.LastRebalanceUnixMs) so neither a
-// flapping coordinator report nor an operator-pod restart drops us below
-// the RebalanceQuiescenceWindow ratchet.
-const DataNodeScaleLastRebalanceAnnotation = "gvdb.io/datanode-scale-last-rebalance-trigger-unix-ms"
-
 // reconcileDataNodeScale enforces safe scale-down of the data-node
 // StatefulSet against spec.dataNode.replicas. Roadmap 1.8.c.
 //
@@ -936,8 +929,8 @@ const DataNodeScaleLastRebalanceAnnotation = "gvdb.io/datanode-scale-last-rebala
 // entries but does NOT re-replicate. A scale-down where the victim pod is
 // the *only* replica holder for some shard orphans data. This reconciler
 // is the pre-flight safety gate: it holds spec.replicas at a floor until
-// the coordinator has re-distributed shards off ordinals about to be
-// removed, then releases one ordinal at a time.
+// each shard has a Ready replica on another node, then releases one
+// ordinal at a time.
 //
 // Sequencing notes:
 //   - This reconciler is the SOLE writer of Spec.Replicas on the data-node
@@ -1042,7 +1035,7 @@ func (r *GVDBClusterReconciler) reconcileDataNodeScale(
 		// Both paths write Replicas via the scale field manager. Growing
 		// is a single-shot jump to target; Shrinking drops by exactly one
 		// ordinal so each step is re-gated on fresh state next reconcile.
-		if err := r.applyDataNodeScalePatch(ctx, cluster, step.EffectiveReplicas, 0); err != nil {
+		if err := r.applyDataNodeScalePatch(ctx, cluster, step.EffectiveReplicas); err != nil {
 			log.Error(err, "data-node scale SSA apply failed",
 				"action", step.Action, "replicas", step.EffectiveReplicas)
 			return 2 * time.Second, nil
@@ -1053,29 +1046,13 @@ func (r *GVDBClusterReconciler) reconcileDataNodeScale(
 		return 2 * time.Second, nil
 
 	case DataNodeScaleUnsafeShrink:
-		// (Throttled) ask the coordinator to re-plan so doomed ordinals
-		// get drained. The replicas reaffirm + annotation stamp ride in
-		// a single SSA apply so the field manager never transiently
-		// relinquishes Replicas ownership between two writes.
-		var triggerAtMs int64
-		if step.ShouldTriggerRebalance && r.shouldTriggerDataNodeRebalance(&sts, clusterHealth, time.Now()) {
-			shards, err := r.callRebalanceShardsOnLeader(ctx, cluster, 0)
-			if err != nil {
-				log.Error(err, "RebalanceShards for data-node scale failed")
-			} else {
-				log.Info("RebalanceShards triggered for data-node scale",
-					"shards_enqueued", shards, "victim_ordinal", step.VictimOrdinal,
-					"unsafe_shards", step.UnsafeShards)
-				triggerAtMs = time.Now().UnixMilli()
-			}
-		}
-		if err := r.applyDataNodeScalePatch(ctx, cluster, step.EffectiveReplicas, triggerAtMs); err != nil {
+		if err := r.applyDataNodeScalePatch(ctx, cluster, step.EffectiveReplicas); err != nil {
 			log.V(1).Info("unsafe-shrink replicas reaffirm failed (non-fatal)", "err", err)
 		}
 		return 5 * time.Second, nil
 
 	case DataNodeScaleRF1Blocked:
-		if err := r.applyDataNodeScalePatch(ctx, cluster, step.EffectiveReplicas, 0); err != nil {
+		if err := r.applyDataNodeScalePatch(ctx, cluster, step.EffectiveReplicas); err != nil {
 			log.V(1).Info("rf1-blocked replicas reaffirm failed (non-fatal)", "err", err)
 		}
 		// Surface the permanent block as a Warning Event so the user sees
@@ -1102,85 +1079,22 @@ func (r *GVDBClusterReconciler) reconcileDataNodeScale(
 }
 
 // applyDataNodeScalePatch writes spec.replicas on the data-node STS via
-// SSA, claiming ownership under datanodeScaleFieldManager. Optionally
-// stamps the rebalance-trigger annotation in the same apply so SSA does
-// not transiently relinquish Replicas ownership between writes — each
-// SSA apply replaces the field manager's owned-set with whatever it sent,
-// so a separate annotation-only apply would drop the Replicas claim.
+// SSA, claiming ownership under datanodeScaleFieldManager.
 //
 // Uses ForceOwnership so that if a pre-1.8.c deployment left Replicas
 // owned by the main `gvdb-operator` field manager, the first scale
 // reconciler pass transfers ownership cleanly rather than erroring out.
-//
-// rebalanceTriggerAtMs == 0 means "do not touch the annotation"; non-zero
-// means "stamp this Unix-ms value as the latest rebalance trigger".
 func (r *GVDBClusterReconciler) applyDataNodeScalePatch(
-	ctx context.Context, cluster *gvdbv1alpha1.GVDBCluster,
-	replicas int32, rebalanceTriggerAtMs int64,
+	ctx context.Context, cluster *gvdbv1alpha1.GVDBCluster, replicas int32,
 ) error {
 	patch := appsv1apply.StatefulSet(
 		render.WorkloadName(cluster, render.DataNodeComponent),
 		cluster.Namespace,
 	).WithSpec(appsv1apply.StatefulSetSpec().WithReplicas(replicas))
-	if rebalanceTriggerAtMs > 0 {
-		patch.WithAnnotations(map[string]string{
-			DataNodeScaleLastRebalanceAnnotation: strconv.FormatInt(rebalanceTriggerAtMs, 10),
-		})
-	}
 	return r.Apply(ctx, patch,
 		client.FieldOwner(datanodeScaleFieldManager),
 		client.ForceOwnership,
 	)
-}
-
-// shouldTriggerDataNodeRebalance applies the quiescence throttle: fire
-// RebalanceShards at most once per RebalanceQuiescenceWindow so a tight
-// reconcile loop doesn't spam the coordinator. Ratchets against
-// clusterHealth.LastRebalanceUnixMs (what the coordinator reports as the
-// most recent rebalance) AND the operator-persisted last-trigger
-// annotation — takes whichever is more recent.
-func (r *GVDBClusterReconciler) shouldTriggerDataNodeRebalance(
-	sts *appsv1.StatefulSet, clusterHealth gvdbclient.ClusterHealth, now time.Time,
-) bool {
-	refMs := clusterHealth.LastRebalanceUnixMs
-	if sts != nil && sts.Annotations != nil {
-		if raw, ok := sts.Annotations[DataNodeScaleLastRebalanceAnnotation]; ok {
-			if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v > refMs {
-				refMs = v
-			}
-		}
-	}
-	if refMs <= 0 {
-		return true // no prior trigger on record — fire.
-	}
-	return now.Sub(time.UnixMilli(refMs)) >= RebalanceQuiescenceWindow
-}
-
-// callRebalanceShardsOnLeader dials coordinator pods in ordinal order and
-// calls RebalanceShards on the first that accepts. RebalanceShards is a
-// leader-routed RPC on the coordinator but returns success from any
-// healthy pod that can reach the leader — the server-side path does the
-// routing. Mirrors callRemovePeerOnLeader / callTransferLeadershipOnLeader.
-func (r *GVDBClusterReconciler) callRebalanceShardsOnLeader(
-	ctx context.Context, cluster *gvdbv1alpha1.GVDBCluster, collectionID uint32,
-) (uint32, error) {
-	var lastErr error
-	for _, target := range render.CoordinatorPodAddresses(cluster) {
-		cc, err := r.coordinatorClient(ctx, cluster, target)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		n, err := cc.RebalanceShards(ctx, collectionID)
-		if err == nil {
-			return n, nil
-		}
-		lastErr = err
-	}
-	if lastErr == nil {
-		return 0, fmt.Errorf("no coordinator available for RebalanceShards(%d)", collectionID)
-	}
-	return 0, lastErr
 }
 
 // applyObject Server-Side-Applies the rendered object. SSA is idempotent
