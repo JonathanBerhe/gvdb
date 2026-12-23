@@ -62,7 +62,8 @@ spec:
     terminationGracePeriodSeconds: 60
     storage:
       size: 50Gi
-      storageClassName: gp3      # or premium-rwo (GKE) / managed-csi-premium (AKS)
+      # The default storage class, unless you name one:
+      # storageClassName: gp3    # EKS; premium-rwo on GKE, managed-csi-premium on AKS
   queryNode:
     replicas: 2
     storage:
@@ -196,7 +197,7 @@ Scale-up: new pods auto-join the Raft cluster via `JoinCluster` RPC. Scale-down:
 
 !!! warning "Limits of backups with the operator"
     - **S3:** `spec.target.s3` does not work on a cluster of the operator. The `GVDBCluster` resource has no settings for an object store, so the backup fails with the reason `StartBackupFailed`. The [Helm chart](deploy-helm.md) has these settings (`objectStore`).
-    - **Local:** `spec.target.local` works on a cluster with one coordinator and one data node. Each pod writes its part of the backup to its own volume, so another pod cannot read it for a restore. The backup is lost when you delete the volumes of the cluster.
+    - **Local:** `spec.target.local` works on a cluster with one coordinator and one data node. Each pod writes its part of the backup to its own volume, so another pod cannot read it for a restore. With several coordinators or data nodes the backup still gets the phase `Completed`, but the restore fails when another coordinator is the leader or when a shard is on another data node. The backup is lost when you delete the volumes of the cluster.
 
 ```yaml title="gvdb-backup.yaml"
 apiVersion: gvdb.io/v1alpha1

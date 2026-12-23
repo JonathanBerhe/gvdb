@@ -98,7 +98,7 @@ func waitForDataNode(cluster *gvdbv1alpha1.GVDBCluster, opts Options) corev1.Con
 		SecurityContext: cluster.Spec.Security.ContainerSecurityContext,
 		Command:         []string{"sh", "-c"},
 		Args: []string{fmt.Sprintf(`echo "Waiting for data node..."
-until nc -z %s %d; do
+until nc -z -w 2 %s %d; do
   sleep 2
 done
 echo "Data node is ready"

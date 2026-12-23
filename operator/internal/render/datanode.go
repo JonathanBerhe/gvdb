@@ -129,7 +129,8 @@ func DataNodeStatefulSet(cluster *gvdbv1alpha1.GVDBCluster, opts Options) *appsv
 }
 
 // waitForCoordinator is the init container used by data-node, query-node, and
-// proxy pods. Matches the Helm chart init container.
+// proxy pods. Matches the Helm chart init container. nc needs the timeout: without
+// one it hangs for about two minutes on the address of a pod that is gone.
 func waitForCoordinator(cluster *gvdbv1alpha1.GVDBCluster, opts Options) corev1.Container {
 	return corev1.Container{
 		Name:            "wait-for-coordinator",
@@ -138,7 +139,7 @@ func waitForCoordinator(cluster *gvdbv1alpha1.GVDBCluster, opts Options) corev1.
 		SecurityContext: cluster.Spec.Security.ContainerSecurityContext,
 		Command:         []string{"sh", "-c"},
 		Args: []string{fmt.Sprintf(`echo "Waiting for coordinator..."
-until nc -z %s %d; do
+until nc -z -w 2 %s %d; do
   sleep 2
 done
 echo "Coordinator is ready"

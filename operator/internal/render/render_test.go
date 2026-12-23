@@ -526,6 +526,23 @@ func TestContainerSecurityContext_OnEveryContainer(t *testing.T) {
 	}
 }
 
+// A name can still resolve to a pod that is gone, and nc without a timeout
+// hangs for about two minutes on each such address.
+func TestInitContainers_WaitWithATimeout(t *testing.T) {
+	c := testCluster("prod", "gvdb", 3, 1, 1)
+	for name, pod := range map[string]corev1.PodSpec{
+		"data-node":  DataNodeStatefulSet(c, Options{}).Spec.Template.Spec,
+		"query-node": QueryNodeStatefulSet(c, Options{}).Spec.Template.Spec,
+		"proxy":      ProxyDeployment(c, Options{}).Spec.Template.Spec,
+	} {
+		for _, container := range pod.InitContainers {
+			if !strings.Contains(strings.Join(container.Args, " "), "nc -z -w ") {
+				t.Errorf("%s: %s waits without a timeout: %q", name, container.Name, container.Args)
+			}
+		}
+	}
+}
+
 func TestConfigMap_Defaults(t *testing.T) {
 	c := testCluster("dev", "gvdb", 1, 1, 1)
 	cm := ConfigMap(c)
