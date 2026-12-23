@@ -207,10 +207,14 @@ std::optional<Coordinator::Failover> Coordinator::PlanFailover(
     // A shard on a node that drains must move again.
     return std::pair(count, node_registry_->IsNodeRoutable(core::ToUInt32(node)));
   });
+  const auto& of_primary = nodes[failover.new_primary];
   for (const auto& [segment_id, latest] : segments) {
-    if (!up_to_date(latest, failover.new_primary)) {
-      failover.newer_segments[segment_id] = latest.nodes.front();
-    }
+    if (up_to_date(latest, failover.new_primary)) continue;
+    auto& newer = failover.newer_segments[segment_id];
+    newer.source = latest.nodes.front();
+    if (!of_primary) continue;
+    const auto old = of_primary->find(segment_id);
+    if (old != of_primary->end()) newer.known_version = KnownVersion(old->second);
   }
   return failover;
 }
@@ -220,16 +224,17 @@ void Coordinator::CopyNewerSegments(const Failover& failover,
   if (failover.newer_segments.empty()) return;
   // Another copy of the shard can take long, and the shard needs a primary.
   const std::unique_lock copy_lock(CopyMutex(failover.shard_id), std::try_to_lock);
-  for (const auto& [segment_id, source] : failover.newer_segments) {
-    const auto status = copy_lock ? ReplicateSegmentData(core::MakeSegmentId(segment_id), source,
-                                                         failover.new_primary, end)
-                                  : absl::AbortedError("another copy of the shard runs");
+  for (const auto& [segment_id, newer] : failover.newer_segments) {
+    const auto status = copy_lock
+                            ? ReplicateSegmentData(core::MakeSegmentId(segment_id), newer.source,
+                                                   failover.new_primary, end, newer.known_version)
+                            : absl::AbortedError("another copy of the shard runs");
     if (!status.ok()) {
       common::Logger::Instance().Warn(
           "Node {} becomes the primary of shard {} without the newest data of segment {}, which "
           "node {} has: {}",
           core::ToUInt32(failover.new_primary), core::ToUInt16(failover.shard_id), segment_id,
-          core::ToUInt32(source), status.message());
+          core::ToUInt32(newer.source), status.message());
     }
   }
 }

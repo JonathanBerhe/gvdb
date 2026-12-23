@@ -118,6 +118,7 @@ absl::StatusOr<size_t> Coordinator::CopyShard(
   size_t copied = 0;
   absl::Status result;
   for (const auto& segment : source_segments.segments()) {
+    uint64_t known_version = 0;
     if (const auto old = of_target.extract(segment.segment_id())) {
       // The index build of the source does not change the version. The target
       // builds an index only for a copy that is not growing.
@@ -130,9 +131,10 @@ absl::StatusOr<size_t> Coordinator::CopyShard(
             segment.segment_id(), core::ToUInt32(source), core::ToUInt32(target));
         continue;
       }
+      known_version = KnownVersion(old.mapped());
     }
-    const auto status =
-        ReplicateSegmentData(core::MakeSegmentId(segment.segment_id()), source, target, end);
+    const auto status = ReplicateSegmentData(core::MakeSegmentId(segment.segment_id()), source,
+                                             target, end, known_version);
     result.Update(status);
     if (status.ok()) ++copied;
   }
@@ -165,7 +167,7 @@ absl::StatusOr<size_t> Coordinator::CopyShard(
 
 absl::Status Coordinator::ReplicateSegmentData(
     core::SegmentId segment_id, core::NodeId source_node, core::NodeId target_node,
-    std::optional<std::chrono::system_clock::time_point> end) {
+    std::optional<std::chrono::system_clock::time_point> end, uint64_t known_version) {
   if (!client_factory_) {
     return absl::FailedPreconditionError("Distributed mode not enabled");
   }
@@ -191,6 +193,7 @@ absl::Status Coordinator::ReplicateSegmentData(
 
   proto::internal::GetSegmentRequest request;
   request.set_segment_id(core::ToUInt64(segment_id));
+  request.set_known_version(known_version);
   grpc::ClientContext source_context;
   source_context.set_deadline(deadline);
   auto source = source_client->GetSegment(&source_context, request);
@@ -202,6 +205,7 @@ absl::Status Coordinator::ReplicateSegmentData(
     if (!status.ok()) return source_error(status);
     return absl::InternalError("Segment data is empty on source node");
   }
+  const bool only_changes = part.changes_after() != 0;
 
   proto::internal::ReplicateSegmentResponse response;
   grpc::ClientContext target_context;
@@ -234,7 +238,12 @@ absl::Status Coordinator::ReplicateSegmentData(
                                             " failed: ", status.error_message()));
   }
   if (!response.success()) {
-    return absl::InternalError(response.message());
+    if (!only_changes) return absl::InternalError(response.message());
+    // For example, the log of its copy is damaged. A whole copy replaces it.
+    common::Logger::Instance().Warn(
+        "Node {} does not take the changes of segment {} and gets the whole segment: {}",
+        core::ToUInt32(target_node), core::ToUInt64(segment_id), response.message());
+    return ReplicateSegmentData(segment_id, source_node, target_node, end);
   }
 
   common::Logger::Instance().Info("Replicated segment {} from node {} to node {}",

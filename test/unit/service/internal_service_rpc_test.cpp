@@ -27,6 +27,7 @@
 #include "storage/segment/segment_manager.h"
 #include "support/grpc_server.h"
 #include "support/hooked_object_store.h"
+#include "support/segment_changes.h"
 #include "support/shared_document.h"
 #include "support/temp_dir.h"
 #include "support/unloadable_segment_store.h"
@@ -95,13 +96,14 @@ class InternalServiceRpcTest {
 
   // Calls GetSegment. The handler streams its reply, so the call needs a
   // server.
-  Fetched FetchSegment(uint64_t segment_id) {
+  Fetched FetchSegment(uint64_t segment_id, uint64_t known_version = 0) {
     gvdb::test::TestGrpcServer server({service_.get()});
     REQUIRE(server.ok());
     auto stub = proto::internal::InternalService::NewStub(server.NewChannel());
     grpc::ClientContext ctx;
     proto::internal::GetSegmentRequest request;
     request.set_segment_id(segment_id);
+    request.set_known_version(known_version);
     auto reader = stub->GetSegment(&ctx, request);
     Fetched fetched;
     proto::internal::SegmentPart part;
@@ -421,6 +423,137 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "A search after a new copy of a segmen
   INFO(response.message());
   REQUIRE(response.success());
   CHECK_EQ(nearest(), 2);
+}
+
+// The service has a copy of a sealed segment, and the test has the segment.
+class SealedCopyTest : public InternalServiceRpcTest {
+ public:
+  SealedCopyTest() {
+    REQUIRE(gvdb::test::AddSixVectors(source_).ok());
+    core::IndexConfig config;
+    config.index_type = core::IndexType::FLAT;
+    config.dimension = gvdb::test::kChangesDimension;
+    config.metric_type = core::MetricType::L2;
+    auto index = index_factory_->CreateIndex(config);
+    REQUIRE(index.ok());
+    REQUIRE(source_.Seal(std::move(*index)).ok());
+  }
+
+  std::shared_ptr<storage::Segment> Copy() { return segment_store_->GetSegment(kId).value(); }
+
+  // Sends the segment, or the changes after a version.
+  proto::internal::ReplicateSegmentResponse Send(uint64_t changes_after = 0) {
+    const auto data = changes_after == 0 ? source_.SerializeToBytes().value()
+                                         : source_.SerializeChanges(changes_after).value();
+    proto::internal::SegmentPart part;
+    part.mutable_segment_info()->set_segment_id(core::ToUInt64(kId));
+    part.set_total_bytes(data.size());
+    part.set_changes_after(changes_after);
+    part.set_data(data);
+    proto::internal::ReplicateSegmentResponse response;
+    REQUIRE(SendSegment({part}, &response).ok());
+    return response;
+  }
+
+ protected:
+  static constexpr core::SegmentId kId{900};
+  static constexpr core::CollectionId kCollection{4};
+  storage::Segment source_{kId, kCollection, gvdb::test::kChangesDimension, core::MetricType::L2};
+};
+
+TEST_CASE_FIXTURE(SealedCopyTest, "A copy of a sealed segment takes only the changes") {
+  bool flushed = true;
+  SUBCASE("a copy on the disk") { REQUIRE(Send().success()); }
+  SUBCASE("a copy that is not on the disk") {
+    // Its flush failed.
+    const auto bytes = source_.SerializeToBytes().value();
+    REQUIRE(
+        segment_store_->AddReplicatedSegment(storage::Segment::DeserializeFromBytes(bytes).value())
+            .ok());
+    flushed = false;
+  }
+  const auto copy = Copy();
+  CHECK_EQ(copy->IsFlushed(), flushed);
+  const auto nearest = [&] {
+    const auto found = query_executor_->Search(kCollection, gvdb::test::ChangesVector(200.0F), 1);
+    REQUIRE(found.ok());
+    REQUIRE_EQ(found->entries.size(), 1);
+    return core::ToUInt64(found->entries[0].id);
+  };
+  // The cache keeps this result.
+  CHECK_EQ(nearest(), 6);
+
+  const auto version = source_.GetVersion();
+  REQUIRE(gvdb::test::ChangeFourVectors(source_).ok());
+  const auto response = Send(version);
+  INFO(response.message());
+  REQUIRE(response.success());
+  CHECK_EQ(nearest(), 2);
+  // No new copy replaced it.
+  CHECK_EQ(Copy(), copy);
+  CHECK(copy->IsFlushed());
+  CHECK_EQ(copy->GetVersion(), source_.GetVersion());
+  gvdb::test::CheckFourChanges(*copy);
+}
+
+TEST_CASE_FIXTURE(SealedCopyTest, "A node refuses changes that its copy cannot take") {
+  REQUIRE(Send().success());
+  const auto version = source_.GetVersion();
+  REQUIRE(gvdb::test::ChangeFourVectors(source_).ok());
+  PrimaryTermTracker tracker;
+  std::string expected;
+  SUBCASE("the node is the primary now") {
+    REQUIRE(tracker.RecordPrimary(Copy()->GetShardIndex(), 1));
+    UseTracker(&tracker);
+    expected = "is the primary";
+  }
+  SUBCASE("the copy has another version") {
+    REQUIRE(Copy()->DeleteVectors({core::MakeVectorId(5)}).ok());
+    expected = "is not a sealed segment with the version";
+  }
+  SUBCASE("the node has no copy any more") {
+    REQUIRE(segment_store_->DropSegment(kId, true).ok());
+    expected = "not found";
+  }
+  const auto response = Send(version);
+  CHECK_FALSE(response.success());
+  INFO(response.message());
+  CHECK(response.message().contains(expected));
+  if (const auto left = segment_store_->GetSegment(kId); left.ok()) {
+    CHECK_EQ((*left)->ReadVectors({core::MakeVectorId(2)}).value()[0][0], 2.0F);
+  }
+}
+
+TEST_CASE_FIXTURE(SealedCopyTest, "GetSegment sends only the changes that a copy misses") {
+  REQUIRE(Send().success());
+  const auto version = Copy()->GetVersion();
+  REQUIRE(segment_store_->ChangeSegment(kId, gvdb::test::ChangeFourVectors).ok());
+
+  uint64_t known_version = version;
+  uint64_t changes_after = version;
+  SUBCASE("the node knows the version") {}
+  SUBCASE("the node does not know the version") {
+    ++known_version;
+    changes_after = 0;
+  }
+  SUBCASE("the caller wants the whole segment") { known_version = changes_after = 0; }
+  const auto fetched = FetchSegment(core::ToUInt64(kId), known_version);
+  REQUIRE(fetched.status.ok());
+  REQUIRE_EQ(fetched.parts.size(), 1);
+  const auto& part = fetched.parts[0];
+  CHECK_EQ(part.changes_after(), changes_after);
+  CHECK_EQ(part.segment_info().version(), Copy()->GetVersion());
+  CHECK_EQ(part.total_bytes(), part.data().size());
+
+  // `source_` is a copy with the old version.
+  if (changes_after != 0) {
+    REQUIRE(source_.ApplyCopiedChanges(version, part.data()).ok());
+    gvdb::test::CheckFourChanges(source_);
+  } else {
+    const auto whole = storage::Segment::DeserializeFromBytes(part.data());
+    REQUIRE(whole.ok());
+    gvdb::test::CheckFourChanges(**whole);
+  }
 }
 
 TEST_CASE_FIXTURE(InternalServiceRpcTest, "ListSegments gives the segments of a shard") {

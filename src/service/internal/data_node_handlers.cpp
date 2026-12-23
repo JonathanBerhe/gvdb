@@ -49,8 +49,10 @@ grpc::Status InternalService::ReplicateSegment(
     }
     const uint64_t segment_id = part.segment_info().segment_id();
     const uint64_t total_bytes = part.total_bytes();
-    common::Logger::Instance().Info("ReplicateSegment: segment={}, collection={}, data_size={}",
-                                    segment_id, part.segment_info().collection_id(), total_bytes);
+    const uint64_t changes_after = part.changes_after();
+    common::Logger::Instance().Info(
+        "ReplicateSegment: segment={}, collection={}, data_size={}, only_changes={}", segment_id,
+        part.segment_info().collection_id(), total_bytes, changes_after != 0);
     if (segment_id == 0) {
       return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Invalid segment_id");
     }
@@ -73,15 +75,21 @@ grpc::Status InternalService::ReplicateSegment(
                                           segment_id, total_bytes, data.size()));
     }
 
-    auto segment = storage::Segment::DeserializeFromBytes(data);
-    if (!segment.ok()) {
-      response->set_success(false);
-      response->set_message(
-          absl::StrCat("Failed to deserialize segment: ", segment.status().message()));
-      common::Logger::Instance().Error("Deserialization failed: {}", segment.status().message());
-      return grpc::Status::OK;
+    absl::Status status;
+    if (changes_after != 0) {
+      status = ChangeCopy(core::MakeSegmentId(segment_id), changes_after, std::move(data));
+    } else {
+      auto segment = storage::Segment::DeserializeFromBytes(data);
+      if (!segment.ok()) {
+        response->set_success(false);
+        response->set_message(
+            absl::StrCat("Failed to deserialize segment: ", segment.status().message()));
+        common::Logger::Instance().Error("Deserialization failed: {}", segment.status().message());
+        return grpc::Status::OK;
+      }
+      status = InstallCopy(std::move(*segment));
     }
-    if (auto status = InstallCopy(std::move(*segment)); !status.ok()) {
+    if (!status.ok()) {
       response->set_success(false);
       response->set_message(absl::StrCat("Failed to install segment: ", status.message()));
       common::Logger::Instance().Error("ReplicateSegment: cannot install segment {}: {}",
@@ -102,29 +110,51 @@ grpc::Status InternalService::ReplicateSegment(
   }
 }
 
+absl::Status InternalService::CheckTakesCopies(uint32_t shard) const {
+  if (primary_term_tracker_ == nullptr || !primary_term_tracker_->Get(shard).is_primary) {
+    return absl::OkStatus();
+  }
+  return absl::FailedPreconditionError(
+      absl::StrCat("this node is the primary of shard ", shard, " and takes no copy of it"));
+}
+
+absl::Status InternalService::ChangeCopy(core::SegmentId id, uint64_t version,
+                                         std::string changes) {
+  core::CollectionId collection_id{};
+  bool flushed = false;
+  RETURN_IF_ERROR(segment_store_->ChangeSegment(id, [&](storage::Segment& segment) -> absl::Status {
+    RETURN_IF_ERROR(CheckTakesCopies(segment.GetShardIndex()));
+    collection_id = segment.GetCollectionId();
+    flushed = segment.IsFlushed();
+    return segment.ApplyCopiedChanges(version, std::move(changes));
+  }));
+  if (auto* cache = query_executor_->GetCache()) {
+    cache->InvalidateCollection(core::ToUInt32(collection_id));
+  }
+  // An earlier flush of the copy can have failed.
+  return flushed ? absl::OkStatus() : FlushCopy(id);
+}
+
+absl::Status InternalService::FlushCopy(core::SegmentId id) {
+  const auto flushed = segment_store_->FlushSegment(id);
+  // The collection can be gone since the install.
+  return absl::IsNotFound(flushed) ? absl::OkStatus() : flushed;
+}
+
 absl::Status InternalService::InstallCopy(std::unique_ptr<storage::Segment> segment) {
   const auto id = segment->GetId();
   const auto collection_id = segment->GetCollectionId();
   const uint32_t shard = segment->GetShardIndex();
   const bool growing = segment->GetState() == core::SegmentState::GROWING;
-  RETURN_IF_ERROR(segment_store_->ReplaceSegment(std::move(segment), [&]() -> absl::Status {
-    // A primary can have writes that the sender of the copy does not have.
-    if (primary_term_tracker_ == nullptr || !primary_term_tracker_->Get(shard).is_primary) {
-      return absl::OkStatus();
-    }
-    return absl::FailedPreconditionError(
-        absl::StrCat("this node is the primary of shard ", shard, " and takes no copy of it"));
-  }));
+  RETURN_IF_ERROR(
+      segment_store_->ReplaceSegment(std::move(segment), [&] { return CheckTakesCopies(shard); }));
   if (auto* cache = query_executor_->GetCache()) {
     cache->InvalidateCollection(core::ToUInt32(collection_id));
   }
 
   // A growing segment has its log on disk. A sealed one is in memory only
   // until its flush.
-  if (growing) return absl::OkStatus();
-  const auto flushed = segment_store_->FlushSegment(id);
-  // The collection can be gone since the install.
-  return absl::IsNotFound(flushed) ? absl::OkStatus() : flushed;
+  return growing ? absl::OkStatus() : FlushCopy(id);
 }
 
 grpc::Status InternalService::GetSegment(grpc::ServerContext* /*context*/,
@@ -143,7 +173,14 @@ grpc::Status InternalService::GetSegment(grpc::ServerContext* /*context*/,
       return rpc::ToGrpcStatus(found.status());
     }
     const auto& segment = *found;
-    auto data = segment->SerializeToBytes();
+    proto::internal::SegmentPart part;
+    absl::StatusOr<std::string> data;
+    if (auto changes = segment->SerializeChanges(request->known_version())) {
+      part.set_changes_after(request->known_version());
+      data = *std::move(changes);
+    } else {
+      data = segment->SerializeToBytes();
+    }
     if (!data.ok()) {
       common::Logger::Instance().Error("GetSegment: serialization failed: {}",
                                        data.status().message());
@@ -151,7 +188,6 @@ grpc::Status InternalService::GetSegment(grpc::ServerContext* /*context*/,
                           absl::StrCat("Failed to serialize segment: ", data.status().message()));
     }
 
-    proto::internal::SegmentPart part;
     auto* info = part.mutable_segment_info();
     info->set_segment_id(segment_id);
     info->set_collection_id(core::ToUInt32(segment->GetCollectionId()));
@@ -165,7 +201,7 @@ grpc::Status InternalService::GetSegment(grpc::ServerContext* /*context*/,
       if (!writer->Write(part)) {
         return grpc::Status(grpc::StatusCode::CANCELLED, "The reader ended the call");
       }
-      // Only the first part has the info and the size.
+      // Only the first part has the info, the size and the version.
       part.Clear();
     }
     common::Logger::Instance().Debug("GetSegment: sent segment={} ({} bytes)", segment_id,

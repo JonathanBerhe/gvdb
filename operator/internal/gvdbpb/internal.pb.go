@@ -559,10 +559,13 @@ func (x *SegmentInfo) GetGrowing() bool {
 // A piece of a serialized segment. A segment can be larger than the limit of
 // one gRPC message, so it travels as a stream of parts.
 type SegmentPart struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SegmentInfo   *SegmentInfo           `protobuf:"bytes,1,opt,name=segment_info,json=segmentInfo,proto3" json:"segment_info,omitempty"` // Only in the first part
-	TotalBytes    uint64                 `protobuf:"varint,2,opt,name=total_bytes,json=totalBytes,proto3" json:"total_bytes,omitempty"`   // The size of all data, only in the first part
-	Data          []byte                 `protobuf:"bytes,3,opt,name=data,proto3" json:"data,omitempty"`                                  // The next bytes of the segment
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	SegmentInfo *SegmentInfo           `protobuf:"bytes,1,opt,name=segment_info,json=segmentInfo,proto3" json:"segment_info,omitempty"` // Only in the first part
+	TotalBytes  uint64                 `protobuf:"varint,2,opt,name=total_bytes,json=totalBytes,proto3" json:"total_bytes,omitempty"`   // The size of all data, only in the first part
+	Data        []byte                 `protobuf:"bytes,3,opt,name=data,proto3" json:"data,omitempty"`                                  // The next bytes of the segment
+	// If it is not 0, the data has only the changes after this version, for a
+	// copy that has this version. Only in the first part.
+	ChangesAfter  uint64 `protobuf:"varint,4,opt,name=changes_after,json=changesAfter,proto3" json:"changes_after,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -618,6 +621,13 @@ func (x *SegmentPart) GetData() []byte {
 	return nil
 }
 
+func (x *SegmentPart) GetChangesAfter() uint64 {
+	if x != nil {
+		return x.ChangesAfter
+	}
+	return 0
+}
+
 type ReplicateSegmentResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Success       bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
@@ -671,8 +681,12 @@ func (x *ReplicateSegmentResponse) GetMessage() string {
 }
 
 type GetSegmentRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SegmentId     uint64                 `protobuf:"varint,1,opt,name=segment_id,json=segmentId,proto3" json:"segment_id,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	SegmentId uint64                 `protobuf:"varint,1,opt,name=segment_id,json=segmentId,proto3" json:"segment_id,omitempty"`
+	// The version of the copy that the data is for, if this copy takes no new
+	// vectors. The node can then send only the changes after it. 0 asks for the
+	// whole segment.
+	KnownVersion  uint64 `protobuf:"varint,2,opt,name=known_version,json=knownVersion,proto3" json:"known_version,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -710,6 +724,13 @@ func (*GetSegmentRequest) Descriptor() ([]byte, []int) {
 func (x *GetSegmentRequest) GetSegmentId() uint64 {
 	if x != nil {
 		return x.SegmentId
+	}
+	return 0
+}
+
+func (x *GetSegmentRequest) GetKnownVersion() uint64 {
+	if x != nil {
+		return x.KnownVersion
 	}
 	return 0
 }
@@ -3475,18 +3496,20 @@ const file_internal_proto_rawDesc = "" +
 	" \x01(\x04R\ffirstVersion\x12\x18\n" +
 	"\agrowing\x18\v \x01(\bR\agrowingJ\x04\b\x05\x10\tR\n" +
 	"size_bytesR\tis_sealedR\n" +
-	"created_atR\tsealed_at\"\x87\x01\n" +
+	"created_atR\tsealed_at\"\xac\x01\n" +
 	"\vSegmentPart\x12C\n" +
 	"\fsegment_info\x18\x01 \x01(\v2 .gvdb.proto.internal.SegmentInfoR\vsegmentInfo\x12\x1f\n" +
 	"\vtotal_bytes\x18\x02 \x01(\x04R\n" +
 	"totalBytes\x12\x12\n" +
-	"\x04data\x18\x03 \x01(\fR\x04data\"N\n" +
+	"\x04data\x18\x03 \x01(\fR\x04data\x12#\n" +
+	"\rchanges_after\x18\x04 \x01(\x04R\fchangesAfter\"N\n" +
 	"\x18ReplicateSegmentResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x18\n" +
-	"\amessage\x18\x02 \x01(\tR\amessage\"2\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\"W\n" +
 	"\x11GetSegmentRequest\x12\x1d\n" +
 	"\n" +
-	"segment_id\x18\x01 \x01(\x04R\tsegmentId\"g\n" +
+	"segment_id\x18\x01 \x01(\x04R\tsegmentId\x12#\n" +
+	"\rknown_version\x18\x02 \x01(\x04R\fknownVersion\"g\n" +
 	"\x13ListSegmentsRequest\x12#\n" +
 	"\rcollection_id\x18\x01 \x01(\rR\fcollectionId\x12\x1e\n" +
 	"\bshard_id\x18\x02 \x01(\rH\x00R\ashardId\x88\x01\x01B\v\n" +

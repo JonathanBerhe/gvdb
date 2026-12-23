@@ -142,13 +142,17 @@ absl::Status Segment::CommitUnlocked(SegmentChange change) {
   if (change.version == 0) {
     change.version = NextVersion(version_, std::chrono::system_clock::now());
   }
+  return CommitAllUnlocked({&change, 1});
+}
+
+absl::Status Segment::CommitAllUnlocked(std::span<const SegmentChange> changes) {
   const Content content = flushed_folder_.empty() ? Content::kAll : Content::kChanges;
   if (log_ == nullptr && content == Content::kChanges) {
     ASSIGN_OR_RETURN(log_,
                      WriteLogUnlocked(absl::StrCat(flushed_folder_, "/changes.log"), content));
   }
-  if (log_ != nullptr) RETURN_IF_ERROR(log_->Append(change));
-  ApplyUnlocked(change);
+  if (log_ != nullptr) RETURN_IF_ERROR(log_->Append(changes));
+  for (const auto& change : changes) ApplyUnlocked(change);
 
   if (log_ != nullptr && log_->NeedsRewrite()) {
     const auto old_size = log_->size();
