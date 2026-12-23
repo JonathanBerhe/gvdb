@@ -469,12 +469,16 @@ class Coordinator {
   absl::Status CreateShardSegments(const meta::CollectionMetadata& metadata, uint32_t shard_index);
   absl::Status CreateSegmentOnNode(const meta::CollectionMetadata& metadata, uint32_t shard_index,
                                    core::NodeId node_id);
-  absl::Status DeleteCollectionSegments(const meta::CollectionMetadata& metadata);
+  // `only_empty` keeps each segment that had data. The segments of a create
+  // that failed never had data. Another segment with the ID of the collection is
+  // from an older collection.
+  absl::Status DeleteCollectionSegments(const meta::CollectionMetadata& metadata, bool only_empty);
   // Without `shard_index`, every shard of the collection. Collection 0 stands
   // for all collections.
   absl::StatusOr<proto::internal::ListSegmentsResponse> ListSegmentsOnNode(
       core::CollectionId collection_id, std::optional<uint32_t> shard_index, core::NodeId node_id);
-  absl::Status DeleteSegmentsOnNode(core::CollectionId collection_id, core::NodeId node_id);
+  absl::Status DeleteSegmentsOnNode(core::CollectionId collection_id, core::NodeId node_id,
+                                    bool only_empty);
   absl::Status DeleteSegmentOnNode(uint64_t segment_id, core::NodeId node_id);
 
   // Backup / restore engines. Null on a coordinator that doesn't host

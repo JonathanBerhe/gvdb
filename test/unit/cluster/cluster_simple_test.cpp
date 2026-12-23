@@ -622,7 +622,10 @@ class MockClient : public IInternalServiceClient {
                              proto::internal::CreateSegmentResponse* resp) override {
     if (*on_create) (*on_create)();
     if (!create_status->ok()) return *create_status;
-    (*stored)[req.segment_id()] = req.collection_id();
+    if (!stored->emplace(req.segment_id(), req.collection_id()).second) {
+      return grpc::Status(grpc::StatusCode::ALREADY_EXISTS, "the node has this segment");
+    }
+    (*versions)[req.segment_id()] = 0;
     resp->set_success(true);
     return grpc::Status::OK;
   }
@@ -881,6 +884,13 @@ TEST_CASE_FIXTURE(ReadRepairTest, "A copy of a segment reports the node that fai
 // Create and drop on the data nodes
 // ============================================================================
 
+// The part of a heartbeat that tells the coordinator which IDs are in use.
+void SetHighestCollectionId(proto::internal::NodeInfo& info, const MockClient& node) {
+  uint32_t highest = 0;
+  for (const auto& [segment, collection] : *node.stored) highest = std::max(highest, collection);
+  info.mutable_vector_counts()->set_highest_collection_id(highest);
+}
+
 // Two data nodes that keep the segments that the coordinator creates.
 class CollectionSegmentsTest {
  public:
@@ -974,6 +984,33 @@ TEST_CASE_FIXTURE(CollectionSegmentsTest, "A create that the other coordinators 
   const auto status = Create("docs");
   INFO(status.message());
   CHECK(status.ok());
+}
+
+// The coordinator lost its registry, so it starts again with collection ID 1.
+TEST_CASE_FIXTURE(CollectionSegmentsTest,
+                  "A create keeps the data of a collection that is unknown") {
+  const auto segment = [](uint32_t collection) {
+    return core::ToUInt64(core::ShardSegmentId(core::MakeCollectionId(collection), 0));
+  };
+  for (auto& node : nodes_) *node.stored = {{segment(1), 1}, {900, 1}, {segment(3), 3}};
+
+  SUBCASE("a node tells the coordinator about it") {
+    auto info = test::DataNodeInfo(2, "node2:50051");
+    SetHighestCollectionId(info, nodes_[1]);
+    node_registry_->UpdateNode(info);
+    REQUIRE(Create("docs", 2).ok());
+    CHECK_EQ(core::ToUInt32(coordinator_->GetCollectionMetadata("docs")->collection_id), 4);
+    REQUIRE(Create("more").ok());
+    CHECK_EQ(core::ToUInt32(coordinator_->GetCollectionMetadata("more")->collection_id), 5);
+  }
+  SUBCASE("no node told the coordinator about it yet") {
+    CHECK_EQ(Create("docs").code(), absl::StatusCode::kAlreadyExists);
+  }
+  for (const auto& node : nodes_) {
+    for (const uint64_t old : {segment(1), uint64_t{900}, segment(3)}) {
+      CHECK(node.stored->contains(old));
+    }
+  }
 }
 
 TEST_CASE_FIXTURE(CollectionSegmentsTest, "A drop fails when a data node cannot delete a segment") {
@@ -1275,6 +1312,12 @@ class LostNodeTest {
     third_ = 6 - primary_ - replica_;
     // The replica has a copy of each segment.
     *nodes_[replica_ - 1].stored = *nodes_[primary_ - 1].stored;
+    WriteToAllSegments();
+  }
+
+  // Every segment of every node gets the version that a mock has by default.
+  void WriteToAllSegments() {
+    for (auto& node : nodes_) node.versions->clear();
   }
 
   // A second call is a restart: only the saved registry stays.
@@ -1850,6 +1893,7 @@ TEST_CASE_FIXTURE(LostNodeTest, "A leftover segment stays while the shard misses
   REQUIRE(
       coordinator_->CreateCollection("single", 4, core::MetricType::L2, core::IndexType::FLAT, 1)
           .ok());
+  WriteToAllSegments();
   down_ = {primary_, third_};
   Pass();
   REQUIRE_EQ(Primary(), replica_);
@@ -1918,7 +1962,8 @@ class RebalanceTest {
   // The data node starts, or it changes its status.
   void Join(uint32_t id,
             proto::internal::NodeStatus status = proto::internal::NodeStatus::NODE_STATUS_READY) {
-    const auto info = test::DataNodeInfo(id, "node" + std::to_string(id) + ":50051", status);
+    auto info = test::DataNodeInfo(id, "node" + std::to_string(id) + ":50051", status);
+    SetHighestCollectionId(info, Mock(id));
     Mock(id).list_stored = true;
     factory_->client_map[info.grpc_address()] = &Mock(id);
     node_registry_->UpdateNode(info);
@@ -2269,6 +2314,10 @@ TEST_CASE_FIXTURE(DrainTest, "The leader moves the shards of a draining node wit
   const auto document = group.AddMember();
   group.Elect(document);
   Restart({.document = document});
+  // The registry of the group is empty, but the nodes have the old segments.
+  for (uint32_t id = 1; id <= 3; ++id) {
+    if (node_registry_->IsNodeHealthy(id)) Join(id);
+  }
   Create("shared", 1, 8);
   const auto shards = Primaries()[0];
   REQUIRE_GT(shards, 0);

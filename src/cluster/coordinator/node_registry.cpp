@@ -4,6 +4,7 @@
 #include "cluster/coordinator/node_registry.h"
 #include "common/logger.h"
 
+#include <algorithm>
 #include <ranges>
 #include <utility>
 
@@ -148,6 +149,14 @@ std::vector<RegisteredNode> NodeRegistry::GetAllNodes() const {
   auto result = nodes_ | std::views::values | std::ranges::to<std::vector>();
 
   return result;
+}
+
+uint32_t NodeRegistry::HighestCollectionId() const {
+  uint32_t highest = 0;
+  for (const auto& node : GetAllNodes()) {
+    highest = std::max(highest, node.info.vector_counts().highest_collection_id());
+  }
+  return highest;
 }
 
 std::vector<RegisteredNode> NodeRegistry::GetHealthyNodes() const {
