@@ -69,7 +69,7 @@ class ProxyIntegrationTest {
     index_factory_ = std::make_unique<index::IndexFactory>();
 
     // --- Step 1: Start coordinator first (data node needs its address) ---
-    shard_manager_ = std::make_shared<cluster::ShardManager>(8, cluster::ShardingStrategy::HASH);
+    shard_manager_ = std::make_shared<cluster::ShardManager>(8);
     node_registry_ = std::make_shared<cluster::NodeRegistry>(std::chrono::seconds(30));
 
     coord_segment_store_ = std::make_shared<storage::SegmentManager>(
@@ -168,8 +168,7 @@ class ProxyIntegrationTest {
         std::make_shared<storage::SegmentManager>((dir_ / name).string(), index_factory_.get());
     node->query_executor = std::make_shared<compute::QueryExecutor>(*node->segment_store);
     node->internal_service = std::make_unique<service::InternalService>(
-        std::make_shared<cluster::ShardManager>(8, cluster::ShardingStrategy::HASH),
-        node->segment_store, node->query_executor,
+        std::make_shared<cluster::ShardManager>(8), node->segment_store, node->query_executor,
         service::InternalServiceOptions{.primary_term_tracker = &node->primary_terms});
 
     // The data node runs server-side imports from an in-memory object store.

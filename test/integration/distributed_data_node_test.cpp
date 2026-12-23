@@ -71,7 +71,7 @@ class DistributedDataNodeTest {
     index_factory_ = std::make_unique<index::IndexFactory>();
 
     // --- Coordinator state ---
-    shard_manager_ = std::make_shared<cluster::ShardManager>(8, cluster::ShardingStrategy::HASH);
+    shard_manager_ = std::make_shared<cluster::ShardManager>(8);
     node_registry_ = std::make_shared<cluster::NodeRegistry>(std::chrono::seconds(30));
 
     coord_segment_store_ = std::make_shared<storage::SegmentManager>(
@@ -84,8 +84,7 @@ class DistributedDataNodeTest {
     dn_segment_store_ = std::make_shared<storage::SegmentManager>((dir_ / "data_node").string(),
                                                                   index_factory_.get());
     dn_query_executor_ = std::make_shared<compute::QueryExecutor>(*dn_segment_store_);
-    auto dn_shard_manager =
-        std::make_shared<cluster::ShardManager>(8, cluster::ShardingStrategy::HASH);
+    auto dn_shard_manager = std::make_shared<cluster::ShardManager>(8);
     dn_internal_service_ = std::make_unique<service::InternalService>(
         dn_shard_manager, dn_segment_store_, dn_query_executor_);
     dn_server_ = StartServer({dn_internal_service_.get()}, &dn_server_address_);
@@ -142,8 +141,7 @@ class DistributedDataNodeTest {
     dn2_segment_store_ = std::make_shared<storage::SegmentManager>((dir_ / "data_node_2").string(),
                                                                    index_factory_.get());
     dn2_query_executor_ = std::make_shared<compute::QueryExecutor>(*dn2_segment_store_);
-    auto dn2_shard_manager =
-        std::make_shared<cluster::ShardManager>(8, cluster::ShardingStrategy::HASH);
+    auto dn2_shard_manager = std::make_shared<cluster::ShardManager>(8);
     dn2_internal_service_ = std::make_unique<service::InternalService>(
         dn2_shard_manager, dn2_segment_store_, dn2_query_executor_,
         service::InternalServiceOptions{.primary_term_tracker = tracker});

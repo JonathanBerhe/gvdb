@@ -99,7 +99,7 @@ class BackupRestoreIntegrationTest {
     shared_object_store_ = std::make_unique<storage::InMemoryObjectStore>();
 
     // --- Coordinator: shard manager, registry, factory, services ---
-    shard_manager_ = std::make_shared<cluster::ShardManager>(8, cluster::ShardingStrategy::HASH);
+    shard_manager_ = std::make_shared<cluster::ShardManager>(8);
     node_registry_ = std::make_shared<cluster::NodeRegistry>(std::chrono::seconds(30));
 
     coord_segment_store_ = std::make_shared<storage::SegmentManager>(
@@ -154,8 +154,7 @@ class BackupRestoreIntegrationTest {
     dn_segment_store_ = std::make_shared<storage::SegmentManager>(
         (dir_ / "data_node" / "segments").string(), index_factory_.get());
     dn_query_executor_ = std::make_shared<compute::QueryExecutor>(*dn_segment_store_);
-    auto dn_shard_manager =
-        std::make_shared<cluster::ShardManager>(8, cluster::ShardingStrategy::HASH);
+    auto dn_shard_manager = std::make_shared<cluster::ShardManager>(8);
 
     // Backup/restore engines on the data-node, same object store so
     // the per-shard uploads end up where the coordinator's top

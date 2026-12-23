@@ -113,7 +113,7 @@ absl::Status Run(const Args& args) {
 
   // The Raft group keeps the collection registry and the shard map for all
   // coordinators.
-  auto shard_manager = std::make_shared<cluster::ShardManager>(16, cluster::ShardingStrategy::HASH);
+  auto shard_manager = std::make_shared<cluster::ShardManager>(16);
   auto node_registry = std::make_shared<cluster::NodeRegistry>(std::chrono::seconds(30));
   auto coordinator = std::make_shared<cluster::Coordinator>(
       shard_manager, node_registry,

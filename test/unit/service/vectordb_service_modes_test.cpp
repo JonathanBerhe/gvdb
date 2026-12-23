@@ -118,7 +118,7 @@ struct SingleNodeFixture : ServiceModeFixture {
 // factory, so it makes no RPC to the data node that it knows.
 struct CoordinatorFixture : ServiceModeFixture {
   CoordinatorFixture() {
-    shard_manager_ = std::make_shared<cluster::ShardManager>(16, cluster::ShardingStrategy::HASH);
+    shard_manager_ = std::make_shared<cluster::ShardManager>(16);
     node_registry_ = std::make_shared<cluster::NodeRegistry>(std::chrono::seconds(30));
     coordinator_ = std::make_shared<cluster::Coordinator>(shard_manager_, node_registry_);
 

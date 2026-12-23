@@ -3,9 +3,9 @@
 
 #pragma once
 
-#include <functional>
+#include <cstddef>
+#include <cstdint>
 #include <map>
-#include <memory>
 #include <shared_mutex>
 #include <vector>
 #include "absl/status/status.h"
@@ -32,24 +32,12 @@ struct ShardInfo {
   // The highest term that a data node can know for this shard, at least
   // primary_term. It is higher during a primary swap (see ReserveTerm).
   uint64_t max_term{0};
-
-  // Range: which vectors belong to this shard
-  // For simple hash-based sharding, this can be empty
-  // For range-based sharding, stores [start, end) ranges
-  std::vector<std::pair<uint64_t, uint64_t>> key_ranges{};
-};
-
-// Shard assignment strategy
-enum class ShardingStrategy {
-  HASH,        // Consistent hashing
-  RANGE,       // Range-based partitioning
-  ROUND_ROBIN  // Simple round-robin assignment
 };
 
 // The shard map: which data nodes have each shard
 class ShardManager {
  public:
-  ShardManager(size_t num_shards, ShardingStrategy strategy);
+  explicit ShardManager(size_t num_shards);
   // A copy lets the coordinator prepare a change that nobody sees yet.
   ShardManager(const ShardManager& other);
   ShardManager& operator=(const ShardManager&) = delete;
@@ -57,10 +45,6 @@ class ShardManager {
 
   // Replaces all assignments. A shard that is not in the list has none.
   void SetShards(const std::vector<ShardInfo>& shards);
-
-  // Shard assignment
-  core::ShardId AssignShard(core::VectorId vector_id) const;
-  core::ShardId AssignShard(const std::string& key) const;
 
   // Get shard information
   std::vector<ShardInfo> GetAllShards() const;
@@ -111,21 +95,10 @@ class ShardManager {
 
  private:
   size_t num_shards_;
-  ShardingStrategy strategy_;
 
   // Shard information (shard_id -> ShardInfo)
   mutable std::shared_mutex shard_mutex_;
   std::map<core::ShardId, ShardInfo> shards_;
-
-  // Hashing
-  size_t HashKey(uint64_t key) const;
-  size_t HashKey(const std::string& key) const;
-
-  // Consistent hash ring (virtual nodes)
-  static constexpr int kVirtualNodesPerShard = 150;
-  std::map<uint64_t, core::ShardId> hash_ring_;
-  void RebuildHashRing();
-  core::ShardId LookupRing(uint64_t hash) const;
 
   // Helper methods
   void InitializeShards();

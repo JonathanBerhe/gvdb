@@ -174,7 +174,7 @@ struct CoordinatorBackupFixture {
   CoordinatorBackupFixture() {
     mock_state = std::make_shared<MockState>();
     factory = std::make_shared<MockFactory>(mock_state);
-    shard_manager = std::make_shared<ShardManager>(2, ShardingStrategy::HASH);
+    shard_manager = std::make_shared<ShardManager>(2);
     node_registry = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
 
     object_store = std::make_unique<storage::InMemoryObjectStore>();
