@@ -112,7 +112,8 @@ absl::Status Coordinator::CreateShardSegments(const meta::CollectionMetadata& me
   // Without this push the record arrives with the next heartbeat, and until
   // then each insert fails. The heartbeat also repairs a failed push, so a
   // failure here does not fail the create.
-  if (const auto status = PromoteOnNode(shard_id, primary.node_id, primary.term); !status.ok()) {
+  if (const auto status = PromoteOnNode(shard_id, primary.node_id, primary.term).status();
+      !status.ok()) {
     common::Logger::Instance().Warn(
         "CreateCollection: the write gate gets its term with the next heartbeat: {}",
         status.message());

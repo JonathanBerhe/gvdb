@@ -64,16 +64,27 @@ A crash can cut the last record of a write-ahead log. The node then uses all rec
 - Every 30 seconds, the coordinator compares the versions on the primary node with the versions on each replica (read repair). It copies each segment that a replica does not have or that has another version there. The new copy replaces the old one, and searches that run at that moment finish on the old one.
 - A repair, or a check for missing replicas, starts no copy for another shard after 5 seconds. The next pass of the health check goes on with that shard.
 - A node refuses a copy of a shard when it is the primary node of that shard, so a late copy cannot remove new writes.
-- If a replica has a segment that the primary node does not have, the repair does not delete it. The log of the coordinator has a warning.
+- If a replica has a segment that the primary node does not have, the repair does not delete it. The log of the coordinator has a warning. Only a segment with lost writes is different (see below).
+
+### Lost writes
+
+If a primary node fails, the writes that no replica has are lost. The failed node can still have them on its disk. When it comes back, these old values must not replace newer ones. So the coordinator deletes each segment that has only lost writes, before the node becomes a replica again. The log of the coordinator has a warning with the number of vectors.
+
+A segment has only lost writes if its first change came in the time between these two moments:
+
+- The latest change that a healthy replica had when the node failed, but at most 10 minutes before the failover.
+- The moment when the new primary node took over.
+
+A segment from before that time stays, because it can be the only good copy. A shard keeps the times of its last 8 failovers.
 
 ### Leftover segments
 
 A data node can have segments that it does not need any more. This happens after a rebalance, after a copy that failed, and when a node comes back after a failure. Every 30 seconds, the coordinator asks each data node for its segments and deletes the leftover ones:
 
 - The segments of a dropped collection.
-- The segments of a shard that other nodes have now. The primary node must have the same segment, and the shard must have all its replicas.
+- The segments of a shard that other nodes have now. The shard must have all its replicas. The primary node must have the same segment, or the segment must have only [lost writes](#lost-writes).
 
-The coordinator waits 60 seconds before it deletes a segment, because a search can still read it. If the primary node does not have the segment, the data stays, because it can be the only copy. The log of the coordinator then has a warning. The coordinator also keeps the segments of a collection that it does not know.
+The coordinator waits 60 seconds before it deletes a segment, because a search can still read it. If the primary node does not have the segment and its writes are not lost ones, the data stays, because it can be the only copy. The log of the coordinator then has a warning. The coordinator also keeps the segments of a collection that it does not know.
 
 ## Further reading
 

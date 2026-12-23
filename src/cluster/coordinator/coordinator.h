@@ -288,10 +288,11 @@ class Coordinator {
   // version of `source`. Returns the number of copied segments. After an
   // error it goes on with the next segment, and it returns the first error.
   // NotFound when the source has no segment of the shard. No copy goes on
-  // after `end`. The caller holds the CopyMutex of the shard.
+  // after `end`. Deletes the segments of `target` that have only lost writes.
+  // The caller holds the CopyMutex of the shard.
   absl::StatusOr<size_t> CopyShard(
-      core::CollectionId collection_id, uint32_t shard_index, core::NodeId source,
-      core::NodeId target, std::optional<std::chrono::system_clock::time_point> end = std::nullopt);
+      const ReplicatedShard& shard, core::NodeId source, core::NodeId target,
+      std::optional<std::chrono::system_clock::time_point> end = std::nullopt);
 
   // The segments of a data node, by their ID.
   using NodeSegments = std::map<uint64_t, proto::internal::SegmentInfo>;
@@ -305,14 +306,21 @@ class Coordinator {
     // The segments that another replica has in a later version, each with that
     // replica.
     std::map<uint64_t, core::NodeId> newer_segments{};
+    // The latest version that a healthy replica has. Empty when one of them did
+    // not answer.
+    std::optional<uint64_t> last_version{};
   };
   // Empty without a healthy replica. `nodes` keeps the segments of the replicas
   // for the next shard.
   std::optional<Failover> PlanFailover(const ShardInfo& shard,
-                                       std::map<core::NodeId, NodeSegments>& nodes);
+                                       std::map<core::NodeId, std::optional<NodeSegments>>& nodes);
   // Gives the new primary its newer segments, before it takes writes. It goes
   // on without the ones that it does not get until `end`.
   void CopyNewerSegments(const Failover& failover, std::chrono::system_clock::time_point end);
+  // Without the old primary, nobody has the writes of its last moments. A
+  // segment that started longer ago than this has no copy because the
+  // replication failed, and it can be the only good one.
+  static constexpr std::chrono::minutes kLostWriteTime{10};
   enum class SegmentUse {
     kNeeded,    // or the coordinator does not know its collection
     kLeftover,  // the node does not need it
@@ -399,14 +407,21 @@ class Coordinator {
   // The two RPCs of a swap.
   absl::Status PauseOnNode(core::ShardId shard_id, core::NodeId node_id, core::NodeId new_primary,
                            uint64_t new_term);
-  absl::Status PromoteOnNode(core::ShardId shard_id, core::NodeId node_id, uint64_t new_term);
+  // Returns the first_version of the reply.
+  absl::StatusOr<uint64_t> PromoteOnNode(core::ShardId shard_id, core::NodeId node_id,
+                                         uint64_t new_term);
+  // Makes the node the primary of a shard whose old primary failed or that has
+  // none. After a failover, `last_version` is Failover::last_version.
+  absl::Status ReplacePrimary(core::ShardId shard_id, core::NodeId new_node,
+                              std::optional<uint64_t> last_version);
 
   // The collections that use the shard, each with the index that the shard has
   // in it. The caller holds collection_mutex_.
   std::map<core::CollectionId, uint32_t> CollectionsOnShardLocked(core::ShardId shard_id) const;
   // CopyShard for each of the collections. A collection without data on the
   // source is no error.
-  absl::Status CopyShards(const std::map<core::CollectionId, uint32_t>& collections,
+  absl::Status CopyShards(core::ShardId shard_id,
+                          const std::map<core::CollectionId, uint32_t>& collections,
                           core::NodeId source, core::NodeId target,
                           std::optional<std::chrono::system_clock::time_point> end);
 

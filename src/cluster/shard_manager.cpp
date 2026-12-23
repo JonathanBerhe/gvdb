@@ -10,6 +10,12 @@
 
 namespace gvdb::cluster {
 
+bool ShardInfo::IsLost(uint64_t first_version) const {
+  return std::ranges::any_of(lost_writes, [&](const VersionRange& lost) {
+    return lost.first <= first_version && first_version < lost.end;
+  });
+}
+
 ShardManager::ShardManager(size_t num_shards) : num_shards_(num_shards) {
   InitializeShards();
   common::Logger::Instance().Info("ShardManager initialized with {} shards", num_shards);
@@ -88,6 +94,15 @@ absl::StatusOr<std::vector<core::NodeId>> ShardManager::GetReplicaNodes(
   return it->second.replica_nodes;
 }
 
+absl::StatusOr<ShardInfo> ShardManager::GetShard(core::ShardId shard_id) const {
+  const std::shared_lock lock(shard_mutex_);
+  const auto it = shards_.find(shard_id);
+  if (it == shards_.end()) {
+    return absl::NotFoundError(absl::StrCat("Shard not found: ", core::ToUInt16(shard_id)));
+  }
+  return it->second;
+}
+
 absl::StatusOr<ShardManager::PrimaryView> ShardManager::GetPrimaryNodeAndTerm(
     core::ShardId shard_id) const {
   std::shared_lock lock(shard_mutex_);
@@ -160,6 +175,31 @@ absl::Status ShardManager::SetPrimaryNode(core::ShardId shard_id, core::NodeId n
   MakePrimary(it->second, node_id, primary_term);
   common::Logger::Instance().Info("Set primary node for shard {} to node {} (explicit term={})",
                                   core::ToUInt16(shard_id), core::ToUInt32(node_id), primary_term);
+  return absl::OkStatus();
+}
+
+absl::Status ShardManager::EndLostWrites(core::ShardId shard_id, uint64_t first_version) {
+  const std::unique_lock lock(shard_mutex_);
+  const auto it = shards_.find(shard_id);
+  if (it == shards_.end()) {
+    return absl::NotFoundError(absl::StrCat("Shard not found: ", core::ToUInt16(shard_id)));
+  }
+  auto& ranges = it->second.lost_writes;
+  for (auto& lost : ranges) lost.end = std::min(lost.end, first_version);
+  std::erase_if(ranges, [](const VersionRange& lost) { return lost.first >= lost.end; });
+  return absl::OkStatus();
+}
+
+absl::Status ShardManager::AddLostWrites(core::ShardId shard_id, VersionRange lost) {
+  const std::unique_lock lock(shard_mutex_);
+  const auto it = shards_.find(shard_id);
+  if (it == shards_.end()) {
+    return absl::NotFoundError(absl::StrCat("Shard not found: ", core::ToUInt16(shard_id)));
+  }
+  if (lost.first >= lost.end) return absl::OkStatus();
+  auto& ranges = it->second.lost_writes;
+  if (ranges.size() == kLostWriteRanges) ranges.erase(ranges.begin());
+  ranges.push_back(lost);
   return absl::OkStatus();
 }
 

@@ -589,6 +589,7 @@ TEST_CASE_FIXTURE(TieredTest, "A new copy of a segment replaces the uploaded one
   REQUIRE_EQ(entries.size(), 1);
   CHECK_EQ(entries[0].vector_count, 20);
   CHECK_EQ(entries[0].version, source.GetVersion());
+  CHECK_EQ(entries[0].first_version, source.GetFirstVersion());
 }
 
 TEST_CASE_FIXTURE(TieredTest, "A refused copy does not stop the upload of a segment") {

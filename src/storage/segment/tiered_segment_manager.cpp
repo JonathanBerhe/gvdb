@@ -340,7 +340,8 @@ std::vector<ISegmentStore::SegmentSummary> TieredSegmentManager::ListSegments() 
                          .collection_id = info.collection_id,
                          .shard_index = info.shard_index,
                          .vectors = info.vector_count,
-                         .version = info.version});
+                         .version = info.version,
+                         .first_version = info.first_version});
   }
   return summaries;
 }

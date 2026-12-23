@@ -30,21 +30,22 @@ Coordinator::SegmentCheck Coordinator::CheckSegment(
 
   const core::ShardId shard_id = metadata.shard_ids[segment.shard_id()];
   SegmentCheck result{.use = SegmentUse::kNeeded, .shard_id = shard_id};
-  const auto primary = shard_manager_->GetPrimaryNode(shard_id);
-  const auto replicas = shard_manager_->GetReplicaNodes(shard_id);
-  if (!primary.ok() || !replicas.ok()) return result;
-  if (*primary == node_id || std::ranges::contains(*replicas, node_id)) return result;
+  const auto shard = shard_manager_->GetShard(shard_id);
+  if (!shard.ok() || shard->primary_node == core::kInvalidNodeId) return result;
+  const auto& replicas = shard->replica_nodes;
+  if (shard->primary_node == node_id || std::ranges::contains(replicas, node_id)) return result;
   // The next replica can be this node, and then it needs no copy.
-  if (replicas->size() + 1 < CopiesOfShards(collections_).at(shard_id)) return result;
+  if (replicas.size() + 1 < CopiesOfShards(collections_).at(shard_id)) return result;
 
-  const auto of_primary = nodes.find(*primary);
+  const auto of_primary = nodes.find(shard->primary_node);
   if (of_primary == nodes.end()) return result;
   const auto current = of_primary->second.find(segment.segment_id());
   // Version 0 means that the segment never had data.
   const bool primary_has_data =
       current != of_primary->second.end() && current->second.version() != 0;
-  result.use =
-      primary_has_data || segment.version() == 0 ? SegmentUse::kLeftover : SegmentUse::kOnlyCopy;
+  result.use = primary_has_data || segment.version() == 0 || shard->IsLost(segment.first_version())
+                   ? SegmentUse::kLeftover
+                   : SegmentUse::kOnlyCopy;
   return result;
 }
 

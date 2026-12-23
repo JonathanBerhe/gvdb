@@ -202,7 +202,8 @@ class Segment {
 
   // Rebind this segment to a different collection_id. ONLY valid in the
   // restore path, where a freshly-recreated target collection has a
-  // different collection_id than the one captured in the backup. Must
+  // different collection_id than the one captured in the backup. For the
+  // cluster, all of its data is new, so it gets a new first version. Must
   // be called before AddReplicatedSegment (segment is not yet installed
   // anywhere), and must not be called on a SEALED segment that already
   // serves queries.
@@ -237,8 +238,13 @@ class Segment {
   // the later change. Only expired vectors can differ, because each copy
   // sweeps them itself. The version is 0 before the first change.
   [[nodiscard]] uint64_t GetVersion() const { return version_.load(); }
+  // The version of the first change. It stays the same in each copy. A segment
+  // has no data from before it.
+  [[nodiscard]] uint64_t GetFirstVersion() const { return first_version_.load(); }
   // The version of a change at the time `now`, after the version `version`.
   static uint64_t NextVersion(uint64_t version, std::chrono::system_clock::time_point now);
+  // The lowest version of a change at the time `time`.
+  static uint64_t VersionAt(std::chrono::system_clock::time_point time);
   [[nodiscard]] size_t GetMemoryUsage() const;
 
   // Check if segment can accept more vectors
@@ -317,6 +323,7 @@ class Segment {
   // The size of vectors_. Every change of vectors_ updates it.
   std::atomic<size_t> vector_count_{0};
   std::atomic<uint64_t> version_{0};
+  std::atomic<uint64_t> first_version_{0};
   size_t memory_usage_{0};
   size_t max_segment_size_;
 

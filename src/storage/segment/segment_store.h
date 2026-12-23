@@ -32,8 +32,9 @@ class ISegmentStore {
     core::CollectionId collection_id{};
     uint32_t shard_index = 0;
     uint64_t vectors = 0;
-    // See Segment::GetVersion.
+    // See Segment::GetVersion and Segment::GetFirstVersion.
     uint64_t version = 0;
+    uint64_t first_version = 0;
     // A write can change the segment, now or after an index build that fails.
     bool growing = false;
   };
