@@ -7,6 +7,7 @@
 
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace MTL {
@@ -18,9 +19,7 @@ class Buffer;
 #include "core/types.h"
 #include "core/vector.h"
 
-namespace gvdb {
-namespace index {
-namespace metal {
+namespace gvdb::index::metal {
 
 // FLAT index with Metal GPU-accelerated distance computation.
 // Stores vectors in CPU memory, dispatches brute-force distance
@@ -29,7 +28,10 @@ namespace metal {
 class MetalFlatIndex : public core::IVectorIndex {
  public:
   MetalFlatIndex(core::Dimension dimension, core::MetricType metric);
-  ~MetalFlatIndex() override = default;
+  ~MetalFlatIndex() override;
+
+  MetalFlatIndex(const MetalFlatIndex&) = delete;
+  MetalFlatIndex& operator=(const MetalFlatIndex&) = delete;
 
   // IVectorIndex implementation
   [[nodiscard]] absl::Status Build(const std::vector<core::Vector>& vectors,
@@ -65,7 +67,7 @@ class MetalFlatIndex : public core::IVectorIndex {
 
  private:
   // Get the Metal kernel name for the configured metric type
-  std::string KernelName() const;
+  std::string_view KernelName() const;
 
   // Extract top-k results from a distance array
   core::SearchResult TopK(const float* distances, size_t nb, int k) const;
@@ -86,8 +88,6 @@ class MetalFlatIndex : public core::IVectorIndex {
   mutable std::shared_mutex mutex_;
 };
 
-}  // namespace metal
-}  // namespace index
-}  // namespace gvdb
+}  // namespace gvdb::index::metal
 
 #endif  // GVDB_HAS_METAL
