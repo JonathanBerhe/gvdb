@@ -22,6 +22,12 @@ namespace gvdb::index::metal {
 MetalFlatIndex::MetalFlatIndex(core::Dimension dimension, core::MetricType metric)
     : dimension_(dimension), metric_type_(metric) {}
 
+MetalFlatIndex::~MetalFlatIndex() {
+  if (gpu_vectors_) {
+    gpu_vectors_->release();
+  }
+}
+
 void MetalFlatIndex::RebuildGpuBuffer() {
   if (gpu_vectors_) {
     gpu_vectors_->release();
