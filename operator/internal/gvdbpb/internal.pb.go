@@ -2942,17 +2942,13 @@ func (x *PreparePromoteResponse) GetMessage() string {
 }
 
 type BackupShardRequest struct {
-	state        protoimpl.MessageState `protogen:"open.v1"`
-	BackupId     string                 `protobuf:"bytes,1,opt,name=backup_id,json=backupId,proto3" json:"backup_id,omitempty"`
-	CollectionId uint32                 `protobuf:"varint,2,opt,name=collection_id,json=collectionId,proto3" json:"collection_id,omitempty"`
-	ShardId      uint32                 `protobuf:"varint,3,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
-	Target       *BackupTarget          `protobuf:"bytes,4,opt,name=target,proto3" json:"target,omitempty"`
-	// For incremental backup: list of segment_ids already captured by the
-	// parent backup. The current implementation leaves this empty (full
-	// backup every time); see BackupCollectionRequest.incremental_from.
-	ParentSegmentIds []uint64 `protobuf:"varint,5,rep,packed,name=parent_segment_ids,json=parentSegmentIds,proto3" json:"parent_segment_ids,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	BackupId      string                 `protobuf:"bytes,1,opt,name=backup_id,json=backupId,proto3" json:"backup_id,omitempty"`
+	CollectionId  uint32                 `protobuf:"varint,2,opt,name=collection_id,json=collectionId,proto3" json:"collection_id,omitempty"`
+	ShardId       uint32                 `protobuf:"varint,3,opt,name=shard_id,json=shardId,proto3" json:"shard_id,omitempty"`
+	Target        *BackupTarget          `protobuf:"bytes,4,opt,name=target,proto3" json:"target,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *BackupShardRequest) Reset() {
@@ -3009,13 +3005,6 @@ func (x *BackupShardRequest) GetShardId() uint32 {
 func (x *BackupShardRequest) GetTarget() *BackupTarget {
 	if x != nil {
 		return x.Target
-	}
-	return nil
-}
-
-func (x *BackupShardRequest) GetParentSegmentIds() []uint64 {
-	if x != nil {
-		return x.ParentSegmentIds
 	}
 	return nil
 }
@@ -3741,13 +3730,12 @@ const file_internal_proto_rawDesc = "" +
 	"\bnew_term\x18\x02 \x01(\x04R\anewTerm\"L\n" +
 	"\x16PreparePromoteResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x18\n" +
-	"\amessage\x18\x02 \x01(\tR\amessage\"\xd1\x01\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\"\xbd\x01\n" +
 	"\x12BackupShardRequest\x12\x1b\n" +
 	"\tbackup_id\x18\x01 \x01(\tR\bbackupId\x12#\n" +
 	"\rcollection_id\x18\x02 \x01(\rR\fcollectionId\x12\x19\n" +
 	"\bshard_id\x18\x03 \x01(\rR\ashardId\x120\n" +
-	"\x06target\x18\x04 \x01(\v2\x18.gvdb.proto.BackupTargetR\x06target\x12,\n" +
-	"\x12parent_segment_ids\x18\x05 \x03(\x04R\x10parentSegmentIds\"\xba\x01\n" +
+	"\x06target\x18\x04 \x01(\v2\x18.gvdb.proto.BackupTargetR\x06targetJ\x04\b\x05\x10\x06R\x12parent_segment_ids\"\xba\x01\n" +
 	"\x17ShardBackupSegmentEntry\x12\x1d\n" +
 	"\n" +
 	"segment_id\x18\x01 \x01(\x04R\tsegmentId\x12\x1d\n" +

@@ -732,7 +732,6 @@ impl GvdbClient {
         let request = pb::BackupCollectionRequest {
             collection_name: collection.into(),
             target: Some(target.to_proto()?),
-            incremental_from: String::new(),
             backup_id: backup_id.unwrap_or_default(),
         };
         let response = stub

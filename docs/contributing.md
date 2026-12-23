@@ -68,7 +68,7 @@ See the [changelog](changelog.md) for the version-bump rules.
 - After a change to a file in `proto/`, run `make proto` and commit the regenerated stubs. CI fails when a stub differs from `proto/`.
 - Before you commit C++ changes, run `make format`. CI runs `make check-format` and fails when a file in `src/` or `test/` does not match `.clang-format`.
 - `.git-blame-ignore-revs` lists the commits that only reformat code. GitHub skips them in its blame view. For a local `git blame`, run `git config blame.ignoreRevsFile .git-blame-ignore-revs` once.
-- CI also runs `make tidy` with clang-tidy 22 on the `ci` build and fails on any hit. To run it locally, build a preset first, then run `make tidy PRESET=dev`. A local clang-tidy of another LLVM version can report a few hits that version 22 does not.
+- CI also runs `make tidy` with clang-tidy 22 on the `ci` build and fails on any hit. The macOS job does the same for the files with Metal code, and it runs the Metal tests. To run clang-tidy locally, build a preset first, then run `make tidy PRESET=dev`. A local clang-tidy of another LLVM version can report a few hits that version 22 does not.
 
 ## Coding conventions
 
