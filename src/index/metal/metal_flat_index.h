@@ -28,7 +28,10 @@ namespace gvdb::index::metal {
 class MetalFlatIndex : public core::IVectorIndex {
  public:
   MetalFlatIndex(core::Dimension dimension, core::MetricType metric);
-  ~MetalFlatIndex() override = default;
+  ~MetalFlatIndex() override;
+
+  MetalFlatIndex(const MetalFlatIndex&) = delete;
+  MetalFlatIndex& operator=(const MetalFlatIndex&) = delete;
 
   // IVectorIndex implementation
   [[nodiscard]] absl::Status Build(const std::vector<core::Vector>& vectors,
