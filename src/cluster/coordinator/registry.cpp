@@ -84,7 +84,13 @@ std::string ToJson(const Registry& registry) {
     ss << "{\"shard_id\":" << core::ToUInt16(shard.shard_id)
        << ",\"primary_node\":" << core::ToUInt32(shard.primary_node)
        << ",\"primary_term\":" << shard.primary_term << ",\"max_term\":" << shard.max_term
-       << ",\"replicas\":" << IdArray(shard.replica_nodes) << "}";
+       << ",\"replicas\":" << IdArray(shard.replica_nodes) << ",\"lost_writes\":["
+       << absl::StrJoin(shard.lost_writes, ",",
+                        [](std::string* out, const VersionRange& lost) {
+                          absl::StrAppend(out, "{\"first\":", lost.first, ",\"end\":", lost.end,
+                                          "}");
+                        })
+       << "]}";
   }
   ss << "],\"nodes\":[";
   first = true;
@@ -164,6 +170,14 @@ absl::StatusOr<Registry> ParseRegistry(const std::string& document, const ShardM
     shard.primary_node = core::MakeNodeId(primary);
     for (const uint32_t node_id : ParseIds(obj, "replicas")) {
       shard.replica_nodes.push_back(core::MakeNodeId(node_id));
+    }
+    for (const auto& range :
+         common::json::SplitObjects(common::json::ExtractArrayBody(obj, "lost_writes"))) {
+      auto& lost = shard.lost_writes.emplace_back();
+      if (!common::json::ParseUint64(range, "first", lost.first) ||
+          !common::json::ParseUint64(range, "end", lost.end)) {
+        return damaged("shard", obj);
+      }
     }
     assignments.push_back(std::move(shard));
   }

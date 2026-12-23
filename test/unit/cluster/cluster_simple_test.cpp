@@ -18,6 +18,7 @@
 #include "cluster/shard_manager.h"
 #include "core/types.h"
 #include "internal.grpc.pb.h"
+#include "storage/segment/segment.h"
 #include "support/fake_streams.h"
 #include "support/node_info.h"
 #include "support/shared_document.h"
@@ -594,18 +595,23 @@ class MockClient : public IInternalServiceClient {
   std::shared_ptr<grpc::Status> replicate_status = std::make_shared<grpc::Status>();
   std::shared_ptr<grpc::Status> pause_status = std::make_shared<grpc::Status>();
   std::shared_ptr<grpc::Status> promote_status = std::make_shared<grpc::Status>();
+  // How far the clock of the node is behind, for the reply to PreparePromote.
+  std::shared_ptr<std::chrono::seconds> clock_delay = std::make_shared<std::chrono::seconds>(0);
   // The terms that PreparePromote got.
   std::shared_ptr<std::vector<uint64_t>> promoted_terms = std::make_shared<std::vector<uint64_t>>();
 
   // The segments of the node by id, with their collection. ListSegments
   // reports them when `list_stored` is set. A segment without an entry in
   // `versions` has the version in `version`, and one without an entry in
+  // `first_versions` has the first version 0. One without an entry in
   // `vector_counts` has no vectors. A create or a delete fails with
   // the status in the shared `create_status` and `delete_status`.
   bool list_stored = false;
   std::shared_ptr<std::map<uint64_t, uint32_t>> stored =
       std::make_shared<std::map<uint64_t, uint32_t>>();
   std::shared_ptr<std::map<uint64_t, uint64_t>> versions =
+      std::make_shared<std::map<uint64_t, uint64_t>>();
+  std::shared_ptr<std::map<uint64_t, uint64_t>> first_versions =
       std::make_shared<std::map<uint64_t, uint64_t>>();
   std::shared_ptr<std::map<uint64_t, uint64_t>> vector_counts =
       std::make_shared<std::map<uint64_t, uint64_t>>();
@@ -670,6 +676,8 @@ class MockClient : public IInternalServiceClient {
         info->set_collection_id(collection_id);
         info->set_shard_id(shard);
         info->set_version(own_version == versions->end() ? version : own_version->second);
+        const auto first = first_versions->find(segment_id);
+        if (first != first_versions->end()) info->set_first_version(first->second);
         const auto vectors = vector_counts->find(segment_id);
         if (vectors != vector_counts->end()) info->set_vector_count(vectors->second);
       }
@@ -694,6 +702,8 @@ class MockClient : public IInternalServiceClient {
                               proto::internal::PreparePromoteResponse* resp) override {
     promoted_terms->push_back(request.new_term());
     resp->set_success(true);
+    resp->set_first_version(
+        storage::Segment::VersionAt(std::chrono::system_clock::now() - *clock_delay));
     return *promote_status;
   }
   // Read-repair tests don't drive a backup; default the backup-orchestration
@@ -1661,6 +1671,180 @@ TEST_CASE_FIXTURE(LostNodeTest, "A segment that can be the only good copy stays"
   CHECK_EQ(Stored(primary_).empty(), !*nodes_[replica_ - 1].list_fails);
 }
 
+// The primary writes to a new segment and fails before a replica gets a copy.
+class LostWritesTest : public LostNodeTest {
+ public:
+  LostWritesTest() {
+    ReplicateToAllNodes();
+    for (const uint32_t id : {primary_, replica_, third_}) {
+      for (const auto& [segment, collection] : Stored(id)) {
+        FirstVersions(id)[segment] = 4;
+        kept_[segment] = collection;
+      }
+    }
+  }
+
+  static uint64_t VersionBefore(std::chrono::seconds age) {
+    return storage::Segment::VersionAt(std::chrono::system_clock::now() - age);
+  }
+  std::map<uint64_t, uint64_t>& FirstVersions(uint32_t id) {
+    return *nodes_[id - 1].first_versions;
+  }
+
+  // A segment that a node started at that time and changed since.
+  void AddSegment(uint32_t node, uint64_t segment, std::chrono::seconds age) {
+    Stored(node)[segment] = kept_.begin()->second;
+    FirstVersions(node)[segment] = VersionBefore(age);
+    Versions(node)[segment] = VersionBefore(age) + 1;
+  }
+
+  void FailPrimary() {
+    failed_ = primary_;
+    down_ = {failed_};
+    Pass();
+    primary_ = Primary();
+    REQUIRE_NE(primary_, failed_);
+  }
+
+  // The node was away, and now it is a replica again.
+  void ReturnFailedNode() {
+    down_.clear();
+    Pass();
+    REQUIRE(std::ranges::contains(Replicas(), failed_));
+  }
+
+  static constexpr uint64_t kSegment = core::kFirstStoreSegmentId + 7;
+  // The segments that every node has.
+  std::map<uint64_t, uint32_t> kept_;
+  uint32_t failed_ = 0;
+};
+
+TEST_CASE_FIXTURE(LostWritesTest, "A node that comes back loses the writes that nobody else got") {
+  AddSegment(primary_, kSegment, std::chrono::seconds(20));
+  FailPrimary();
+  SUBCASE("the same coordinator") {}
+  SUBCASE("a coordinator that restarted") { StartCoordinator(); }
+  SUBCASE("after another failover") {
+    REQUIRE_EQ(Replicas().size(), 1);
+    const uint32_t first = failed_;
+    FailPrimary();
+    failed_ = first;
+    down_ = {6 - first - primary_};
+  }
+  ReturnFailedNode();
+  coordinator_->RunConsistencyCheck();
+  CHECK_EQ(Stored(failed_), kept_);
+}
+
+TEST_CASE_FIXTURE(LostWritesTest, "A node that is no replica any more loses its lost writes too") {
+  // The shard needs one replica, and it has one.
+  REQUIRE(coordinator_->DropCollection("triple").ok());
+  std::erase_if(kept_, [&](const auto& entry) { return !Stored(primary_).contains(entry.first); });
+  REQUIRE_EQ(kept_.size(), 1);
+  AddSegment(primary_, kSegment, std::chrono::seconds(20));
+  FailPrimary();
+  down_.clear();
+  SendHeartbeats();
+  REQUIRE_FALSE(std::ranges::contains(Replicas(), failed_));
+  coordinator_->DeleteLeftoverSegments();
+  CHECK(Stored(failed_).empty());
+}
+
+TEST_CASE_FIXTURE(LostWritesTest, "A segment that is no lost write stays") {
+  uint32_t node = primary_;
+  auto age = std::chrono::seconds(20);
+  SUBCASE("the replicas miss it for a long time") { age = std::chrono::minutes(11); }
+  SUBCASE("a replica did not answer in the failover") { *nodes_[replica_ - 1].list_fails = true; }
+  SUBCASE("a replica has a later change of another segment") {
+    AddSegment(third_, kSegment + 1, std::chrono::seconds(10));
+    AddSegment(replica_, kSegment + 1, std::chrono::seconds(10));
+    kept_[kSegment + 1] = kept_.begin()->second;
+  }
+  SUBCASE("the new primary lost its file later") {
+    // It is from before the failure, and only its last changes are lost.
+    AddSegment(node, kSegment, std::chrono::hours(1));
+    Versions(node)[kSegment] = VersionBefore(std::chrono::seconds(20));
+  }
+  if (!Stored(node).contains(kSegment)) AddSegment(node, kSegment, age);
+  FailPrimary();
+  *nodes_[replica_ - 1].list_fails = false;
+  ReturnFailedNode();
+  coordinator_->RunConsistencyCheck();
+  coordinator_->DeleteLeftoverSegments();
+  CHECK(Stored(failed_).contains(kSegment));
+}
+
+TEST_CASE_FIXTURE(LostWritesTest, "A segment that a new primary starts is no lost write") {
+  uint32_t starts = 0;
+  // By the clock of the node, that is right after it became the primary.
+  auto started = std::chrono::seconds(4);
+  SUBCASE("after a failover, with a clock that is behind") {
+    for (auto& node : nodes_) *node.clock_delay = std::chrono::seconds(5);
+    FailPrimary();
+    starts = primary_;
+  }
+  SUBCASE("after a failover, with a clock that is ahead at first") {
+    for (auto& node : nodes_) *node.clock_delay = std::chrono::hours(-1);
+    FailPrimary();
+    starts = primary_;
+    started = std::chrono::seconds(-1);
+  }
+  SUBCASE("after a second failover, with a clock that is behind") {
+    FailPrimary();
+    ReturnFailedNode();
+    for (auto& node : nodes_) *node.clock_delay = std::chrono::seconds(5);
+    FailPrimary();
+    starts = primary_;
+  }
+  SUBCASE("after a later swap to a node whose clock is behind") {
+    FailPrimary();
+    ReturnFailedNode();
+    for (auto& node : nodes_) *node.clock_delay = std::chrono::seconds(5);
+    draining_ = {primary_};
+    Pass();
+    REQUIRE_NE(Primary(), primary_);
+    draining_.clear();
+    Pass();
+    starts = primary_ = Primary();
+  }
+  AddSegment(starts, kSegment, started);
+  const uint64_t first_version = FirstVersions(starts)[kSegment];
+  const auto shard = shard_manager_->GetShard(core::MakeShardId(0));
+  REQUIRE(shard.ok());
+  CHECK_FALSE(shard->IsLost(first_version));
+  // The failover itself is known.
+  CHECK(shard->IsLost(VersionBefore(started + std::chrono::seconds(30))));
+}
+
+TEST_CASE_FIXTURE(LostWritesTest, "The empty segment of a new primary replaces lost writes") {
+  // The replicas got the first segment of a new collection while it was empty.
+  const uint64_t segment = kept_.begin()->first;
+  for (const uint32_t id : {replica_, third_}) Versions(id)[segment] = 0;
+  bool replaced = false;
+  SUBCASE("the data is lost") {
+    AddSegment(primary_, segment, std::chrono::seconds(20));
+    replaced = true;
+  }
+  SUBCASE("the new primary lost the content of the segment") {}
+  FailPrimary();
+  ReturnFailedNode();
+  CHECK_EQ(std::ranges::contains(*nodes_[primary_ - 1].sent, segment), replaced);
+}
+
+TEST_CASE_FIXTURE(LostWritesTest, "A node with lost writes is no replica before they are gone") {
+  AddSegment(primary_, kSegment, std::chrono::seconds(20));
+  FailPrimary();
+  auto& status = *nodes_[failed_ - 1].delete_status;
+  status = {grpc::StatusCode::UNAVAILABLE, "node busy"};
+  down_.clear();
+  Pass();
+  CHECK_FALSE(std::ranges::contains(Replicas(), failed_));
+  status = grpc::Status::OK;
+  Pass();
+  CHECK(std::ranges::contains(Replicas(), failed_));
+  CHECK_EQ(Stored(failed_), kept_);
+}
+
 TEST_CASE_FIXTURE(LostNodeTest, "A leftover segment stays while the shard misses a replica") {
   // It asks for no replica, but the next replica of the shard needs it too.
   REQUIRE(
@@ -2200,6 +2384,37 @@ TEST_CASE_FIXTURE(ShardManagerTest, "The primary of a shard is not one of its re
   SUBCASE("at the next term") { REQUIRE(shard_manager_->SetPrimaryNode(shard, node2).ok()); }
   SUBCASE("at a given term") { REQUIRE(shard_manager_->SetPrimaryNode(shard, node2, 9).ok()); }
   CHECK(shard_manager_->GetReplicaNodes(shard).value().empty());
+}
+
+TEST_CASE_FIXTURE(ShardManagerTest, "A shard knows the writes of its last failovers") {
+  const auto shard = core::MakeShardId(0);
+  const auto lost = [&](uint64_t version) {
+    return shard_manager_->GetShard(shard).value().IsLost(version);
+  };
+  REQUIRE(shard_manager_->AddLostWrites(shard, {.first = 10, .end = 20}).ok());
+  // A failover without a lost write.
+  REQUIRE(shard_manager_->AddLostWrites(shard, {.first = 25, .end = 25}).ok());
+  REQUIRE(shard_manager_->AddLostWrites(shard, {.first = 30, .end = 40}).ok());
+  CHECK_EQ(shard_manager_->GetShard(shard).value().lost_writes.size(), 2);
+  for (const uint64_t version : {10, 19, 30, 39}) CHECK(lost(version));
+  for (const uint64_t version : {0, 9, 20, 25, 29, 40}) CHECK_FALSE(lost(version));
+
+  SUBCASE("a new primary whose clock is behind") {
+    REQUIRE(shard_manager_->EndLostWrites(shard, 30).ok());
+    CHECK(lost(19));
+    CHECK_FALSE(lost(30));
+    REQUIRE(shard_manager_->EndLostWrites(shard, 15).ok());
+    CHECK(lost(14));
+    CHECK_FALSE(lost(15));
+  }
+  SUBCASE("more failovers than a shard keeps") {
+    for (uint64_t i = 1; i < ShardManager::kLostWriteRanges; ++i) {
+      REQUIRE(shard_manager_->AddLostWrites(shard, {.first = i * 100, .end = (i * 100) + 1}).ok());
+    }
+    CHECK_FALSE(lost(10));
+    CHECK(lost(30));
+    CHECK(lost(100));
+  }
 }
 
 // The health-check loop that Coordinator::Start runs acts only on the Raft

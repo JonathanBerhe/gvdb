@@ -115,15 +115,22 @@ absl::Status Segment::Add(const std::vector<core::Vector>& vectors,
 
 // ========== Changes ==========
 
+namespace {
+constexpr unsigned kRandomVersionBits = 22;
+}  // namespace
+
+uint64_t Segment::VersionAt(std::chrono::system_clock::time_point time) {
+  const auto since_epoch =
+      std::chrono::duration_cast<std::chrono::milliseconds>(time.time_since_epoch());
+  return static_cast<uint64_t>(since_epoch.count()) << kRandomVersionBits;
+}
+
 uint64_t Segment::NextVersion(uint64_t version, std::chrono::system_clock::time_point now) {
   // The time in milliseconds, and then random bits. Two nodes can change their
   // copies of a segment at the same time, for example around a failover, and
   // the versions must differ then.
-  constexpr unsigned kRandomBits = 22;
   const uint64_t random = common::RandomNumber();
-  const auto time = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch());
-  const uint64_t by_time =
-      (static_cast<uint64_t>(time.count()) << kRandomBits) | (random >> (64U - kRandomBits));
+  const uint64_t by_time = VersionAt(now) | (random >> (64U - kRandomVersionBits));
   // The last change can be from the same millisecond, or from a node whose
   // clock is ahead.
   constexpr uint64_t kLargestStep = 1U << 16U;
@@ -183,6 +190,7 @@ void Segment::ApplyUnlocked(const SegmentChange& change) {
   }
   vector_count_ = vectors_.size();
   version_ = change.version;
+  if (first_version_ == 0) first_version_ = change.version;
 }
 
 void Segment::InsertUnlocked(const SegmentChange& change) {
@@ -521,6 +529,9 @@ void Segment::SetCollectionIdForRestore(core::CollectionId collection_id) {
   // the restore path uses this: see the header for the precondition.
   std::unique_lock lock(mutex_);
   collection_id_ = collection_id;
+  if (version_ == 0) return;
+  version_ = NextVersion(version_, std::chrono::system_clock::now());
+  first_version_ = version_.load();
 }
 
 void Segment::SetSegmentIdForRestore(core::SegmentId segment_id) {

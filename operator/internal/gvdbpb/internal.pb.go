@@ -457,7 +457,10 @@ type SegmentInfo struct {
 	VectorCount  uint64                 `protobuf:"varint,4,opt,name=vector_count,json=vectorCount,proto3" json:"vector_count,omitempty"`
 	// Each change of the content gives the segment a greater version, and a copy
 	// has the version of its source. 0 means that there was no change yet.
-	Version       uint64 `protobuf:"varint,9,opt,name=version,proto3" json:"version,omitempty"`
+	Version uint64 `protobuf:"varint,9,opt,name=version,proto3" json:"version,omitempty"`
+	// The version of the first change, in every copy. The segment has no data
+	// from before it.
+	FirstVersion  uint64 `protobuf:"varint,10,opt,name=first_version,json=firstVersion,proto3" json:"first_version,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -523,6 +526,13 @@ func (x *SegmentInfo) GetVectorCount() uint64 {
 func (x *SegmentInfo) GetVersion() uint64 {
 	if x != nil {
 		return x.Version
+	}
+	return 0
+}
+
+func (x *SegmentInfo) GetFirstVersion() uint64 {
+	if x != nil {
+		return x.FirstVersion
 	}
 	return 0
 }
@@ -2986,9 +2996,12 @@ func (x *PreparePromoteRequest) GetNewTerm() uint64 {
 }
 
 type PreparePromoteResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Success       bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
-	Message       string                 `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"`
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Success bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`
+	Message string                 `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"`
+	// By the clock of the node: no segment that it starts as the primary has a
+	// lower first_version.
+	FirstVersion  uint64 `protobuf:"varint,3,opt,name=first_version,json=firstVersion,proto3" json:"first_version,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3035,6 +3048,13 @@ func (x *PreparePromoteResponse) GetMessage() string {
 		return x.Message
 	}
 	return ""
+}
+
+func (x *PreparePromoteResponse) GetFirstVersion() uint64 {
+	if x != nil {
+		return x.FirstVersion
+	}
+	return 0
 }
 
 type BackupShardRequest struct {
@@ -3423,14 +3443,16 @@ const file_internal_proto_rawDesc = "" +
 	"\x1aGetShardAssignmentsRequest\x12#\n" +
 	"\rcollection_id\x18\x01 \x01(\rR\fcollectionId\"e\n" +
 	"\x1bGetShardAssignmentsResponse\x12F\n" +
-	"\vassignments\x18\x01 \x03(\v2$.gvdb.proto.internal.ShardAssignmentR\vassignments\"\xdd\x01\n" +
+	"\vassignments\x18\x01 \x03(\v2$.gvdb.proto.internal.ShardAssignmentR\vassignments\"\x82\x02\n" +
 	"\vSegmentInfo\x12\x1d\n" +
 	"\n" +
 	"segment_id\x18\x01 \x01(\x04R\tsegmentId\x12#\n" +
 	"\rcollection_id\x18\x02 \x01(\rR\fcollectionId\x12\x19\n" +
 	"\bshard_id\x18\x03 \x01(\rR\ashardId\x12!\n" +
 	"\fvector_count\x18\x04 \x01(\x04R\vvectorCount\x12\x18\n" +
-	"\aversion\x18\t \x01(\x04R\aversionJ\x04\b\x05\x10\tR\n" +
+	"\aversion\x18\t \x01(\x04R\aversion\x12#\n" +
+	"\rfirst_version\x18\n" +
+	" \x01(\x04R\ffirstVersionJ\x04\b\x05\x10\tR\n" +
 	"size_bytesR\tis_sealedR\n" +
 	"created_atR\tsealed_at\"\x87\x01\n" +
 	"\vSegmentPart\x12C\n" +
@@ -3599,10 +3621,11 @@ const file_internal_proto_rawDesc = "" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"M\n" +
 	"\x15PreparePromoteRequest\x12\x19\n" +
 	"\bshard_id\x18\x01 \x01(\rR\ashardId\x12\x19\n" +
-	"\bnew_term\x18\x02 \x01(\x04R\anewTerm\"L\n" +
+	"\bnew_term\x18\x02 \x01(\x04R\anewTerm\"q\n" +
 	"\x16PreparePromoteResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x18\n" +
-	"\amessage\x18\x02 \x01(\tR\amessage\"\xbd\x01\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\x12#\n" +
+	"\rfirst_version\x18\x03 \x01(\x04R\ffirstVersion\"\xbd\x01\n" +
 	"\x12BackupShardRequest\x12\x1b\n" +
 	"\tbackup_id\x18\x01 \x01(\tR\bbackupId\x12#\n" +
 	"\rcollection_id\x18\x02 \x01(\rR\fcollectionId\x12\x19\n" +

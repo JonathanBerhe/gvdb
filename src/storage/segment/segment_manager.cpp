@@ -546,6 +546,7 @@ std::vector<ISegmentStore::SegmentSummary> SegmentManager::ListSegments() const 
          .shard_index = segment->GetShardIndex(),
          .vectors = segment->GetVectorCount(),
          .version = segment->GetVersion(),
+         .first_version = segment->GetFirstVersion(),
          .growing = state == core::SegmentState::GROWING || state == core::SegmentState::SEALING});
   }
   return summaries;

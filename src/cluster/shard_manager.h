@@ -14,6 +14,12 @@
 
 namespace gvdb::cluster {
 
+// Segment versions from `first` up to `end`, without `end`
+struct VersionRange {
+  uint64_t first{0};
+  uint64_t end{0};
+};
+
 // Information about a single shard assignment
 struct ShardInfo {
   core::ShardId shard_id{core::kInvalidShardId};
@@ -32,6 +38,13 @@ struct ShardInfo {
   // The highest term that a data node can know for this shard, at least
   // primary_term. It is higher during a primary swap (see ReserveTerm).
   uint64_t max_term{0};
+
+  // The writes that the shard lost in its last failovers, the latest one last.
+  // The new primary does not have them, but a node that comes back can.
+  std::vector<VersionRange> lost_writes{};
+
+  // Whether a segment with this first version has only lost writes.
+  bool IsLost(uint64_t first_version) const;
 };
 
 // The shard map: which data nodes have each shard
@@ -49,6 +62,7 @@ class ShardManager {
   // Get shard information
   std::vector<ShardInfo> GetAllShards() const;
   std::vector<ShardInfo> GetShardsForNode(core::NodeId node_id) const;
+  absl::StatusOr<ShardInfo> GetShard(core::ShardId shard_id) const;
 
   // Shard-to-node mapping
   absl::StatusOr<core::NodeId> GetPrimaryNode(core::ShardId shard_id) const;
@@ -76,6 +90,13 @@ class ShardManager {
   // the replicas of the shard. The first form also skips the reserved terms.
   absl::Status SetPrimaryNode(core::ShardId shard_id, core::NodeId node_id);
   absl::Status SetPrimaryNode(core::ShardId shard_id, core::NodeId node_id, uint64_t primary_term);
+
+  // The segments that a new primary starts have at least this first version, so
+  // no write from then on is a lost one.
+  absl::Status EndLostWrites(core::ShardId shard_id, uint64_t first_version);
+  // A shard keeps the last kLostWriteRanges ranges.
+  absl::Status AddLostWrites(core::ShardId shard_id, VersionRange lost);
+  static constexpr size_t kLostWriteRanges = 8;
 
   // Takes the next term of a shard for a primary swap, before a data node
   // hears of it. The primary and its term stay. A coordinator that does not

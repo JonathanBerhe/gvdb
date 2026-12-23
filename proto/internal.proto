@@ -96,6 +96,9 @@ message SegmentInfo {
   // Each change of the content gives the segment a greater version, and a copy
   // has the version of its source. 0 means that there was no change yet.
   uint64 version = 9;
+  // The version of the first change, in every copy. The segment has no data
+  // from before it.
+  uint64 first_version = 10;
 
   reserved 5 to 8;
   reserved "size_bytes", "is_sealed", "created_at", "sealed_at";
@@ -529,6 +532,9 @@ message PreparePromoteRequest {
 message PreparePromoteResponse {
   bool success = 1;
   string message = 2;
+  // By the clock of the node: no segment that it starts as the primary has a
+  // lower first_version.
+  uint64 first_version = 3;
 }
 
 // ============================================================================

@@ -84,7 +84,7 @@ void Coordinator::RepairReplicas(const ReplicatedShard& shard) {
 
   for (const auto& replica : *replicas) {
     if (replica == core::kInvalidNodeId) continue;
-    const auto copied = CopyShard(shard.collection_id, shard.shard_index, *primary, replica);
+    const auto copied = CopyShard(shard, *primary, replica);
     if (!copied.ok()) {
       common::Logger::Instance().Error(
           "ReadRepair: node {} does not have all data of shard {} of collection {}: {}",
@@ -99,8 +99,9 @@ void Coordinator::RepairReplicas(const ReplicatedShard& shard) {
 }
 
 absl::StatusOr<size_t> Coordinator::CopyShard(
-    core::CollectionId collection_id, uint32_t shard_index, core::NodeId source,
-    core::NodeId target, std::optional<std::chrono::system_clock::time_point> end) {
+    const ReplicatedShard& shard, core::NodeId source, core::NodeId target,
+    std::optional<std::chrono::system_clock::time_point> end) {
+  const auto [collection_id, shard_index, shard_id] = shard;
   ASSIGN_OR_RETURN(const auto source_segments,
                    ListSegmentsOnNode(collection_id, shard_index, source));
   if (source_segments.segments().empty()) {
@@ -110,19 +111,16 @@ absl::StatusOr<size_t> Coordinator::CopyShard(
   }
   ASSIGN_OR_RETURN(const auto target_segments,
                    ListSegmentsOnNode(collection_id, shard_index, target));
-  std::map<uint64_t, uint64_t> target_versions;
-  for (const auto& segment : target_segments.segments()) {
-    target_versions[segment.segment_id()] = segment.version();
-  }
+  NodeSegments of_target;
+  for (const auto& segment : target_segments.segments()) of_target[segment.segment_id()] = segment;
+  ASSIGN_OR_RETURN(const auto shard_info, shard_manager_->GetShard(shard_id));
 
   size_t copied = 0;
   absl::Status result;
   for (const auto& segment : source_segments.segments()) {
-    if (const auto old = target_versions.find(segment.segment_id()); old != target_versions.end()) {
-      const uint64_t old_version = old->second;
-      target_versions.erase(old);
-      if (old_version == segment.version()) continue;
-      if (segment.version() == 0) {
+    if (const auto old = of_target.extract(segment.segment_id())) {
+      if (old.mapped().version() == segment.version()) continue;
+      if (segment.version() == 0 && !shard_info.IsLost(old.mapped().first_version())) {
         // The source lost the content of the segment.
         common::Logger::Instance().Warn(
             "Segment {} is new and empty on node {}, but node {} has data for it. The data stays",
@@ -136,11 +134,26 @@ absl::StatusOr<size_t> Coordinator::CopyShard(
     if (status.ok()) ++copied;
   }
 
-  if (!target_versions.empty()) {
+  size_t only_on_target = 0;
+  for (const auto& [segment_id, segment] : of_target) {
+    if (!shard_info.IsLost(segment.first_version())) {
+      ++only_on_target;
+      continue;
+    }
+    const auto status = DeleteSegmentOnNode(segment_id, target);
+    result.Update(status);
+    if (!status.ok()) continue;
+    common::Logger::Instance().Warn(
+        "Deleted segment {} of shard {} of collection {} on node {}: its {} vectors came just "
+        "before a failure, and no other node got them",
+        segment_id, shard_index, core::ToUInt32(collection_id), core::ToUInt32(target),
+        segment.vector_count());
+  }
+  if (only_on_target > 0) {
     // They can be the only good copies, so nothing deletes them.
     common::Logger::Instance().Warn(
         "Node {} has {} segments of shard {} of collection {} that node {} does not have",
-        core::ToUInt32(target), target_versions.size(), shard_index, core::ToUInt32(collection_id),
+        core::ToUInt32(target), only_on_target, shard_index, core::ToUInt32(collection_id),
         core::ToUInt32(source));
   }
   if (!result.ok()) return result;

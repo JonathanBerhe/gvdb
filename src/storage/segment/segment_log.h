@@ -60,6 +60,7 @@ struct SegmentLogHeader {
   core::IndexType index_type = core::IndexType::FLAT;
   // The version of the segment that the log starts with.
   uint64_t version = 0;
+  uint64_t first_version = 0;  // Segment::GetFirstVersion
 };
 
 // ============================================================================

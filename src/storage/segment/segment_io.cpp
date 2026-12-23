@@ -22,7 +22,7 @@ namespace {
 
 // The start of the byte format of a segment. Change it when the format
 // changes, so that no file or copy is read with the wrong layout.
-constexpr std::string_view kBytesMagic = "GVDBSEG4";
+constexpr std::string_view kBytesMagic = "GVDBSEG5";
 
 }  // namespace
 
@@ -107,7 +107,8 @@ absl::StatusOr<std::shared_ptr<SegmentLog>> Segment::WriteLogUnlocked(
                                 .dimension = dimension_,
                                 .metric = metric_,
                                 .index_type = index_type_,
-                                .version = version_.load()};
+                                .version = version_.load(),
+                                .first_version = first_version_.load()};
   return SegmentLog::Create(path, header, [&](SegmentLog& log) -> absl::Status {
     const auto append = [&](Batch& batch) -> absl::Status {
       if (batch.ids.empty()) return absl::OkStatus();
@@ -160,6 +161,7 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::LoadFromLog(const std::string&
                          segment->shard_index_ = header.shard_index;
                          segment->index_type_ = header.index_type;
                          segment->version_ = header.version;
+                         segment->first_version_ = header.first_version;
                          return absl::OkStatus();
                        },
                        [&](const SegmentChange& change) { segment->ApplyUnlocked(change); }));
@@ -247,7 +249,7 @@ void Segment::WriteBytes(std::ostream& ss) const {
   // Format: [magic][header][vector_count][vectors_data][ids_data][metadata_data]
 
   // Header: segment_id, collection_id, shard_index, dimension, metric,
-  // index_type, state, version
+  // index_type, state, version, first_version
   uint64_t seg_id = core::ToUInt64(id_);
   uint32_t coll_id = core::ToUInt32(collection_id_);
   uint32_t dim = dimension_;
@@ -258,6 +260,7 @@ void Segment::WriteBytes(std::ostream& ss) const {
   auto state = static_cast<int32_t>(
       state_ == core::SegmentState::SEALING ? core::SegmentState::SEALED : state_.load());
   const uint64_t version = version_.load();
+  const uint64_t first_version = first_version_.load();
 
   ss << kBytesMagic;
   ss.write(reinterpret_cast<const char*>(&seg_id), sizeof(seg_id));
@@ -268,6 +271,7 @@ void Segment::WriteBytes(std::ostream& ss) const {
   ss.write(reinterpret_cast<const char*>(&index_type), sizeof(index_type));
   ss.write(reinterpret_cast<const char*>(&state), sizeof(state));
   ss.write(reinterpret_cast<const char*>(&version), sizeof(version));
+  ss.write(reinterpret_cast<const char*>(&first_version), sizeof(first_version));
 
   // Vector count
   uint64_t vector_count = vectors_.size();
@@ -344,7 +348,7 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::DeserializeFromBytes(
   uint64_t seg_id;
   uint32_t coll_id, shard_index, dim;
   int32_t metric, index_type, state;
-  uint64_t version;
+  uint64_t version, first_version;
 
   ss.read(reinterpret_cast<char*>(&seg_id), sizeof(seg_id));
   ss.read(reinterpret_cast<char*>(&coll_id), sizeof(coll_id));
@@ -354,6 +358,7 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::DeserializeFromBytes(
   ss.read(reinterpret_cast<char*>(&index_type), sizeof(index_type));
   ss.read(reinterpret_cast<char*>(&state), sizeof(state));
   ss.read(reinterpret_cast<char*>(&version), sizeof(version));
+  ss.read(reinterpret_cast<char*>(&first_version), sizeof(first_version));
 
   if (ss.fail()) {
     return absl::InvalidArgumentError("Failed to read segment header");
@@ -373,6 +378,7 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::DeserializeFromBytes(
   segment->index_type_ = static_cast<core::IndexType>(index_type);
   segment->state_ = static_cast<core::SegmentState>(state);
   segment->version_ = version;
+  segment->first_version_ = first_version;
 
   // Read vector count
   uint64_t vector_count;

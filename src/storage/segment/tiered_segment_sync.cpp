@@ -100,6 +100,7 @@ absl::Status TieredSegmentManager::UploadSegmentToS3(core::SegmentId id) {
   entry.index_type = static_cast<int32_t>(seg->GetIndexType());
   entry.vector_count = seg->GetVectorCount();
   entry.version = seg->GetVersion();
+  entry.first_version = seg->GetFirstVersion();
   // Approximate size
   entry.size_bytes = seg->GetVectorCount() * seg->GetDimension() * sizeof(float);
 
@@ -110,9 +111,10 @@ absl::Status TieredSegmentManager::UploadSegmentToS3(core::SegmentId id) {
   // Track as remote
   {
     std::unique_lock lock(remote_mutex_);
-    remote_segments_[seg_key] = RemoteSegmentInfo{
-        seg->GetCollectionId(), seg->GetShardIndex(), seg->GetDimension(), seg->GetMetric(),
-        seg->GetIndexType(),    entry.vector_count,   entry.version,       entry.size_bytes};
+    remote_segments_[seg_key] =
+        RemoteSegmentInfo{seg->GetCollectionId(), seg->GetShardIndex(), seg->GetDimension(),
+                          seg->GetMetric(),       seg->GetIndexType(),  entry.vector_count,
+                          entry.version,          entry.first_version,  entry.size_bytes};
   }
 
   // From here on, an eviction can drop the local copy.
@@ -352,6 +354,7 @@ absl::Status TieredSegmentManager::LoadManifestLocked() {
                           static_cast<core::IndexType>(e.index_type),
                           e.vector_count,
                           e.version,
+                          e.first_version,
                           e.size_bytes};
   }
   manifest_json_ = std::move(*manifest);

@@ -3,6 +3,7 @@
 //
 // The primary swap of a shard.
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <map>
@@ -15,6 +16,7 @@
 #include "cluster/coordinator/internal_client.h"
 #include "common/logger.h"
 #include "core/status.h"
+#include "storage/segment/segment.h"
 
 namespace gvdb::cluster {
 
@@ -44,13 +46,27 @@ absl::Status Coordinator::TransferPrimary(core::ShardId shard_id, core::NodeId o
     return SwapPrimary(shard_id, old_node, new_node);
   }
 
-  // Nobody can give the data of the shard to the new node: the old primary
-  // failed, or the cluster has no data nodes to call.
+  // Nobody can give the data of the shard to the new node: the shard has no
+  // primary, or the cluster has no data nodes to call.
+  return ReplacePrimary(shard_id, new_node, std::nullopt);
+}
+
+absl::Status Coordinator::ReplacePrimary(core::ShardId shard_id, core::NodeId new_node,
+                                         std::optional<uint64_t> last_version) {
   ASSIGN_OR_RETURN(const uint64_t new_term, ReserveTerm(shard_id));
-  RETURN_IF_ERROR(PromoteOnNode(shard_id, new_node, new_term));
-  RETURN_IF_ERROR(ChangeShards(
-      [&](ShardManager& shards) { return shards.SetPrimaryNode(shard_id, new_node, new_term); }));
-  common::Logger::Instance().Info("TransferPrimary: shard={} new_node={} new_term={}",
+  ASSIGN_OR_RETURN(const uint64_t first_version, PromoteOnNode(shard_id, new_node, new_term));
+  // A clock that is wrong must not make a lost write of a good one. So the
+  // earlier one of the two clocks counts.
+  const auto now = std::chrono::system_clock::now();
+  const VersionRange lost{.first = std::max(last_version.value_or(0) + 1,
+                                            storage::Segment::VersionAt(now - kLostWriteTime)),
+                          .end = std::min(first_version, storage::Segment::VersionAt(now))};
+  RETURN_IF_ERROR(ChangeShards([&](ShardManager& shards) -> absl::Status {
+    RETURN_IF_ERROR(shards.SetPrimaryNode(shard_id, new_node, new_term));
+    RETURN_IF_ERROR(shards.EndLostWrites(shard_id, first_version));
+    return last_version ? shards.AddLostWrites(shard_id, lost) : absl::OkStatus();
+  }));
+  common::Logger::Instance().Info("ReplacePrimary: shard={} new_node={} new_term={}",
                                   core::ToUInt16(shard_id), core::ToUInt32(new_node), new_term);
   return absl::OkStatus();
 }
@@ -81,7 +97,7 @@ absl::Status Coordinator::SwapPrimary(core::ShardId shard_id, core::NodeId old_n
     std::shared_lock lock(collection_mutex_);
     collections = CollectionsOnShardLocked(shard_id);
   }
-  RETURN_IF_ERROR(CopyShards(collections, old_node, new_node, std::nullopt));
+  RETURN_IF_ERROR(CopyShards(shard_id, collections, old_node, new_node, std::nullopt));
 
   ASSIGN_OR_RETURN(const uint64_t new_term, ReserveTerm(shard_id));
   auto status = PauseOnNode(shard_id, old_node, new_node, new_term);
@@ -100,10 +116,12 @@ absl::Status Coordinator::CopyAndPromote(core::ShardId shard_id, core::NodeId ol
                                          core::NodeId new_node, uint64_t new_term) {
   // After the end, the old primary goes on, and the next try has less to copy.
   const auto end = std::chrono::system_clock::now() + kPausedCopyTime;
-  return CopyThenChange(shard_id, old_node, new_node, end, [&](ShardManager& shards) {
-    RETURN_IF_ERROR(PromoteOnNode(shard_id, new_node, new_term));
-    return shards.SetPrimaryNode(shard_id, new_node, new_term);
-  });
+  return CopyThenChange(
+      shard_id, old_node, new_node, end, [&](ShardManager& shards) -> absl::Status {
+        ASSIGN_OR_RETURN(const uint64_t first_version, PromoteOnNode(shard_id, new_node, new_term));
+        RETURN_IF_ERROR(shards.SetPrimaryNode(shard_id, new_node, new_term));
+        return shards.EndLostWrites(shard_id, first_version);
+      });
 }
 
 absl::Status Coordinator::CopyThenChange(core::ShardId shard_id, core::NodeId source,
@@ -129,16 +147,19 @@ absl::Status Coordinator::CopyThenChange(core::ShardId shard_id, core::NodeId so
       return CommitRegistryLocked(std::move(registry));
     }
     lock.unlock();
-    RETURN_IF_ERROR(CopyShards(collections, source, target, end));
+    RETURN_IF_ERROR(CopyShards(shard_id, collections, source, target, end));
     copied.merge(collections);
   }
 }
 
-absl::Status Coordinator::CopyShards(const std::map<core::CollectionId, uint32_t>& collections,
+absl::Status Coordinator::CopyShards(core::ShardId shard_id,
+                                     const std::map<core::CollectionId, uint32_t>& collections,
                                      core::NodeId source, core::NodeId target,
                                      std::optional<std::chrono::system_clock::time_point> end) {
   for (const auto& [collection_id, shard_index] : collections) {
-    const auto copied = CopyShard(collection_id, shard_index, source, target, end);
+    const auto copied = CopyShard(
+        {.collection_id = collection_id, .shard_index = shard_index, .shard_id = shard_id}, source,
+        target, end);
     if (absl::IsNotFound(copied.status())) {
       // The source has no data that the shard can lose.
       common::Logger::Instance().Warn("Nothing to copy: {}", copied.status().message());
@@ -175,7 +196,7 @@ void Coordinator::ResumePrimary(core::ShardId shard_id, core::NodeId old_node,
                                     status.message());
     return;
   }
-  if (const auto promoted = PromoteOnNode(shard_id, old_node, new_term); !promoted.ok()) {
+  if (const auto promoted = PromoteOnNode(shard_id, old_node, new_term).status(); !promoted.ok()) {
     // The next heartbeat of the node also gives it the term.
     common::Logger::Instance().Warn("Shard {} takes no writes on node {} yet: {}",
                                     core::ToUInt16(shard_id), core::ToUInt32(old_node),
@@ -210,9 +231,9 @@ absl::Status Coordinator::PauseOnNode(core::ShardId shard_id, core::NodeId node_
                                    core::ToUInt32(node_id), ": ", status.message()));
 }
 
-absl::Status Coordinator::PromoteOnNode(core::ShardId shard_id, core::NodeId node_id,
-                                        uint64_t new_term) {
-  if (!client_factory_) return absl::OkStatus();
+absl::StatusOr<uint64_t> Coordinator::PromoteOnNode(core::ShardId shard_id, core::NodeId node_id,
+                                                    uint64_t new_term) {
+  if (!client_factory_) return storage::Segment::VersionAt(std::chrono::system_clock::now());
   auto* client = GetOrCreateDataNodeClient(node_id);
   if (!client) {
     return absl::UnavailableError(
@@ -225,7 +246,7 @@ absl::Status Coordinator::PromoteOnNode(core::ShardId shard_id, core::NodeId nod
   grpc::ClientContext context;
   context.set_deadline(std::chrono::system_clock::now() + kPromoteTimeout);
   auto status = RpcResult(client->PreparePromote(&context, request, &response), response);
-  if (status.ok()) return status;
+  if (status.ok()) return response.first_version();
   return absl::Status(
       status.code(), absl::StrCat("PreparePromote of shard ", core::ToUInt16(shard_id), " on node ",
                                   core::ToUInt32(node_id), ": ", status.message()));

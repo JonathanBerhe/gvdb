@@ -377,8 +377,7 @@ TEST_SUITE("BackupManager") {
 TEST_SUITE("RestoreManager") {
   TEST_CASE_FIXTURE(BackupFixture, "round-trip: backup, restore into fresh store, vectors match") {
     // 1. Build a collection on `store` and back it up.
-    auto src_seg_id = SeedGrowingSegment(5);
-    (void)src_seg_id;
+    const auto src_seg_id = SeedGrowingSegment(5);
 
     BackupManager bmgr(MakeBackupOptions());
     auto bid = bmgr.StartBackupLocal("c", collection_id, dimension, metric, index_type, 1,
@@ -412,6 +411,9 @@ TEST_SUITE("RestoreManager") {
     REQUIRE(restored != nullptr);
     CHECK_EQ(restored->GetVectorCount(), 5u);
     CHECK_EQ(restored->GetDimension(), dimension);
+    // A failover before the restore cannot have lost this data.
+    CHECK_GT(restored->GetFirstVersion(), store->GetSegment(src_seg_id).value()->GetVersion());
+    CHECK_EQ(restored->GetVersion(), restored->GetFirstVersion());
   }
 
   TEST_CASE_FIXTURE(BackupFixture, "A backup fails when a segment does not load") {

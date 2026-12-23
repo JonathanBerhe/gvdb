@@ -160,6 +160,7 @@ class TieredSegmentManager : public ISegmentStore {
     core::IndexType index_type;
     uint64_t vector_count;
     uint64_t version;
+    uint64_t first_version;
     uint64_t size_bytes;
   };
   mutable std::shared_mutex remote_mutex_;
