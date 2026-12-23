@@ -82,8 +82,7 @@ absl::Status Run(const Args& args) {
   // no heartbeat fills it, and every shard would be unknown to it.
   cluster::PrimaryTermTracker* tracker = in_cluster ? &primary_term_tracker : nullptr;
   auto internal_service = std::make_unique<service::InternalService>(
-      std::make_shared<cluster::ShardManager>(16, cluster::ShardingStrategy::HASH), segment_store,
-      query_executor,
+      std::make_shared<cluster::ShardManager>(16), segment_store, query_executor,
       service::InternalServiceOptions{.backup_manager = backup.backup,
                                       .restore_manager = backup.restore,
                                       .primary_term_tracker = tracker});

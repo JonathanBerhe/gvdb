@@ -28,8 +28,7 @@ using NextWrite = test::SharedDocument::NextWrite;
 class SharedRegistryTest {
  public:
   struct Node {
-    std::shared_ptr<ShardManager> shards =
-        std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
+    std::shared_ptr<ShardManager> shards = std::make_shared<ShardManager>(16);
     std::shared_ptr<NodeRegistry> nodes = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
     std::shared_ptr<test::SharedDocument::Member> document{};
     std::unique_ptr<Coordinator> coordinator{};
@@ -196,7 +195,7 @@ TEST_CASE_FIXTURE(SharedRegistryTest, "A coordinator does not lead with a damage
 }
 
 TEST_CASE("A registry stays the same in its document") {
-  Registry registry{.shards = ShardManager(4, ShardingStrategy::HASH)};
+  Registry registry{.shards = ShardManager(4)};
   registry.next_collection_id = 9;
   meta::CollectionMetadata metadata(core::MakeCollectionId(3), "quote \" and \\ slash", 16,
                                     core::MetricType::INNER_PRODUCT, core::IndexType::IVF_FLAT);
@@ -235,7 +234,7 @@ TEST_CASE("A registry stays the same in its document") {
 }
 
 TEST_CASE("A document with a bad part is no registry") {
-  const ShardManager shards(4, ShardingStrategy::HASH);
+  const ShardManager shards(4);
   const std::string empty = R"({"version":1,"next_collection_id":1,"collections":[],)"
                             R"("dropped_collections":[],"shards":[],"nodes":[]})";
   CHECK(ParseRegistry(empty, shards).ok());

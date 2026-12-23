@@ -173,7 +173,7 @@ std::unique_ptr<TestCoordinator> StartCoordinator(
   std::shared_ptr<cluster::ShardManager> shards;
   std::shared_ptr<cluster::NodeRegistry> nodes;
   if (with_registry) {
-    shards = std::make_shared<cluster::ShardManager>(16, cluster::ShardingStrategy::HASH);
+    shards = std::make_shared<cluster::ShardManager>(16);
     nodes = std::make_shared<cluster::NodeRegistry>(std::chrono::seconds(30));
     c->coordinator = std::make_shared<cluster::Coordinator>(
         shards, nodes, cluster::CoordinatorOptions{.document = c->raft});

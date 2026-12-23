@@ -47,7 +47,7 @@ class InternalServiceRpcTest {
  public:
   InternalServiceRpcTest() {
     // Core dependencies
-    shard_manager_ = std::make_shared<ShardManager>(8, ShardingStrategy::HASH);
+    shard_manager_ = std::make_shared<ShardManager>(8);
     node_registry_ = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
     coordinator_ = std::make_shared<Coordinator>(shard_manager_, node_registry_);
     index_factory_ = std::make_unique<index::IndexFactory>();

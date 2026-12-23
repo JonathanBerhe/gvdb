@@ -38,7 +38,7 @@ class SegmentReplicationIntegrationTest {
     index_factory_ = std::make_unique<index::IndexFactory>();
 
     // Create shard manager and coordinator
-    shard_manager_ = std::make_shared<cluster::ShardManager>(8, cluster::ShardingStrategy::HASH);
+    shard_manager_ = std::make_shared<cluster::ShardManager>(8);
     node_registry_ = std::make_shared<cluster::NodeRegistry>(std::chrono::seconds(30));
     coordinator_ = std::make_shared<cluster::Coordinator>(shard_manager_, node_registry_);
 
@@ -199,7 +199,7 @@ class ReadRepairIntegrationTest {
     auto replica_qe = std::make_shared<compute::QueryExecutor>(*replica_segment_store_);
 
     // Shard manager and node registry
-    shard_manager_ = std::make_shared<cluster::ShardManager>(8, cluster::ShardingStrategy::HASH);
+    shard_manager_ = std::make_shared<cluster::ShardManager>(8);
     node_registry_ = std::make_shared<cluster::NodeRegistry>(std::chrono::seconds(30));
 
     // Register two data nodes in node registry
