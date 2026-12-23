@@ -141,6 +141,10 @@ class InternalService final : public proto::internal::InternalService::Service {
                                 const proto::internal::GetClusterHealthRequest* request,
                                 proto::internal::GetClusterHealthResponse* response) override;
 
+  grpc::Status SetDrainingNodes(grpc::ServerContext* context,
+                                const proto::internal::SetDrainingNodesRequest* request,
+                                proto::internal::SetDrainingNodesResponse* response) override;
+
   grpc::Status GetLeaderInfo(grpc::ServerContext* context,
                              const proto::internal::GetLeaderInfoRequest* request,
                              proto::internal::GetLeaderInfoResponse* response) override;

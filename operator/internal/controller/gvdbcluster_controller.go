@@ -12,7 +12,9 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
@@ -24,7 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	appsv1apply "k8s.io/client-go/applyconfigurations/apps/v1"
-	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -64,11 +66,6 @@ type GVDBClusterReconciler struct {
 	// APIReader reads the Secret of the cluster certificate without a cache
 	// (the manager's GetAPIReader()).
 	APIReader client.Reader
-
-	// Recorder emits Kubernetes Events on the GVDBCluster CR. Used to surface
-	// rollout decisions that a user needs to see without tailing operator
-	// logs (e.g. RF=1 deadlock blocking data-node rollout).
-	Recorder record.EventRecorder
 }
 
 // +kubebuilder:rbac:groups=gvdb.io,resources=gvdbclusters,verbs=get;list;watch;create;update;patch;delete
@@ -76,7 +73,6 @@ type GVDBClusterReconciler struct {
 // +kubebuilder:rbac:groups=gvdb.io,resources=gvdbclusters/finalizers,verbs=update
 // +kubebuilder:rbac:groups=apps,resources=statefulsets;deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services;configmaps;serviceaccounts,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=scheduling.k8s.io,resources=priorityclasses,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificates;issuers,verbs=get;list;watch;create;update;patch;delete
@@ -171,14 +167,10 @@ func (r *GVDBClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		log.Error(rErr, "coordinator rollout failed")
 	}
 
-	// Manage data-node rolling upgrade: partition-gated pod-by-pod drain
-	// guarded by cluster health, rebalance quiescence, and per-shard replica
-	// safety. Runs AFTER the coordinator rollout and gates on its condition
-	// — never two rollouts in flight because GetShardAssignments goes to
-	// the coordinator leader. fetchShardAssignments is invoked lazily
-	// inside the reconciler only when the STS is actually in a rolling
-	// state, avoiding a wasted RPC every 30s when the cluster is stable.
-	dnRolloutRequeue, dnErr := r.reconcileDataNodeRollout(ctx, &cluster, clusterHealth)
+	// Manage data-node rolling upgrade: each data node gives its shards to the
+	// others before its pod restarts. Runs AFTER the coordinator rollout and
+	// gates on its condition, because the coordinators move the shards.
+	dnRolloutRequeue, rolloutDrain, dnErr := r.reconcileDataNodeRollout(ctx, &cluster, clusterHealth)
 	if dnErr != nil {
 		log.Error(dnErr, "data-node rollout failed")
 	}
@@ -211,14 +203,22 @@ func (r *GVDBClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		log.Error(scaleErr, "coordinator scale reconciliation failed")
 	}
 
-	// Reconcile data-node StatefulSet replicas against spec.dataNode.replicas
-	// (roadmap 1.8.c). Holds replicas at a safe floor when shrinking would
-	// orphan any shard; kicks the coordinator to rebalance off doomed
-	// ordinals. Sole writer of Spec.Replicas via datanodeScaleFieldManager —
-	// render intentionally omits the field to keep ownership unambiguous.
-	dnScaleRequeue, dnScaleErr := r.reconcileDataNodeScale(ctx, &cluster, clusterHealth)
+	// Reconcile data-node StatefulSet replicas against spec.dataNode.replicas.
+	// Holds replicas until no shard needs the data nodes that go away. Sole
+	// writer of Spec.Replicas via datanodeScaleFieldManager: render
+	// intentionally omits the field to keep ownership unambiguous.
+	dnScaleRequeue, scaleDrain, dnScaleErr := r.reconcileDataNodeScale(ctx, &cluster, clusterHealth)
 	if dnScaleErr != nil {
 		log.Error(dnScaleErr, "data-node scale reconciliation failed")
+	}
+
+	// After an error, one of the two lists can miss a data node that drains.
+	if dnErr == nil && dnScaleErr == nil {
+		draining := drainingNodeIDs(append(rolloutDrain, scaleDrain...)...)
+		if err := r.reconcileDrainingNodes(ctx, &cluster, clusterHealth, draining); err != nil {
+			log.Error(err, "cannot set the data nodes that drain", "nodes", draining)
+			dnScaleRequeue = 2 * time.Second
+		}
 	}
 
 	phase, conditions := computePhase(nodeCounts)
@@ -408,24 +408,19 @@ func rolloutPatch(
 	return p
 }
 
-// datanodeRolloutFieldManager is the SSA field owner for the data-node
-// StatefulSet's rollout-only fields (partition + observed-rebalance
-// annotation). Kept distinct from both the main `gvdb-operator` owner AND
-// the coordinator rollout owner so ownership boundaries remain explicit.
+// datanodeRolloutFieldManager is the SSA field owner for the partition of the
+// data-node StatefulSet. Kept distinct from both the main `gvdb-operator` owner
+// AND the coordinator rollout owner so ownership boundaries remain explicit.
 const datanodeRolloutFieldManager = "gvdb-operator-datanode-rollout"
 
-// reconcileDataNodeRollout enforces a pod-by-pod, drain-aware rolling update
-// of the data-node StatefulSet. Gated on cluster health, rebalance
-// quiescence, and per-shard replica safety — see desiredDataNodePartition.
+// reconcileDataNodeRollout restarts the data nodes one by one after a change of
+// the pod template. See desiredDataNodePartition.
 //
-// Shard assignments are fetched lazily — only when the STS is actually
-// rolling (UpdateRevision != CurrentRevision). In the stable case
-// (majority of reconciles) the pure state machine returns ReasonStable
-// without needing the shard layout, so the extra RPC is skipped.
+// Returns a requeue hint and the ordinals of the data nodes that must drain.
 func (r *GVDBClusterReconciler) reconcileDataNodeRollout(
 	ctx context.Context, cluster *gvdbv1alpha1.GVDBCluster,
 	clusterHealth gvdbclient.ClusterHealth,
-) (time.Duration, error) {
+) (time.Duration, []int32, error) {
 	log := logf.FromContext(ctx)
 
 	var sts appsv1.StatefulSet
@@ -434,30 +429,18 @@ func (r *GVDBClusterReconciler) reconcileDataNodeRollout(
 		Name:      render.WorkloadName(cluster, render.DataNodeComponent),
 	}
 	if err := r.Get(ctx, key, &sts); err != nil {
-		return 0, client.IgnoreNotFound(err)
+		return 0, nil, client.IgnoreNotFound(err)
 	}
 
-	observedRebalance := readObservedRebalance(&sts)
 	coordRolloutReady := meta.IsStatusConditionTrue(
 		cluster.Status.Conditions, gvdbv1alpha1.ConditionCoordinatorRolloutReady,
 	)
+	specReplicas := render.EffectiveReplicas(cluster, render.DataNodeComponent)
+	scaleDown := len(dataNodesToRemove(&sts, specReplicas)) > 0
 
-	// Only fetch shard assignments when the STS is rolling — the pure
-	// function ignores them in the stable case, so the RPC would be wasted.
-	var shardAssignments []gvdbclient.ShardAssignment
-	rolling := sts.Status.UpdateRevision != "" &&
-		sts.Status.UpdateRevision != sts.Status.CurrentRevision
-	if rolling {
-		shardAssignments = r.fetchShardAssignments(ctx, cluster)
-	}
+	step := desiredDataNodePartition(&sts, clusterHealth, coordRolloutReady, scaleDown)
 
-	step := desiredDataNodePartition(
-		&sts, clusterHealth, shardAssignments,
-		observedRebalance, time.Now(), coordRolloutReady,
-	)
-
-	// Mirror the step onto the condition set. The Message carries shard-
-	// level detail when one of the safety gates blocks.
+	// Mirror the step onto the condition set.
 	condStatus := metav1.ConditionFalse
 	msg := "data-node rollout in progress"
 	if step.Done {
@@ -474,98 +457,21 @@ func (r *GVDBClusterReconciler) reconcileDataNodeRollout(
 		Message: msg,
 	})
 
-	// RF=1 deadlock is a user-facing stuck state; surface it as a warning
-	// Event so `kubectl describe gvdbcluster` shows why without requiring
-	// operator logs. The condition reason already carries the signal too.
-	if step.Reason == ReasonRF1Blocked && r.Recorder != nil {
-		r.Recorder.Event(cluster, corev1.EventTypeWarning, ReasonRF1Blocked, msg)
-	}
-
-	// Ratchet the observed-rebalance forward. Coordinator's clusterLast can
-	// briefly report a stale value after a coordinator restart; keep the
-	// max so Gate B doesn't silently relax its window.
-	newObserved := observedRebalance
-	if clusterHealth.LastRebalanceUnixMs > newObserved {
-		newObserved = clusterHealth.LastRebalanceUnixMs
-	}
-
-	needsWrite := datanodeRolloutNeedsWrite(&sts, step, newObserved, observedRebalance)
-	if needsWrite {
-		patch := datanodeRolloutPatch(&sts, step.Partition, newObserved)
-		if err := r.Apply(ctx, patch,
+	if partitionNeedsWrite(&sts, step.Partition) {
+		if err := r.Apply(ctx, partitionPatch(&sts, step.Partition),
 			client.FieldOwner(datanodeRolloutFieldManager),
 			client.ForceOwnership,
 		); err != nil {
-			return 0, fmt.Errorf("SSA apply data-node rollout fragment: %w", err)
+			return 0, nil, fmt.Errorf("SSA apply data-node rollout fragment: %w", err)
 		}
-		log.Info("data-node rollout partition advanced",
-			"partition", fmtPartition(step.Partition), "observedRebalance", newObserved, "reason", step.Reason)
+		log.Info("data-node rollout partition changed",
+			"partition", fmtPartition(step.Partition), "reason", step.Reason)
 	}
 
 	if step.Done {
-		return 0, nil
+		return 0, step.Drain, nil
 	}
-	return 5 * time.Second, nil
-}
-
-// readObservedRebalance reads the operator-persisted last-rebalance Unix-ms
-// timestamp from the data-node STS annotation. Zero if absent / malformed.
-func readObservedRebalance(sts *appsv1.StatefulSet) int64 {
-	if sts.Annotations == nil {
-		return 0
-	}
-	raw := sts.Annotations[DataNodeRolloutObservedRebalanceAnnotation]
-	if raw == "" {
-		return 0
-	}
-	v, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || v < 0 {
-		return 0
-	}
-	return v
-}
-
-// datanodeRolloutNeedsWrite decides whether an SSA apply is required this
-// reconcile — avoids a no-op Patch round-trip in the common stable case.
-func datanodeRolloutNeedsWrite(
-	sts *appsv1.StatefulSet, step DataNodeRolloutStep,
-	newObservedRebalance, prevObservedRebalance int64,
-) bool {
-	currentPartition := int32(-1)
-	if rs := sts.Spec.UpdateStrategy.RollingUpdate; rs != nil && rs.Partition != nil {
-		currentPartition = *rs.Partition
-	}
-	desiredPartitionVal := int32(-1)
-	if step.Partition != nil {
-		desiredPartitionVal = *step.Partition
-	}
-	if desiredPartitionVal != currentPartition {
-		return true
-	}
-	return newObservedRebalance > 0 && newObservedRebalance != prevObservedRebalance
-}
-
-// datanodeRolloutPatch builds the minimal SSA fragment the data-node
-// rollout owns (partition + observed-rebalance annotation). See rolloutPatch
-// for why this uses the apply-configuration builders instead of the typed
-// appsv1.StatefulSet.
-func datanodeRolloutPatch(
-	sts *appsv1.StatefulSet, partition *int32, observedRebalance int64,
-) *appsv1apply.StatefulSetApplyConfiguration {
-	p := appsv1apply.StatefulSet(sts.Name, sts.Namespace)
-	if partition != nil {
-		p.WithSpec(appsv1apply.StatefulSetSpec().
-			WithUpdateStrategy(appsv1apply.StatefulSetUpdateStrategy().
-				WithType(appsv1.RollingUpdateStatefulSetStrategyType).
-				WithRollingUpdate(appsv1apply.RollingUpdateStatefulSetStrategy().
-					WithPartition(*partition))))
-	}
-	if observedRebalance > 0 {
-		p.WithAnnotations(map[string]string{
-			DataNodeRolloutObservedRebalanceAnnotation: strconv.FormatInt(observedRebalance, 10),
-		})
-	}
-	return p
+	return 5 * time.Second, step.Drain, nil
 }
 
 // querynodeRolloutFieldManager is the SSA field owner for the query-node
@@ -622,8 +528,8 @@ func (r *GVDBClusterReconciler) reconcileQueryNodeRollout(
 		Message: msg,
 	})
 
-	if querynodeRolloutNeedsWrite(&sts, step) {
-		patch := querynodeRolloutPatch(&sts, step.Partition)
+	if partitionNeedsWrite(&sts, step.Partition) {
+		patch := partitionPatch(&sts, step.Partition)
 		if err := r.Apply(ctx, patch,
 			client.FieldOwner(querynodeRolloutFieldManager),
 			client.ForceOwnership,
@@ -640,25 +546,20 @@ func (r *GVDBClusterReconciler) reconcileQueryNodeRollout(
 	return 5 * time.Second, nil
 }
 
-// querynodeRolloutNeedsWrite decides whether an SSA apply is required
-// this reconcile — avoids a no-op Patch in the common stable case.
-func querynodeRolloutNeedsWrite(sts *appsv1.StatefulSet, step QueryNodeRolloutStep) bool {
-	currentPartition := int32(-1)
-	if rs := sts.Spec.UpdateStrategy.RollingUpdate; rs != nil && rs.Partition != nil {
-		currentPartition = *rs.Partition
+// partitionNeedsWrite decides whether an SSA apply is required this
+// reconcile, and avoids a no-op Patch in the common stable case.
+func partitionNeedsWrite(sts *appsv1.StatefulSet, partition *int32) bool {
+	var current *int32
+	if rs := sts.Spec.UpdateStrategy.RollingUpdate; rs != nil {
+		current = rs.Partition
 	}
-	desiredPartitionVal := int32(-1)
-	if step.Partition != nil {
-		desiredPartitionVal = *step.Partition
-	}
-	return desiredPartitionVal != currentPartition
+	return !ptr.Equal(partition, current)
 }
 
-// querynodeRolloutPatch builds the minimal SSA fragment the query-node
-// rollout owns (partition only — no annotation state to persist because
-// the state machine has no ratcheted gates). See rolloutPatch for why this
-// uses the apply-configuration builders instead of the typed appsv1.StatefulSet.
-func querynodeRolloutPatch(
+// partitionPatch builds the minimal SSA fragment that the data-node and the
+// query-node rollout own. See rolloutPatch for why this uses the
+// apply-configuration builders instead of the typed appsv1.StatefulSet.
+func partitionPatch(
 	sts *appsv1.StatefulSet, partition *int32,
 ) *appsv1apply.StatefulSetApplyConfiguration {
 	p := appsv1apply.StatefulSet(sts.Name, sts.Namespace)
@@ -842,7 +743,10 @@ func (r *GVDBClusterReconciler) reconcileCoordinatorScale(
 		return 5 * time.Second, nil
 
 	case CoordinatorScaleRemovePeer:
-		if err := r.callRemovePeerOnLeader(ctx, cluster, uint32(step.TargetNodeID)); err != nil {
+		if err := r.callLeader(ctx, cluster, func(cc *gvdbclient.CoordinatorClient) error {
+			_, err := cc.RemovePeer(ctx, uint32(step.TargetNodeID))
+			return err
+		}); err != nil {
 			log.Error(err, "RemovePeer failed", "target_node_id", step.TargetNodeID)
 			// Non-fatal: retry next reconcile.
 			return 2 * time.Second, nil
@@ -851,7 +755,10 @@ func (r *GVDBClusterReconciler) reconcileCoordinatorScale(
 		return 2 * time.Second, nil
 
 	case CoordinatorScaleTransferLeadership:
-		if err := r.callTransferLeadershipOnLeader(ctx, cluster, uint32(step.TargetNodeID)); err != nil {
+		if err := r.callLeader(ctx, cluster, func(cc *gvdbclient.CoordinatorClient) error {
+			_, err := cc.TransferLeadership(ctx, uint32(step.TargetNodeID))
+			return err
+		}); err != nil {
 			log.Error(err, "TransferLeadership failed", "target_node_id", step.TargetNodeID)
 			return 2 * time.Second, nil
 		}
@@ -862,55 +769,45 @@ func (r *GVDBClusterReconciler) reconcileCoordinatorScale(
 	return 5 * time.Second, nil
 }
 
-// callRemovePeerOnLeader dials coordinator pods in ordinal order and
-// calls RemovePeer on the one that claims to be leader. On a NOT_LEADER
-// response (success=false with current_leader_id hint) the err is
-// returned; the caller treats it as transient and retries next
-// reconcile after the leader reelection settles.
-func (r *GVDBClusterReconciler) callRemovePeerOnLeader(
-	ctx context.Context, cluster *gvdbv1alpha1.GVDBCluster, nodeID uint32,
+// callLeader calls the coordinator pods in ordinal order until one call
+// succeeds. Only the Raft leader accepts the calls that change something. When
+// no pod accepts the call, the caller tries again in a later reconcile.
+func (r *GVDBClusterReconciler) callLeader(
+	ctx context.Context, cluster *gvdbv1alpha1.GVDBCluster,
+	call func(cc *gvdbclient.CoordinatorClient) error,
 ) error {
-	var lastErr error
+	lastErr := errors.New("the cluster has no coordinator")
 	for _, target := range render.CoordinatorPodAddresses(cluster) {
 		cc, err := r.coordinatorClient(ctx, cluster, target)
-		if err != nil {
-			lastErr = err
-			continue
+		if err == nil {
+			err = call(cc)
 		}
-		_, err = cc.RemovePeer(ctx, nodeID)
 		if err == nil {
 			return nil
 		}
 		lastErr = err
-	}
-	if lastErr == nil {
-		return fmt.Errorf("no coordinator available for RemovePeer(%d)", nodeID)
 	}
 	return lastErr
 }
 
-// callTransferLeadershipOnLeader — same fall-through pattern as
-// callRemovePeerOnLeader for the TransferLeadership RPC.
-func (r *GVDBClusterReconciler) callTransferLeadershipOnLeader(
-	ctx context.Context, cluster *gvdbv1alpha1.GVDBCluster, targetNodeID uint32,
+// reconcileDrainingNodes tells the coordinator which data nodes must give their
+// shards away. A data node that is not in nodeIDs takes shards again.
+func (r *GVDBClusterReconciler) reconcileDrainingNodes(
+	ctx context.Context, cluster *gvdbv1alpha1.GVDBCluster,
+	clusterHealth gvdbclient.ClusterHealth, nodeIDs []uint32,
 ) error {
-	var lastErr error
-	for _, target := range render.CoordinatorPodAddresses(cluster) {
-		cc, err := r.coordinatorClient(ctx, cluster, target)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		_, err = cc.TransferLeadership(ctx, targetNodeID)
-		if err == nil {
-			return nil
-		}
-		lastErr = err
+	// Without an answer of the coordinator, its nodes are not known.
+	if clusterHealth.ClusterStatus == "" || slices.Equal(clusterHealth.DrainingNodeIDs, nodeIDs) {
+		return nil
 	}
-	if lastErr == nil {
-		return fmt.Errorf("no coordinator available for TransferLeadership(%d)", targetNodeID)
+	if err := r.callLeader(ctx, cluster, func(cc *gvdbclient.CoordinatorClient) error {
+		return cc.SetDrainingNodes(ctx, nodeIDs)
+	}); err != nil {
+		return err
 	}
-	return lastErr
+	logf.FromContext(ctx).Info("the data nodes that drain changed",
+		"nodes", nodeIDs, "before", clusterHealth.DrainingNodeIDs)
+	return nil
 }
 
 // datanodeScaleFieldManager is the SSA field owner for Replicas on the
@@ -921,16 +818,9 @@ func (r *GVDBClusterReconciler) callTransferLeadershipOnLeader(
 // see operator/internal/render/datanode.go.
 const datanodeScaleFieldManager = "gvdb-operator-datanode-scale"
 
-// reconcileDataNodeScale enforces safe scale-down of the data-node
-// StatefulSet against spec.dataNode.replicas. Roadmap 1.8.c.
-//
-// Why this exists: SIGTERM → coordinator DRAINING migration (the happy
-// path for scale-down today) promotes primaries and drops stale replica
-// entries but does NOT re-replicate. A scale-down where the victim pod is
-// the *only* replica holder for some shard orphans data. This reconciler
-// is the pre-flight safety gate: it holds spec.replicas at a floor until
-// each shard has a Ready replica on another node, then releases one
-// ordinal at a time.
+// reconcileDataNodeScale brings the number of data nodes in line with
+// spec.dataNode.replicas. A scale-down waits until the data nodes that go away
+// gave their shards to the others. See desiredDataNodeScaleStep.
 //
 // Sequencing notes:
 //   - This reconciler is the SOLE writer of Spec.Replicas on the data-node
@@ -938,18 +828,15 @@ const datanodeScaleFieldManager = "gvdb-operator-datanode-scale"
 //   - On first-ever reconcile the STS was just created by the main render
 //     apply *without* Replicas; K8s defaults it to 1. Before any data-node
 //     pod finishes starting, this reconciler patches Replicas to the target.
-//     The transient single-pod state lasts less than one reconcile pass
-//     (order of milliseconds) and the StatefulSet controller typically
-//     never processes a create-at-1 event before we overwrite it.
-//   - Yields to the data-node rollout — partition-gated pod eviction and
-//     stepwise replica shrink must not interleave.
+//   - A scale-down goes before the next step of a rollout. The data nodes that
+//     stay must be there to take the shards.
 //
-// Returns a requeue hint: 2s during an active scale-down, 5s while waiting
-// (unsafe distribution, rollout, health), 0 when stable.
+// Returns a requeue hint and the ordinals of the data nodes that must drain. A
+// pod that still stops is one of them.
 func (r *GVDBClusterReconciler) reconcileDataNodeScale(
 	ctx context.Context, cluster *gvdbv1alpha1.GVDBCluster,
 	clusterHealth gvdbclient.ClusterHealth,
-) (time.Duration, error) {
+) (time.Duration, []int32, error) {
 	log := logf.FromContext(ctx)
 
 	var sts appsv1.StatefulSet
@@ -959,7 +846,7 @@ func (r *GVDBClusterReconciler) reconcileDataNodeScale(
 	}
 	if err := r.Get(ctx, stsKey, &sts); err != nil {
 		if client.IgnoreNotFound(err) != nil {
-			return 0, fmt.Errorf("get data-node sts: %w", err)
+			return 0, nil, fmt.Errorf("get data-node sts: %w", err)
 		}
 		// STS not yet visible — either the main render apply earlier in
 		// this reconcile pass hasn't propagated through the informer
@@ -969,113 +856,41 @@ func (r *GVDBClusterReconciler) reconcileDataNodeScale(
 		// requeue quickly and let the next pass observe the recreated
 		// STS. The condition stays at its last-known value rather than
 		// flapping during a transient cache miss.
-		return 2 * time.Second, nil
+		return 2 * time.Second, nil, nil
 	}
 
 	specReplicas := render.EffectiveReplicas(cluster, render.DataNodeComponent)
-
-	currentSpecReplicas := int32(0)
-	observedReadyReplicas := int32(0)
+	currentReplicas := int32(0)
 	if sts.Spec.Replicas != nil {
-		currentSpecReplicas = *sts.Spec.Replicas
+		currentReplicas = *sts.Spec.Replicas
 	}
-	observedReadyReplicas = sts.Status.ReadyReplicas
+	drain := dataNodesToRemove(&sts, specReplicas)
 
-	rolloutReady := meta.IsStatusConditionTrue(
-		cluster.Status.Conditions, gvdbv1alpha1.ConditionDataNodeRolloutReady,
-	)
-
-	// Fetch shard assignments only when a scale-down decision is pending.
-	// In every other path (stable, growing, bootstrap, waiting) the pure
-	// function ignores the shard list, so the RPC would be wasted.
-	var shardAssignments []gvdbclient.ShardAssignment
-	if currentSpecReplicas > 0 && currentSpecReplicas > specReplicas {
-		shardAssignments = r.fetchShardAssignments(ctx, cluster)
-		// If the cluster reports shards but we got nothing back, we can't
-		// make a safe decision — hold and surface the gap.
-		if shardAssignments == nil && clusterHealth.TotalShards > 0 {
-			meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
-				Type:   gvdbv1alpha1.ConditionDataNodeScaleReady,
-				Status: metav1.ConditionFalse,
-				Reason: ReasonWaitingForShardVisibility,
-				Message: fmt.Sprintf(
-					"could not fetch shard assignments from any coordinator; cluster reports %d total shards",
-					clusterHealth.TotalShards),
-			})
-			return 5 * time.Second, nil
-		}
-	}
-
-	step := desiredDataNodeScaleStep(
-		specReplicas, currentSpecReplicas, observedReadyReplicas,
-		shardAssignments, clusterHealth, rolloutReady,
-	)
-
+	step := desiredDataNodeScaleStep(specReplicas, currentReplicas, clusterHealth)
 	condStatus := metav1.ConditionFalse
-	msg := "data-node scale reconciliation in progress"
-	if step.Done {
+	if step.Action == DataNodeScaleStable {
 		condStatus = metav1.ConditionTrue
-		msg = fmt.Sprintf("data-node StatefulSet at %d replicas; shard placement safe", specReplicas)
-	}
-	if step.Message != "" {
-		msg = step.Message
 	}
 	meta.SetStatusCondition(&cluster.Status.Conditions, metav1.Condition{
 		Type:    gvdbv1alpha1.ConditionDataNodeScaleReady,
 		Status:  condStatus,
 		Reason:  step.Reason,
-		Message: msg,
+		Message: step.Message,
 	})
 
-	switch step.Action {
-	case DataNodeScaleStable:
-		return 0, nil
-
-	case DataNodeScaleGrowing, DataNodeScaleShrinking:
-		// Both paths write Replicas via the scale field manager. Growing
-		// is a single-shot jump to target; Shrinking drops by exactly one
-		// ordinal so each step is re-gated on fresh state next reconcile.
-		if err := r.applyDataNodeScalePatch(ctx, cluster, step.EffectiveReplicas); err != nil {
+	if step.Replicas != currentReplicas {
+		if err := r.applyDataNodeScalePatch(ctx, cluster, step.Replicas); err != nil {
 			log.Error(err, "data-node scale SSA apply failed",
-				"action", step.Action, "replicas", step.EffectiveReplicas)
-			return 2 * time.Second, nil
+				"action", step.Action, "replicas", step.Replicas)
+		} else {
+			log.Info("data-node scale applied", "action", step.Action, "replicas", step.Replicas)
 		}
-		log.Info("data-node scale applied",
-			"action", step.Action, "replicas", step.EffectiveReplicas,
-			"victimOrdinal", step.VictimOrdinal)
-		return 2 * time.Second, nil
-
-	case DataNodeScaleUnsafeShrink:
-		if err := r.applyDataNodeScalePatch(ctx, cluster, step.EffectiveReplicas); err != nil {
-			log.V(1).Info("unsafe-shrink replicas reaffirm failed (non-fatal)", "err", err)
-		}
-		return 5 * time.Second, nil
-
-	case DataNodeScaleRF1Blocked:
-		if err := r.applyDataNodeScalePatch(ctx, cluster, step.EffectiveReplicas); err != nil {
-			log.V(1).Info("rf1-blocked replicas reaffirm failed (non-fatal)", "err", err)
-		}
-		// Surface the permanent block as a Warning Event so the user sees
-		// it on `kubectl describe gvdbcluster` without reading operator
-		// logs. The condition already carries the signal; the event is UX.
-		// The event Reason must be a short reason constant (not the
-		// condition type) to match the user-facing "REASON" column in
-		// `kubectl describe` — follows the rollout's ReasonRF1Blocked
-		// precedent at line 477.
-		if r.Recorder != nil {
-			r.Recorder.Event(cluster, corev1.EventTypeWarning,
-				ReasonRF1ShardPinnedToScaleVictim, msg)
-		}
-		return 30 * time.Second, nil
-
-	case DataNodeScaleWaitingForConvergence:
-		return 2 * time.Second, nil
-
-	case DataNodeScaleWaitingForRollout, DataNodeScaleWaitingForHealth:
-		return 5 * time.Second, nil
+		return 2 * time.Second, drain, nil
 	}
-
-	return 5 * time.Second, nil
+	if step.Action == DataNodeScaleStable && len(drain) == 0 {
+		return 0, nil, nil
+	}
+	return 5 * time.Second, drain, nil
 }
 
 // applyDataNodeScalePatch writes spec.replicas on the data-node STS via
@@ -1321,30 +1136,6 @@ func (r *GVDBClusterReconciler) refreshCoordinatorStatus(
 		}
 	}
 	return leader, health
-}
-
-// fetchShardAssignments dials coordinator pods in ordinal order until one
-// answers GetShardAssignments. Returns nil on total failure — callers
-// (specifically reconcileDataNodeRollout) interpret an empty slice as "no
-// data to reason about" and refuse to advance the replica-safety gate.
-func (r *GVDBClusterReconciler) fetchShardAssignments(
-	ctx context.Context, cluster *gvdbv1alpha1.GVDBCluster,
-) []gvdbclient.ShardAssignment {
-	log := logf.FromContext(ctx)
-	for _, target := range render.CoordinatorPodAddresses(cluster) {
-		cc, err := r.coordinatorClient(ctx, cluster, target)
-		if err != nil {
-			continue
-		}
-		sa, err := cc.FetchShardAssignments(ctx)
-		if err != nil {
-			log.V(1).Info("FetchShardAssignments failed; trying next coordinator",
-				"target", target, "err", err)
-			continue
-		}
-		return sa
-	}
-	return nil
 }
 
 // computePhase derives .status.phase and the standard condition set from

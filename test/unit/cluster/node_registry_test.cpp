@@ -490,6 +490,39 @@ TEST_CASE_FIXTURE(NodeRegistryTest, "GetDrainingNodesExcludesStaleDraining") {
   for (const auto& node : failed) CHECK_EQ(node.drained, node.node_id != 1);
 }
 
+TEST_CASE_FIXTURE(NodeRegistryTest, "A node drains by request until the request ends") {
+  const auto node = [](uint32_t id) {
+    return MakeNodeInfo(id, proto::internal::NODE_TYPE_DATA_NODE);
+  };
+  registry_.UpdateNode(node(1));
+  registry_.UpdateNode(node(2));
+  registry_.RequestDrain({core::MakeNodeId(2), core::MakeNodeId(3)});
+  // Its heartbeats say that it is ready. Node 3 starts later.
+  registry_.UpdateNode(node(2));
+  registry_.UpdateNode(node(3));
+  CHECK_EQ(registry_.GetDrainingNodes().size(), 2);
+  CHECK(registry_.IsNodeRoutable(1));
+  for (const uint32_t id : {2U, 3U}) {
+    CHECK(registry_.IsNodeHealthy(id));
+    CHECK_FALSE(registry_.IsNodeRoutable(id));
+  }
+
+  // Nobody misses a node that was draining.
+  Advance(100ms);
+  const auto failed = registry_.DetectFailedNodes();
+  REQUIRE_EQ(failed.size(), 3);
+  for (const auto& lost : failed) CHECK_EQ(lost.drained, lost.node_id != 1);
+
+  registry_.RemoveNode(3);
+  registry_.UpdateNode(node(2));
+  registry_.UpdateNode(node(3));
+  CHECK_EQ(registry_.GetDrainingNodes().size(), 2);
+  CHECK_EQ(registry_.DrainRequests().size(), 2);
+  registry_.RequestDrain({core::MakeNodeId(3)});
+  CHECK(registry_.IsNodeRoutable(2));
+  CHECK_FALSE(registry_.IsNodeRoutable(3));
+}
+
 TEST_CASE_FIXTURE(NodeRegistryTest, "ExpectNode reports a node that sends no heartbeat") {
   registry_.UpdateNode(MakeNodeInfo(1, proto::internal::NODE_TYPE_DATA_NODE));
   for (const uint32_t id : {1U, 2U, 3U})

@@ -89,11 +89,11 @@ func newTestCluster(t *testing.T, name string) ClusterTLS {
 	}
 }
 
-// startCoordinator serves an InternalService with no implemented method,
-// with mutual TLS like a coordinator: it requires a client certificate that
-// the CA of `cluster` signed. A call that passes the handshake returns
+// startCoordinator serves the service with mutual TLS like a coordinator: it
+// requires a client certificate that the CA of `cluster` signed. A call that
+// passes the handshake to a method without an implementation returns
 // Unimplemented.
-func startCoordinator(t *testing.T, cluster ClusterTLS) string {
+func startCoordinator(t *testing.T, cluster ClusterTLS, service pb.InternalServiceServer) string {
 	t.Helper()
 	pair, err := tls.X509KeyPair(cluster.Cert, cluster.Key)
 	if err != nil {
@@ -107,7 +107,7 @@ func startCoordinator(t *testing.T, cluster ClusterTLS) string {
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 		MinVersion:   tls.VersionTLS12,
 	})))
-	pb.RegisterInternalServiceServer(server, pb.UnimplementedInternalServiceServer{})
+	pb.RegisterInternalServiceServer(server, service)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -159,7 +159,7 @@ func TestClusterTLS_TransportCredentialsRefusesBadFiles(t *testing.T) {
 
 func TestDialCoordinator_MutualTLS(t *testing.T) {
 	cluster := newTestCluster(t, "cluster")
-	target := startCoordinator(t, cluster)
+	target := startCoordinator(t, cluster, pb.UnimplementedInternalServiceServer{})
 
 	own, err := DialCoordinator(target, cluster)
 	if err != nil {
@@ -185,7 +185,7 @@ func TestPool_GetCoordinatorDialsAgainForARenewedCertificate(t *testing.T) {
 	pool := NewPool()
 	defer pool.Close()
 	cluster := newTestCluster(t, "cluster")
-	target := startCoordinator(t, cluster)
+	target := startCoordinator(t, cluster, pb.UnimplementedInternalServiceServer{})
 
 	first, err := pool.GetCoordinator(target, cluster)
 	if err != nil {

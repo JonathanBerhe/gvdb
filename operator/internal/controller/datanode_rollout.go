@@ -12,29 +12,21 @@ package controller
 
 import (
 	"fmt"
-	"time"
 
 	"gvdb/operator/internal/gvdbclient"
 
 	appsv1 "k8s.io/api/apps/v1"
 )
 
-// DataNodeBaseNodeID is the starting node-id for data-node pods: the k-th
-// ordinal pod has node_id = DataNodeBaseNodeID + k, matching the convention
-// encoded in the data-node startup script
-// (operator/internal/render/datanode.go:33). The rollout's replica-safety
-// gate translates ordinals to node_ids using this base so it can match the
-// values reported in ShardAssignment.node_ids.
-const DataNodeBaseNodeID = 101
-
-// DataNodeRolloutStep is the desired next state of a data-node StatefulSet's
-// rolling-update partition plus whether the rollout is complete. Mirrors
-// RolloutStep for the coordinator, with an extra Message so the reconciler
-// can surface shard-level detail in the condition (e.g. which shard blocked).
+// DataNodeRolloutStep is the desired next state of the data-node rollout.
 type DataNodeRolloutStep struct {
 	// Partition is the value the reconciler should write to
 	// spec.updateStrategy.rollingUpdate.partition. nil means "unpin".
 	Partition *int32
+
+	// Drain has the ordinal of the pod that must have no shards: the next one
+	// that restarts, or the one that restarts now.
+	Drain []int32
 
 	// Done is true when the rollout is complete or not in progress.
 	Done bool
@@ -43,234 +35,148 @@ type DataNodeRolloutStep struct {
 	// ConditionDataNodeRolloutReady condition.
 	Reason string
 
-	// Message carries optional detail (shard id, stale timestamp) surfaced on
-	// the condition for operator UX. Empty when Reason is self-explanatory.
+	// Message is an optional detail for the condition. Empty when Reason says
+	// everything.
 	Message string
 }
 
-// Reason constants for ConditionDataNodeRolloutReady. The state-machine
-// shares four values with the coordinator's ReasonStable / ReasonPinning…
-// set (defined in rollout.go) so tools watching both conditions can
-// pattern-match consistently; data-node-specific gates get new reason codes.
+// Reasons of ConditionDataNodeRolloutReady that the coordinator rollout
+// (rollout.go) does not have.
 const (
-	// ReasonWaitingForCoordinatorRollout: coordinator rollout is in flight;
-	// never two rollouts at once because GetShardAssignments goes to the
-	// coordinator leader and racing it with its own drain produces
-	// inconsistent reads.
+	// ReasonWaitingForCoordinatorRollout: the coordinators restart. They must
+	// move the shards of the data nodes, so the data nodes wait for them.
 	ReasonWaitingForCoordinatorRollout = "WaitingForCoordinatorRollout"
 
-	// ReasonWaitingForClusterHealth: cluster_status != "healthy" OR
-	// healthy_shards < total_shards — some shard is degraded or migrating.
+	// ReasonWaitingForDataNodeScale: data nodes go away. Their shards move to
+	// the ones that stay, so none of these restarts now.
+	ReasonWaitingForDataNodeScale = "WaitingForDataNodeScale"
+
+	// ReasonWaitingForClusterHealth: a node or a shard is not healthy, or no
+	// coordinator answers.
 	ReasonWaitingForClusterHealth = "WaitingForClusterHealth"
 
-	// ReasonWaitingForRebalanceQuiescence: a rebalance completed recently
-	// enough (< RebalanceQuiescenceWindow) that a follow-up replica
-	// migration may still be scheduled; wait before evicting the next pod.
-	ReasonWaitingForRebalanceQuiescence = "WaitingForRebalanceQuiescence"
-
-	// ReasonWaitingForReplicaSafety: dropping the drain-target pod would
-	// leave at least one shard with no Ready replica on another node.
-	ReasonWaitingForReplicaSafety = "WaitingForReplicaSafety"
-
-	// ReasonRF1Blocked: drain target is the sole replica of a shard
-	// (replication factor 1). Rollout is permanently stuck until the user
-	// raises RF or accepts data loss. Emit a Kubernetes Event on this
-	// reason so the user sees why without reading operator logs.
-	ReasonRF1Blocked = "RF1Blocked"
-
-	// ReasonNoShards: cluster has no shards yet (bootstrap); safety gates
-	// are skipped because there's no data to lose.
-	ReasonNoShards = "NoShards"
+	// ReasonDrainingDataNode: the next data node gives its shards to the other
+	// data nodes.
+	ReasonDrainingDataNode = "DrainingDataNode"
 )
 
-// DataNodeRolloutObservedRebalanceAnnotation stores the most recent
-// lastRebalance timestamp (Unix ms) the operator has observed from the
-// coordinator. The rebalance-quiescence gate blocks advance until at least
-// RebalanceQuiescenceWindow has passed since this timestamp. Persisting it
-// on the data-node StatefulSet survives operator restart and keeps the
-// ratchet monotonic against a flapping coordinator report.
-const DataNodeRolloutObservedRebalanceAnnotation = "gvdb.io/datanode-rollout-observed-rebalance"
-
-// RebalanceQuiescenceWindow is the minimum time since the last rebalance
-// before advancing the partition. 15s = 2× coordinator health-check cycle
-// (5s in src/cluster/coordinator/health_checks.cpp) + margin. HandleDrainingNode runs
-// once per cycle and replacement-replica scheduling happens on the next.
-const RebalanceQuiescenceWindow = 15 * time.Second
-
-// desiredDataNodePartition is a pure function computing the next rollout
-// step for a data-node StatefulSet given its live status, cluster-wide
-// health, shard layout, and the previously-observed rebalance timestamp.
+// desiredDataNodePartition computes the next step of the rolling update of the
+// data nodes. Kubernetes restarts the pods with an ordinal at or above the
+// partition. The partition stays at the number of replicas between two
+// rollouts, so no pod restarts before the operator says so.
 //
-// Mirrors the coordinator's desiredPartition() (rollout.go:84) but replaces
-// the Raft-leader + term-stability gates with three data-node-specific gates:
+// For each pod, from the highest ordinal down:
 //
-//	A) cluster health (cluster_status == "healthy" AND healthy_shards == total_shards)
-//	B) rebalance quiescence (now - max(clusterLast, observedRebalance) >= 15s)
-//	C) replica safety: dropping the drain target still leaves every shard
-//	   with at least one Ready replica elsewhere (coordinator/health_checks.cpp only
-//	   promotes routable/READY replicas, so set-membership alone isn't
-//	   enough, cross-reference per-node status).
+//  1. Wait until the cluster is healthy and all data nodes are ready. The data
+//     node that restarted before has its replicas again then.
+//  2. Drain the data node of the pod.
+//  3. When all shards are healthy without it, lower the partition. The data
+//     node stays in the drain until it is ready again.
 //
-// The coordinator-rollout guard sits between the mechanical state (1–5) and
-// the gates (A–C): we can park/clamp/wait-for-pod without coordinator data,
-// but advancing requires the coordinator to be stable so its reads of
-// cluster health and shard assignments are consistent.
+// A pod that is down restarts without these steps, because the new revision can
+// be its repair.
 //
-// Ownership: the rollout path is the sole writer of
-// spec.updateStrategy.rollingUpdate.partition on the data-node StatefulSet.
-// The render layer intentionally does NOT set partition — see
-// operator/internal/render/datanode.go.
+// The rollout path is the only writer of the partition of this StatefulSet. The
+// render layer does not set it (operator/internal/render/datanode.go).
 func desiredDataNodePartition(
 	sts *appsv1.StatefulSet,
-	clusterHealth gvdbclient.ClusterHealth,
-	shardAssignments []gvdbclient.ShardAssignment,
-	observedRebalanceUnixMs int64,
-	now time.Time,
+	health gvdbclient.ClusterHealth,
 	coordinatorRolloutReady bool,
+	scaleDown bool,
 ) DataNodeRolloutStep {
 	replicas := int32(1)
 	if sts.Spec.Replicas != nil {
 		replicas = *sts.Spec.Replicas
 	}
 
-	// Single-replica: no safety to preserve, render leaves partition unset.
+	// No other data node can take the shards.
 	if replicas <= 1 {
-		return DataNodeRolloutStep{Partition: nil, Done: true, Reason: ReasonStable}
+		return DataNodeRolloutStep{Done: true, Reason: ReasonStable}
 	}
 
-	// Stable: park at replicas-1 so the NEXT rollout starts with only the
-	// highest-ordinal pod eligible to update.
 	if sts.Status.UpdateRevision == "" ||
 		sts.Status.UpdateRevision == sts.Status.CurrentRevision {
-		parked := replicas - 1
-		return DataNodeRolloutStep{Partition: &parked, Done: true, Reason: ReasonStable}
+		return DataNodeRolloutStep{Partition: &replicas, Done: true, Reason: ReasonStable}
 	}
 
-	currentPartition := int32(0)
+	partition := int32(0)
 	if rs := sts.Spec.UpdateStrategy.RollingUpdate; rs != nil && rs.Partition != nil {
-		currentPartition = *rs.Partition
+		partition = *rs.Partition
 	}
 
-	// Clamp into legal range (stale write or scale-down race).
-	if currentPartition > replicas-1 {
-		p := replicas - 1
-		return DataNodeRolloutStep{Partition: &p, Done: false, Reason: ReasonPinningForRollout}
+	// The partition is too high after a scale-down, and it is missing when the
+	// StatefulSet had one replica before.
+	if partition > replicas || (partition == 0 && sts.Status.UpdatedReplicas == 0) {
+		return DataNodeRolloutStep{Partition: &replicas, Reason: ReasonPinningForRollout}
 	}
 
-	// Pin when rollout just started but partition was left at 0.
-	if currentPartition == 0 && sts.Status.UpdatedReplicas == 0 {
-		p := replicas - 1
-		return DataNodeRolloutStep{Partition: &p, Done: false, Reason: ReasonPinningForRollout}
-	}
-
-	// Wait for already-rolling pods to finish before touching the next one.
-	expectedUpdated := replicas - currentPartition
-	if sts.Status.UpdatedReplicas < expectedUpdated {
-		p := currentPartition
-		return DataNodeRolloutStep{Partition: &p, Done: false, Reason: ReasonWaitingForPod}
-	}
-
-	// Coordinator-rollout guard: never two rollouts in flight.
-	if !coordinatorRolloutReady {
-		p := currentPartition
-		return DataNodeRolloutStep{
-			Partition: &p, Done: false,
-			Reason: ReasonWaitingForCoordinatorRollout,
+	// hold keeps the partition. A drain of the pod goes on when it runs.
+	hold := func(pod int32, reason, message string) DataNodeRolloutStep {
+		step := DataNodeRolloutStep{Partition: &partition, Reason: reason, Message: message}
+		if isDraining(health, pod) {
+			step.Drain = []int32{pod}
 		}
+		return step
 	}
 
-	// Gate A: cluster health. Order matters — ClusterStatus is checked FIRST
-	// because a zero-valued ClusterHealth (empty string status) means "we
-	// couldn't reach any coordinator", NOT "empty cluster". Taking the
-	// TotalShards==0 shortcut before this check would let the rollout
-	// advance blind whenever the operator loses coordinator visibility.
-	if clusterHealth.ClusterStatus != "healthy" {
-		p := currentPartition
-		return DataNodeRolloutStep{
-			Partition: &p, Done: false, Reason: ReasonWaitingForClusterHealth,
-			Message: fmt.Sprintf("cluster_status=%q healthy_shards=%d/%d",
-				clusterHealth.ClusterStatus,
-				clusterHealth.HealthyShards, clusterHealth.TotalShards),
-		}
-	}
-	// Genuinely healthy + no shards: bootstrap, nothing to lose.
-	if clusterHealth.TotalShards == 0 {
-		next := currentPartition - 1
-		if next < 0 {
-			p := int32(0)
-			return DataNodeRolloutStep{Partition: &p, Done: false, Reason: ReasonWaitingForPod}
-		}
-		return DataNodeRolloutStep{Partition: &next, Done: false, Reason: ReasonNoShards}
-	}
-	if clusterHealth.HealthyShards != clusterHealth.TotalShards {
-		p := currentPartition
-		return DataNodeRolloutStep{
-			Partition: &p, Done: false, Reason: ReasonWaitingForClusterHealth,
-			Message: fmt.Sprintf("cluster_status=%q healthy_shards=%d/%d",
-				clusterHealth.ClusterStatus,
-				clusterHealth.HealthyShards, clusterHealth.TotalShards),
-		}
+	// The zero value of ClusterHealth. It says nothing about the cluster.
+	if health.ClusterStatus == "" {
+		return DataNodeRolloutStep{Partition: &partition, Reason: ReasonWaitingForClusterHealth,
+			Message: "no coordinator answers"}
 	}
 
-	// Gate B: rebalance quiescence. Ratchet against the persisted
-	// observation — the coordinator's clusterLast can briefly report a stale
-	// value (e.g. right after a coordinator restart before state reloads);
-	// the annotation keeps us from advancing in that window.
-	refMs := clusterHealth.LastRebalanceUnixMs
-	if observedRebalanceUnixMs > refMs {
-		refMs = observedRebalanceUnixMs
-	}
-	if refMs > 0 {
-		since := now.Sub(time.UnixMilli(refMs))
-		if since < RebalanceQuiescenceWindow {
-			p := currentPartition
-			return DataNodeRolloutStep{
-				Partition: &p, Done: false, Reason: ReasonWaitingForRebalanceQuiescence,
-				Message: fmt.Sprintf("%s since last rebalance (need %s)",
-					since.Round(time.Second), RebalanceQuiescenceWindow),
-			}
-		}
+	if partition < replicas &&
+		(sts.Status.UpdatedReplicas < replicas-partition || !isDataNodeReady(health, partition)) {
+		return hold(partition, ReasonWaitingForPod,
+			fmt.Sprintf("data node %d restarts", dataNodeID(partition)))
 	}
 
-	// Gate C: replica safety. The drain target is the pod whose ordinal is
-	// currentPartition-1 — advancing partition eligibilises it to roll.
-	// The clamp at the top of the function guarantees currentPartition
-	// <= replicas-1, so targetOrdinal can only be negative (when partition
-	// already sits at 0 on the final pod); the >= 0 guard handles that.
-	//
-	// The actual per-shard math lives in shardsOrphanedBy
-	// (datanode_shard_safety.go) and is shared with desiredDataNodeScaleStep
-	// so rollout and scale cannot drift on what "unsafe" means. RF1 wins over
-	// Orphaned when both are present — RF1 is permanent and the operator
-	// should surface it first; Orphaned is transient and rebalance resolves it.
-	targetOrdinal := currentPartition - 1
-	if targetOrdinal >= 0 {
-		targetNodeID := uint32(DataNodeBaseNodeID + targetOrdinal)
-		risk := shardsOrphanedBy(targetNodeID, shardAssignments, clusterHealth)
-		if risk.RF1Blocked() {
-			p := currentPartition
-			return DataNodeRolloutStep{
-				Partition: &p, Done: false, Reason: ReasonRF1Blocked,
-				Message: fmt.Sprintf(
-					"shard %d has RF=1 and only replica is on drain target node %d",
-					risk.RF1Shards[0], targetNodeID),
-			}
-		}
-		if !risk.Safe() {
-			p := currentPartition
-			return DataNodeRolloutStep{
-				Partition: &p, Done: false, Reason: ReasonWaitingForReplicaSafety,
-				Message: fmt.Sprintf("shard %d has no ready replica besides node %d",
-					risk.Orphaned[0], targetNodeID),
-			}
-		}
-	}
-
-	// All gates passed — advance one pod down.
-	next := currentPartition - 1
+	next := partition - 1
 	if next < 0 {
-		p := int32(0)
-		return DataNodeRolloutStep{Partition: &p, Done: false, Reason: ReasonWaitingForPod}
+		// Kubernetes ends the rollout.
+		return DataNodeRolloutStep{Partition: &partition, Reason: ReasonWaitingForPod}
 	}
-	return DataNodeRolloutStep{Partition: &next, Done: false, Reason: ReasonAdvancing}
+	if scaleDown {
+		// The next pod can be the one that must take the shards.
+		return DataNodeRolloutStep{Partition: &partition, Reason: ReasonWaitingForDataNodeScale}
+	}
+	if !coordinatorRolloutReady {
+		return hold(next, ReasonWaitingForCoordinatorRollout, "")
+	}
+
+	restart := func() DataNodeRolloutStep {
+		step := hold(next, ReasonAdvancing, "")
+		step.Partition = &next
+		return step
+	}
+	// A new leader does not know the data nodes for a moment. Kubernetes tells
+	// this apart from a pod that is down.
+	if !isDataNodeReady(health, next) && sts.Status.ReadyReplicas < replicas {
+		return restart()
+	}
+
+	shards := fmt.Sprintf("healthy_shards=%d/%d", health.HealthyShards, health.TotalShards)
+	if health.ClusterStatus != "healthy" {
+		return hold(next, ReasonWaitingForClusterHealth,
+			fmt.Sprintf("cluster_status=%q %s", health.ClusterStatus, shards))
+	}
+	for ordinal := range replicas {
+		if !isDataNodeReady(health, ordinal) || (ordinal != next && isDraining(health, ordinal)) {
+			return hold(next, ReasonWaitingForClusterHealth,
+				fmt.Sprintf("data node %d is not ready", dataNodeID(ordinal)))
+		}
+	}
+	if !isDraining(health, next) {
+		if !health.AllShardsHealthy() {
+			return hold(next, ReasonWaitingForClusterHealth, shards)
+		}
+		step := hold(next, ReasonDrainingDataNode, fmt.Sprintf("data node %d", dataNodeID(next)))
+		step.Drain = []int32{next}
+		return step
+	}
+	if !health.AllShardsHealthy() {
+		return hold(next, ReasonDrainingDataNode,
+			fmt.Sprintf("data node %d: %s", dataNodeID(next), shards))
+	}
+	return restart()
 }

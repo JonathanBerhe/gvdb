@@ -84,6 +84,7 @@ void NodeRegistry::UpdateNode(const proto::internal::NodeInfo& node_info) {
     node.registered_at = now;
     node.total_heartbeats = 1;
     node.missed_heartbeats = 0;
+    node.drain_requested = drain_requests_.contains(core::MakeNodeId(node_id));
 
     nodes_[node_id] = std::move(node);
 
@@ -112,6 +113,19 @@ std::string NodeRegistry::AddressOf(uint32_t node_id) const {
   }
   const auto expected = expected_.find(node_id);
   return expected == expected_.end() ? std::string{} : expected->second.address;
+}
+
+void NodeRegistry::RequestDrain(std::set<core::NodeId> node_ids) {
+  const std::unique_lock lock(mutex_);
+  drain_requests_ = std::move(node_ids);
+  for (auto& [id, node] : nodes_) {
+    node.drain_requested = drain_requests_.contains(core::MakeNodeId(id));
+  }
+}
+
+std::set<core::NodeId> NodeRegistry::DrainRequests() const {
+  const std::shared_lock lock(mutex_);
+  return drain_requests_;
 }
 
 bool NodeRegistry::GetNode(uint32_t node_id, RegisteredNode* node) const {
@@ -200,8 +214,8 @@ std::vector<RegisteredNode> NodeRegistry::GetDrainingNodes() const {
   const auto now = clock_();
   std::vector<RegisteredNode> result;
   for (const auto& [id, node] : nodes_) {
-    // Only include nodes that are *actively* draining: status = DRAINING
-    // AND last heartbeat is still within the timeout. A draining node whose
+    // Only include nodes that are *actively* draining: the last heartbeat is
+    // still within the timeout. A draining node whose
     // heartbeat has expired is stale: the failure-detection path handles it.
     if (node.IsDraining() && node.IsHealthy(heartbeat_timeout_, now)) {
       result.push_back(node);

@@ -26,6 +26,8 @@ struct Registry {
   // The gRPC address of each node that has a shard. A new leader can need them
   // before the nodes send it a heartbeat.
   std::map<core::NodeId, std::string> node_addresses{};
+  // The nodes of Coordinator::SetDrainingNodes.
+  std::set<core::NodeId> draining_nodes{};
 };
 
 std::string ToJson(const Registry& registry);

@@ -77,6 +77,7 @@ void Coordinator::InstallRegistryLocked(Registry registry) {
   }
   shard_manager_->SetShards(registry.shards.GetAllShards());
   shared_addresses_ = std::move(registry.node_addresses);
+  node_registry_->RequestDrain(std::move(registry.draining_nodes));
 }
 
 Registry Coordinator::CopyRegistryLocked() const {
@@ -84,7 +85,8 @@ Registry Coordinator::CopyRegistryLocked() const {
           .collections = collections_,
           .dropped_collections = dropped_collections_,
           .shards = *shard_manager_,
-          .node_addresses = shared_addresses_};
+          .node_addresses = shared_addresses_,
+          .draining_nodes = node_registry_->DrainRequests()};
 }
 
 std::map<core::NodeId, std::string> Coordinator::AddressesOf(const ShardManager& shards) const {

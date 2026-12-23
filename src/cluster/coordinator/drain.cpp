@@ -1,21 +1,66 @@
 // Copyright 2026 jonathanberhe
 // Licensed under the Apache License, Version 2.0
 //
-// Takes the shards off the data nodes that drain. Such a node still answers,
-// so it can give its data to other nodes before it stops.
+// Takes the shards off the data nodes that drain: the ones that stop, and the
+// ones of SetDrainingNodes. Such a node still answers, so it can give its data
+// to other nodes before it stops.
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <shared_mutex>
+#include <string>
+#include <utility>
 #include <vector>
 
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "cluster/coordinator/coordinator.h"
+#include "cluster/coordinator/registry.h"
 #include "cluster/rebalance_plan.h"
 #include "common/logger.h"
 #include "core/status.h"
 
 namespace gvdb::cluster {
+
+absl::Status Coordinator::SetDrainingNodes(std::set<core::NodeId> nodes) {
+  const std::unique_lock lock(collection_mutex_);
+  if (nodes == node_registry_->DrainRequests()) return absl::OkStatus();
+  common::Logger::Instance().Info("Drain: the nodes [{}] must give away their shards",
+                                  absl::StrJoin(nodes, ", ", [](std::string* out, auto node) {
+                                    absl::StrAppend(out, core::ToUInt32(node));
+                                  }));
+  Registry registry = CopyRegistryLocked();
+  registry.draining_nodes = std::move(nodes);
+  return CommitRegistryLocked(std::move(registry));
+}
+
+Coordinator::ShardHealth Coordinator::GetShardHealth() const {
+  const std::shared_lock lock(collection_mutex_);
+  const auto nodes = RoutableDataNodes();
+  std::map<core::ShardId, size_t> copies;  // how many each shard must have
+  for (const auto& [id, metadata] : collections_) {
+    for (const auto shard_id : metadata.shard_ids) {
+      copies[shard_id] =
+          std::max(copies[shard_id], std::min(metadata.replication_factor, nodes.size()));
+    }
+  }
+
+  ShardHealth health{.total = static_cast<uint32_t>(copies.size()),
+                     .draining_nodes = node_registry_->DrainRequests()};
+  const auto stays = [&](core::NodeId node) { return std::ranges::contains(nodes, node); };
+  for (const auto& shard : shard_manager_->GetAllShards()) {
+    const auto wanted = copies.find(shard.shard_id);
+    if (wanted == copies.end() || !stays(shard.primary_node)) continue;
+    const auto replicas = std::ranges::count_if(shard.replica_nodes, stays);
+    if (static_cast<size_t>(replicas) + 1 >= wanted->second) ++health.healthy;
+  }
+  return health;
+}
 
 void Coordinator::DetectDrainingNodes() {
   for (const auto& node : node_registry_->GetDrainingNodes()) {

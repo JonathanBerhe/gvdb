@@ -123,7 +123,7 @@ The operator surfaces per-subsystem status as conditions on the CR:
 kubectl get gvdbcluster production -n gvdb -o jsonpath='{.status.conditions[*].type}'
 ```
 
-You should see `Available`, `Progressing`, `CoordinatorRolloutReady`, `DataNodeRolloutReady`, `QueryNodeRolloutReady`, `ProxyRolloutReady`, `CoordinatorScaleReady`. Each carries a `reason` and `message` that pinpoints the gate when it isn't ready (for example, `WaitingForReplicaSafety: shard 42 has no ready replica besides node 102` during a data-node rollout).
+You should see `Available`, `Progressing`, `CoordinatorRolloutReady`, `DataNodeRolloutReady`, `QueryNodeRolloutReady`, `ProxyRolloutReady`, `CoordinatorScaleReady`, `DataNodeScaleReady`. Each carries a `reason` and `message` that pinpoints the gate when it isn't ready (for example, the reason `DrainingDataNode` with the message `data node 103: healthy_shards=5/8` during a data-node rollout).
 
 ## Connect
 
@@ -149,7 +149,7 @@ kubectl patch gvdbcluster production -n gvdb --type=merge \
 The operator walks each StatefulSet partition by partition, gated by:
 
 - **Coordinator**: Raft leader present + term stable across the new pod
-- **Data node**: cluster health + rebalance quiescence + per-shard replica safety (RF=1 surfaces an `RF1Blocked` Event rather than risking data loss)
+- **Data node**: one at a time, from the highest ordinal down. See [Drain of a data node](#drain-of-a-data-node)
 - **Query node** / **Proxy**: sequenced after coordinator + data-node, mechanical because they are stateless
 
 Watch progress:
@@ -166,7 +166,23 @@ kubectl patch gvdbcluster production -n gvdb --type=merge \
 ```
 
 - **Scale up**: the coordinator moves shards to the new data nodes, a few per minute, until the nodes are balanced. See [Rebalance](../getting-started/distributed-cluster.md#rebalance).
-- **Scale down**: the operator removes one data node at a time, and only when each shard of that node has a ready replica on another node. A shard without replicas blocks the scale-down, and the cluster gets an `RF1ShardPinnedToScaleVictim` event with the shard.
+- **Scale down**: the operator drains all the data nodes that go away, and then it removes their pods. The data nodes with the highest ordinals go away.
+
+### Drain of a data node
+
+Before the operator restarts or removes the pod of a data node, the data node gives its shards to the other data nodes (it drains). The data node answers requests in this time, and there is no time limit. The collections can have replicas or not.
+
+1. For a rolling upgrade, the operator waits until all data nodes are ready and all shards are healthy.
+2. The operator tells the coordinator which data nodes must drain. The coordinator moves their shards and gives them no new ones.
+3. When all shards are healthy without these data nodes, the operator restarts or removes the pods.
+4. After a restart, the data node takes shards again when it is ready.
+
+A shard is healthy when its primary and its replicas are on data nodes that are ready and do not drain. If the cluster has fewer such data nodes than the replication factor, one copy on each of them is enough.
+
+- The other data nodes need enough memory and disk space for the shards that move.
+- If a data node is down and a shard has no other copy, a scale-down waits. Bring the data node back, or drop the collection.
+- If the pod of a data node is down during a rolling upgrade, it restarts without a drain, because the new version can be the repair.
+- A cluster with one data node has no other place for the shards. They are not available while the pod restarts.
 
 ### Scale coordinators
 

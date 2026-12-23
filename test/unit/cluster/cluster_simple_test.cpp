@@ -1428,6 +1428,33 @@ TEST_CASE_FIXTURE(LostNodeTest, "A node that comes back after a restart keeps it
   }
 }
 
+TEST_CASE_FIXTURE(LostNodeTest, "The shard health counts the copies on the available nodes") {
+  const auto healthy = [this] {
+    const auto health = coordinator_->GetShardHealth();
+    CHECK_EQ(health.total, 1);
+    return health.healthy == 1;
+  };
+  CHECK(healthy());
+  // The time of the last heartbeats is over, and no health check ran yet.
+  now_ += std::chrono::minutes(1);
+  SUBCASE("without the primary") { down_ = {primary_}; }
+  SUBCASE("without the replica") { down_ = {replica_}; }
+  SendHeartbeats();
+  CHECK_FALSE(healthy());
+  Pass();
+  CHECK(healthy());
+
+  // The other node is the only one, so the shard cannot have a replica.
+  const uint32_t last = Primary();
+  down_ = {1, 2, 3};
+  down_.erase(last);
+  Pass();
+  CHECK(healthy());
+  down_ = {1, 2, 3};
+  Pass();
+  CHECK_FALSE(healthy());
+}
+
 // ============================================================================
 // Shard Rebalancing Tests
 // ============================================================================
@@ -1725,6 +1752,44 @@ TEST_CASE_FIXTURE(DrainTest, "A node that drains gives its shards to the other n
   CHECK_GT(coordinator_->LastRebalanceUnixMs(), 0);
   // Each swap copies the shard before and after the pause of the primary.
   CHECK_EQ(Mock(1).sent->size(), 8);
+}
+
+TEST_CASE_FIXTURE(DrainTest, "A data node drains by request and goes on after it") {
+  Create("double", 2, 4);
+  // It uses the same shards and needs no replica.
+  Create("last", 1, 4);
+  // A mock does not list the copies that it gets, so each one has them before.
+  for (const uint32_t id : {2U, 3U}) Mock(id).stored->insert_range(*Mock(1).stored);
+  Mock(3).stored->insert_range(*Mock(2).stored);
+  const auto node = core::MakeNodeId(1);
+  auto health = coordinator_->GetShardHealth();
+  CHECK_EQ(health.total, 8);
+  CHECK_EQ(health.healthy, 8);
+  CHECK(health.draining_nodes.empty());
+
+  REQUIRE(coordinator_->SetDrainingNodes({node}).ok());
+  Join(1);  // its heartbeat says that it is ready
+  health = coordinator_->GetShardHealth();
+  CHECK_EQ(health.total, 8);
+  // The node has a replica of a shard, so only the collection "double" misses it.
+  const auto shards = shard_manager_->GetShardsForNode(node);
+  CHECK(std::ranges::any_of(shards, [&](const auto& shard) { return shard.primary_node != node; }));
+  CHECK_EQ(health.healthy, 8 - shards.size());
+  CHECK_EQ(health.draining_nodes, std::set<core::NodeId>{node});
+  for (int i = 0; i < 4; ++i) {
+    coordinator_->MoveShardsOffDrainingNodes();
+    coordinator_->RunHealthCheckCycle();
+  }
+  CHECK_EQ(coordinator_->GetShardHealth().healthy, 8);
+  CHECK(shard_manager_->GetShardsForNode(node).empty());
+  Create("later", 2, 16);
+  CHECK(shard_manager_->GetShardsForNode(node).empty());
+  CHECK_EQ(coordinator_->GetShardHealth().total, 16);
+
+  REQUIRE(coordinator_->SetDrainingNodes({}).ok());
+  CHECK_EQ(coordinator_->GetShardHealth().healthy, 16);
+  CHECK_GT(coordinator_->RebalanceShards().moves, 0);
+  CHECK_FALSE(shard_manager_->GetShardsForNode(node).empty());
 }
 
 TEST_CASE_FIXTURE(DrainTest, "The shards of the last data node stay there") {

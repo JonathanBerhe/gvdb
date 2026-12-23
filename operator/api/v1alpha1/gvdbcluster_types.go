@@ -467,9 +467,8 @@ const (
 	// (roadmap 0b.6.C).
 	ConditionCoordinatorRolloutReady = "CoordinatorRolloutReady"
 	// ConditionDataNodeRolloutReady: true when the data-node StatefulSet is
-	// stable. False while the reconciler is managing a pod-by-pod,
-	// drain-aware rollout gated on cluster health, rebalance quiescence,
-	// and per-shard replica safety.
+	// stable. False while the data nodes restart one by one. Each one gives its
+	// shards to the others first.
 	ConditionDataNodeRolloutReady = "DataNodeRolloutReady"
 	// ConditionQueryNodeRolloutReady: true when the query-node StatefulSet
 	// is stable. False while the reconciler is managing a pod-by-pod
@@ -490,12 +489,10 @@ const (
 	// pod being scaled away before calling RemovePeer. Roadmap 1.8.
 	ConditionCoordinatorScaleReady = "CoordinatorScaleReady"
 	// ConditionDataNodeScaleReady: true when the data-node StatefulSet's
-	// spec.replicas matches spec.dataNode.replicas and every shard has a
-	// ready replica on a surviving ordinal. False while the operator is
-	// holding back a scale-down because a shrink would orphan a shard
-	// (pending rebalance) or has detected a permanent RF=1 pin to a pod
-	// being scaled away. The scale reconciler is the sole writer of
-	// spec.replicas on the data-node StatefulSet. Roadmap 1.8.c.
+	// spec.replicas matches spec.dataNode.replicas. False while the number of
+	// pods changes, or while the data nodes that go away give their shards to
+	// the others. The scale reconciler is the sole writer of spec.replicas on
+	// the data-node StatefulSet.
 	ConditionDataNodeScaleReady = "DataNodeScaleReady"
 )
 

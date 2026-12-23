@@ -81,7 +81,7 @@ std::string ToJson(const Registry& registry) {
     ss << "{\"node_id\":" << core::ToUInt32(id) << ",\"address\":\""
        << common::json::EscapeJson(address) << "\"}";
   }
-  ss << "]}";
+  ss << "],\"draining_nodes\":" << IdArray(registry.draining_nodes) << "}";
   return ss.str();
 }
 
@@ -165,6 +165,10 @@ absl::StatusOr<Registry> ParseRegistry(const std::string& document, const ShardM
       return damaged("node", obj);
     }
     registry.node_addresses[core::MakeNodeId(id)] = std::move(address);
+  }
+
+  for (const uint32_t id : ParseIds(document, "draining_nodes")) {
+    registry.draining_nodes.insert(core::MakeNodeId(id));
   }
   return registry;
 }
