@@ -611,10 +611,9 @@ TEST_CASE_FIXTURE(RaftAutoJoinFixture, "The clients go on with the next leader")
   };
 
   // One heartbeat of a data node, and it reaches every coordinator.
-  std::atomic<bool> stop_heartbeats{true};
   cluster::HeartbeatSender heartbeat(target, gvdb::test::ClusterTls(), 101, "data-1:50060",
-                                     proto::internal::NODE_TYPE_DATA_NODE, stop_heartbeats);
-  REQUIRE(WaitFor([&] { return heartbeat.SendHeartbeat(proto::internal::NODE_STATUS_READY); }));
+                                     proto::internal::NODE_TYPE_DATA_NODE);
+  REQUIRE(WaitFor([&] { return heartbeat.SendHeartbeat(); }));
   REQUIRE(create("before"));
 
   auto* leader = AgreedLeader(coords_);

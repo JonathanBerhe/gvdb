@@ -134,8 +134,8 @@ class MetricsRegistry {
   // ============================================================================
 
   /**
-   * @brief Add to the counter of shards that a rebalance moved to another data
-   *        node.
+   * @brief Add to the counter of shards that moved to another data node, for the
+   *        balance or because their node stops.
    */
   void AddRebalanceMoves(uint64_t moves);
 

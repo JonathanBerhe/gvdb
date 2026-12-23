@@ -265,12 +265,13 @@ std::vector<NodeRegistry::FailedNode> NodeRegistry::DetectFailedNodes() {
   for (auto& [id, node] : nodes_) {
     if (!node.IsHealthy(heartbeat_timeout_, now)) {
       node.missed_heartbeats++;
-      failed.push_back({.node_id = id, .passes = node.missed_heartbeats});
+      failed.push_back(
+          {.node_id = id, .passes = node.missed_heartbeats, .drained = node.IsDraining()});
 
       // Warn once per failure. A node that stays down is reported on every
       // pass, so later passes log at debug level.
       const auto since_ms = node.TimeSinceLastHeartbeat(now).count();
-      if (node.missed_heartbeats == 1) {
+      if (node.missed_heartbeats == 1 && !node.IsDraining()) {
         common::Logger::Instance().Warn(
             "Node {} appears to have failed (last heartbeat {}ms ago, missed={})", id, since_ms,
             node.missed_heartbeats);

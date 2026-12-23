@@ -61,6 +61,7 @@ The chart is intentionally minimal. Exposed keys mirror [`deploy/helm/gvdb/value
 | `dataNode.resources` | see values.yaml | CPU/memory requests and limits |
 | `dataNode.storage.size` | `5Gi` | PVC size per data node |
 | `dataNode.storage.storageClass` | `""` | StorageClass override |
+| `dataNode.terminationGracePeriodSeconds` | `60` | Seconds between `SIGTERM` and `SIGKILL`. A data node that stops has this time minus 15 seconds to give its shards to other data nodes. See [Stop a data node](../getting-started/distributed-cluster.md#stop-a-data-node). |
 
 ### `queryNode`
 

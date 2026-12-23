@@ -138,14 +138,16 @@ class Coordinator {
   // error when shards stay without a primary.
   void HandleFailedNode(core::NodeId failed_node_id, bool report = true);
 
-  // Migrate shards off a node that has signalled NODE_STATUS_DRAINING.
-  // Unlike HandleFailedNode, the draining node is still
-  // alive and serving reads: we can safely promote replicas and remove
-  // the draining node from the shard assignment map before its gRPC server
-  // is shut down. Called from the health-check loop; safe to invoke
-  // repeatedly (self-limiting: once shards are migrated, GetShardsForNode
-  // returns empty).
+  // Takes a node that drains out of the shard map where another node has the
+  // data already: it promotes a replica for each primary of the node, and it
+  // drops the node as a replica. The health check loop calls it until the node
+  // has no shards any more.
   void HandleDrainingNode(core::NodeId draining_node_id);
+
+  // Moves each shard that only draining nodes have to the data node with the
+  // least data. The draining node still answers, so no write is lost. The
+  // rebalance loop calls it.
+  void MoveShardsOffDrainingNodes();
 
   // Looks at the size of each shard and moves a few shards from the data nodes
   // with more data to the ones with less. When the nodes are balanced, or while
@@ -157,8 +159,8 @@ class Coordinator {
   };
   RebalanceResult RebalanceShards();
 
-  // When the last rebalance that moved a shard ended, in Unix milliseconds.
-  // 0 before the first one.
+  // When the last shard moved to another data node, for the balance or because
+  // its node drains, in Unix milliseconds. 0 before the first one.
   int64_t LastRebalanceUnixMs() const { return last_rebalance_unix_ms_; }
 
   // =========================================================================
@@ -246,6 +248,9 @@ class Coordinator {
   void HealthCheckLoop();
   void DetectFailedNodes();
   void DetectDrainingNodes();
+  std::optional<core::NodeId> RoutableReplica(const ShardInfo& shard) const;
+  // The shards whose primary drains and that have no routable replica.
+  std::set<core::ShardId> ShardsThatNeedANode() const;
   void CheckReplication();
   void CheckConsistency();
 
@@ -304,6 +309,8 @@ class Coordinator {
   std::atomic<bool> stopping_{false};
   std::atomic<int64_t> last_rebalance_unix_ms_{0};
   void RebalanceLoop();
+  std::vector<ShardInfo> AssignedShards() const;  // the ones with a primary
+  std::vector<core::NodeId> RoutableDataNodes() const;
   // The bytes of the vectors of each shard, for all its collections. The
   // primary of the shard knows them. Fails when a primary does not answer.
   absl::StatusOr<std::map<core::ShardId, uint64_t>> ShardSizes(

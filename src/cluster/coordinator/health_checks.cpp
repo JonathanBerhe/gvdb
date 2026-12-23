@@ -1,8 +1,8 @@
 // Copyright 2026 jonathanberhe
 // Licensed under the Apache License, Version 2.0
 //
-// The health check loop: draining and failed data nodes, and the replication
-// check.
+// The health check loop: failed nodes and the replication check. The other
+// checks are in drain.cpp, replication.cpp and leftover_segments.cpp.
 
 #include <algorithm>
 #include <chrono>
@@ -66,91 +66,6 @@ void Coordinator::RunHealthCheckCycle() {
   if (repair) DeleteLeftoverSegments();
 }
 
-void Coordinator::DetectDrainingNodes() {
-  // Ask the registry for nodes that are actively draining (status = DRAINING
-  // AND heartbeat still fresh). Stale draining nodes are intentionally
-  // excluded: they will be handled as hard failures by DetectFailedNodes
-  // below. This also avoids wasted iteration over the long tail of never-
-  // pruned dead nodes that accumulate in NodeRegistry.
-  auto draining = node_registry_->GetDrainingNodes();
-  for (const auto& reg : draining) {
-    HandleDrainingNode(core::MakeNodeId(reg.info.node_id()));
-  }
-}
-
-void Coordinator::HandleDrainingNode(core::NodeId draining_node_id) {
-  auto shards = shard_manager_->GetShardsForNode(draining_node_id);
-  if (shards.empty()) return;
-
-  for (const auto& shard_info : shards) {
-    auto primary_result = shard_manager_->GetPrimaryNode(shard_info.shard_id);
-    if (!primary_result.ok()) continue;
-    auto replicas_result = shard_manager_->GetReplicaNodes(shard_info.shard_id);
-    std::vector<core::NodeId> replicas;
-    if (replicas_result.ok()) replicas = *replicas_result;
-
-    if (*primary_result == draining_node_id) {
-      // Case 1: draining node is PRIMARY. Prefer promoting an existing
-      // routable replica (fast, no data movement).
-      core::NodeId new_primary = core::kInvalidNodeId;
-      for (const auto& r : replicas) {
-        if (r == draining_node_id) continue;
-        if (node_registry_->IsNodeRoutable(core::ToUInt32(r))) {
-          new_primary = r;
-          break;
-        }
-      }
-
-      if (new_primary == core::kInvalidNodeId) {
-        // No routable replica to promote. Leave this shard for the next
-        // cycle: either another node becomes routable or the draining
-        // node's heartbeat eventually times out and HandleFailedNode
-        // takes over with its own replica-promotion logic. Proactive
-        // segment replication to a fresh node is not done here: it needs
-        // the collection context to compute ShardSegmentId and bounded
-        // concurrency.
-        common::Logger::Instance().Warn(
-            "Drain: no routable replica for shard {} on draining node {}; "
-            "will retry next cycle",
-            core::ToUInt16(shard_info.shard_id), core::ToUInt32(draining_node_id));
-        continue;
-      }
-
-      // Primary swap goes through TransferPrimary so the draining node
-      // stops accepting writes the moment we commit, instead of writing
-      // to a node we've decided is going away.
-      auto status = TransferPrimary(shard_info.shard_id, draining_node_id, new_primary);
-      if (status.ok()) {
-        common::Logger::Instance().Info(
-            "Drain: promoted replica {} to primary for shard {} "
-            "(was on draining node {})",
-            core::ToUInt32(new_primary), core::ToUInt16(shard_info.shard_id),
-            core::ToUInt32(draining_node_id));
-      } else {
-        common::Logger::Instance().Warn(
-            "Drain: TransferPrimary failed for shard {} ({}); will retry next cycle",
-            core::ToUInt16(shard_info.shard_id), status.message());
-      }
-    } else {
-      // Case 2: draining node is a REPLICA. Primary still serves this
-      // shard, so we can drop the replica immediately.
-      const auto status = ChangeShards([&](ShardManager& shard_map) {
-        return shard_map.RemoveReplica(shard_info.shard_id, draining_node_id);
-      });
-      if (status.ok()) {
-        common::Logger::Instance().Info("Drain: removed draining node {} as replica of shard {}",
-                                        core::ToUInt32(draining_node_id),
-                                        core::ToUInt16(shard_info.shard_id));
-      }
-    }
-  }
-
-  if (shard_manager_->GetShardsForNode(draining_node_id).empty()) {
-    common::Logger::Instance().Info("Drain: node {} has no shards any more",
-                                    core::ToUInt32(draining_node_id));
-  }
-}
-
 void Coordinator::CheckReplication() {
   if (!client_factory_) return;
 
@@ -200,14 +115,18 @@ void Coordinator::CheckReplication() {
 
 void Coordinator::DetectFailedNodes() {
   for (const auto& node : node_registry_->DetectFailedNodes()) {
-    if (node.passes == 1) {
-      common::Logger::Instance().Warn("Node {} failed (heartbeat timeout)", node.node_id);
-    }
     // The registry reports a node on every pass while it stays down. A
     // failover can fail, or wait for a replica. So each pass tries again as
     // long as the shard map names the node.
     const auto id = core::MakeNodeId(node.node_id);
-    if (node.passes == 1 || !shard_manager_->GetShardsForNode(id).empty()) {
+    const bool has_shards = !shard_manager_->GetShardsForNode(id).empty();
+    if (node.drained && !has_shards) {
+      // It stopped on purpose and nobody misses it. When it starts again, its
+      // first heartbeat brings it back.
+      node_registry_->RemoveNode(node.node_id);
+      continue;
+    }
+    if (node.passes == 1 || has_shards) {
       HandleFailedNode(id, node.passes % kPassesPerReport == 1);
     }
   }
@@ -227,12 +146,18 @@ void Coordinator::HandleFailedNode(core::NodeId failed_node_id, bool report) {
       continue;
     }
 
-    const auto new_primary = std::ranges::find_if(shard.replica_nodes, [&](core::NodeId replica) {
-      return node_registry_->IsNodeRoutable(core::ToUInt32(replica));
-    });
-    if (new_primary == shard.replica_nodes.end()) {
-      ++shards_without_primary;
-      continue;
+    auto new_primary = RoutableReplica(shard);
+    if (!new_primary) {
+      // A replica that drains has the data too. The shard then moves from there
+      // to a node that stays.
+      const auto draining = std::ranges::find_if(shard.replica_nodes, [&](core::NodeId replica) {
+        return node_registry_->IsNodeHealthy(core::ToUInt32(replica));
+      });
+      if (draining == shard.replica_nodes.end()) {
+        ++shards_without_primary;
+        continue;
+      }
+      new_primary = *draining;
     }
     // Without an old node, TransferPrimary makes no call to the failed one.
     const auto status = TransferPrimary(shard.shard_id, core::kInvalidNodeId, *new_primary);

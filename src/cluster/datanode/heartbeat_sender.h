@@ -35,37 +35,26 @@ class HeartbeatSender {
   // node. The heartbeats use the mutual TLS of `tls`.
   HeartbeatSender(std::string coordinators, std::shared_ptr<const rpc::InternalTls> tls,
                   int node_id, std::string grpc_address, proto::internal::NodeType node_type,
-                  std::atomic<bool>& shutdown_flag,
                   PrimaryTermTracker* primary_term_tracker = nullptr,
                   std::shared_ptr<const storage::ISegmentStore> segment_store = nullptr);
   ~HeartbeatSender();
 
-  // Start sending heartbeats in a background thread
+  // Sends the heartbeats from a background thread until Stop().
   void Start();
 
-  // Stop heartbeat thread (called by destructor)
+  // Ends the heartbeats. The destructor calls it too.
   void Stop();
 
-  // Stop the background loop (if running), then synchronously send a final
-  // heartbeat with NODE_STATUS_DRAINING so the coordinator stops routing new
-  // work to this node immediately instead of waiting for heartbeat timeout.
-  //
-  // Order matters: we join the loop first so no concurrent NODE_STATUS_READY
-  // heartbeat can race the drain signal and overwrite it at the registry.
-  // Retries the drain RPC once on failure with a short backoff.
-  //
-  // Requires the shutdown_flag passed in the constructor to have been set
-  // (normal path: the SIGTERM handler of server::InstallSignalHandlers); otherwise the loop join
-  // would hang indefinitely.
-  //
-  // Returns true if the drain heartbeat was acknowledged by the leader of the
-  // coordinators.
-  bool DrainAndStop();
+  // Says in this and every later heartbeat that the node drains, so the
+  // coordinator gives it no new work and moves its shards to other nodes. The
+  // heartbeats of the background thread go on, because a node without them
+  // counts as failed. Sends the first one at once, and tries it a second time
+  // when it fails. Returns whether the leader acknowledged it.
+  bool Drain();
 
   // Sends one heartbeat to the leader, and then to the other coordinators.
-  // Returns whether the leader acknowledged it. Not for use while the
-  // background loop runs.
-  bool SendHeartbeat(proto::internal::NodeStatus status);
+  // Returns whether the leader acknowledged it.
+  bool SendHeartbeat();
 
  private:
   void SendLoop();
@@ -77,11 +66,15 @@ class HeartbeatSender {
   int node_id_;
   std::string grpc_address_;
   proto::internal::NodeType node_type_;
-  std::atomic<bool>& shutdown_flag_;
+  std::atomic<bool> stop_{false};
   std::unique_ptr<std::thread> thread_;
   PrimaryTermTracker* const primary_term_tracker_;
   const std::shared_ptr<const storage::ISegmentStore> segment_store_;
 
+  // One heartbeat at a time, so none says "ready" after one that says
+  // "draining". Guards the members below.
+  std::mutex send_mutex_;
+  bool draining_ = false;
   using Stub = proto::internal::InternalService::Stub;
   const std::unique_ptr<Stub> leader_;
   // By address, from the last answer of the leader.

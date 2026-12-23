@@ -21,7 +21,7 @@ import (
 
 // dataNodeStartupScript mirrors the data-node shell logic in the Helm chart:
 // derive node_id = 101 + ordinal, build pod FQDN, exec the binary with the
-// coordinator-0 address.
+// address of the coordinators and the time to wait for the drain.
 func dataNodeStartupScript(cluster *gvdbv1alpha1.GVDBCluster) string {
 	svcName := WorkloadName(cluster, DataNodeComponent)
 	domain := ClusterDomain(cluster)
@@ -34,12 +34,29 @@ exec /usr/local/bin/gvdb-data-node \
   --advertise-address $ADVERTISE \
   --data-dir /data/gvdb/data_node \
   --config /etc/gvdb/config.yaml \
+  --drain-wait-seconds %d \
   --coordinator %s
 `,
 		svcName, cluster.Namespace, domain, DataNodeGRPCPort,
 		DataNodeGRPCPort,
+		dataNodeDrainWaitSeconds(cluster),
 		CoordinatorDNSURI(cluster),
 	)
+}
+
+// dataNodeGraceSeconds is the time between SIGTERM and SIGKILL.
+func dataNodeGraceSeconds(cluster *gvdbv1alpha1.GVDBCluster) int64 {
+	if grace := cluster.Spec.DataNode.TerminationGracePeriodSeconds; grace != 0 {
+		return grace
+	}
+	return 60
+}
+
+// dataNodeDrainWaitSeconds is how long a data node that stops waits until its
+// shards are on other nodes. It keeps 15 seconds of the grace period for the
+// rest of its shutdown. The Helm chart uses the same formula.
+func dataNodeDrainWaitSeconds(cluster *gvdbv1alpha1.GVDBCluster) int64 {
+	return max(5, dataNodeGraceSeconds(cluster)-15)
 }
 
 // DataNodeStatefulSet renders the data-node StatefulSet.
@@ -54,10 +71,7 @@ exec /usr/local/bin/gvdb-data-node \
 // controller/gvdbcluster_controller.go reconcileDataNodeScale.
 func DataNodeStatefulSet(cluster *gvdbv1alpha1.GVDBCluster, opts Options) *appsv1.StatefulSet {
 	spec := &cluster.Spec.DataNode
-	grace := spec.TerminationGracePeriodSeconds
-	if grace == 0 {
-		grace = 60
-	}
+	grace := dataNodeGraceSeconds(cluster)
 
 	podSpec := corev1.PodSpec{
 		TerminationGracePeriodSeconds: &grace,

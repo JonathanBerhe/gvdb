@@ -1,7 +1,8 @@
 // Copyright 2026 jonathanberhe
 // Licensed under the Apache License, Version 2.0
 //
-// Moves shards from the data nodes with more data to the ones with less.
+// Moves shards between the data nodes: from the ones with more data to the ones
+// with less, and off the ones that drain (drain.cpp).
 
 #include <algorithm>
 #include <chrono>
@@ -31,28 +32,48 @@ constexpr uint64_t kMinShardBytes = uint64_t{1024} * 1024;
 // A plan has at most this many moves. The next plan uses new sizes.
 constexpr size_t kMaxMovesPerPlan = 4;
 
+// A node that drains waits only for a limited time.
+constexpr std::chrono::seconds kDrainInterval{1};
+
 }  // namespace
 
 void Coordinator::RebalanceLoop() {
-  auto next = std::chrono::steady_clock::now() + rebalance_interval_;
+  auto next_drain = std::chrono::steady_clock::now();
+  auto next = next_drain + rebalance_interval_;
   while (running_.load(std::memory_order_acquire)) {
     std::this_thread::sleep_for(std::min(kSleepStep, rebalance_interval_));
+    // Only the Raft leader acts. The moves off a draining node run here and not
+    // in the health check, because the copy of a large shard takes long and the
+    // detection of failed nodes must not wait for it.
+    if (std::chrono::steady_clock::now() >= next_drain) {
+      if (CheckLeader().ok()) MoveShardsOffDrainingNodes();
+      next_drain = std::chrono::steady_clock::now() + kDrainInterval;
+    }
     if (std::chrono::steady_clock::now() < next) continue;
-    // Only the Raft leader acts.
     if (CheckLeader().ok()) RebalanceShards();
     next = std::chrono::steady_clock::now() + rebalance_interval_;
   }
 }
 
-Coordinator::RebalanceResult Coordinator::RebalanceShards() {
-  if (!client_factory_) return {};
+std::vector<ShardInfo> Coordinator::AssignedShards() const {
   auto shards = shard_manager_->GetAllShards();
   std::erase_if(shards,
                 [](const ShardInfo& shard) { return shard.primary_node == core::kInvalidNodeId; });
+  return shards;
+}
+
+std::vector<core::NodeId> Coordinator::RoutableDataNodes() const {
+  const auto infos = GetHealthyNodes(meta::NodeType::DATA_NODE);
   std::vector<core::NodeId> nodes;
-  for (const auto& node : GetHealthyNodes(meta::NodeType::DATA_NODE)) {
-    nodes.push_back(node.node_id);
-  }
+  nodes.reserve(infos.size());
+  for (const auto& info : infos) nodes.push_back(info.node_id);
+  return nodes;
+}
+
+Coordinator::RebalanceResult Coordinator::RebalanceShards() {
+  if (!client_factory_) return {};
+  const auto shards = AssignedShards();
+  const auto nodes = RoutableDataNodes();
   // The node comes back with its shards, or other nodes get them. Both change
   // the loads.
   const auto away = [&](core::NodeId node) { return !std::ranges::contains(nodes, node); };
@@ -72,6 +93,8 @@ Coordinator::RebalanceResult Coordinator::RebalanceShards() {
   } else {
     for (const auto& move : PlanRebalance(shards, nodes, *sizes, kMaxMovesPerPlan)) {
       if (stopping_.load(std::memory_order_acquire) || !CheckLeader().ok()) break;
+      // A shard on a node that drains cannot wait for the rest of this plan.
+      if (!ShardsThatNeedANode().empty()) break;
       const auto status = MoveShard(move);
       result.status.Update(status);
       if (status.ok()) ++result.moves;
@@ -82,10 +105,6 @@ Coordinator::RebalanceResult Coordinator::RebalanceShards() {
     common::Logger::Instance().Warn("Rebalance: {}. The next rebalance tries again",
                                     result.status.message());
     common::MetricsRegistry::Instance().IncRebalanceFailures();
-  }
-  if (result.moves > 0) {
-    common::MetricsRegistry::Instance().AddRebalanceMoves(result.moves);
-    last_rebalance_unix_ms_ = static_cast<int64_t>(GetCurrentTimestamp());
   }
   return result;
 }
@@ -117,7 +136,7 @@ absl::StatusOr<std::map<core::ShardId, uint64_t>> Coordinator::ShardSizes(
 }
 
 absl::Status Coordinator::MoveShard(const RebalanceMove& move) {
-  common::Logger::Instance().Info("Rebalance: the {} of shard {} moves from node {} to node {}",
+  common::Logger::Instance().Info("The {} of shard {} moves from node {} to node {}",
                                   move.is_primary ? "primary" : "replica",
                                   core::ToUInt16(move.shard_id), core::ToUInt32(move.source_node),
                                   core::ToUInt32(move.target_node));
@@ -125,7 +144,11 @@ absl::Status Coordinator::MoveShard(const RebalanceMove& move) {
                                 : MoveReplica(move.shard_id, move.source_node, move.target_node);
   // The source keeps its segments for the searches that got their route before
   // the move. DeleteLeftoverSegments deletes them.
-  if (status.ok()) return status;
+  if (status.ok()) {
+    common::MetricsRegistry::Instance().AddRebalanceMoves(1);
+    last_rebalance_unix_ms_ = static_cast<int64_t>(GetCurrentTimestamp());
+    return status;
+  }
   return absl::Status(
       status.code(), absl::StrCat("shard ", core::ToUInt16(move.shard_id), " did not move to node ",
                                   core::ToUInt32(move.target_node), ": ", status.message()));

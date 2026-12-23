@@ -104,7 +104,9 @@ MetricsRegistry::MetricsRegistry()
   // Rebalance counters. No labels: only the leading coordinator rebalances.
   rebalance_moves_ = &prometheus::BuildCounter()
                           .Name("gvdb_rebalance_moves_total")
-                          .Help("Shards that a rebalance moved to another data node")
+                          .Help(
+                              "Shards that moved to another data node, for the balance or because "
+                              "their node stops")
                           .Register(*registry_);
   rebalance_failures_ = &prometheus::BuildCounter()
                              .Name("gvdb_rebalance_failures_total")

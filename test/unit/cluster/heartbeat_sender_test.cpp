@@ -3,6 +3,7 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <string>
@@ -27,6 +28,7 @@ class FakeCoordinator final : public proto::internal::InternalService::Service {
                          const proto::internal::HeartbeatRequest* request,
                          proto::internal::HeartbeatResponse* response) override {
     received.push_back(request->node_info());
+    if (request->node_info().status() == NodeStatus::NODE_STATUS_DRAINING) ++draining;
     ++calls;
     if (fails) return grpc::Status(grpc::StatusCode::INTERNAL, "broken");
     response->set_acknowledged(true);
@@ -42,6 +44,7 @@ class FakeCoordinator final : public proto::internal::InternalService::Service {
 
   std::vector<proto::internal::NodeInfo> received;
   std::atomic<int> calls{0};
+  std::atomic<int> draining{0};
   std::vector<std::string> others;
   bool names_primary = false;
   bool fails = false;
@@ -57,11 +60,10 @@ TEST_CASE("A node sends its heartbeats to all coordinators") {
   leader.others = {second_server.address(), third_server.address()};
   leader.names_primary = true;
 
-  std::atomic<bool> shutdown{true};
   cluster::PrimaryTermTracker tracker;
   cluster::HeartbeatSender sender(leader_server.address(), test::ClusterTls(), 101, "data-1:50060",
-                                  proto::internal::NODE_TYPE_DATA_NODE, shutdown, &tracker);
-  CHECK(sender.SendHeartbeat(NodeStatus::NODE_STATUS_READY));
+                                  proto::internal::NODE_TYPE_DATA_NODE, &tracker);
+  CHECK(sender.SendHeartbeat());
   for (const auto* coordinator : {&leader, &second, &third}) {
     REQUIRE_EQ(coordinator->received.size(), 1);
     CHECK_EQ(coordinator->received[0].node_id(), 101);
@@ -73,7 +75,7 @@ TEST_CASE("A node sends its heartbeats to all coordinators") {
 
   // Without an answer of the leader, the others still get the heartbeat.
   leader.fails = true;
-  CHECK_FALSE(sender.SendHeartbeat(NodeStatus::NODE_STATUS_READY));
+  CHECK_FALSE(sender.SendHeartbeat());
   CHECK_EQ(second.received.size(), 2);
   CHECK_EQ(third.received.size(), 2);
 
@@ -81,7 +83,7 @@ TEST_CASE("A node sends its heartbeats to all coordinators") {
   leader.fails = false;
   leader.others = {third_server.address()};
   third_server.Shutdown();
-  CHECK(sender.DrainAndStop());
+  CHECK(sender.Drain());
   CHECK_EQ(leader.received.back().status(), NodeStatus::NODE_STATUS_DRAINING);
   CHECK_EQ(second.received.size(), 2);
   CHECK_EQ(third.received.size(), 2);
@@ -91,13 +93,32 @@ TEST_CASE("The heartbeats go on after one that fails") {
   FakeCoordinator leader;
   leader.fails = true;
   const test::TestGrpcServer server({&leader});
-  std::atomic<bool> shutdown{false};
   cluster::HeartbeatSender sender(server.address(), test::ClusterTls(), 101, "data-1:50060",
-                                  proto::internal::NODE_TYPE_DATA_NODE, shutdown, nullptr);
+                                  proto::internal::NODE_TYPE_DATA_NODE);
   sender.Start();
   CHECK(test::WaitFor([&] { return leader.calls >= 2; }, std::chrono::seconds(5)));
-  shutdown = true;
   sender.Stop();
+}
+
+// A node that drains still has shards to give away. Without heartbeats, the
+// coordinator would treat it as failed.
+TEST_CASE("The heartbeats go on while the node drains") {
+  FakeCoordinator leader;
+  const test::TestGrpcServer server({&leader});
+  cluster::HeartbeatSender sender(server.address(), test::ClusterTls(), 101, "data-1:50060",
+                                  proto::internal::NODE_TYPE_DATA_NODE);
+  sender.Start();
+  REQUIRE(test::WaitFor([&] { return leader.calls >= 1; }));
+  CHECK_EQ(leader.draining, 0);
+  CHECK(sender.Drain());
+  CHECK(test::WaitFor([&] { return leader.draining >= 3; }));
+  sender.Stop();
+  // No heartbeat after the first one with this status says "ready".
+  const auto first = std::ranges::find(leader.received, NodeStatus::NODE_STATUS_DRAINING,
+                                       &proto::internal::NodeInfo::status);
+  CHECK(std::all_of(first, leader.received.end(), [](const auto& node) {
+    return node.status() == NodeStatus::NODE_STATUS_DRAINING;
+  }));
 }
 
 }  // namespace

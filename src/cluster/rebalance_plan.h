@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <set>
 #include <vector>
 #include "cluster/shard_manager.h"
 #include "core/types.h"
@@ -33,5 +34,14 @@ std::vector<RebalanceMove> PlanRebalance(std::vector<ShardInfo> shards,
                                          const std::vector<core::NodeId>& nodes,
                                          const std::map<core::ShardId, uint64_t>& sizes,
                                          size_t max_moves);
+
+// The moves that give each shard in `leaving` a new primary, because its node
+// drains. The target is always the node of `nodes` with the least load. The
+// smallest shards come first, so most shards are safe when the node stops
+// before the end. Without `nodes`, the plan is empty.
+std::vector<RebalanceMove> PlanDrain(std::vector<ShardInfo> shards,
+                                     const std::vector<core::NodeId>& nodes,
+                                     const std::map<core::ShardId, uint64_t>& sizes,
+                                     const std::set<core::ShardId>& leaving);
 
 }  // namespace gvdb::cluster

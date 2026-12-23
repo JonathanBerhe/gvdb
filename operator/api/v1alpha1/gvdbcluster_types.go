@@ -158,8 +158,9 @@ type DataNodeSpec struct {
 	// +optional
 	Replicas int32 `json:"replicas,omitempty"`
 
-	// terminationGracePeriodSeconds is the drain window for DRAINING heartbeat
-	// + shard migration before the pod is SIGKILLed.
+	// terminationGracePeriodSeconds is the time between SIGTERM and SIGKILL.
+	// In this time the data node gives its shards to the other data nodes.
+	// Large shards need a higher value.
 	// +kubebuilder:default:=60
 	// +optional
 	TerminationGracePeriodSeconds int64 `json:"terminationGracePeriodSeconds,omitempty"`

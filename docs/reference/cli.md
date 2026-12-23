@@ -67,7 +67,7 @@ gvdb-data-node \
 | `--data-dir PATH` | Data folder. Default `/tmp/gvdb/data_node`. |
 | `--coordinator TARGET` | One [gRPC target for all coordinators](#target-for-the-coordinators). Without this flag, the node runs alone. |
 | `--config FILE` | YAML configuration file: the cluster certificate (`cluster.internal_tls`), the object store and the audit log. Required. |
-| `--drain-wait-seconds SEC` | At shutdown, the longest time to wait for the coordinator to move the shards off the node. The new primary of a shard first gets the data that it does not have. If your shards are large, increase the value. Default `15`. |
+| `--drain-wait-seconds SEC` | At shutdown, the longest time to wait until the shards of the node are on other data nodes. If your shards are large, increase the value. See [Stop a data node](../getting-started/distributed-cluster.md#stop-a-data-node). Default `15`. |
 | `--help`, `-h` | Show the usage text. |
 
 ## `gvdb-query-node`

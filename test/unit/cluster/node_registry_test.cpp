@@ -260,11 +260,11 @@ TEST_CASE_FIXTURE(NodeRegistryTest, "DetectFailedNodesReturnsStaleIds") {
   // Should contain nodes 1 and 3 but not 2
   bool has_node1 = false;
   bool has_node3 = false;
-  for (const auto& [id, passes] : failed) {
-    CHECK_EQ(passes, 1);
-    if (id == 1) has_node1 = true;
-    if (id == 3) has_node3 = true;
-    CHECK_NE(id, 2);
+  for (const auto& node : failed) {
+    CHECK_EQ(node.passes, 1);
+    if (node.node_id == 1) has_node1 = true;
+    if (node.node_id == 3) has_node3 = true;
+    CHECK_NE(node.node_id, 2);
   }
   CHECK(has_node1);
   CHECK(has_node3);
@@ -481,6 +481,13 @@ TEST_CASE_FIXTURE(NodeRegistryTest, "GetDrainingNodesExcludesStaleDraining") {
   auto failed = registry_.DetectFailedNodes();
   REQUIRE_EQ(failed.size(), 1);
   CHECK_EQ(failed[0].node_id, 3u);
+  CHECK(failed[0].drained);
+
+  // Node 1 did not say that it stops.
+  Advance(100ms);
+  failed = registry_.DetectFailedNodes();
+  REQUIRE_EQ(failed.size(), 3);
+  for (const auto& node : failed) CHECK_EQ(node.drained, node.node_id != 1);
 }
 
 TEST_CASE_FIXTURE(NodeRegistryTest, "ExpectNode reports a node that sends no heartbeat") {
