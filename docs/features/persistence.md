@@ -69,6 +69,7 @@ A crash can cut the last record of a write-ahead log. The node then uses all rec
 - The coordinator copies a segment from one data node to another one over gRPC (`GetSegment` and `ReplicateSegment` RPCs). The segment travels in parts of 1 MB, so its size has no limit from gRPC, and the coordinator holds one part at a time.
 - If a copy stops before the last part, the target node discards the parts that it received. The coordinator stops a copy after 10 minutes.
 - A write goes to the primary node of its shard only. The replicas get it with the next repair.
+- When a segment of the primary gets its index, each replica gets a copy again, and it builds its own index for this copy.
 - If a shard has too few replicas, the coordinator copies all segments of the shard to the data node with the fewest shards. This node becomes a replica when it has every collection of the shard.
 - A segment that a data node makes itself, for example because the last one is full, gets a random 64-bit ID. Thus two data nodes never use the same ID, and a copy never replaces a segment of another shard.
 - Each change gives a segment a greater version, and a copy has the version of its source. The version contains the time of the change, so the coordinator knows which of two copies is newer. The versions are in the logs and the flushed files, so a restart keeps them.
