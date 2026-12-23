@@ -932,6 +932,72 @@ TEST_CASE_FIXTURE(TieredTest, "RestartUploadsOnlyWhatTheManifestDoesNotDescribe"
   }
 }
 
+TEST_CASE_FIXTURE(TieredTest, "The object store gets the new files of a rebuilt segment") {
+  auto [tiered, store] =
+      MakeTieredOver(std::make_unique<test::HookedObjectStore>(), /*upload_threads=*/1,
+                     std::chrono::hours(1), size_t{1024} * 1024, std::chrono::milliseconds(5));
+  const auto id =
+      *tiered->CreateSegment(collection_id_, test::kChangesDimension, core::MetricType::L2);
+  REQUIRE(test::AddSixVectors(**tiered->GetSegment(id)).ok());
+  auto config = FlatIndexConfig();
+  config.dimension = test::kChangesDimension;
+  REQUIRE(tiered->SealSegment(id, config).ok());
+  REQUIRE(tiered->FlushSegment(id).ok());
+  REQUIRE_EQ(WaitForManifestEntries(*store, 1).size(), 1);
+
+  const auto index_key = SegmentKeyPrefix(id) + "index.faiss";
+  const auto changes_key = SegmentKeyPrefix(id) + "changes.log";
+  absl::Status rebuilt_during_upload;
+  bool index_with_new_vectors = false;
+  bool upload_fails = false;
+  SUBCASE("the upload ends") {}
+  SUBCASE("the upload stops before the index") { upload_fails = true; }
+  store->on_upload = [&, tiered = tiered.get(), store = store](const std::string& key) {
+    if (key == changes_key) rebuilt_during_upload = tiered->RebuildSegment(id);
+    if (key.ends_with("/vectors.bin")) index_with_new_vectors = *store->ObjectExists(index_key);
+    if (upload_fails && key == index_key) return absl::UnavailableError("down");
+    return absl::OkStatus();
+  };
+  REQUIRE(tiered->ChangeSegment(id, test::ChangeFourVectors).ok());
+  const auto version = (*tiered->GetSegment(id))->GetVersion();
+  REQUIRE(WaitForVersion(*store, version));
+  // An upload reads the files, so a rebuild does not replace them.
+  CHECK(absl::IsUnavailable(rebuilt_during_upload));
+
+  CHECK_EQ(tiered->SegmentsToRebuild(), std::vector{id});
+  // The upload can still hold the files for a moment.
+  REQUIRE(test::WaitFor([&, tiered = tiered.get()] { return tiered->RebuildSegment(id).ok(); }));
+  if (upload_fails) {
+    REQUIRE(test::WaitFor(
+        [&, tiered = tiered.get()] { return tiered->GetFailedUploads().size() == 1; }));
+  } else {
+    REQUIRE(test::WaitFor([&, store = store] {
+      const auto entries = WaitForManifestEntries(*store, 1);
+      return entries.size() == 1 && entries[0].base_version == version;
+    }));
+    CHECK(*store->ObjectExists(index_key));
+    CHECK_FALSE(*store->ObjectExists(changes_key));
+  }
+  // An index must not be there with the vectors of another base.
+  CHECK_FALSE(index_with_new_vectors);
+
+  // A node with an empty disk gets the segment with its current vectors.
+  auto objects = std::make_unique<InMemoryObjectStore>();
+  CopyObjects(*store, *objects);
+  tiered.reset();
+  std::filesystem::remove_all(test_dir_);
+  std::filesystem::create_directories(test_dir_);
+  auto other =
+      MakeTieredOver(std::move(objects), /*upload_threads=*/1, std::chrono::seconds(3)).tiered;
+  REQUIRE(other->LoadAllSegments().ok());
+  const auto segment = other->GetSegment(id);
+  REQUIRE(segment.ok());
+  test::CheckFourChanges(**segment);
+  CHECK((*segment)->HasIndex());
+  CHECK_EQ((*segment)->GetIndexedCount(), 5);
+  CHECK_EQ((*segment)->GetVersion(), version);
+}
+
 TEST_CASE_FIXTURE(TieredTest, "The object store gets the changes of an uploaded segment") {
   auto [tiered, store] =
       MakeTieredOver(std::make_unique<test::HookedObjectStore>(), /*upload_threads=*/1,

@@ -111,6 +111,10 @@ class SegmentManager : public ISegmentStore {
 
   [[nodiscard]] std::vector<core::SegmentId> GetAllSegmentIds() const;
 
+  [[nodiscard]] std::vector<core::SegmentId> SegmentsToRebuild() const override;
+
+  [[nodiscard]] absl::Status RebuildSegment(core::SegmentId id) override;
+
   void RunTTLSweepLoop(const std::atomic<bool>& shutdown) override;
 
   // ========== Management ==========
@@ -178,9 +182,9 @@ class SegmentManager : public ISegmentStore {
 
   // Thread safety
   mutable std::shared_mutex mutex_;
-  // For the files of the segments. A flush shares it with other flushes. A drop
-  // has it alone, and so does a new copy, because two copies of a segment write
-  // the same temporary log. Taken before mutex_.
+  // For the files of the segments. Flushes and rebuilds share it. A drop has it
+  // alone, and so does a new copy, because two copies of a segment write the
+  // same temporary log. Taken before mutex_.
   std::shared_mutex files_mutex_;
 
   // Maximum segment size (passed to new segments)

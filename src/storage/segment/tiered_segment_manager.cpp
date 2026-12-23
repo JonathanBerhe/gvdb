@@ -125,6 +125,18 @@ absl::Status TieredSegmentManager::FlushSegment(core::SegmentId id) {
   return absl::OkStatus();
 }
 
+std::vector<core::SegmentId> TieredSegmentManager::SegmentsToRebuild() const {
+  return local_->SegmentsToRebuild();
+}
+
+absl::Status TieredSegmentManager::RebuildSegment(core::SegmentId id) {
+  RETURN_IF_ERROR(local_->RebuildSegment(id));
+  // Until the upload, the object store has the old files. They have the same
+  // current vectors, so nothing is lost if an eviction drops the new segment.
+  if (const auto segment = local_->GetSegment(id); segment.ok()) UploadChanges(**segment);
+  return absl::OkStatus();
+}
+
 absl::Status TieredSegmentManager::DropSegment(core::SegmentId id, bool delete_files) {
   // A load that ends after the drop would bring the segment back.
   const std::scoped_lock lock(FolderMutex(id));
@@ -246,11 +258,12 @@ absl::Status TieredSegmentManager::ChangeSegment(core::SegmentId id,
     RETURN_IF_ERROR(GetSegment(id).status());
     // No eviction can drop the segment before UploadChanges.
     const std::scoped_lock lock(FolderMutex(id));
-    const auto segment = local_->GetSegment(id);
     // An eviction dropped it before the lock.
-    if (!segment.ok()) continue;
-    const auto status = local_->ChangeSegment(id, change);
-    UploadChanges(id, (*segment)->GetVersion());
+    if (!local_->GetSegment(id).ok()) continue;
+    auto status = local_->ChangeSegment(id, change);
+    // A rebuild can replace the segment at any time, so this is the latest one.
+    ASSIGN_OR_RETURN(const auto segment, local_->GetSegment(id));
+    UploadChanges(*segment);
     return status;
   }
 }

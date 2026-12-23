@@ -1,6 +1,6 @@
 # Per-vector TTL
 
-Attach a time-to-live to individual vectors. Expired vectors are skipped at query time and physically removed by a background sweep.
+Attach a time-to-live to individual vectors. Searches skip expired vectors, and background tasks remove them from memory and from the disk.
 
 ## Why
 
@@ -37,7 +37,9 @@ results = client.search("sessions", query_vector=[0.1]*384, top_k=10)
 
 ## Background sweep
 
-A background thread in each `gvdb-single-node` and `gvdb-data-node` process scans the segments and permanently removes expired vectors. The sweep runs every 30 seconds (`Segment::kTTLSweepIntervalSeconds` in [`src/storage/segment/segment.h`](https://github.com/JonathanBerhe/gvdb/blob/main/src/storage/segment/segment.h)).
+A background thread in each `gvdb-single-node` and `gvdb-data-node` process scans the growing segments and permanently removes expired vectors. The sweep runs every 30 seconds (`Segment::kTTLSweepIntervalSeconds` in [`src/storage/segment/segment.h`](https://github.com/JonathanBerhe/gvdb/blob/main/src/storage/segment/segment.h)).
+
+The expired vectors of a sealed segment stay in memory and on the disk, but no request returns them. When more than 20% of the vectors of the segment are old, the server [builds the segment again](persistence.md) without them.
 
 ## Guarantees
 
