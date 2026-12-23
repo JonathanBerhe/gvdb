@@ -15,12 +15,12 @@
 #include <vector>
 
 #include "cluster/datanode/primary_term_tracker.h"
-#include "cluster/datanode/shard_write_gate.h"
 #include "compute/query_cache.h"
 #include "compute/query_executor.h"
 #include "index/index_factory.h"
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/vectordb_service.h"
+#include "storage/backup/backup_manager.h"
 #include "storage/import/bulk_importer.h"
 #include "storage/objstore/object_store.h"
 #include "storage/segment/segment_manager.h"
@@ -115,7 +115,7 @@ class ImportServiceFixtureBase {
  public:
   explicit ImportServiceFixtureBase(bool with_importer,
                                     cluster::PrimaryTermTracker* tracker = nullptr,
-                                    cluster::ShardWriteGate* write_gate = nullptr) {
+                                    std::shared_ptr<storage::BackupManager> backups = nullptr) {
     index_factory_ = std::make_unique<index::IndexFactory>();
     segment_store_ = std::make_shared<storage::SegmentManager>((test_dir_ / "data").string(),
                                                                index_factory_.get());
@@ -133,8 +133,8 @@ class ImportServiceFixtureBase {
     service_ = std::make_unique<service::VectorDBService>(
         segment_store_, query_executor_, std::move(resolver),
         service::VectorDBServiceOptions{.bulk_importer = std::move(importer),
-                                        .primary_term_tracker = tracker,
-                                        .shard_write_gate = write_gate});
+                                        .backup_manager = std::move(backups),
+                                        .primary_term_tracker = tracker});
   }
 
   ~ImportServiceFixtureBase() {
@@ -564,11 +564,12 @@ TEST_CASE_FIXTURE(ImportServiceTest, "An import that does not finish changes not
 // A data node of a cluster, with the primary of shard 0 at term 5.
 struct ClusterState {
   cluster::PrimaryTermTracker tracker;
-  cluster::ShardWriteGate write_gate;
+  std::shared_ptr<storage::BackupManager> backups =
+      std::make_shared<storage::BackupManager>(storage::BackupManagerOptions{});
 };
 class ClusterImportTest : public ClusterState, public ImportServiceFixtureBase {
  public:
-  ClusterImportTest() : ImportServiceFixtureBase(/*with_importer=*/true, &tracker, &write_gate) {
+  ClusterImportTest() : ImportServiceFixtureBase(/*with_importer=*/true, &tracker, backups) {
     REQUIRE(tracker.RecordPrimary(0, 5));
     CreateCollection("coll", kDim);
     PutNpy("data/vectors.npy", 20, kDim);
@@ -604,7 +605,8 @@ TEST_CASE_FIXTURE(ClusterImportTest, "An import waits for the end of a backup") 
   object_store_->Hold();
   proto::BulkImportResponse start;
   REQUIRE(StartImport("coll", "s3://bucket/data/vectors.npy", &start).ok());
-  REQUIRE(write_gate.Freeze(core::MakeShardId(0), "backup", /*lease_ms=*/600'000));
+  auto pause = backups->WriteGate().PauseWrites(0, std::chrono::milliseconds(0));
+  REQUIRE(pause.ok());
   object_store_->Release();
 
   // The import read all its vectors, and the collection does not have them.
@@ -614,13 +616,14 @@ TEST_CASE_FIXTURE(ClusterImportTest, "An import waits for the end of a backup") 
   CHECK_EQ(CollectionVectorCount("coll"), 0u);
 
   SUBCASE("and then adds its vectors") {
-    REQUIRE(write_gate.Unfreeze(core::MakeShardId(0), "backup"));
+    pause->unlock();
     CHECK_EQ(WaitForTerminal(start.import_id()).state(), proto::IMPORT_COMPLETED);
     CHECK_EQ(CollectionVectorCount("coll"), 20u);
   }
   SUBCASE("unless someone cancels it") {
     proto::CancelImportResponse cancel;
     REQUIRE(CancelImport(start.import_id(), &cancel).ok());
+    pause->unlock();
     CHECK_EQ(WaitForTerminal(start.import_id()).state(), proto::IMPORT_CANCELLED);
     CHECK_EQ(CollectionVectorCount("coll"), 0u);
   }

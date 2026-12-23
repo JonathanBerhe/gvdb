@@ -2535,6 +2535,9 @@ TEST_CASE_FIXTURE(RotationTest, "Only one write waits for the index build of a f
   const auto next = manager_->GetWritableSegment(collection_id_, 0, 16);
   REQUIRE(next != nullptr);
   CHECK(next->GetId() != full);
+  // The full segment accepts writes again if its build fails.
+  CHECK(std::ranges::all_of(manager_->ListSegments(),
+                            &storage::ISegmentStore::SegmentSummary::growing));
   index->go_on.count_down();
   first.join();
   CHECK_EQ(of_first, next);

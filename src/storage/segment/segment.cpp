@@ -75,8 +75,8 @@ absl::Status Segment::Add(const std::vector<core::Vector>& vectors,
 
   // Validate state
   if (state_ != core::SegmentState::GROWING) {
-    return absl::FailedPreconditionError(
-        absl::StrCat("Cannot add vectors to segment in state: ", std::to_underlying(state_)));
+    return absl::FailedPreconditionError(absl::StrCat("Cannot add vectors to segment in state: ",
+                                                      std::to_underlying(state_.load())));
   }
 
   // Validate inputs
@@ -295,8 +295,8 @@ absl::StatusOr<Segment::DeleteVectorsResult> Segment::DeleteVectorsUnlocked(
     const std::vector<core::VectorId>& ids) {
   // Validate state - can only delete from GROWING segments
   if (state_ != core::SegmentState::GROWING) {
-    return absl::FailedPreconditionError(
-        absl::StrCat("Cannot delete vectors from segment in state: ", std::to_underlying(state_)));
+    return absl::FailedPreconditionError(absl::StrCat(
+        "Cannot delete vectors from segment in state: ", std::to_underlying(state_.load())));
   }
 
   // Each id counts once, also when the call has it two times.
@@ -326,8 +326,8 @@ absl::Status Segment::UpdateMetadata(core::VectorId id, const core::Metadata& me
 
   // Validate state - can only update metadata in GROWING segments
   if (state_ != core::SegmentState::GROWING) {
-    return absl::FailedPreconditionError(
-        absl::StrCat("Cannot update metadata in segment state: ", std::to_underlying(state_)));
+    return absl::FailedPreconditionError(absl::StrCat("Cannot update metadata in segment state: ",
+                                                      std::to_underlying(state_.load())));
   }
 
   if (!positions_.contains(id)) {
@@ -403,7 +403,7 @@ absl::StatusOr<Segment::UpsertResult> Segment::UpsertVectors(
 
   if (state_ != core::SegmentState::GROWING) {
     return absl::FailedPreconditionError(
-        absl::StrCat("Cannot upsert in segment state: ", std::to_underlying(state_)));
+        absl::StrCat("Cannot upsert in segment state: ", std::to_underlying(state_.load())));
   }
 
   RETURN_IF_ERROR(ValidateVectors(vectors, ids));
@@ -448,7 +448,7 @@ absl::Status Segment::Seal(std::unique_ptr<core::IVectorIndex> index) {
     std::unique_lock lock(mutex_);
     if (state_ != core::SegmentState::GROWING) {
       return absl::FailedPreconditionError(
-          absl::StrCat("Cannot seal segment in state: ", std::to_underlying(state_)));
+          absl::StrCat("Cannot seal segment in state: ", std::to_underlying(state_.load())));
     }
     state_ = core::SegmentState::SEALING;
   }
@@ -509,11 +509,6 @@ void Segment::SetCollectionIdForRestore(core::CollectionId collection_id) {
 void Segment::SetSegmentIdForRestore(core::SegmentId segment_id) {
   std::unique_lock lock(mutex_);
   id_ = segment_id;
-}
-
-core::SegmentState Segment::GetState() const {
-  std::shared_lock lock(mutex_);
-  return state_;
 }
 
 size_t Segment::GetMemoryUsage() const {

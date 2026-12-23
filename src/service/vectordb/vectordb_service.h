@@ -43,16 +43,14 @@ struct VectorDBServiceOptions {
   // reference to the importer.
   std::shared_ptr<storage::BulkImporter> bulk_importer = nullptr;
   // Run the local backup and restore. Null makes these RPCs return
-  // UNIMPLEMENTED.
+  // UNIMPLEMENTED. A write waits while the backup manager copies its shard,
+  // also for a backup that another service started.
   std::shared_ptr<storage::BackupManager> backup_manager = nullptr;
   std::shared_ptr<storage::RestoreManager> restore_manager = nullptr;
   // The local view of the shard primaries. The write path rejects a write
   // when this node is not the primary of the shard at the term of the
   // request. Null skips the check (single node, query node, tests).
   cluster::PrimaryTermTracker* primary_term_tracker = nullptr;
-  // The backup write fence. The write path returns RESOURCE_EXHAUSTED while a
-  // backup freezes the shard. Null skips the check.
-  cluster::ShardWriteGate* shard_write_gate = nullptr;
   // The mutual TLS of the fan-out of a search to the data nodes of the
   // shards. Only a query node sets it, because it holds no segments. A data
   // node and a single node search only their own segments.

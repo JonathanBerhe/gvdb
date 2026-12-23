@@ -68,18 +68,6 @@ grpc::Status GrpcInternalServiceClient::RestoreShard(
   return stub_->RestoreShard(context, request, response);
 }
 
-grpc::Status GrpcInternalServiceClient::FreezeWrites(
-    grpc::ClientContext* context, const proto::internal::FreezeWritesRequest& request,
-    proto::internal::FreezeWritesResponse* response) {
-  return stub_->FreezeWrites(context, request, response);
-}
-
-grpc::Status GrpcInternalServiceClient::UnfreezeWrites(
-    grpc::ClientContext* context, const proto::internal::UnfreezeWritesRequest& request,
-    proto::internal::UnfreezeWritesResponse* response) {
-  return stub_->UnfreezeWrites(context, request, response);
-}
-
 // ============================================================================
 // GrpcInternalServiceClientFactory Implementation
 // ============================================================================

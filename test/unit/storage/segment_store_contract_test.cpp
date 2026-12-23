@@ -346,6 +346,11 @@ TEST_CASE_TEMPLATE("SegmentStore contract: ListSegments lists each segment", F,
   CHECK_EQ(segments[second].collection_id, other);
   CHECK_EQ(segments[second].vectors, 0);
   CHECK_EQ(segments[second].version, 0);
+  CHECK(segments[first].growing);
+  REQUIRE(f.store().SealSegment(first, FlatIndexConfig()).ok());
+  for (const auto& segment : f.store().ListSegments()) {
+    CHECK_EQ(segment.growing, segment.segment_id == second);
+  }
 }
 
 TEST_CASE_TEMPLATE("SegmentStore contract: Clear removes every segment", F,

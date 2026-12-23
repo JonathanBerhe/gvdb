@@ -279,12 +279,14 @@ absl::Status BulkImporter::ImportNpy(const std::shared_ptr<ImportJob>& job,
     start_row += chunk.size();
     next_id += chunk.size();
   }
-  if (job->cancelled.load()) return absl::CancelledError("Import cancelled by user");
 
   std::vector<std::unique_ptr<Segment>> all;
   for (auto& shard : segments) std::ranges::move(shard, std::back_inserter(all));
-  const auto add = [&] { return segment_store_->AddSegments(std::move(all)); };
-  return job->commit ? job->commit(add, job->cancelled) : add();
+  const auto add = [&]() -> absl::Status {
+    if (job->cancelled.load()) return absl::CancelledError("Import cancelled by user");
+    return segment_store_->AddSegments(std::move(all));
+  };
+  return job->commit ? job->commit(add) : add();
 }
 
 absl::Status BulkImporter::WriteShard(const std::shared_ptr<ImportJob>& job,

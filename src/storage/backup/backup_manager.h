@@ -5,9 +5,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -17,6 +20,8 @@
 #include "core/types.h"
 #include "storage/backup/backup_manifest.h"
 #include "storage/backup/backup_target.h"
+#include "storage/backup/segment_export.h"
+#include "storage/backup/shard_write_gate.h"
 #include "storage/objstore/object_store.h"
 #include "storage/segment/segment_store.h"
 
@@ -96,12 +101,19 @@ struct BackupJobStatus {
 // `flushed_segments_root` points at the directory where the segment
 // manager flushes sealed segments, that is the value such that flushed
 // segment N lives under <flushed_segments_root>/segment_N/.
+//
+// `tmp_dir` holds the snapshots of the running backups. It belongs to the
+// manager, which deletes the content of the folder when it starts.
+//
+// `running_write_limit` is how long a backup waits for the running writes to
+// a shard. New writes to the shard wait in the meantime.
 struct BackupManagerOptions {
   IObjectStore* default_object_store = nullptr;
   std::string s3_bucket;  // server's configured bucket (for validation)
   std::string local_root_allowlist;
   std::string flushed_segments_root;
-  std::string tmp_dir = "/tmp/gvdb-backup";
+  std::string tmp_dir;
+  std::chrono::milliseconds running_write_limit{20'000};
   int max_concurrent_jobs = 2;
   std::string gvdb_version;
   uint32_t node_id = 0;
@@ -180,10 +192,19 @@ class BackupManager {
   // Pure synchronous per-shard executor. Uploads every segment of
   // `shard_id`, writes a per-shard manifest, and returns the manifest's
   // object key. Does NOT write the top-level manifest.
+  //
+  // The backup has the content of the shard at one moment, with all of each
+  // write or nothing of it. Writes wait only while the function copies the
+  // segments that they can change to `tmp_dir`, and not during the uploads.
+  // Unavailable when a write still runs after `running_write_limit`.
   [[nodiscard]] absl::StatusOr<ShardBackupResult> RunShardBackup(
       const std::string& backup_id, core::CollectionId collection_id, core::ShardId shard_id,
       uint64_t primary_term, const BackupTarget& target,
       const std::shared_ptr<ISegmentStore>& segment_store);
+
+  // Every client write to a shard of this process must hold a RunningWrite of
+  // this gate.
+  [[nodiscard]] ShardWriteGate& WriteGate() { return write_gate_; }
 
   // Test helper: list all known job ids (deterministic order).
   std::vector<std::string> JobIds() const;
@@ -198,6 +219,14 @@ class BackupManager {
     std::string display_prefix;  // e.g. "s3://bucket/prefix" or "file:///path"
   };
   [[nodiscard]] absl::StatusOr<ResolvedTarget> ResolveTarget(const BackupTarget& target);
+
+  // Every segment of the shard. A segment that a write can still change comes
+  // with its snapshot in `folder`. The other ones have no value, because the
+  // writes do not have to wait for them.
+  using ShardSegments = std::map<core::SegmentId, std::optional<SegmentExport>>;
+  [[nodiscard]] absl::StatusOr<ShardSegments> SnapshotGrowingSegments(
+      core::CollectionId collection_id, core::ShardId shard_id, ISegmentStore& segment_store,
+      const std::filesystem::path& folder);
 
   void ExecuteDistributedJob(const std::shared_ptr<BackupJob>& job, core::Dimension dimension,
                              core::MetricType metric, core::IndexType index_type,
@@ -220,6 +249,7 @@ class BackupManager {
   static std::string AllocateBackupId();
 
   BackupManagerOptions opts_;
+  ShardWriteGate write_gate_;
   std::unique_ptr<common::ThreadPool> pool_;
   mutable std::mutex jobs_mutex_;
   std::unordered_map<std::string, std::shared_ptr<BackupJob>> jobs_;

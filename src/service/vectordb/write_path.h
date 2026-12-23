@@ -21,16 +21,12 @@
 #include "rpc/primary_term_header.h"
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/segment_locator.h"
+#include "storage/backup/shard_write_gate.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_store.h"
 #include "vectordb.pb.h"
 
-namespace gvdb {
-namespace cluster {
-class ShardWriteGate;
-}  // namespace cluster
-
-namespace service {
+namespace gvdb::service {
 
 // The write side of VectorDBService: the write gate, the writes into the
 // segments of a collection, and the invalidation of the query cache. The
@@ -44,29 +40,35 @@ namespace service {
 // cache kept from before the write.
 //
 // The resolver and the locator must outlive the write path. The tracker and
-// the freeze gate are optional; VectorDBServiceOptions describes them.
+// the gate of the backups are optional.
 class WritePath {
  public:
   WritePath(std::shared_ptr<storage::ISegmentStore> segment_store,
             std::shared_ptr<compute::QueryExecutor> query_executor, ICollectionResolver& resolver,
             SegmentLocator& locator, cluster::PrimaryTermTracker* primary_term_tracker,
-            cluster::ShardWriteGate* shard_write_gate);
+            storage::ShardWriteGate* shard_write_gate);
 
-  // The running writes of a request, one for each shard that it writes to.
-  using RunningWrites = std::vector<cluster::PrimaryTermTracker::RunningWrite>;
+  // The running writes of a request, one for each shard that it writes to. A
+  // backup and a primary swap wait for them. They must end on the thread of
+  // the request.
+  struct RunningWrite {
+    storage::ShardWriteGate::RunningWrite for_backup;
+    cluster::PrimaryTermTracker::RunningWrite for_swap;
+  };
+  using RunningWrites = std::vector<RunningWrite>;
 
   // The gate of one write to the vectors `ids`. It checks the shard of every
   // id, with the hash that the proxy uses (core::ShardIndexForVector). The
   // proxy sends the ids of one shard in a request, but another client can mix
   // shards, and this node is not the primary of every shard. The caller keeps
   // `running` until the write ends: a primary swap waits for it before the
-  // last copy of the shard.
+  // last copy of the shard, and a backup before its copy.
   //
-  //   - No tracker and no freeze gate (single node, query node, tests): OK.
+  // The function waits while a backup copies the shard. After that:
+  //
   //   - The resolver has no segment for the collection: OK, so that the
   //     handler returns its own error.
-  //   - The shard is frozen for a backup: RESOURCE_EXHAUSTED.
-  //   - No tracker: OK.
+  //   - No tracker (single node, query node, tests): OK.
   //   - A malformed term header: INVALID_ARGUMENT.
   //   - A stale term, or this node is not the primary: ABORTED. A request
   //     without a term header needs the primary at any term.
@@ -137,7 +139,7 @@ class WritePath {
   ICollectionResolver& resolver_;
   SegmentLocator& locator_;
   cluster::PrimaryTermTracker* primary_term_tracker_;
-  cluster::ShardWriteGate* shard_write_gate_;
+  storage::ShardWriteGate* shard_write_gate_;
 
   // Upserts of one collection run one after another (the name picks the
   // mutex). Otherwise two upserts of the same new id can both find no copy,
@@ -145,5 +147,4 @@ class WritePath {
   std::array<std::mutex, 16> upsert_mutexes_;
 };
 
-}  // namespace service
-}  // namespace gvdb
+}  // namespace gvdb::service

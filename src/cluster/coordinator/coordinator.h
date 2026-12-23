@@ -186,11 +186,8 @@ class Coordinator {
 
   // Start a distributed backup of the collection. Returns the backup_id
   // immediately; the multi-shard fan-out runs asynchronously and is
-  // observable via GetBackupStatus. Each shard is backed up by:
-  //   1. FreezeWrites on the shard's primary
-  //   2. BackupShard on the shard's primary
-  //   3. UnfreezeWrites on the shard's primary
-  // On any per-shard failure the partial backup is cleaned up under the
+  // observable via GetBackupStatus. The primary of each shard backs it up
+  // (BackupShard). On any per-shard failure the partial backup is cleaned up under the
   // target prefix and the job transitions to FAILED.
   absl::StatusOr<std::string> StartBackupDistributed(const std::string& collection_name,
                                                      const storage::BackupTarget& target,

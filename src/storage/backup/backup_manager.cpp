@@ -10,10 +10,10 @@
 #include <filesystem>
 #include <system_error>
 #include <utility>
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_cat.h"
 #include "core/status.h"
 #include "storage/backup/backup_util.h"
-#include "storage/backup/segment_export.h"
 #include "storage/objstore/filesystem_object_store.h"
 
 namespace gvdb::storage {
@@ -35,8 +35,9 @@ int64_t UnixMillisNow() {
 BackupManager::BackupManager(BackupManagerOptions opts) : opts_(std::move(opts)) {
   pool_ = std::make_unique<common::ThreadPool>(
       static_cast<size_t>(std::max(1, opts_.max_concurrent_jobs)));
+  // A backup that ran when the process ended left its snapshots.
   std::error_code ec;
-  std::filesystem::create_directories(opts_.tmp_dir, ec);
+  std::filesystem::remove_all(opts_.tmp_dir, ec);
 }
 
 std::string BackupManager::AllocateBackupId() {
@@ -86,8 +87,27 @@ absl::StatusOr<BackupManager::ResolvedTarget> BackupManager::ResolveTarget(
   return absl::InvalidArgumentError("Unknown BackupTarget variant");
 }
 
-// Per-shard executor: pure synchronous logic. Iterates the segments of the
-// shard on this node, uploads each, and writes the per-shard manifest.
+absl::StatusOr<BackupManager::ShardSegments> BackupManager::SnapshotGrowingSegments(
+    core::CollectionId collection_id, core::ShardId shard_id, ISegmentStore& segment_store,
+    const std::filesystem::path& folder) {
+  const uint32_t shard = core::ToUInt16(shard_id);
+  ShardSegments segments;
+  ASSIGN_OR_RETURN(const auto pause, write_gate_.PauseWrites(shard, opts_.running_write_limit));
+  for (const auto& summary : segment_store.ListSegments()) {
+    if (summary.collection_id != collection_id || summary.shard_index != shard) continue;
+    if (!summary.growing) {
+      segments.emplace(summary.segment_id, std::nullopt);
+      continue;
+    }
+    const auto segment = segment_store.GetSegment(summary.segment_id);
+    if (absl::IsNotFound(segment.status())) continue;
+    if (!segment.ok()) return segment.status();
+    ASSIGN_OR_RETURN(auto snapshot, SegmentExporter::Snapshot(**segment, folder));
+    segments.emplace(summary.segment_id, std::move(snapshot));
+  }
+  return segments;
+}
+
 absl::StatusOr<ShardBackupResult> BackupManager::RunShardBackup(
     const std::string& backup_id, core::CollectionId collection_id, core::ShardId shard_id,
     uint64_t primary_term, const BackupTarget& target,
@@ -117,58 +137,48 @@ absl::StatusOr<ShardBackupResult> BackupManager::RunShardBackup(
   shard_manifest.node_id = opts_.node_id;
   shard_manifest.primary_term = primary_term;
 
-  auto segment_ids = segment_store->GetShardSegments(collection_id, core::ToUInt16(shard_id));
-  // Sort for deterministic manifest ordering: tests rely on it.
-  std::ranges::sort(segment_ids, [](core::SegmentId a, core::SegmentId b) {
-    return core::ToUInt64(a) < core::ToUInt64(b);
-  });
+  const auto folder = std::filesystem::path(opts_.tmp_dir) / RandomToken(16);
+  const absl::Cleanup remove_folder = [&folder] {
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+  };
+  ASSIGN_OR_RETURN(auto segments,
+                   SnapshotGrowingSegments(collection_id, shard_id, *segment_store, folder));
 
-  for (auto seg_id : segment_ids) {
-    const auto seg = segment_store->GetSegment(seg_id);
-    if (absl::IsNotFound(seg.status())) continue;
-    // A backup without the segment would look complete.
-    if (!seg.ok()) return seg.status();
-
-    auto export_or = SegmentExporter::Export(**seg, opts_.flushed_segments_root, opts_.tmp_dir);
-    if (!export_or.ok()) {
-      return export_or.status();
+  for (auto& [segment_id, exported] : segments) {
+    if (!exported) {
+      const auto segment = segment_store->GetSegment(segment_id);
+      if (absl::IsNotFound(segment.status())) continue;
+      // A backup without the segment would look complete.
+      if (!segment.ok()) return segment.status();
+      auto files = SegmentExporter::ExportFlushed(**segment, opts_.flushed_segments_root);
+      // The flush that follows the index build did not run yet.
+      if (absl::IsNotFound(files.status())) files = SegmentExporter::Snapshot(**segment, folder);
+      if (!files.ok()) return files.status();
+      exported = std::move(*files);
     }
-    auto& exp = *export_or;
 
+    const uint64_t id = core::ToUInt64(segment_id);
     ShardBackupSegment manifest_seg;
-    manifest_seg.segment_id = exp.segment_id;
-    manifest_seg.state = exp.is_growing ? "growing" : "sealed";
-    manifest_seg.vector_count = exp.vector_count;
-    manifest_seg.size_bytes = exp.total_size_bytes;
+    manifest_seg.segment_id = id;
+    manifest_seg.state = exported->is_growing ? "growing" : "sealed";
+    manifest_seg.vector_count = exported->vector_count;
+    manifest_seg.size_bytes = exported->total_size_bytes;
 
     ShardBackupSegmentResult seg_result;
-    seg_result.segment_id = exp.segment_id;
-    seg_result.is_growing = exp.is_growing;
-    seg_result.vector_count = exp.vector_count;
-    seg_result.size_bytes = exp.total_size_bytes;
+    seg_result.segment_id = id;
+    seg_result.is_growing = exported->is_growing;
+    seg_result.vector_count = exported->vector_count;
+    seg_result.size_bytes = exported->total_size_bytes;
 
-    for (const auto& f : exp.files) {
-      auto rel_key = BackupManifest::SegmentFileKey(backup_id, core::ToUInt16(shard_id),
-                                                    exp.segment_id, f.name);
+    for (const auto& f : exported->files) {
+      auto rel_key =
+          BackupManifest::SegmentFileKey(backup_id, core::ToUInt16(shard_id), id, f.name);
       auto full_key = BuildKey(s3_prefix, rel_key);
-      auto put_status = rt.store->PutObjectFromFile(full_key, f.source_path.string());
-      if (!put_status.ok()) {
-        // Cleanup tmp_dir if we made one before propagating.
-        if (!exp.tmp_dir.empty()) {
-          std::error_code ec;
-          std::filesystem::remove_all(exp.tmp_dir, ec);
-        }
-        return put_status;
-      }
+      RETURN_IF_ERROR(rt.store->PutObjectFromFile(full_key, f.source_path.string()));
       manifest_seg.files.push_back(ShardBackupFile{f.name, full_key, f.size});
       seg_result.object_keys.push_back(full_key);
       result.bytes_uploaded += f.size;
-    }
-
-    // Tmp directory is no longer needed for this segment.
-    if (!exp.tmp_dir.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(exp.tmp_dir, ec);
     }
 
     shard_manifest.segments.push_back(std::move(manifest_seg));

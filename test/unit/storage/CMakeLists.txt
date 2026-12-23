@@ -14,6 +14,7 @@ gvdb_add_test(storage_tests DISCOVER
     bulk_import_test.cpp
     backup_manifest_test.cpp
     backup_manager_test.cpp
+    shard_write_gate_test.cpp
     hybrid_indexes_test.cpp
   DEPS gvdb::storage gvdb::index gvdb::config gvdb::common gvdb::core
   ENVIRONMENT AWS_EC2_METADATA_DISABLED=true

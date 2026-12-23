@@ -25,7 +25,6 @@
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/coordinator/internal_client.h"
 #include "cluster/coordinator/node_registry.h"
-#include "cluster/datanode/shard_write_gate.h"
 #include "cluster/shard_manager.h"
 #include "compute/query_executor.h"
 #include "index/index_factory.h"
@@ -178,18 +177,16 @@ class BackupRestoreIntegrationTest {
       opts.staging_dir = (dir_ / "data_node" / "tmp" / "restore").string();
       dn_restore_mgr_ = std::make_shared<storage::RestoreManager>(std::move(opts));
     }
-    shard_write_gate_ = std::make_unique<cluster::ShardWriteGate>();
     dn_internal_service_ = std::make_unique<service::InternalService>(
         dn_shard_manager, dn_segment_store_, dn_query_executor_,
         service::InternalServiceOptions{.backup_manager = dn_backup_mgr_,
-                                        .restore_manager = dn_restore_mgr_,
-                                        .shard_write_gate = shard_write_gate_.get()});
+                                        .restore_manager = dn_restore_mgr_});
 
     auto dn_resolver =
         service::MakeCachedCoordinatorResolver(coord_address_, *gvdb::test::ClusterTls());
     dn_vectordb_service_ = std::make_unique<service::VectorDBService>(
         dn_segment_store_, dn_query_executor_, std::move(dn_resolver),
-        service::VectorDBServiceOptions{.shard_write_gate = shard_write_gate_.get()});
+        service::VectorDBServiceOptions{.backup_manager = dn_backup_mgr_});
 
     {
       grpc::ServerBuilder builder;
@@ -254,13 +251,12 @@ class BackupRestoreIntegrationTest {
 
     dn_vectordb_service_.reset();
     dn_internal_service_.reset();
-    // Drop managers / gate before the segment stores so background
+    // Drop the managers before the segment stores so background
     // worker threads finish before the stores they reference die.
     coord_backup_mgr_.reset();
     coord_restore_mgr_.reset();
     dn_backup_mgr_.reset();
     dn_restore_mgr_.reset();
-    shard_write_gate_.reset();
   }
 
   // ===========================================================================
@@ -343,7 +339,6 @@ class BackupRestoreIntegrationTest {
   std::shared_ptr<compute::QueryExecutor> dn_query_executor_;
   std::shared_ptr<storage::BackupManager> dn_backup_mgr_;
   std::shared_ptr<storage::RestoreManager> dn_restore_mgr_;
-  std::unique_ptr<cluster::ShardWriteGate> shard_write_gate_;
   std::unique_ptr<service::InternalService> dn_internal_service_;
   std::unique_ptr<service::VectorDBService> dn_vectordb_service_;
   std::unique_ptr<grpc::Server> dn_server_;

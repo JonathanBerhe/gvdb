@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <set>
@@ -15,7 +16,6 @@
 #include <thread>
 #include <vector>
 
-#include "cluster/datanode/shard_write_gate.h"
 #include "compute/query_cache.h"
 #include "compute/query_executor.h"
 #include "core/config.h"
@@ -25,6 +25,7 @@
 #include "service/vectordb/request_checks.h"
 #include "service/vectordb/vectordb_service.h"
 #include "service/vectordb/write_path.h"
+#include "storage/backup/backup_manager.h"
 #include "storage/segment/segment_manager.h"
 #include "support/grpc_server.h"
 #include "support/temp_dir.h"
@@ -236,8 +237,7 @@ class ServiceWriteTest {
     return resp;
   }
 
-  // The ids that have a value at `index` in their sparse vector. A hybrid
-  // search fills up to top_k with vectors of score 0, so those do not count.
+  // The ids that have a value at `index` in their sparse vector.
   std::set<uint64_t> SparseSearch(const std::string& name, uint32_t index) {
     grpc::ServerContext ctx;
     proto::HybridSearchRequest req;
@@ -251,9 +251,7 @@ class ServiceWriteTest {
     INFO(status.error_message());
     REQUIRE(status.ok());
     std::set<uint64_t> ids;
-    for (const auto& r : resp.results()) {
-      if (r.distance() > 0) ids.insert(r.id());
-    }
+    for (const auto& r : resp.results()) ids.insert(r.id());
     return ids;
   }
 
@@ -1181,27 +1179,26 @@ TEST_CASE_FIXTURE(SmallSegmentStreamTest, "StreamInsertSplitsAMessageLargerThanA
   CHECK_GT(segment_store_->GetSegmentCount(), 1);
 }
 
-// The freeze gate outlives the service, so it is a base before the service.
-struct FrozenShardGate {
-  FrozenShardGate() { REQUIRE(gate.Freeze(core::MakeShardId(0), "backup", 60'000)); }
-  cluster::ShardWriteGate gate;
-};
-
-class FrozenShardStreamTest : public FrozenShardGate, public ServiceWriteServerTest {
- public:
-  FrozenShardStreamTest()
-      : ServiceWriteServerTest(storage::Segment::kMaxSegmentSize, {.shard_write_gate = &gate}) {}
-};
-
-TEST_CASE_FIXTURE(FrozenShardStreamTest, "StreamInsertWaitsForAFrozenShard") {
-  const std::string coll = "stream_frozen";
-  CreateCollection(coll);
+TEST_CASE("StreamInsertWaitsForABackup") {
+  const auto backups = std::make_shared<storage::BackupManager>(storage::BackupManagerOptions{});
+  ServiceWriteServerTest f(storage::Segment::kMaxSegmentSize, {.backup_manager = backups});
+  const std::string coll = "stream_backup";
+  f.CreateCollection(coll);
   proto::InsertRequest message;
   message.set_collection_name(coll);
   *message.add_vectors() = MakeVector(1, {1, 0, 0, 0});
-  proto::InsertResponse resp;
-  CHECK_EQ(StreamInsert({message}, &resp).error_code(), grpc::StatusCode::RESOURCE_EXHAUSTED);
-  CHECK_EQ(TotalCount(coll), 0);
+
+  auto pause = backups->WriteGate().PauseWrites(0, std::chrono::milliseconds(0));
+  REQUIRE(pause.ok());
+  auto insert = std::async(std::launch::async, [&] {
+    proto::InsertResponse resp;
+    return f.StreamInsert({message}, &resp).error_code();
+  });
+  CHECK_EQ(insert.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+  CHECK_EQ(f.TotalCount(coll), 0);
+  pause->unlock();
+  CHECK_EQ(insert.get(), grpc::StatusCode::OK);
+  CHECK_EQ(f.TotalCount(coll), 1);
 }
 
 TEST_CASE_FIXTURE(ServiceWriteServerTest, "StreamInsertUnknownCollectionFails") {

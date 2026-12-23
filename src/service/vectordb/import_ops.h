@@ -5,7 +5,6 @@
 
 #include <grpcpp/grpcpp.h>
 
-#include <atomic>
 #include <cstdint>
 #include <memory>
 
@@ -52,8 +51,7 @@ class ImportOps {
  private:
   // The commit of an import (storage::ImportCommit).
   [[nodiscard]] absl::Status Commit(core::CollectionId collection_id, uint32_t num_shards,
-                                    absl::FunctionRef<absl::Status()> add,
-                                    const std::atomic<bool>& cancelled) const;
+                                    absl::FunctionRef<absl::Status()> add) const;
 
   ICollectionResolver& resolver_;
   const RequestGuard& guard_;
