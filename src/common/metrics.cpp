@@ -3,7 +3,9 @@
 
 #include "common/metrics.h"
 
+#include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <utility>
 
 #include "common/logger.h"
@@ -101,6 +103,12 @@ MetricsRegistry::MetricsRegistry()
            .Help("Tiered-storage uploads that failed and are awaiting retry")
            .Register(*registry_);
 
+  index_builds_pending_ =
+      &prometheus::BuildGauge()
+           .Name("gvdb_index_builds_pending")
+           .Help("Full segments that wait for their index, with the one that the server builds now")
+           .Register(*registry_);
+
   // Rebalance counters. No labels: only the leading coordinator rebalances.
   rebalance_moves_ = &prometheus::BuildCounter()
                           .Name("gvdb_rebalance_moves_total")
@@ -168,6 +176,12 @@ void MetricsRegistry::StopMetricsServer() {
     Logger::Instance().Info("Stopping metrics server");
     exposer_.reset();
   }
+}
+
+std::vector<prometheus::MetricFamily> MetricsRegistry::Collect() const {
+  auto families = registry_->Collect();
+  std::ranges::move(collection_gauges_->Collect(), std::back_inserter(families));
+  return families;
 }
 
 // ============================================================================
@@ -278,6 +292,10 @@ void MetricsRegistry::RecordUpdateMetadataLatency(const std::string& collection_
 
 void MetricsRegistry::SetPendingFailedUploads(uint64_t count) {
   tiered_upload_failed_pending_->Add({}).Set(static_cast<double>(count));
+}
+
+void MetricsRegistry::SetPendingIndexBuilds(uint64_t count) {
+  index_builds_pending_->Add({}).Set(static_cast<double>(count));
 }
 
 // ============================================================================

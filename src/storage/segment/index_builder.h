@@ -70,8 +70,9 @@ class IndexBuilder {
 
   void ScheduleFullSegments();
 
-  // The caller holds the mutex.
+  // The caller of these functions holds the mutex.
   [[nodiscard]] size_t WaitingSegmentsLocked(core::CollectionId collection_id) const;
+  void ExportPendingCountLocked() const;
 
   std::shared_ptr<ISegmentStore> store_;
 

@@ -5,6 +5,7 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <filesystem>
@@ -15,6 +16,7 @@
 #include <thread>
 #include <utility>
 
+#include "common/metrics.h"
 #include "core/types.h"
 #include "index/index_factory.h"
 #include "storage/objstore/object_store.h"
@@ -314,6 +316,33 @@ TEST_CASE_FIXTURE(IndexBuilderTest, "The build loop and the TTL sweep end soon a
   build.join();
   sweep.join();
   CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+}
+
+TEST_CASE_FIXTURE(IndexBuilderTest, "The metrics show how many segments wait for their index") {
+  const auto exported = [] {
+    const auto families = common::MetricsRegistry::Instance().Collect();
+    const auto family =
+        std::ranges::find(families, "gvdb_index_builds_pending", &prometheus::MetricFamily::name);
+    REQUIRE(family != families.end());
+    REQUIRE_EQ(family->metric.size(), 1);
+    return family->metric[0].gauge.value;
+  };
+  CHECK_EQ(exported(), 0);
+  builder_->Schedule(Growing(10), core::IndexType::FLAT);
+  builder_->Schedule(Growing(10), core::IndexType::FLAT);
+  CHECK_EQ(exported(), 2);
+  REQUIRE(builder_->BuildNext());
+  CHECK_EQ(exported(), 1);
+  REQUIRE(builder_->BuildNext());
+  CHECK_EQ(exported(), 0);
+
+  // A new builder does not keep the number of the last one.
+  builder_->Schedule(Growing(10), core::IndexType::FLAT);
+  CHECK_EQ(exported(), 1);
+  const auto empty = std::make_shared<storage::SegmentManager>((test_dir_ / "other").string(),
+                                                               &index_factory_, kSegmentBytes);
+  const auto other = IndexBuilder::Create(empty);
+  CHECK_EQ(exported(), 0);
 }
 
 }  // namespace
