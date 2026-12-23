@@ -5,10 +5,8 @@
 // restart, and what it does with a log that a crash damaged.
 
 #include <doctest/doctest.h>
-#include <sys/resource.h>
 
 #include <algorithm>
-#include <csignal>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -24,6 +22,7 @@
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_log.h"
 #include "storage/segment/segment_manager.h"
+#include "support/file_size_limit.h"
 #include "support/temp_dir.h"
 
 namespace gvdb::storage {
@@ -532,36 +531,13 @@ TEST_CASE("A copy of a growing segment is on disk before its first change") {
   CHECK(absl::IsNotFound(loaded->GetMetadata(Id(4000)).status()));
 }
 
-// Makes each write behind `bytes` in a file fail, like a full disk.
-class FileSizeLimit {
- public:
-  explicit FileSizeLimit(uint64_t bytes) : old_handler_(std::signal(SIGXFSZ, SIG_IGN)) {
-    REQUIRE_EQ(getrlimit(RLIMIT_FSIZE, &old_limit_), 0);
-    rlimit limit = old_limit_;
-    limit.rlim_cur = bytes;
-    REQUIRE_EQ(setrlimit(RLIMIT_FSIZE, &limit), 0);
-  }
-  FileSizeLimit(const FileSizeLimit&) = delete;
-  FileSizeLimit& operator=(const FileSizeLimit&) = delete;
-  FileSizeLimit(FileSizeLimit&&) = delete;
-  FileSizeLimit& operator=(FileSizeLimit&&) = delete;
-  ~FileSizeLimit() {
-    setrlimit(RLIMIT_FSIZE, &old_limit_);
-    std::signal(SIGXFSZ, old_handler_);
-  }
-
- private:
-  rlimit old_limit_{};
-  void (*old_handler_)(int);
-};
-
 TEST_CASE("A change that the log cannot take is not made") {
   LogFixture f;
   REQUIRE(f.segment().AddVectorsWithMetadata({VectorOf(1)}, {Id(1)}, {Color("red")}).ok());
   const auto size = fs::file_size(f.log_path());
   {
     // A part of the next record fits.
-    const FileSizeLimit limit(size + 20);
+    const test::FileSizeLimit limit(size + 20);
     CHECK(absl::IsInternal(f.segment().AddVectors({VectorOf(2)}, {Id(2)})));
     CHECK(absl::IsInternal(f.segment().UpsertVectors({VectorOf(9)}, {Id(1)}, {}).status()));
     CHECK(absl::IsInternal(f.segment().UpdateMetadata(Id(1), Color("blue"), false)));
