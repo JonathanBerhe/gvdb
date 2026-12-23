@@ -470,7 +470,9 @@ type SegmentInfo struct {
 	Version uint64 `protobuf:"varint,9,opt,name=version,proto3" json:"version,omitempty"`
 	// The version of the first change, in every copy. The segment has no data
 	// from before it.
-	FirstVersion  uint64 `protobuf:"varint,10,opt,name=first_version,json=firstVersion,proto3" json:"first_version,omitempty"`
+	FirstVersion uint64 `protobuf:"varint,10,opt,name=first_version,json=firstVersion,proto3" json:"first_version,omitempty"`
+	// The segment takes new vectors, so it has no index yet.
+	Growing       bool `protobuf:"varint,11,opt,name=growing,proto3" json:"growing,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -545,6 +547,13 @@ func (x *SegmentInfo) GetFirstVersion() uint64 {
 		return x.FirstVersion
 	}
 	return 0
+}
+
+func (x *SegmentInfo) GetGrowing() bool {
+	if x != nil {
+		return x.Growing
+	}
+	return false
 }
 
 // A piece of a serialized segment. A segment can be larger than the limit of
@@ -3454,7 +3463,7 @@ const file_internal_proto_rawDesc = "" +
 	"\x1aGetShardAssignmentsRequest\x12#\n" +
 	"\rcollection_id\x18\x01 \x01(\rR\fcollectionId\"e\n" +
 	"\x1bGetShardAssignmentsResponse\x12F\n" +
-	"\vassignments\x18\x01 \x03(\v2$.gvdb.proto.internal.ShardAssignmentR\vassignments\"\x82\x02\n" +
+	"\vassignments\x18\x01 \x03(\v2$.gvdb.proto.internal.ShardAssignmentR\vassignments\"\x9c\x02\n" +
 	"\vSegmentInfo\x12\x1d\n" +
 	"\n" +
 	"segment_id\x18\x01 \x01(\x04R\tsegmentId\x12#\n" +
@@ -3463,7 +3472,8 @@ const file_internal_proto_rawDesc = "" +
 	"\fvector_count\x18\x04 \x01(\x04R\vvectorCount\x12\x18\n" +
 	"\aversion\x18\t \x01(\x04R\aversion\x12#\n" +
 	"\rfirst_version\x18\n" +
-	" \x01(\x04R\ffirstVersionJ\x04\b\x05\x10\tR\n" +
+	" \x01(\x04R\ffirstVersion\x12\x18\n" +
+	"\agrowing\x18\v \x01(\bR\agrowingJ\x04\b\x05\x10\tR\n" +
 	"size_bytesR\tis_sealedR\n" +
 	"created_atR\tsealed_at\"\x87\x01\n" +
 	"\vSegmentPart\x12C\n" +

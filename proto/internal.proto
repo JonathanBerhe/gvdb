@@ -102,6 +102,8 @@ message SegmentInfo {
   // The version of the first change, in every copy. The segment has no data
   // from before it.
   uint64 first_version = 10;
+  // The segment takes new vectors, so it has no index yet.
+  bool growing = 11;
 
   reserved 5 to 8;
   reserved "size_bytes", "is_sealed", "created_at", "sealed_at";

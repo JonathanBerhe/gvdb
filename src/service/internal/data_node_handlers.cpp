@@ -195,6 +195,7 @@ grpc::Status InternalService::ListSegments(grpc::ServerContext* /*context*/,
       info->set_vector_count(segment.vectors);
       info->set_version(segment.version);
       info->set_first_version(segment.first_version);
+      info->set_growing(segment.growing);
     }
 
     return grpc::Status::OK;

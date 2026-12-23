@@ -119,7 +119,10 @@ absl::StatusOr<size_t> Coordinator::CopyShard(
   absl::Status result;
   for (const auto& segment : source_segments.segments()) {
     if (const auto old = of_target.extract(segment.segment_id())) {
-      if (old.mapped().version() == segment.version()) continue;
+      // The index build of the source does not change the version. The target
+      // builds an index only for a copy that is not growing.
+      const bool needs_index = old.mapped().growing() && !segment.growing();
+      if (old.mapped().version() == segment.version() && !needs_index) continue;
       if (segment.version() == 0 && !shard_info.IsLost(old.mapped().first_version())) {
         // The source lost the content of the segment.
         common::Logger::Instance().Warn(

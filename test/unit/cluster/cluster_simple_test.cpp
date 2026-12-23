@@ -565,8 +565,9 @@ TEST_CASE_FIXTURE(CoordinatorTest, "CreateCollectionReplicationFactorExceedsNode
 
 class MockClient : public IInternalServiceClient {
  public:
-  // The version of the only segment.
+  // The version of the only segment, and whether it is growing.
   uint64_t version = 1;
+  bool growing = false;
   bool segment_missing = false;
   // GetSegment sends this many of its three parts, then the status.
   size_t sent_parts = 3;
@@ -691,6 +692,7 @@ class MockClient : public IInternalServiceClient {
       info->set_segment_id(uint64_t{req.collection_id()} * 65536);
       info->set_collection_id(req.collection_id());
       info->set_version(version);
+      info->set_growing(growing);
     }
     return grpc::Status::OK;
   }
@@ -803,7 +805,16 @@ TEST_CASE_FIXTURE(ReadRepairTest, "The repair copies a segment that the replica 
     replica_mock_.segment_missing = true;
     expected_copies = 1;
   }
-  SUBCASE("the replica has the same version") { replica_mock_.version = 7; }
+  SUBCASE("the replica has the same version") {
+    replica_mock_.version = 7;
+    SUBCASE("and both segments have an index") {}
+    SUBCASE("and no segment has an index") { primary_mock_.growing = replica_mock_.growing = true; }
+    SUBCASE("and only the replica has an index") { primary_mock_.growing = true; }
+    SUBCASE("and only the primary has an index") {
+      replica_mock_.growing = true;
+      expected_copies = 1;
+    }
+  }
   SUBCASE("the primary has a new, empty segment") {
     // It lost its data, and the replica has the only copy.
     primary_mock_.version = 0;
