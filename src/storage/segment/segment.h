@@ -54,6 +54,11 @@ class Segment {
 
   ~Segment() = default;
 
+  // An id for a segment that a data node makes itself. It is random, because
+  // the data nodes copy segments to each other and a copy replaces the segment
+  // with the same id.
+  [[nodiscard]] static core::SegmentId NewId();
+
   // ========== Data Operations ==========
 
   // Add vectors to segment (only valid for GROWING state)

@@ -89,7 +89,7 @@ class SegmentRejectingObjectStore : public InMemoryObjectStore {
   // Call before any segment is flushed. Upload threads read the value only
   // after FlushSegment hands them the task through the pool's queue lock.
   void RejectSegment(core::SegmentId id) {
-    rejected_key_part_ = "/segments/" + std::to_string(core::ToUInt32(id)) + "/";
+    rejected_key_part_ = "/segments/" + std::to_string(core::ToUInt64(id)) + "/";
   }
 
   absl::Status PutObjectFromFile(const std::string& key,
@@ -317,7 +317,7 @@ struct TieredTest {
   // Object-store key prefix of a segment in the fixture's collection.
   std::string SegmentKeyPrefix(core::SegmentId id) const {
     return kPrefix + "/collections/" + std::to_string(core::ToUInt32(collection_id_)) +
-           "/segments/" + std::to_string(core::ToUInt32(id)) + "/";
+           "/segments/" + std::to_string(core::ToUInt64(id)) + "/";
   }
 
   // Polls the manifest until it lists `expected` entries. Returns the entries
@@ -381,7 +381,7 @@ TEST_CASE_FIXTURE(TieredTest,
   const auto entries = WaitForManifestEntries(*store, 2);
   REQUIRE_EQ(entries.size(), 2);
   CHECK_EQ(entries[0].segment_id, 7);
-  CHECK_EQ(entries[1].segment_id, core::ToUInt32(flushed));
+  CHECK_EQ(entries[1].segment_id, core::ToUInt64(flushed));
   // The late read also finds the segment that is only in the object store.
   CHECK_EQ(tiered->GetCollectionSegments(core::MakeCollectionId(9)).size(), 1);
 }
@@ -394,26 +394,7 @@ TEST_CASE_FIXTURE(TieredTest, "An upload whose manifest entry is not written run
 
   const auto entries = WaitForManifestEntries(*store, 1);
   REQUIRE_EQ(entries.size(), 1);
-  CHECK_EQ(entries[0].segment_id, core::ToUInt32(flushed));
-}
-
-TEST_CASE_FIXTURE(TieredTest, "A new segment does not take the id of an uploaded one") {
-  // The manifest lists a segment that is not on the local disk, for example
-  // because the disk is new.
-  ManifestEntry uploaded;
-  uploaded.segment_id = core::kFirstStoreSegmentId + 1'000'000'005;
-  uploaded.collection_id = core::ToUInt32(collection_id_);
-  uploaded.dimension = dimension_;
-  uploaded.vector_count = 50;
-  auto object_store = std::make_unique<InMemoryObjectStore>();
-  REQUIRE(object_store->PutObject(kManifestKey, SegmentManifest::Serialize({uploaded})).ok());
-
-  auto tiered =
-      MakeTieredOver(std::move(object_store), /*upload_threads=*/1, std::chrono::seconds(3)).tiered;
-  REQUIRE(tiered->LoadAllSegments().ok());
-  const auto created = tiered->CreateSegment(collection_id_, dimension_, metric_);
-  REQUIRE(created.ok());
-  CHECK_EQ(core::ToUInt32(*created), uploaded.segment_id + 1);
+  CHECK_EQ(entries[0].segment_id, core::ToUInt64(flushed));
 }
 
 TEST_CASE_FIXTURE(TieredTest, "ListSegments does not load a segment that is only remote") {
@@ -648,7 +629,7 @@ TEST_CASE_FIXTURE(TieredTest, "DropUploadedSegmentRemovesRemoteCopy") {
 
   auto before = WaitForManifestEntries(*store, 1);
   REQUIRE_EQ(before.size(), 1);
-  CHECK_EQ(before[0].segment_id, core::ToUInt32(seg_id));
+  CHECK_EQ(before[0].segment_id, core::ToUInt64(seg_id));
   auto objects_before = store->ListObjects(SegmentKeyPrefix(seg_id));
   REQUIRE(objects_before.ok());
   CHECK_FALSE(objects_before->empty());
@@ -667,7 +648,7 @@ TEST_CASE_FIXTURE(TieredTest, "DropUploadedSegmentRemovesRemoteCopy") {
   REQUIRE(objects_after.ok());
   CHECK(objects_after->empty());
   CHECK_FALSE(
-      std::filesystem::exists(test_dir_ + "/segment_" + std::to_string(core::ToUInt32(seg_id))));
+      std::filesystem::exists(test_dir_ + "/segment_" + std::to_string(core::ToUInt64(seg_id))));
 
   // Only the marker is left. The dropped segment is not tracked as remote any
   // more, so it is not counted as a remote-only segment.
@@ -777,15 +758,15 @@ TEST_CASE_FIXTURE(TieredTest, "ConcurrentFlushesAllReachManifest") {
 
   auto entries = WaitForManifestEntries(*store, 3);
   REQUIRE_EQ(entries.size(), 3);
-  std::vector<uint32_t> listed;
+  std::vector<uint64_t> listed;
   for (const auto& entry : entries) {
     listed.push_back(entry.segment_id);
     CHECK_EQ(entry.vector_count, 50);
   }
-  std::vector<uint32_t> expected;
+  std::vector<uint64_t> expected;
   expected.reserve(seg_ids.size());
   for (auto seg_id : seg_ids) {
-    expected.push_back(core::ToUInt32(seg_id));
+    expected.push_back(core::ToUInt64(seg_id));
   }
   std::ranges::sort(listed);
   std::ranges::sort(expected);
@@ -810,7 +791,7 @@ TEST_CASE_FIXTURE(TieredTest, "FailedUploadRetriesAndRecovers") {
   });
   REQUIRE(saw_failure);
   CHECK_EQ(failed.size(), 1);
-  CHECK_EQ(core::ToUInt32(failed[0]), core::ToUInt32(seg_id));
+  CHECK_EQ(core::ToUInt64(failed[0]), core::ToUInt64(seg_id));
 
   // The outage ends.
   store->StopFailing();

@@ -325,7 +325,7 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "A search does not find a deleted segm
 
   grpc::ServerContext ctx;
   proto::internal::DeleteSegmentRequest request;
-  request.set_segment_id(core::ToUInt32(deleted));
+  request.set_segment_id(core::ToUInt64(deleted));
   proto::internal::DeleteSegmentResponse response;
   REQUIRE(service_->DeleteSegment(&ctx, &request, &response).ok());
   REQUIRE(response.success());
@@ -444,7 +444,7 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "ListSegments gives the segments of a 
         segment_store_
             ->CreateSegmentWithId(id, collection, 8, core::MetricType::L2, core::IndexType::FLAT)
             .ok());
-    return uint64_t{core::ToUInt32(id)};
+    return uint64_t{core::ToUInt64(id)};
   };
   const auto docs_0 = create(docs, 0);
   const auto docs_1 = create(docs, 1);
@@ -908,11 +908,11 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "A segment that does not load is unava
   CHECK_EQ(service_->ExecuteHybridShardQuery(&hybrid_ctx, &hybrid, &hybrid_response).error_code(),
            grpc::StatusCode::UNAVAILABLE);
 
-  CHECK_EQ(FetchSegment(core::ToUInt32(segment_id)).status.error_code(),
+  CHECK_EQ(FetchSegment(core::ToUInt64(segment_id)).status.error_code(),
            grpc::StatusCode::UNAVAILABLE);
 
   proto::internal::DeleteSegmentRequest remove;
-  remove.set_segment_id(core::ToUInt32(segment_id));
+  remove.set_segment_id(core::ToUInt64(segment_id));
   grpc::ServerContext remove_ctx;
   proto::internal::DeleteSegmentResponse remove_response;
   REQUIRE(service_->DeleteSegment(&remove_ctx, &remove, &remove_response).ok());

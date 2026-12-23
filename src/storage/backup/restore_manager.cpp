@@ -34,7 +34,7 @@ absl::Status AddRestoredSegment(std::unique_ptr<Segment> segment, core::SegmentI
   if (!shard_segment.ok() || (*shard_segment)->GetVectorCount() == 0) {
     (void)store.DropSegment(shard_segment_id, /*delete_files=*/false);
   } else {
-    id = store.NewSegmentId();
+    id = Segment::NewId();
   }
   segment->SetSegmentIdForRestore(id);
   RETURN_IF_ERROR(store.AddReplicatedSegment(std::move(segment)));
@@ -56,7 +56,7 @@ absl::Status AddRestoredSegment(std::unique_ptr<Segment> segment, core::SegmentI
   // than leaving a restore that quietly evaporates on the next restart.
   const auto status = store.FlushSegment(id);
   if (!status.ok()) {
-    common::Logger::Instance().Error("Failed to flush restored segment {}: {}", core::ToUInt32(id),
+    common::Logger::Instance().Error("Failed to flush restored segment {}: {}", core::ToUInt64(id),
                                      status.message());
   }
   return status;
@@ -196,8 +196,7 @@ absl::Status RestoreManager::RunShardRestore(const BackupTarget& source,
       }
     }
 
-    auto seg_or = SegmentExporter::Import(
-        seg_dir, core::MakeSegmentId(static_cast<uint32_t>(seg.segment_id)));
+    auto seg_or = SegmentExporter::Import(seg_dir, core::MakeSegmentId(seg.segment_id));
     if (!seg_or.ok()) {
       cleanup();
       return seg_or.status();

@@ -359,10 +359,47 @@ TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "The repair makes a replica equal t
   const auto expected = primary.GetShardSegments(*collection_id, 0);
   CHECK_EQ(replica.GetShardSegments(*collection_id, 0).size(), expected.size());
   for (const auto id : expected) {
-    CAPTURE(core::ToUInt32(id));
+    CAPTURE(core::ToUInt64(id));
     const auto copy = replica.GetSegment(id).value_or(nullptr);
     REQUIRE_NE(copy, nullptr);
     CHECK_EQ(ValuesOf(*copy), ValuesOf(*primary.GetSegment(id).value()));
+  }
+}
+
+// Each node is the primary of one shard and has the replica of the other one,
+// and both nodes make new segments because the old ones are full.
+TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "A copy never replaces a segment of another shard") {
+  constexpr uint32_t kShards = 2;
+  constexpr size_t kNewSegments = 3;
+  const auto collection_id =
+      coordinator_->CreateCollection("both", kDimension, core::MetricType::L2,
+                                     core::IndexType::FLAT, /*replication_factor=*/2, kShards);
+  REQUIRE(collection_id.ok());
+  std::map<core::SegmentId, std::map<uint64_t, float>> written;
+  for (uint32_t shard = 0; shard < kShards; ++shard) {
+    auto [primary, replica] = StoresOf("both", shard);
+    for (size_t i = 0; i < kNewSegments; ++i) {
+      const auto segment =
+          primary.GetWritableSegment(*collection_id, shard, storage::Segment::kMaxSegmentSize);
+      REQUIRE_NE(segment, nullptr);
+      const uint64_t first_id = 1 + (100 * shard) + (10 * i);
+      REQUIRE(
+          segment
+              ->AddVectors(VectorsOf(static_cast<float>(first_id), 2), SequentialIds(2, first_id))
+              .ok());
+      written[segment->GetId()] = ValuesOf(*segment);
+    }
+  }
+  CHECK_EQ(written.size(), kShards * kNewSegments);
+
+  coordinator_->RunConsistencyCheck();
+  for (const auto* store : {&primary_segment_store_, &replica_segment_store_}) {
+    for (const auto& [id, values] : written) {
+      CAPTURE(core::ToUInt64(id));
+      const auto segment = (*store)->GetSegment(id).value_or(nullptr);
+      REQUIRE_NE(segment, nullptr);
+      CHECK_EQ(ValuesOf(*segment), values);
+    }
   }
 }
 
@@ -396,7 +433,7 @@ TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "A drain gives every write to the n
 
   REQUIRE_NE(shard_manager_->GetPrimaryNode(shard).value(), *old_primary);
   for (const auto& segment : {replicated_segment, single_segment}) {
-    CAPTURE(core::ToUInt32(segment->GetId()));
+    CAPTURE(core::ToUInt64(segment->GetId()));
     const auto copy = target.GetSegment(segment->GetId()).value_or(nullptr);
     REQUIRE_NE(copy, nullptr);
     CHECK_EQ(ValuesOf(*copy), ValuesOf(*segment));

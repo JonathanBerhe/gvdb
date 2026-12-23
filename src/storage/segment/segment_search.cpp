@@ -120,7 +120,7 @@ absl::StatusOr<core::SearchResult> Segment::Search(const core::Vector& query, in
 
   if (!index_) {
     return absl::FailedPreconditionError(
-        absl::StrCat("Segment ", core::ToUInt32(id_), " has no index"));
+        absl::StrCat("Segment ", core::ToUInt64(id_), " has no index"));
   }
 
   // Over-fetch to make up for the expired entries that the search drops.
@@ -280,7 +280,7 @@ absl::StatusOr<core::SearchResult> Segment::SearchWithFilter(const core::Vector&
 
   if (!index_) {
     return absl::FailedPreconditionError(
-        absl::StrCat("Segment ", core::ToUInt32(id_), " has no index"));
+        absl::StrCat("Segment ", core::ToUInt64(id_), " has no index"));
   }
 
   // A scalar index can show that no vector matches.

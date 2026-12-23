@@ -79,7 +79,7 @@ void SealFullSegmentsInline(storage::ISegmentStore& segment_store) {
     auto config = core::ResolveAutoIndexConfig(idx_type, seg->GetVectorCount(), seg->GetDimension(),
                                                seg->GetMetric());
     common::Logger::Instance().Info("Auto-sealing segment {} ({} vectors, index={})",
-                                    core::ToUInt32(sid), seg->GetVectorCount(),
+                                    core::ToUInt64(sid), seg->GetVectorCount(),
                                     std::to_underlying(config.index_type));
     auto status = segment_store.SealSegment(sid, config);
     if (!status.ok()) {
@@ -91,7 +91,7 @@ void SealFullSegmentsInline(storage::ISegmentStore& segment_store) {
     // Without the flush, a sealed segment stays in memory only.
     auto flush_status = segment_store.FlushSegment(sid);
     if (!flush_status.ok()) {
-      common::Logger::Instance().Error("Auto-flush failed for segment {}: {}", core::ToUInt32(sid),
+      common::Logger::Instance().Error("Auto-flush failed for segment {}: {}", core::ToUInt64(sid),
                                        flush_status.message());
     }
   });

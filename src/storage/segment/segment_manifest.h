@@ -13,7 +13,7 @@ namespace gvdb::storage {
 
 // Entry describing a segment stored in object storage
 struct ManifestEntry {
-  uint32_t segment_id = 0;
+  uint64_t segment_id = 0;
   uint32_t collection_id = 0;
   uint32_t shard_index = 0;
   int32_t dimension = 0;
@@ -45,7 +45,7 @@ class SegmentManifest {
 
   // Remove an entry by segment ID, return updated JSON
   [[nodiscard]] static std::string RemoveEntry(const std::string& existing_json,
-                                               uint32_t segment_id);
+                                               uint64_t segment_id);
 };
 
 }  // namespace gvdb::storage

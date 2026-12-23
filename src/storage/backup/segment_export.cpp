@@ -32,7 +32,7 @@ uint64_t FileSize(const std::filesystem::path& p) {
 // shape Segment::Flush uses so the file looks familiar to operators.
 std::string RenderGrowingMetadata(const Segment& segment) {
   std::ostringstream ss;
-  ss << "segment_id=" << core::ToUInt32(segment.GetId()) << "\n";
+  ss << "segment_id=" << core::ToUInt64(segment.GetId()) << "\n";
   ss << "collection_id=" << core::ToUInt32(segment.GetCollectionId()) << "\n";
   ss << "shard_index=" << segment.GetShardIndex() << "\n";
   ss << "dimension=" << segment.GetDimension() << "\n";
@@ -53,7 +53,7 @@ absl::StatusOr<SegmentExport> SegmentExporter::Export(
     const Segment& segment, const std::filesystem::path& flushed_segments_root,
     const std::filesystem::path& tmp_root) {
   SegmentExport out;
-  out.segment_id = core::ToUInt32(segment.GetId());
+  out.segment_id = core::ToUInt64(segment.GetId());
   out.vector_count = segment.GetVectorCount();
 
   const auto state = segment.GetState();

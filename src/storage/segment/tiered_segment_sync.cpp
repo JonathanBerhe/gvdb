@@ -59,16 +59,16 @@ std::vector<core::SegmentId> TieredSegmentManager::GetFailedUploads() const {
 
 bool TieredSegmentManager::IsRemote(core::SegmentId id) const {
   std::shared_lock lock(remote_mutex_);
-  return remote_segments_.contains(core::ToUInt32(id));
+  return remote_segments_.contains(core::ToUInt64(id));
 }
 
-bool TieredSegmentManager::IsDropping(uint32_t seg_key) const {
+bool TieredSegmentManager::IsDropping(uint64_t seg_key) const {
   std::scoped_lock lock(upload_mutex_);
   return dropping_.contains(seg_key);
 }
 
 absl::Status TieredSegmentManager::UploadSegmentToS3(core::SegmentId id) {
-  auto seg_key = core::ToUInt32(id);
+  auto seg_key = core::ToUInt64(id);
   const auto dropped = [&] {
     return absl::AbortedError(absl::StrCat("Segment ", seg_key, " is dropped; upload stopped"));
   };
@@ -126,7 +126,7 @@ absl::Status TieredSegmentManager::UploadSegmentToS3(core::SegmentId id) {
 
 void TieredSegmentManager::RunUpload(core::SegmentId id, uint32_t prior_failures) {
   auto upload_status = UploadSegmentToS3(id);
-  auto seg_key = core::ToUInt32(id);
+  auto seg_key = core::ToUInt64(id);
 
   std::scoped_lock lock(upload_mutex_);
   uploading_.erase(seg_key);
@@ -201,9 +201,9 @@ void TieredSegmentManager::RetryLoop() {
       for (const auto& entry : ready) {
         core::SegmentId seg_id = entry.first;
         uint32_t attempts = entry.second;
-        failed_uploads_.erase(core::ToUInt32(seg_id));
-        if (dropping_.contains(core::ToUInt32(seg_id))) continue;
-        uploading_.insert(core::ToUInt32(seg_id));
+        failed_uploads_.erase(core::ToUInt64(seg_id));
+        if (dropping_.contains(core::ToUInt64(seg_id))) continue;
+        uploading_.insert(core::ToUInt64(seg_id));
         upload_pool_->Enqueue([this, seg_id, attempts]() { RunUpload(seg_id, attempts); });
       }
       UpdateFailedUploadsMetricLocked();
@@ -233,7 +233,7 @@ void TieredSegmentManager::RedriveUnuploadedSegments() {
   {
     std::shared_lock rlock(remote_mutex_);
     for (auto id : local_ids) {
-      if (remote_segments_.contains(core::ToUInt32(id))) continue;
+      if (remote_segments_.contains(core::ToUInt64(id))) continue;
       const auto seg = local_->GetSegment(id);
       if (!seg.ok()) continue;
       auto state = (*seg)->GetState();
@@ -245,7 +245,7 @@ void TieredSegmentManager::RedriveUnuploadedSegments() {
   }
 
   for (auto id : to_upload) {
-    auto seg_key = core::ToUInt32(id);
+    auto seg_key = core::ToUInt64(id);
     {
       std::scoped_lock lock(upload_mutex_);
       // Skip if already tracked to avoid enqueuing a segment twice.
@@ -269,7 +269,7 @@ void TieredSegmentManager::UpdateFailedUploadsMetricLocked() const {
 
 absl::StatusOr<std::shared_ptr<Segment>> TieredSegmentManager::LoadRemoteSegment(
     core::SegmentId id, core::CollectionId collection_id) {
-  const auto seg_key = core::ToUInt32(id);
+  const auto seg_key = core::ToUInt64(id);
   // A restart loads every segment folder. So the files get their own folder,
   // and it becomes the segment folder only when it is complete.
   const auto download_path = absl::StrCat(local_->GetBasePath(), "/download_", seg_key);
@@ -338,8 +338,6 @@ absl::Status TieredSegmentManager::LoadManifestLocked() {
   std::unique_lock lock(remote_mutex_);
   for (const auto& e : entries) {
     const auto segment_id = static_cast<core::SegmentId>(e.segment_id);
-    // A new segment with this id would replace the uploaded one.
-    local_->ReserveSegmentId(segment_id);
     if (const auto segment = local_->GetSegment(segment_id); segment.ok()) {
       // A segment that differs from its entry needs a new upload, so it
       // does not count as remote.
@@ -379,7 +377,7 @@ std::string TieredSegmentManager::ManifestKey() const {
   return absl::StrCat(prefix_, "/manifest.json");
 }
 
-std::string TieredSegmentManager::MakeS3Key(uint32_t collection_id, uint32_t segment_id,
+std::string TieredSegmentManager::MakeS3Key(uint32_t collection_id, uint64_t segment_id,
                                             const std::string& filename) const {
   return absl::StrCat(prefix_, "/collections/", collection_id, "/segments/", segment_id, "/",
                       filename);

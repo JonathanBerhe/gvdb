@@ -471,9 +471,9 @@ TEST_CASE_FIXTURE(BackupRestoreIntegrationTest,
 
   // Snapshot the data node's segments so the restored ones can be singled
   // out afterwards.
-  std::set<uint32_t> before_restore;
+  std::set<uint64_t> before_restore;
   for (auto sid : dn_segment_store_->GetAllSegmentIds()) {
-    before_restore.insert(core::ToUInt32(sid));
+    before_restore.insert(core::ToUInt64(sid));
   }
 
   const std::string kRestoredName = "products_sealed_restored";
@@ -505,9 +505,9 @@ TEST_CASE_FIXTURE(BackupRestoreIntegrationTest,
   // local disk, not just installed in memory, or a restart loses the
   // restored collection.
   const std::string dn_segments_dir = (dir_ / "data_node" / "segments").string();
-  std::vector<uint32_t> restored_ids;
+  std::vector<uint64_t> restored_ids;
   for (auto sid : dn_segment_store_->GetAllSegmentIds()) {
-    auto key = core::ToUInt32(sid);
+    auto key = core::ToUInt64(sid);
     if (before_restore.contains(key)) continue;
     auto seg = dn_segment_store_->GetSegment(sid).value();
     if (!seg || seg->GetState() == core::SegmentState::GROWING) continue;

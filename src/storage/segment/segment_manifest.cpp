@@ -41,7 +41,7 @@ std::string EntryToJson(const ManifestEntry& e) {
 
 absl::StatusOr<ManifestEntry> ParseEntry(const std::string& json) {
   ManifestEntry e;
-  if (!ParseUint32(json, "segment_id", e.segment_id) ||
+  if (!ParseUint64(json, "segment_id", e.segment_id) ||
       !ParseUint32(json, "collection_id", e.collection_id) ||
       !ParseUint32(json, "shard_index", e.shard_index) ||
       !ParseInt32(json, "dimension", e.dimension) || !ParseInt32(json, "metric", e.metric) ||
@@ -141,7 +141,7 @@ std::string SegmentManifest::AddEntry(const std::string& existing_json,
   return Serialize(entries);
 }
 
-std::string SegmentManifest::RemoveEntry(const std::string& existing_json, uint32_t segment_id) {
+std::string SegmentManifest::RemoveEntry(const std::string& existing_json, uint64_t segment_id) {
   auto result = Deserialize(existing_json);
   if (!result.ok()) return existing_json;
 

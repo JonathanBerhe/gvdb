@@ -116,7 +116,7 @@ absl::Status Coordinator::CreateShardSegment(const meta::CollectionMetadata& met
   }
 
   proto::internal::CreateSegmentRequest request;
-  request.set_segment_id(core::ToUInt32(segment_id));
+  request.set_segment_id(core::ToUInt64(segment_id));
   request.set_collection_id(core::ToUInt32(metadata.collection_id));
   request.set_dimension(metadata.dimension);
   request.set_metric_type(core::ToString(metadata.metric_type));
@@ -128,11 +128,11 @@ absl::Status Coordinator::CreateShardSegment(const meta::CollectionMetadata& met
   if (!status.ok()) {
     return absl::Status(
         status.code(),
-        absl::StrCat("Failed to create segment ", core::ToUInt32(segment_id), " on data node ",
+        absl::StrCat("Failed to create segment ", core::ToUInt64(segment_id), " on data node ",
                      core::ToUInt32(node_id), ": ", status.message()));
   }
   common::Logger::Instance().Info("Created segment {} (shard {}) on node {}",
-                                  core::ToUInt32(segment_id), shard_index, core::ToUInt32(node_id));
+                                  core::ToUInt64(segment_id), shard_index, core::ToUInt32(node_id));
   return absl::OkStatus();
 }
 

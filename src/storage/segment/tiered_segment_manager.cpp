@@ -77,7 +77,7 @@ absl::StatusOr<std::shared_ptr<Segment>> TieredSegmentManager::GetSegment(core::
     const std::scoped_lock lock(FolderMutex(id));
     if (auto local = local_->GetSegment(id); local.ok()) return local;
 
-    const auto seg_key = core::ToUInt32(id);
+    const auto seg_key = core::ToUInt64(id);
     core::CollectionId collection_id{};
     {
       std::shared_lock remote_lock(remote_mutex_);
@@ -114,8 +114,8 @@ absl::Status TieredSegmentManager::FlushSegment(core::SegmentId id) {
   auto seg_id = id;
   {
     std::scoped_lock lock(upload_mutex_);
-    if (dropping_.contains(core::ToUInt32(seg_id))) return absl::OkStatus();
-    uploading_.insert(core::ToUInt32(seg_id));
+    if (dropping_.contains(core::ToUInt64(seg_id))) return absl::OkStatus();
+    uploading_.insert(core::ToUInt64(seg_id));
   }
 
   upload_pool_->Enqueue([this, seg_id]() { RunUpload(seg_id, 0); });
@@ -138,7 +138,7 @@ absl::Status TieredSegmentManager::DropSegment(core::SegmentId id, bool delete_f
 }
 
 bool TieredSegmentManager::StopUploads(core::SegmentId id) {
-  const auto seg_key = core::ToUInt32(id);
+  const auto seg_key = core::ToUInt64(id);
   std::unique_lock lock(upload_mutex_);
   dropping_.insert(seg_key);
   const bool failed = failed_uploads_.erase(seg_key) > 0;
@@ -150,12 +150,12 @@ bool TieredSegmentManager::StopUploads(core::SegmentId id) {
 
 void TieredSegmentManager::AllowUploads(core::SegmentId id) {
   std::scoped_lock lock(upload_mutex_);
-  dropping_.erase(core::ToUInt32(id));
+  dropping_.erase(core::ToUInt64(id));
 }
 
 void TieredSegmentManager::DeleteRemoteCopy(core::SegmentId id,
                                             std::optional<core::CollectionId> collection_id) {
-  const auto seg_key = core::ToUInt32(id);
+  const auto seg_key = core::ToUInt64(id);
 
   // The calls to the object store run without the lock, because they can be
   // slow.
@@ -218,14 +218,12 @@ absl::Status TieredSegmentManager::ReplaceSegment(std::unique_ptr<Segment> segme
   if (!status.ok() && had_upload) {
     {
       std::scoped_lock lock(upload_mutex_);
-      uploading_.insert(core::ToUInt32(id));
+      uploading_.insert(core::ToUInt64(id));
     }
     upload_pool_->Enqueue([this, id]() { RunUpload(id, 0); });
   }
   return status;
 }
-
-core::SegmentId TieredSegmentManager::NewSegmentId() { return local_->NewSegmentId(); }
 
 // ============================================================================
 // Data Operations: pure delegation
@@ -329,9 +327,9 @@ std::vector<core::SegmentId> TieredSegmentManager::WithRemoteSegments(
 
 std::vector<ISegmentStore::SegmentSummary> TieredSegmentManager::ListSegments() const {
   auto summaries = local_->ListSegments();
-  absl::flat_hash_set<uint32_t> local_ids;
+  absl::flat_hash_set<uint64_t> local_ids;
   local_ids.reserve(summaries.size());
-  for (const auto& summary : summaries) local_ids.insert(core::ToUInt32(summary.segment_id));
+  for (const auto& summary : summaries) local_ids.insert(core::ToUInt64(summary.segment_id));
 
   std::shared_lock lock(remote_mutex_);
   for (const auto& [id, info] : remote_segments_) {

@@ -17,42 +17,41 @@ namespace gvdb::core {
 
 enum class VectorId : uint64_t {};
 enum class CollectionId : uint32_t {};
-enum class SegmentId : uint32_t {};
+enum class SegmentId : uint64_t {};
 enum class ShardId : uint16_t {};
 enum class NodeId : uint32_t {};
 
 // Helper functions for ID conversions and string representation
 inline uint64_t ToUInt64(VectorId id) { return std::to_underlying(id); }
+inline uint64_t ToUInt64(SegmentId id) { return std::to_underlying(id); }
 inline uint32_t ToUInt32(CollectionId id) { return std::to_underlying(id); }
-inline uint32_t ToUInt32(SegmentId id) { return std::to_underlying(id); }
 inline uint16_t ToUInt16(ShardId id) { return std::to_underlying(id); }
 inline uint32_t ToUInt32(NodeId id) { return std::to_underlying(id); }
 
 inline VectorId MakeVectorId(uint64_t value) { return VectorId{value}; }
 inline CollectionId MakeCollectionId(uint32_t value) { return CollectionId{value}; }
-inline SegmentId MakeSegmentId(uint32_t value) { return SegmentId{value}; }
+inline SegmentId MakeSegmentId(uint64_t value) { return SegmentId{value}; }
 
 inline constexpr uint32_t kMaxShardsPerCollection = 1000;
 
 // The first segment of one shard of a collection. The coordinator, the
 // resolvers and the restore path all derive segment ids this way.
 inline SegmentId ShardSegmentId(CollectionId cid, uint32_t shard_index) {
-  return static_cast<SegmentId>(ToUInt32(cid) * kMaxShardsPerCollection + shard_index);
+  return MakeSegmentId((uint64_t{ToUInt32(cid)} * kMaxShardsPerCollection) + shard_index);
 }
 
 // The shard of a segment that has its id from ShardSegmentId. Shard 0 for all
 // other ids.
 inline uint32_t ShardIndexOfSegment(CollectionId cid, SegmentId id) {
   // An id below the first one wraps to a large number.
-  const uint32_t shard_index = ToUInt32(id) - ToUInt32(ShardSegmentId(cid, 0));
-  return shard_index < kMaxShardsPerCollection ? shard_index : 0;
+  const uint64_t shard_index = ToUInt64(id) - ToUInt64(ShardSegmentId(cid, 0));
+  return shard_index < kMaxShardsPerCollection ? static_cast<uint32_t>(shard_index) : 0;
 }
 
-// A segment store numbers the segments that it makes itself, for example when
-// a segment is full, from this id up. ShardSegmentId gives lower ids for the
-// first two million collections, so such a segment never takes the id of a
-// shard.
-inline constexpr uint32_t kFirstStoreSegmentId = 0x8000'0000;
+// The segments that a data node makes itself, for example when a segment is
+// full, have ids from this one up (Segment::NewId). ShardSegmentId gives lower
+// ids only, so such a segment never takes the id of a shard.
+inline constexpr uint64_t kFirstStoreSegmentId = 0x8000'0000'0000'0000;
 
 // The shard of a vector in a collection: the vector id modulo the shard
 // count. The proxy, the write gate and the write handlers must route a
