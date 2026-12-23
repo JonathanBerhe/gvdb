@@ -103,6 +103,16 @@ absl::Status Coordinator::SwapPrimary(core::ShardId shard_id, core::NodeId old_n
 absl::Status Coordinator::CopyAndPromote(core::ShardId shard_id, core::NodeId old_node,
                                          core::NodeId new_node, uint64_t new_term) {
   const auto end = std::chrono::system_clock::now() + kPausedCopyTime;
+  return CopyThenChange(shard_id, old_node, new_node, end, [&](ShardManager& shards) {
+    RETURN_IF_ERROR(PromoteOnNode(shard_id, new_node, new_term));
+    return shards.SetPrimaryNode(shard_id, new_node, new_term);
+  });
+}
+
+absl::Status Coordinator::CopyThenChange(core::ShardId shard_id, core::NodeId source,
+                                         core::NodeId target,
+                                         std::optional<std::chrono::system_clock::time_point> end,
+                                         absl::FunctionRef<absl::Status(ShardManager&)> change) {
   std::map<core::CollectionId, uint32_t> copied;
   while (true) {
     std::unique_lock lock(collection_mutex_);
@@ -110,20 +120,19 @@ absl::Status Coordinator::CopyAndPromote(core::ShardId shard_id, core::NodeId ol
     std::erase_if(collections,
                   [&](const auto& collection) { return copied.contains(collection.first); });
     if (collections.empty()) {
-      // The copy can take long, and the new node can start to drain meanwhile.
-      if (!node_registry_->IsNodeRoutable(core::ToUInt32(new_node))) {
+      // The copy can take long, and the target can start to drain meanwhile.
+      if (!node_registry_->IsNodeRoutable(core::ToUInt32(target))) {
         return absl::UnavailableError(
-            absl::StrCat("node ", core::ToUInt32(new_node), " is not available any more"));
+            absl::StrCat("node ", core::ToUInt32(target), " is not available any more"));
       }
       // A create holds the mutex until its collection is in the registry, so
       // no collection comes between the last look and the new shard map.
-      RETURN_IF_ERROR(PromoteOnNode(shard_id, new_node, new_term));
       Registry registry = CopyRegistryLocked();
-      RETURN_IF_ERROR(registry.shards.SetPrimaryNode(shard_id, new_node, new_term));
+      RETURN_IF_ERROR(change(registry.shards));
       return CommitRegistryLocked(std::move(registry));
     }
     lock.unlock();
-    RETURN_IF_ERROR(CopyShards(collections, old_node, new_node, end));
+    RETURN_IF_ERROR(CopyShards(collections, source, target, end));
     copied.merge(collections);
   }
 }

@@ -704,8 +704,11 @@ type CreateCollectionRequest struct {
 	Metric         CreateCollectionRequest_MetricType `protobuf:"varint,3,opt,name=metric,proto3,enum=gvdb.proto.CreateCollectionRequest_MetricType" json:"metric,omitempty"`
 	IndexType      CreateCollectionRequest_IndexType  `protobuf:"varint,4,opt,name=index_type,json=indexType,proto3,enum=gvdb.proto.CreateCollectionRequest_IndexType" json:"index_type,omitempty"`
 	NumShards      uint32                             `protobuf:"varint,5,opt,name=num_shards,json=numShards,proto3" json:"num_shards,omitempty"` // Number of shards (0 = default 1, at most 1000)
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// How many data nodes have a copy of each shard, with the primary (0 =
+	// default 1, at most the number of data nodes). A single node takes only 1.
+	ReplicationFactor uint32 `protobuf:"varint,6,opt,name=replication_factor,json=replicationFactor,proto3" json:"replication_factor,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *CreateCollectionRequest) Reset() {
@@ -769,6 +772,13 @@ func (x *CreateCollectionRequest) GetIndexType() CreateCollectionRequest_IndexTy
 func (x *CreateCollectionRequest) GetNumShards() uint32 {
 	if x != nil {
 		return x.NumShards
+	}
+	return 0
+}
+
+func (x *CreateCollectionRequest) GetReplicationFactor() uint32 {
+	if x != nil {
+		return x.ReplicationFactor
 	}
 	return 0
 }
@@ -3790,7 +3800,7 @@ const file_vectordb_proto_rawDesc = "" +
 	"\x11SearchResultEntry\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x04R\x02id\x12\x1a\n" +
 	"\bdistance\x18\x02 \x01(\x02R\bdistance\x120\n" +
-	"\bmetadata\x18\x03 \x01(\v2\x14.gvdb.proto.MetadataR\bmetadata\"\xbf\x03\n" +
+	"\bmetadata\x18\x03 \x01(\v2\x14.gvdb.proto.MetadataR\bmetadata\"\xee\x03\n" +
 	"\x17CreateCollectionRequest\x12'\n" +
 	"\x0fcollection_name\x18\x01 \x01(\tR\x0ecollectionName\x12\x1c\n" +
 	"\tdimension\x18\x02 \x01(\rR\tdimension\x12F\n" +
@@ -3798,7 +3808,8 @@ const file_vectordb_proto_rawDesc = "" +
 	"\n" +
 	"index_type\x18\x04 \x01(\x0e2-.gvdb.proto.CreateCollectionRequest.IndexTypeR\tindexType\x12\x1d\n" +
 	"\n" +
-	"num_shards\x18\x05 \x01(\rR\tnumShards\"3\n" +
+	"num_shards\x18\x05 \x01(\rR\tnumShards\x12-\n" +
+	"\x12replication_factor\x18\x06 \x01(\rR\x11replicationFactor\"3\n" +
 	"\n" +
 	"MetricType\x12\x06\n" +
 	"\x02L2\x10\x00\x12\x11\n" +

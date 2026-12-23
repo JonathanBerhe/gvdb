@@ -79,11 +79,9 @@ class ICollectionResolver {
   virtual absl::StatusOr<VectorSpace> GetVectorSpace(const std::string& name) = 0;
 
   // Create a new collection, returning its ID
-  virtual absl::StatusOr<core::CollectionId> CreateCollection(const std::string& name,
-                                                              core::Dimension dimension,
-                                                              core::MetricType metric_type,
-                                                              core::IndexType index_type,
-                                                              size_t num_shards = 1) = 0;
+  virtual absl::StatusOr<core::CollectionId> CreateCollection(
+      const std::string& name, core::Dimension dimension, core::MetricType metric_type,
+      core::IndexType index_type, size_t num_shards = 1, size_t replication_factor = 1) = 0;
 
   // Drop a collection by name
   virtual absl::Status DropCollection(const std::string& name) = 0;

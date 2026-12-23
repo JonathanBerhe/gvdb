@@ -40,6 +40,7 @@ client.create_collection(
     index_type="hnsw",        # "flat" | "hnsw" | "ivf_flat" | "ivf_pq"
                               # | "ivf_sq" | "turboquant" | "ivf_turboquant" | "auto"
     num_shards=0,             # 0 = server default, at most 1000
+    replication_factor=0,     # copies of each shard, 0 = server default (1)
 )
 # returns the new collection_id (int)
 
@@ -50,6 +51,8 @@ client.drop_collection("my_collection")
 A collection name has 1 to 255 characters: ASCII letters, digits, `_` and `-`. The server refuses another name with `INVALID_ARGUMENT`. It also refuses `"ivf_pq"` with a dimension that is not a multiple of 8.
 
 On a cluster, `vector_count` comes from the heartbeats of the data nodes, so it can be 2 seconds old.
+
+`replication_factor` can be at most the number of data nodes. A single node takes only 1. See [Replication and fault tolerance](../getting-started/distributed-cluster.md#replication-and-fault-tolerance).
 
 In a cluster, a create or a drop fails when a data node does not answer. A failed create leaves no collection. After a failed drop, the collection stays in the list without a part of its vectors, and you can drop it again.
 

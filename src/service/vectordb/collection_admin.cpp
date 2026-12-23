@@ -3,6 +3,8 @@
 
 #include "service/vectordb/collection_admin.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <utility>
 
 #include "absl/strings/str_cat.h"
@@ -55,9 +57,9 @@ grpc::Status CollectionAdmin::CreateCollection(const proto::CreateCollectionRequ
         absl::StrCat("num_shards is ", num_shards, ", but a collection has at most ",
                      core::kMaxShardsPerCollection, " shards"));
   }
-  auto collection_id_result =
-      resolver_.CreateCollection(request.collection_name(), request.dimension(), *metric_result,
-                                 *index_type_result, num_shards);
+  auto collection_id_result = resolver_.CreateCollection(
+      request.collection_name(), request.dimension(), *metric_result, *index_type_result,
+      num_shards, std::max<size_t>(request.replication_factor(), 1));
 
   if (!collection_id_result.ok()) {
     return rpc::ToGrpcStatus(collection_id_result.status());

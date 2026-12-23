@@ -310,3 +310,20 @@ class TestToProtoMetadata:
         assert meta.fields["b"].bool_value is True
         assert meta.fields["f32"].double_value == pytest.approx(2.5)
         assert "arr" not in meta.fields
+
+
+class TestCreateCollection:
+    def test_sends_the_shards_and_the_copies(self):
+        with patch("gvdb.client.grpc.insecure_channel"):
+            client = GVDBClient("localhost:50051")
+        client._stub = MagicMock()
+        client.create_collection("docs", dimension=4)
+        client.create_collection(
+            "docs", dimension=4, num_shards=3, replication_factor=2
+        )
+        default, chosen = (
+            call.args[0] for call in client._stub.CreateCollection.call_args_list
+        )
+        # The server replaces 0 with its default.
+        assert (default.num_shards, default.replication_factor) == (0, 0)
+        assert (chosen.num_shards, chosen.replication_factor) == (3, 2)

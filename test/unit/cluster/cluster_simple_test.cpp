@@ -908,6 +908,19 @@ class CollectionSegmentsTest {
         .status();
   }
 
+  // A collection of one shard, and the health check that makes its replica.
+  void CreateReplicated(const std::string& name) {
+    REQUIRE(Create(name, 2).ok());
+    coordinator_->RunHealthCheckCycle();
+    REQUIRE_EQ(ReplicasOf(0), 1);
+  }
+
+  size_t ReplicasOf(uint16_t shard) const {
+    return shard_manager_->GetReplicaNodes(core::MakeShardId(shard)).value().size();
+  }
+
+  MockClient& NodeOf(core::NodeId id) { return nodes_.at(core::ToUInt32(id) - 1); }
+
   // The segment ids on both nodes together.
   size_t StoredSegments() const { return nodes_[0].stored->size() + nodes_[1].stored->size(); }
 
@@ -982,7 +995,7 @@ TEST_CASE_FIXTURE(CollectionSegmentsTest, "A drop fails when a data node cannot 
 
 TEST_CASE_FIXTURE(CollectionSegmentsTest, "A drop deletes rotated segments and replicas") {
   REQUIRE(Create("other").ok());
-  REQUIRE(Create("dropped", 2).ok());
+  CreateReplicated("dropped");
   auto metadata = coordinator_->GetCollectionMetadata("dropped");
   REQUIRE(metadata.ok());
   const uint32_t id = core::ToUInt32(metadata->collection_id);
@@ -994,6 +1007,82 @@ TEST_CASE_FIXTURE(CollectionSegmentsTest, "A drop deletes rotated segments and r
   INFO(status.message());
   CHECK(status.ok());
   CHECK_EQ(StoredSegments(), 1);  // the segment of the other collection
+  // It needs no replica, and nothing repairs one that it does not need.
+  CHECK_EQ(ReplicasOf(0), 0);
+  CHECK_NE(PrimaryOf(0), core::kInvalidNodeId);
+}
+
+TEST_CASE_FIXTURE(CollectionSegmentsTest, "A node becomes a replica when it has the whole shard") {
+  // It uses the same shard, so the replica needs its data too.
+  REQUIRE(Create("single").ok());
+  REQUIRE(Create("double", 2).ok());
+  auto& primary = NodeOf(PrimaryOf(0));
+  auto& other = nodes_.at(&primary == nodes_.data() ? 1 : 0);
+  CHECK_EQ(ReplicasOf(0), 0);
+  CHECK(other.stored->empty());
+
+  std::vector<uint64_t> expected;
+  for (const auto& [segment, collection] : *primary.stored) expected.push_back(segment);
+  REQUIRE_EQ(expected.size(), 2);
+  *other.replicate_status = down_;
+  coordinator_->RunHealthCheckCycle();
+  CHECK_EQ(ReplicasOf(0), 0);
+
+  *other.replicate_status = grpc::Status::OK;
+  primary.sent->clear();
+  SUBCASE("with all the collections of the shard") {}
+  SUBCASE("also with one that comes during the copy") {
+    *other.on_replicate = [&] {
+      if (expected.size() > 2) return;
+      REQUIRE(Create("late").ok());
+      expected.push_back(primary.stored->rbegin()->first);
+    };
+  }
+  coordinator_->RunHealthCheckCycle();
+  CHECK_EQ(ReplicasOf(0), 1);
+  CHECK_EQ(*primary.sent, expected);
+}
+
+TEST_CASE_FIXTURE(CollectionSegmentsTest, "A new collection has its segments on every replica") {
+  CreateReplicated("first");
+  auto& primary = NodeOf(PrimaryOf(0));
+  auto& replica = nodes_.at(&primary == nodes_.data() ? 1 : 0);
+  size_t replication_factor = 1;
+  SUBCASE("without replicas of its own") {}
+  SUBCASE("with replicas") { replication_factor = 2; }
+  REQUIRE(Create("second", replication_factor).ok());
+  // The replica has no other segment, because a mock does not list its copies.
+  CHECK_EQ(replica.stored->size(), 1);
+  CHECK(primary.stored->contains(replica.stored->begin()->first));
+
+  // A replica without the segment has no place for the writes after a failover.
+  *replica.create_status = down_;
+  CHECK(absl::IsUnavailable(Create("third", replication_factor)));
+  CHECK_FALSE(coordinator_->GetCollectionMetadata("third").ok());
+  CHECK_EQ(primary.stored->size(), 2);
+}
+
+TEST_CASE_FIXTURE(CollectionSegmentsTest, "The copies of a shard do not stop the other checks") {
+  coordinator_ = std::make_unique<Coordinator>(
+      shard_manager_, node_registry_,
+      CoordinatorOptions{.client_factory = factory_, .document = document_, .repair_time = {}});
+  group_.Elect(document_);
+  REQUIRE(Create("docs", 2, 4).ok());
+  // The node that gets the copies of the shards 0 and 2.
+  auto& busy = NodeOf(PrimaryOf(1));
+  *busy.replicate_status = down_;
+  const auto replicas = [this] {
+    return std::vector<size_t>{ReplicasOf(0), ReplicasOf(1), ReplicasOf(2), ReplicasOf(3)};
+  };
+  const std::vector<std::vector<size_t>> expected = {
+      {0, 0, 0, 0}, {0, 1, 0, 0}, {0, 1, 0, 0}, {0, 1, 0, 1}};
+  for (const auto& after_pass : expected) {
+    coordinator_->RunHealthCheckCycle();
+    CHECK_EQ(replicas(), after_pass);
+  }
+  *busy.replicate_status = grpc::Status::OK;
+  for (int i = 0; i < 2; ++i) coordinator_->RunHealthCheckCycle();
+  CHECK_EQ(replicas(), std::vector<size_t>{1, 1, 1, 1});
 }
 
 TEST_CASE_FIXTURE(CollectionSegmentsTest, "Two collections can have replicas") {
@@ -1005,7 +1094,7 @@ TEST_CASE_FIXTURE(CollectionSegmentsTest, "Two collections can have replicas") {
 
 TEST_CASE_FIXTURE(CollectionSegmentsTest, "Collections share the shards of the cluster") {
   // Shard 0 of each collection is shard 0 of the cluster.
-  REQUIRE(Create("first", 2).ok());
+  CreateReplicated("first");
   // A failover swaps the primary and the replica of shard 0.
   const auto shard = core::MakeShardId(0);
   const auto old_primary = PrimaryOf(0);
@@ -1045,12 +1134,13 @@ TEST_CASE_FIXTURE(CollectionSegmentsTest, "Collections share the shards of the c
 class PrimarySwapTest : public CollectionSegmentsTest {
  public:
   PrimarySwapTest() {
-    REQUIRE(Create("docs", 2).ok());
+    CreateReplicated("docs");
     old_id_ = PrimaryOf(0);
     old_ = &nodes_[core::ToUInt32(old_id_) - 1];
     new_ = &nodes_[2 - core::ToUInt32(old_id_)];
     // The new primary needs a copy of the segment.
     new_->stored->clear();
+    new_->copies->clear();
     old_->promoted_terms->clear();
     REQUIRE_FALSE(old_->stored->empty());
   }
@@ -1085,8 +1175,7 @@ TEST_CASE_FIXTURE(PrimarySwapTest, "A swap takes a collection that comes during 
 
   const auto metadata = coordinator_->GetCollectionMetadata("late");
   REQUIRE(metadata.ok());
-  CHECK(std::ranges::contains(*old_->sent,
-                              core::ToUInt64(core::ShardSegmentId(metadata->collection_id, 0))));
+  CHECK(new_->stored->contains(core::ToUInt64(core::ShardSegmentId(metadata->collection_id, 0))));
 }
 
 TEST_CASE_FIXTURE(PrimarySwapTest, "A swap that fails leaves the shard on its primary") {
@@ -1179,6 +1268,7 @@ class LostNodeTest {
                 ->CreateCollection("docs", 4, core::MetricType::L2, core::IndexType::FLAT,
                                    /*replication_factor=*/2)
                 .ok());
+    Pass();
     primary_ = Primary();
     REQUIRE_EQ(Replicas().size(), 1);
     replica_ = Replicas()[0];
@@ -1476,6 +1566,10 @@ TEST_CASE_FIXTURE(LostNodeTest, "A segment that can be the only good copy stays"
 }
 
 TEST_CASE_FIXTURE(LostNodeTest, "A leftover segment stays while the shard misses a replica") {
+  // It asks for no replica, but the next replica of the shard needs it too.
+  REQUIRE(
+      coordinator_->CreateCollection("single", 4, core::MetricType::L2, core::IndexType::FLAT, 1)
+          .ok());
   down_ = {primary_, third_};
   Pass();
   REQUIRE_EQ(Primary(), replica_);
@@ -1483,7 +1577,7 @@ TEST_CASE_FIXTURE(LostNodeTest, "A leftover segment stays while the shard misses
   down_ = {third_};
   SendHeartbeats();
   coordinator_->DeleteLeftoverSegments();
-  CHECK_EQ(Stored(primary_).size(), 1);
+  CHECK_EQ(Stored(primary_).size(), 2);
 
   // The node becomes the replica again and needs no copy.
   Pass();
@@ -1745,12 +1839,13 @@ TEST_CASE_FIXTURE(DrainTest, "A node that drains gives its shards to the other n
 }
 
 TEST_CASE_FIXTURE(DrainTest, "A data node drains by request and goes on after it") {
-  Create("double", 2, 4);
+  Create("double", 2, 8);
   // It uses the same shards and needs no replica.
   Create("last", 1, 4);
   // A mock does not list the copies that it gets, so each one has them before.
   for (const uint32_t id : {2U, 3U}) Mock(id).stored->insert_range(*Mock(1).stored);
   Mock(3).stored->insert_range(*Mock(2).stored);
+  coordinator_->RunHealthCheckCycle();
   const auto node = core::MakeNodeId(1);
   auto health = coordinator_->GetShardHealth();
   CHECK_EQ(health.total, 8);
@@ -1773,6 +1868,7 @@ TEST_CASE_FIXTURE(DrainTest, "A data node drains by request and goes on after it
   CHECK_EQ(coordinator_->GetShardHealth().healthy, 8);
   CHECK(shard_manager_->GetShardsForNode(node).empty());
   Create("later", 2, 16);
+  coordinator_->RunHealthCheckCycle();
   CHECK(shard_manager_->GetShardsForNode(node).empty());
   CHECK_EQ(coordinator_->GetShardHealth().total, 16);
 
@@ -1780,6 +1876,34 @@ TEST_CASE_FIXTURE(DrainTest, "A data node drains by request and goes on after it
   CHECK_EQ(coordinator_->GetShardHealth().healthy, 16);
   CHECK_GT(coordinator_->RebalanceShards().moves, 0);
   CHECK_FALSE(shard_manager_->GetShardsForNode(node).empty());
+}
+
+TEST_CASE_FIXTURE(DrainTest, "A shard moves with a collection that comes during the pause") {
+  StartToDrain(1);
+  bool created = false;
+  *Mock(1).on_pause = [&] {
+    if (!created) Create("late", 1, 8);
+    created = true;
+  };
+  coordinator_->MoveShardsOffDrainingNodes();
+  REQUIRE(created);
+  CHECK_EQ(Primaries(), std::vector<size_t>{0, 4, 4});
+  for (const auto& shard : shard_manager_->GetShardsForNode(core::MakeNodeId(3))) {
+    const auto segment = core::ToUInt64(
+        core::ShardSegmentId(core::MakeCollectionId(2), core::ToUInt16(shard.shard_id)));
+    CHECK(std::ranges::contains(*Mock(1).sent, segment));
+  }
+}
+
+TEST_CASE_FIXTURE(DrainTest, "The replicas spread over the data nodes") {
+  Create("double", 2, 8);
+  coordinator_->RunHealthCheckCycle();
+  std::vector<size_t> shards;
+  for (uint32_t id = 1; id <= 3; ++id) {
+    shards.push_back(shard_manager_->GetShardsForNode(core::MakeNodeId(id)).size());
+  }
+  std::ranges::sort(shards);
+  CHECK_EQ(shards, std::vector<size_t>{5, 5, 6});
 }
 
 TEST_CASE_FIXTURE(DrainTest, "The shards of the last data node stay there") {
@@ -1890,9 +2014,10 @@ TEST_CASE_FIXTURE(ReplicaMoveTest, "A rebalance gives the replica of a shard to 
   CHECK(result.status.ok());
   CHECK_EQ(result.moves, 1);
   CHECK_EQ(Replicas(), std::vector<core::NodeId>{node3_});
-  // The primary sends the data. A collection without replicas stays there.
-  CHECK_EQ(Mock(3).copies->size(), 2);
-  CHECK_EQ(Mock(2).sent->size(), 2);
+  // The primary sends all collections of the shard, also the one that asks for
+  // no replicas.
+  CHECK_EQ(Mock(3).copies->size(), 3);
+  CHECK_EQ(Mock(2).sent->size(), 3);
   CHECK(Mock(1).sent->empty());
 
   // A search that got its route before the move still reads node 1.

@@ -531,11 +531,9 @@ class ShardedProxyTest : public ProxyIntegrationTest {
   static constexpr uint32_t kShards = 4;
   static constexpr uint64_t kVectors = 40;
 
-  explicit ShardedProxyTest(size_t replication_factor = 1) : ProxyIntegrationTest(2) {
-    // A client cannot set the replication factor.
-    const auto created = coordinator_->CreateCollection(
-        "sharded", 4, core::MetricType::L2, core::IndexType::FLAT, replication_factor, kShards);
-    INFO(created.status().message());
+  explicit ShardedProxyTest(uint32_t replication_factor = 1) : ProxyIntegrationTest(2) {
+    const auto created = Create("sharded", replication_factor);
+    INFO(created.error_message());
     REQUIRE(created.ok());
     // Each node has some of the shards, so no node has every vector.
     for (const auto& node : data_nodes_) {
@@ -553,6 +551,19 @@ class ShardedProxyTest : public ProxyIntegrationTest {
     INFO(status.error_message());
     REQUIRE(status.ok());
     REQUIRE_EQ(inserted.inserted_count(), kVectors);
+  }
+
+  grpc::Status Create(const std::string& name, uint32_t replication_factor) {
+    proto::CreateCollectionRequest request;
+    request.set_collection_name(name);
+    request.set_dimension(4);
+    request.set_metric(proto::CreateCollectionRequest::L2);
+    request.set_index_type(proto::CreateCollectionRequest::FLAT);
+    request.set_num_shards(kShards);
+    request.set_replication_factor(replication_factor);
+    proto::CreateCollectionResponse response;
+    grpc::ClientContext context;
+    return client_->CreateCollection(&context, request, &response);
   }
 
   template <typename Request>
@@ -630,7 +641,7 @@ class ShardedProxyTest : public ProxyIntegrationTest {
 class ReplicatedProxyTest : public ShardedProxyTest {
  public:
   ReplicatedProxyTest() : ShardedProxyTest(2) {
-    coordinator_->RunConsistencyCheck();
+    coordinator_->RunHealthCheckCycle();
     for (const auto& node : data_nodes_) {
       REQUIRE_EQ(node->segment_store->ListSegments().size(), kShards);
     }
@@ -672,6 +683,19 @@ TEST_CASE_FIXTURE(ShardedProxyTest, "A list pages through every shard") {
   CHECK_EQ(after.vectors_size(), 0);
   CHECK_EQ(after.total_count(), kVectors);
   CHECK_FALSE(after.has_more());
+}
+
+TEST_CASE_FIXTURE(ShardedProxyTest, "A client chooses how many nodes have each shard") {
+  const auto refused = Create("three", 3);
+  CHECK_EQ(refused.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+  CHECK_EQ(refused.error_message(),
+           "Not enough data nodes for replication factor 3 (have 2 nodes)");
+  for (const uint32_t replication_factor : {0U, 1U, 2U}) {
+    const auto name = "copies" + std::to_string(replication_factor);
+    REQUIRE(Create(name, replication_factor).ok());
+    CHECK_EQ(coordinator_->GetCollectionMetadata(name)->replication_factor,
+             std::max(replication_factor, 1U));
+  }
 }
 
 TEST_CASE_FIXTURE(ShardedProxyTest, "A range search finds the vectors of every shard") {

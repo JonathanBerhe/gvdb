@@ -3,6 +3,7 @@
 
 #include "cluster/coordinator/registry.h"
 
+#include <algorithm>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -42,6 +43,18 @@ std::string IdArray(const Ids& ids) {
 }
 
 }  // namespace
+
+std::map<core::ShardId, size_t> CopiesOfShards(
+    const std::map<core::CollectionId, meta::CollectionMetadata>& collections) {
+  std::map<core::ShardId, size_t> copies;
+  for (const auto& [id, metadata] : collections) {
+    for (const auto& shard_id : metadata.shard_ids) {
+      auto& wanted = copies[shard_id];
+      wanted = std::max(wanted, metadata.replication_factor);
+    }
+  }
+  return copies;
+}
 
 std::string ToJson(const Registry& registry) {
   std::ostringstream ss;

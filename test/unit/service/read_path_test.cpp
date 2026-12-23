@@ -433,9 +433,10 @@ class ShardTargetResolver final : public service::ICollectionResolver {
   absl::StatusOr<core::CollectionId> CreateCollection(const std::string& name,
                                                       core::Dimension dimension,
                                                       core::MetricType metric_type,
-                                                      core::IndexType index_type,
-                                                      size_t num_shards) override {
-    return local_->CreateCollection(name, dimension, metric_type, index_type, num_shards);
+                                                      core::IndexType index_type, size_t num_shards,
+                                                      size_t replication_factor) override {
+    return local_->CreateCollection(name, dimension, metric_type, index_type, num_shards,
+                                    replication_factor);
   }
   absl::Status DropCollection(const std::string& name) override {
     return local_->DropCollection(name);
@@ -490,7 +491,8 @@ struct NoLocalSegmentFixture {
     resolver_ = std::make_unique<ShardTargetResolver>(service::MakeLocalResolver(segment_store_),
                                                       data_node_server_.address());
     REQUIRE(
-        resolver_->CreateCollection("c", kDimension, core::MetricType::L2, core::IndexType::FLAT, 1)
+        resolver_
+            ->CreateCollection("c", kDimension, core::MetricType::L2, core::IndexType::FLAT, 1, 1)
             .ok());
     auto segments = resolver_->GetSegmentIds("c");
     REQUIRE(segments.ok());

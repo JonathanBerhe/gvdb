@@ -284,13 +284,15 @@ class VectorDBServiceTest {
 
   grpc::Status CreateCollection(
       const std::string& name, uint32_t dimension,
-      proto::CreateCollectionRequest::MetricType metric = proto::CreateCollectionRequest::L2) {
+      proto::CreateCollectionRequest::MetricType metric = proto::CreateCollectionRequest::L2,
+      uint32_t replication_factor = 0) {
     grpc::ServerContext context;
     proto::CreateCollectionRequest request;
     request.set_collection_name(name);
     request.set_dimension(dimension);
     request.set_metric(metric);
     request.set_index_type(proto::CreateCollectionRequest::FLAT);
+    request.set_replication_factor(replication_factor);
     proto::CreateCollectionResponse response;
     return service_->CreateCollection(&context, &request, &response);
   }
@@ -371,6 +373,16 @@ TEST_CASE_FIXTURE(VectorDBServiceTest, "HealthCheck") {
   CHECK(status.ok());
   CHECK_EQ(response.status(), proto::HealthCheckResponse::SERVING);
   CHECK_FALSE(response.message().empty());
+}
+
+TEST_CASE_FIXTURE(VectorDBServiceTest, "A single node has one copy of a collection") {
+  const auto l2 = proto::CreateCollectionRequest::L2;
+  const auto refused = CreateCollection("two", 4, l2, /*replication_factor=*/2);
+  CHECK_EQ(refused.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+  CHECK_EQ(
+      refused.error_message(),
+      "Not enough data nodes for replication factor 2 (a single node has one copy of the data)");
+  CHECK(CreateCollection("two", 4, l2, /*replication_factor=*/1).ok());
 }
 
 TEST_CASE_FIXTURE(VectorDBServiceTest, "InsertAndSearch") {

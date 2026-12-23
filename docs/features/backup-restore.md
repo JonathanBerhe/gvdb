@@ -192,6 +192,10 @@ collection.
 - **A long write can stop a backup.** If a write to the shard still runs
   after 20 seconds, the backup fails and writes continue. Start the backup
   again.
+- **A restore needs enough data nodes.** The new collection has the
+  replication factor of the backup. If the cluster has fewer data nodes
+  that are ready, the restore fails with `FAILED_PRECONDITION`. It then
+  keeps an existing collection, also with `overwrite`.
 - **Crash-safety across coordinator restart is best-effort.** The
   multi-shard job state lives in the memory of the leading coordinator; if
   it stops, or if another coordinator becomes the leader mid-backup, the
