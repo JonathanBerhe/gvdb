@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <numbers>
 #include <ranges>
@@ -1413,6 +1414,52 @@ TEST_CASE_FIXTURE(StorageTest, "A load reads the saved index and builds only a m
     CHECK(segment->GetState() == core::SegmentState::SEALED);
     CHECK_EQ(segment->GetVectorCount(), 19);
   }
+}
+
+TEST_CASE_FIXTURE(StorageTest, "A flush does not stop inserts, and a drop waits for it") {
+  constexpr auto kLimit = std::chrono::seconds(5);
+  const auto id = core::ShardSegmentId(collection_id_, 0);
+  auto owned =
+      std::make_unique<test::WaitingIndex>(dimension_, metric_, test::WaitingIndex::Step::kWrite);
+  auto* index = owned.get();
+  bool drop = false;
+  SUBCASE("a drop") { drop = true; }
+  SUBCASE("a new copy") {}
+  {
+    storage::SegmentManager store(test_dir_, index_factory_.get());
+    REQUIRE(store
+                .CreateSegmentWithId(id, collection_id_, dimension_, metric_,
+                                     core::IndexType::TURBOQUANT)
+                .ok());
+    REQUIRE(store.WriteVectors(id, CreateTestVectors(4), test::SequentialIds(4)).ok());
+    REQUIRE(store.GetSegment(id).value()->Seal(std::move(owned)).ok());
+    auto copy = std::make_unique<storage::Segment>(id, collection_id_, dimension_, metric_);
+    REQUIRE(copy->AddVectors(CreateTestVectors(2), test::SequentialIds(2)).ok());
+
+    auto flush = std::async(std::launch::async, [&] { return store.FlushSegment(id); });
+    index->started.wait();
+    auto insert = std::async(std::launch::async, [&] {
+      const auto segment = store.GetWritableSegment(collection_id_, 0, 0);
+      return segment != nullptr && segment->GetId() != id;
+    });
+    CHECK_EQ(insert.wait_for(kLimit), std::future_status::ready);
+    auto change = std::async(std::launch::async, [&] {
+      return drop ? store.DropSegment(id, true)
+                  : store.ReplaceSegment(std::move(copy), [] { return absl::OkStatus(); });
+    });
+    CHECK_EQ(change.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+    index->go_on.count_down();
+    CHECK(flush.get().ok());
+    CHECK(insert.get());
+    CHECK(change.get().ok());
+  }
+
+  // The files of the flush do not come back.
+  storage::SegmentManager store(test_dir_, index_factory_.get());
+  REQUIRE(store.LoadAllSegments().ok());
+  const auto segment = store.GetSegment(id).value_or(nullptr);
+  CHECK_EQ(segment == nullptr, drop);
+  if (segment != nullptr) CHECK_EQ(segment->GetVectorCount(), 2);
 }
 
 TEST_CASE_FIXTURE(StorageTest, "A sealed segment works without its index") {

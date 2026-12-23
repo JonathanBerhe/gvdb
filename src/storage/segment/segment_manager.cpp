@@ -247,21 +247,21 @@ absl::Status SegmentManager::SealSegment(core::SegmentId id,
 }
 
 absl::Status SegmentManager::FlushSegment(core::SegmentId id) {
-  std::shared_lock lock(mutex_);
-
-  auto it = segments_.find(id);
-  if (it == segments_.end()) {
-    return absl::NotFoundError(absl::StrCat("Segment not found: ", core::ToUInt64(id)));
-  }
+  // The write of a large segment takes time, so it runs without the lock that
+  // the inserts and the searches need.
+  std::shared_lock files_lock(files_mutex_);
+  ASSIGN_OR_RETURN(const auto segment, GetSegment(id));
 
   std::string segment_path = GetSegmentPath(id);
   std::filesystem::create_directories(segment_path);
   RETURN_IF_ERROR(common::SyncDirectory(base_path_));
 
-  return it->second->Flush(base_path_);
+  return segment->Flush(base_path_);
 }
 
 absl::Status SegmentManager::DropSegment(core::SegmentId id, bool delete_files) {
+  // A flush that ends after the drop would bring the files back.
+  std::scoped_lock files_lock(files_mutex_);
   std::unique_lock lock(mutex_);
 
   auto it = segments_.find(id);
@@ -450,7 +450,7 @@ absl::Status SegmentManager::ReplaceSegment(std::unique_ptr<Segment> copy,
 
   // The log of a large segment takes time, so the store writes it without the
   // lock that the searches need.
-  std::scoped_lock install_lock(install_mutex_);
+  std::scoped_lock files_lock(files_mutex_);
   if (auto status = WriteLog(*segment); !status.ok()) {
     DiscardLog(*segment);
     return status;
