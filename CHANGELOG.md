@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.39.1](https://github.com/JonathanBerhe/gvdb/compare/v0.39.0...v0.39.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **operator:** make the documented setup work and keep local backups on a volume ([#346](https://github.com/JonathanBerhe/gvdb/issues/346)) ([1c3730c](https://github.com/JonathanBerhe/gvdb/commit/1c3730c5879cd91d10e3e8d78e89c2dcdf075fcf))
+
 ## [0.39.0](https://github.com/JonathanBerhe/gvdb/compare/v0.38.0...v0.39.0) (2026-12-23)
 
 
