@@ -25,6 +25,7 @@
 #include "service/vectordb/coordinator_service.h"
 #include "service/vectordb/vectordb_service.h"
 #include "storage/segment/segment_manager.h"
+#include "support/shared_document.h"
 #include "support/temp_dir.h"
 
 namespace {
@@ -391,6 +392,34 @@ TEST_CASE_FIXTURE(CoordinatorFixture, "Coordinator mode refuses Insert") {
     CHECK_FALSE(status.ok());
     CHECK_EQ(status.error_code(), grpc::StatusCode::UNIMPLEMENTED);
   }
+}
+
+TEST_CASE_FIXTURE(CoordinatorFixture, "A coordinator that is not the leader refuses its clients") {
+  test::SharedDocument group;
+  coordinator_ = std::make_shared<cluster::Coordinator>(
+      shard_manager_, node_registry_, cluster::CoordinatorOptions{.document = group.AddMember()});
+  service_ = std::make_unique<service::CoordinatorService>(coordinator_, query_executor_);
+
+  const auto call = [&]<typename Request, typename Response>(
+                        grpc::Status (proto::VectorDBService::Service::*method)(
+                            grpc::ServerContext*, const Request*, Response*)) {
+    grpc::ServerContext context;
+    const Request request;
+    Response response;
+    return ((*service_).*method)(&context, &request, &response).error_code();
+  };
+  using Service = proto::VectorDBService::Service;
+  CHECK_EQ(call(&Service::CreateCollection), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(call(&Service::DropCollection), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(call(&Service::ListCollections), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(call(&Service::BackupCollection), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(call(&Service::RestoreCollection), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(call(&Service::GetBackupStatus), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(call(&Service::GetRestoreStatus), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(call(&Service::ListBackups), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(call(&Service::CancelBackup), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(call(&Service::GetStats), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(call(&Service::HealthCheck), grpc::StatusCode::OK);
 }
 
 }  // namespace

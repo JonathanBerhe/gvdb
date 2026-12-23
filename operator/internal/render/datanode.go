@@ -38,7 +38,7 @@ exec /usr/local/bin/gvdb-data-node \
 `,
 		svcName, cluster.Namespace, domain, DataNodeGRPCPort,
 		DataNodeGRPCPort,
-		CoordinatorAddress(cluster),
+		CoordinatorDNSURI(cluster),
 	)
 }
 
@@ -116,9 +116,6 @@ func DataNodeStatefulSet(cluster *gvdbv1alpha1.GVDBCluster, opts Options) *appsv
 // waitForCoordinator is the init container used by data-node, query-node, and
 // proxy pods. Matches the Helm chart init container.
 func waitForCoordinator(cluster *gvdbv1alpha1.GVDBCluster, opts Options) corev1.Container {
-	svcName := WorkloadName(cluster, CoordinatorComponent)
-	host := fmt.Sprintf("%s-0.%s.%s.svc.%s",
-		WorkloadName(cluster, CoordinatorComponent), svcName, cluster.Namespace, ClusterDomain(cluster))
 	return corev1.Container{
 		Name:            "wait-for-coordinator",
 		Image:           ImageRef(cluster, opts),
@@ -129,7 +126,7 @@ until nc -z %s %d; do
   sleep 2
 done
 echo "Coordinator is ready"
-`, host, CoordinatorGRPCPort)},
+`, CoordinatorHost(cluster), CoordinatorGRPCPort)},
 	}
 }
 

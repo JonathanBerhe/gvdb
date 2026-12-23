@@ -270,9 +270,8 @@ struct ProxyServiceTest {
     query_node_server_ = StartServer({mock_query_node_.get()});
     query_node_address_ = query_node_server_->address();
 
-    proxy_service_ =
-        std::make_unique<service::ProxyService>(std::vector<std::string>{coordinator_address_},
-                                                query_node_address_, gvdb::test::ClusterTls());
+    proxy_service_ = std::make_unique<service::ProxyService>(
+        coordinator_address_, query_node_address_, gvdb::test::ClusterTls());
   }
 
   ~ProxyServiceTest() {
@@ -657,24 +656,21 @@ TEST_CASE_FIXTURE(ProxyServiceTest, "NoCoordinatorAvailable") {
   coordinator_server_->Shutdown();
   coordinator_server_.reset();
 
-  // Create new proxy whose coordinator address has nothing listening
-  auto proxy =
-      std::make_unique<service::ProxyService>(std::vector<std::string>{coordinator_address_},
-                                              query_node_address_, gvdb::test::ClusterTls());
+  service::ProxyService proxy(coordinator_address_, query_node_address_, test::ClusterTls());
+  const test::TestGrpcServer server({&proxy});
+  REQUIRE(server.ok());
+  const auto client = proto::VectorDBService::NewStub(server.NewChannel());
 
-  grpc::ServerContext context;
+  // The proxy waits for a coordinator only as long as its client waits. If it
+  // waited longer, the server would not stop.
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(300));
   proto::CreateCollectionRequest request;
   request.set_collection_name("test");
   request.set_dimension(128);
   proto::CreateCollectionResponse response;
-
-  // Should fail because coordinator is unavailable
-  auto status = proxy->CreateCollection(&context, &request, &response);
-
-  // The status might be OK initially due to lazy connection
-  // but the response will indicate failure
-  // Or it might return UNAVAILABLE immediately
-  CHECK((!status.ok() || response.collection_id() == 0));
+  CHECK_EQ(client->CreateCollection(&context, request, &response).error_code(),
+           grpc::StatusCode::DEADLINE_EXCEEDED);
 }
 
 TEST_CASE_FIXTURE(ProxyServiceTest, "NoQueryNodeReturnsUnavailable") {
@@ -683,10 +679,9 @@ TEST_CASE_FIXTURE(ProxyServiceTest, "NoQueryNodeReturnsUnavailable") {
   // query-node URI fails Search cleanly rather than silently fanning out
   // to a random data-node. Users deploying without query-nodes are an
   // unsupported configuration; failure here is the correct surface.
-  auto proxy =
-      std::make_unique<service::ProxyService>(std::vector<std::string>{coordinator_address_},
-                                              std::string{},  // empty URI = no query-node target
-                                              gvdb::test::ClusterTls());
+  auto proxy = std::make_unique<service::ProxyService>(
+      coordinator_address_, std::string{},  // empty URI = no query-node target
+      gvdb::test::ClusterTls());
 
   grpc::ServerContext context;
   proto::SearchRequest request;
@@ -766,9 +761,9 @@ struct ProxyRbacTest : ProxyServiceTest {
                     {"admin-key", "admin", {}}};
     auto rbac_store = auth::RbacStore::Create(config);
     REQUIRE(rbac_store.ok());
-    proxy_service_ = std::make_unique<service::ProxyService>(
-        std::vector<std::string>{coordinator_address_}, query_node_address_,
-        gvdb::test::ClusterTls(), std::move(*rbac_store));
+    proxy_service_ =
+        std::make_unique<service::ProxyService>(coordinator_address_, query_node_address_,
+                                                gvdb::test::ClusterTls(), std::move(*rbac_store));
   }
 
   ~ProxyRbacTest() { auth::AuthContext::Clear(); }

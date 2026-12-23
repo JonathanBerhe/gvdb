@@ -5,7 +5,6 @@
 // Raft group, and fans backups and restores out to the data nodes.
 
 #include <chrono>
-#include <iostream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -26,6 +25,7 @@
 #include "consensus/raft_node.h"
 #include "core/status.h"
 #include "index/index_factory.h"
+#include "server/background_threads.h"
 #include "server/bootstrap.h"
 #include "server/builders.h"
 #include "server/cluster_steps.h"
@@ -47,21 +47,21 @@ struct Args {
   // changes.
   std::string raft_advertise_address;
   std::vector<std::string> raft_peers;
-  // The gRPC addresses of the coordinators, for the startup peer probe and
-  // the self-remove on shutdown. With fewer than two entries the node does
-  // not auto-join and starts from the initial seed.
+  // The gRPC addresses of the coordinators in node id order. The node looks
+  // there for a Raft group that runs, joins it at the start and leaves it at
+  // the shutdown. Without the list, the node only starts a new group or goes on
+  // with its saved one.
   std::vector<std::string> coordinator_grpc_peers;
   std::string data_dir = "/tmp/gvdb/coordinator";
   std::string config_file;
-  bool single_node_mode = true;
 };
 
 absl::Status Run(const Args& args) {
   server::InstallSignalHandlers();
   server::StartLogging(args.data_dir, "coordinator.log");
   common::Logger::Instance().Info("Starting GVDB Coordinator Node");
-  common::Logger::Instance().Info("  Node ID: {}, Mode: {}", args.node_id,
-                                  args.single_node_mode ? "Single-Node" : "Multi-Node");
+  common::Logger::Instance().Info("  Node ID: {}, declared Raft peers: {}", args.node_id,
+                                  args.raft_peers.size());
   const int metrics_port = 9090 + args.node_id;
   server::StartMetricsServer(metrics_port);
 
@@ -84,17 +84,14 @@ absl::Status Run(const Args& args) {
 
   consensus::RaftConfig raft_config;
   raft_config.node_id = args.node_id;
-  raft_config.single_node_mode = args.single_node_mode;
   raft_config.listen_address = args.raft_address;
   raft_config.advertise_address = args.raft_advertise_address;
   raft_config.peers = args.raft_peers;
   raft_config.coordinator_grpc_peers = args.coordinator_grpc_peers;
   raft_config.data_dir = args.data_dir + "/raft";
-  ASSIGN_OR_RETURN(std::unique_ptr<consensus::RaftNode> raft_node,
+  ASSIGN_OR_RETURN(const std::shared_ptr<consensus::RaftNode> raft_node,
                    server::StartRaft(raft_config, internal_tls));
-  if (!args.single_node_mode) {
-    server::WaitForLeaderElection(*raft_node, std::chrono::seconds(60));
-  }
+  server::WaitForLeaderElection(*raft_node, std::chrono::seconds(60));
 
   // The coordinator writes the top-level backup manifest into the bucket
   // where the data nodes upload their shards. Without an object store, only
@@ -114,8 +111,8 @@ absl::Status Run(const Args& args) {
                                                             .node_id = args.node_id,
                                                             .local_segments = false});
 
-  // The registry folder makes the coordinator persist the collection
-  // registry and the shard map.
+  // The Raft group keeps the collection registry and the shard map for all
+  // coordinators.
   auto shard_manager = std::make_shared<cluster::ShardManager>(16, cluster::ShardingStrategy::HASH);
   auto node_registry = std::make_shared<cluster::NodeRegistry>(std::chrono::seconds(30));
   auto coordinator = std::make_shared<cluster::Coordinator>(
@@ -125,22 +122,14 @@ absl::Status Run(const Args& args) {
               std::make_shared<cluster::GrpcInternalServiceClientFactory>(internal_tls),
           .backup_manager = backup.backup,
           .restore_manager = backup.restore,
-          .registry_dir = args.data_dir,
-          // Only the Raft leader detects failures and rebalances.
-          .is_leader = [&raft = *raft_node] { return raft.IsLeader(); }});
-  // Restore the collection registry and the shard map before serving.
-  // Without it, a restart orphans every collection, although the data
-  // nodes keep the segments.
-  if (auto status = coordinator->LoadRegistry(); !status.ok()) {
-    return server::WithPrefix("Failed to load coordinator registry: ", status);
-  }
+          .document = raft_node});
 
-  // Only the Raft leader exports the counts, so a sum over all coordinators
+  // Only the leader exports the counts, so a sum over all coordinators
   // counts each vector once.
   using CollectionCounts = std::vector<common::CollectionGauges::Collection>;
   auto& gauges = common::MetricsRegistry::Instance().Collections();
-  gauges.SetSource([coordinator, &raft = *raft_node]() -> std::optional<CollectionCounts> {
-    if (!raft.IsLeader()) return std::nullopt;
+  gauges.SetSource([coordinator]() -> std::optional<CollectionCounts> {
+    if (!coordinator->CheckLeader().ok()) return std::nullopt;
     CollectionCounts result;
     for (const auto& collection : coordinator->ListCollections()) {
       result.push_back({.name = collection.collection_name, .vectors = collection.total_vectors});
@@ -157,13 +146,10 @@ absl::Status Run(const Args& args) {
       storage::SegmentManager::GrowingSegments::kForget);
   auto query_executor = std::make_shared<compute::QueryExecutor>(*segment_manager);
 
-  // The service shares the Raft node without owning it. raft_node outlives
-  // the service.
-  std::shared_ptr<consensus::RaftNode> raft_ref(raft_node.get(), [](consensus::RaftNode*) {});
   auto internal_service = std::make_unique<service::InternalService>(
       shard_manager, segment_manager, query_executor,
       service::InternalServiceOptions{
-          .node_registry = node_registry, .coordinator = coordinator, .raft_node = raft_ref});
+          .node_registry = node_registry, .coordinator = coordinator, .raft_node = raft_node});
 
   server::InterceptorFactories interceptors;
   server::AddAuditInterceptor(config.logging.audit, interceptors);
@@ -173,48 +159,40 @@ absl::Status Run(const Args& args) {
   auto vectordb_service =
       std::make_unique<service::CoordinatorService>(coordinator, query_executor);
 
+  // For ReportLeadership.
+  grpc::EnableDefaultHealthCheckService(true);
   ASSIGN_OR_RETURN(
       auto grpc_server,
       server::StartGrpcServer(args.bind_address, {internal_service.get(), vectordb_service.get()},
                               internal_tls->ServerCredentials(), std::move(interceptors)));
 
-  server::PrintBanner(
-      "GVDB Coordinator Node",
-      {
-          "Node ID: " + std::to_string(args.node_id),
-          "Mode: " + std::string(args.single_node_mode ? "Single-Node" : "Multi-Node"),
-          "gRPC Services: " + args.bind_address,
-          "Raft Address: " + args.raft_address,
-          "Metrics: http://0.0.0.0:" + std::to_string(metrics_port) + "/metrics",
-          "Role: " + std::string(raft_node->IsLeader() ? "LEADER" : "FOLLOWER"),
-      });
+  server::PrintBanner("GVDB Coordinator Node",
+                      {
+                          "Node ID: " + std::to_string(args.node_id),
+                          "gRPC Services: " + args.bind_address,
+                          "Raft Address: " + args.raft_address,
+                          "Metrics: http://0.0.0.0:" + std::to_string(metrics_port) + "/metrics",
+                          "Role: " + std::string(raft_node->IsLeader() ? "LEADER" : "FOLLOWER"),
+                      });
 
   // Failure detection, drain, auto-rebalance, replication checks and read
   // repair run in the background from here on.
   RETURN_IF_ERROR(coordinator->Start(args.bind_address));
 
-  bool was_leader = raft_node->IsLeader();
-  server::WaitForShutdown([&] {
-    if (args.single_node_mode) return;
-    const bool is_leader = raft_node->IsLeader();
-    if (is_leader != was_leader) {
-      std::cout << ">>> " << (is_leader ? "Became LEADER" : "Lost leadership") << " <<<"
-                << std::endl;
-      was_leader = is_leader;
-    }
-  });
+  server::BackgroundThreads background(server::ShutdownFlag());
+  background.Start(
+      [&] { server::ReportLeadership(*coordinator, *grpc_server, server::ShutdownFlag()); });
+  server::WaitForShutdown();
 
-  // The metrics and the health-check loop read the Raft leadership, so they
-  // stop first.
+  // The metrics and the health-check loop use the registry of the leader, so
+  // they stop first.
+  background.StopAndJoin();
   std::move(remove_source).Invoke();
   (void)coordinator->Shutdown();
 
   // Leave the Raft group before the gRPC server stops, while the leader can
   // still reach this node.
-  if (!args.single_node_mode) {
-    server::RemoveSelfFromRaft(*raft_node, args.node_id, args.coordinator_grpc_peers,
-                               *internal_tls);
-  }
+  server::RemoveSelfFromRaft(*raft_node, args.node_id, args.coordinator_grpc_peers, *internal_tls);
   server::StopServing(*grpc_server);
   (void)raft_node->Shutdown();
   return absl::OkStatus();
@@ -241,24 +219,23 @@ int main(int argc, char** argv) {
   flags.AddValue("--raft-peers", "PEERS",
                  "Comma-separated Raft peers in 'id:host:port' format\n"
                  "(e.g. '1:host1:8300,2:host2:8300,3:host3:8300').\n"
-                 "Passing this flag implies multi-node mode.",
+                 "Without it, this node is a Raft group of one.",
                  [&](const std::string& value) {
                    for (auto& peer : gvdb::server::SplitList(value)) {
                      args.raft_peers.push_back(std::move(peer));
                    }
-                   args.single_node_mode = false;
                  });
   flags.AddList("--coordinator-grpc-peers", "PEERS",
                 "Comma-separated coordinator gRPC endpoints\n"
                 "('host1:50051,host2:50051,host3:50051') used for\n"
-                "the startup peer-probe and self-remove RPC.\n"
+                "joining and leaving a Raft group that runs.\n"
                 "Order must match --raft-peers (node_id=ordinal+1).",
                 &args.coordinator_grpc_peers, "GVDB_COORDINATOR_GRPC_PEERS");
   flags.AddString("--data-dir", "PATH", "Data directory (default: /tmp/gvdb/coordinator)",
                   &args.data_dir, "GVDB_DATA_DIR");
   flags.AddString("--config", "FILE", "YAML configuration file", &args.config_file);
-  flags.AddSwitch("--single-node", "Run in single-node mode",
-                  [&] { args.single_node_mode = true; });
+  flags.AddSwitch("--single-node", "Ignore --raft-peers: a Raft group of one",
+                  [&] { args.raft_peers.clear(); });
   if (auto exit_code = flags.Parse(argc, argv)) return *exit_code;
   return gvdb::server::RunMain([&] { return gvdb::Run(args); });
 }

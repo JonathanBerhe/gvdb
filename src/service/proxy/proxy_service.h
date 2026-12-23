@@ -42,7 +42,9 @@ class ProxyService final : public proto::VectorDBService::Service {
   // proxy forwards it; the nodes behind the proxy run without RBAC. Null
   // turns off the role check. The proxy connects to the coordinators, the
   // query nodes and the data nodes with the mutual TLS of `tls`.
-  ProxyService(const std::vector<std::string>& coordinator_addrs, std::string query_node_uri,
+  // `coordinators` is the target of rpc::MakeLeaderChannel. When it is empty,
+  // the calls that need a coordinator fail with UNAVAILABLE.
+  ProxyService(const std::string& coordinators, std::string query_node_uri,
                std::shared_ptr<const rpc::InternalTls> tls,
                std::shared_ptr<auth::RbacStore> rbac_store = nullptr);
 
@@ -147,23 +149,21 @@ class ProxyService final : public proto::VectorDBService::Service {
   RequestGuard guard_;
 
   // Backend targets
-  std::vector<std::string> coordinator_addrs_;
   std::shared_ptr<const rpc::InternalTls> tls_;
   // Single dns:///<headless-svc>:<port> URI (or a bare host:port for
   // single-node / non-K8s deployments). Empty means query-node ops should
   // fail with UNAVAILABLE.
   std::string query_node_uri_;
 
-  // gRPC clients (lazy initialized). The three stubs below are written
-  // exactly once under clients_mutex_, then hot-path reads are lock-free via
-  // acquire loads on the atomic "ready" flags: stubs are thread-safe for
-  // concurrent invocations once constructed (gRPC guarantee).
-  std::mutex clients_mutex_;
-  std::atomic<bool> coordinator_client_ready_{false};
-  std::atomic<bool> coordinator_internal_client_ready_{false};
-  std::atomic<bool> query_node_client_ready_{false};
+  // The clients of the leader of the coordinators. Null without coordinators.
   std::unique_ptr<proto::VectorDBService::Stub> coordinator_client_;
   std::unique_ptr<proto::internal::InternalService::Stub> coordinator_internal_client_;
+
+  // The query-node stub is written once under clients_mutex_, then hot-path
+  // reads are lock-free via an acquire load on the "ready" flag: stubs are
+  // thread-safe for concurrent invocations once constructed (gRPC guarantee).
+  std::mutex clients_mutex_;
+  std::atomic<bool> query_node_client_ready_{false};
   // Single round_robin channel for the query-node headless service: gRPC
   // handles fan-out across all resolved A records.
   std::unique_ptr<proto::VectorDBService::Stub> query_node_client_;
@@ -173,8 +173,6 @@ class ProxyService final : public proto::VectorDBService::Service {
   std::map<std::string, std::unique_ptr<proto::VectorDBService::Stub>> data_client_by_addr_;
 
   // Helper methods
-  proto::VectorDBService::Stub* GetCoordinatorClient();
-  proto::internal::InternalService::Stub* GetCoordinatorInternalClient();
   proto::VectorDBService::Stub* GetQueryNodeClient();
   // Writes the vectors of `request` to the primaries in `routes`, and sets
   // `inserted` to their number.

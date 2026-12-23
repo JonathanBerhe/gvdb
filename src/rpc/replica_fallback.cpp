@@ -13,6 +13,7 @@
 #include "common/metrics.h"
 #include "core/status.h"
 #include "rpc/collection_id_header.h"
+#include "rpc/leader_channel.h"
 #include "rpc/primary_term_header.h"
 #include "rpc/shard_index_header.h"
 
@@ -151,9 +152,9 @@ grpc::Status QueryRoutes(proto::internal::InternalService::Stub* internal_client
   proto::internal::RouteQueryRequest request;
   request.set_collection_name(collection_name);
   request.set_prefer_routable_replica(prefer_routable_replica);
-  grpc::ClientContext context;
-  context.set_deadline(std::chrono::system_clock::now() + kRouteQueryRpcDeadline);
-  if (auto status = internal_client->RouteQuery(&context, request, routes); !status.ok()) {
+  if (auto status = LookUpAtLeader(
+          *internal_client, &proto::internal::InternalService::Stub::RouteQuery, request, routes);
+      !status.ok()) {
     common::Logger::Instance().Warn("RouteQuery for collection '{}' failed: {}", collection_name,
                                     status.error_message());
     return status;

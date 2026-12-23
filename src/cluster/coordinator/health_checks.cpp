@@ -13,6 +13,7 @@
 #include "cluster/coordinator/coordinator.h"
 #include "common/logger.h"
 #include "common/metrics.h"
+#include "core/status.h"
 
 namespace gvdb::cluster {
 
@@ -39,7 +40,7 @@ void Coordinator::StopHealthCheckLoop() {
 void Coordinator::HealthCheckLoop() {
   while (running_.load(std::memory_order_acquire)) {
     // Only the Raft leader acts. A follower waits for the next interval.
-    if (IsLeader()) RunHealthCheckCycle();
+    if (CheckLeader().ok()) RunHealthCheckCycle();
 
     for (auto slept = std::chrono::milliseconds{0};
          slept < health_check_interval_ && running_.load(std::memory_order_acquire);
@@ -50,6 +51,8 @@ void Coordinator::HealthCheckLoop() {
 }
 
 void Coordinator::RunHealthCheckCycle() {
+  ShareNodeAddresses();
+
   // Check draining nodes BEFORE failure detection: a cleanly draining node
   // that finishes migration has no shards any more; if we ran failure
   // detection first, a draining node whose heartbeat had just timed out
@@ -131,7 +134,9 @@ void Coordinator::HandleDrainingNode(core::NodeId draining_node_id) {
     } else {
       // Case 2: draining node is a REPLICA. Primary still serves this
       // shard, so we can drop the replica immediately.
-      auto status = shard_manager_->RemoveReplica(shard_info.shard_id, draining_node_id);
+      const auto status = ChangeShards([&](ShardManager& shard_map) {
+        return shard_map.RemoveReplica(shard_info.shard_id, draining_node_id);
+      });
       if (status.ok()) {
         common::Logger::Instance().Info("Drain: removed draining node {} as replica of shard {}",
                                         core::ToUInt32(draining_node_id),
@@ -148,7 +153,6 @@ void Coordinator::HandleDrainingNode(core::NodeId draining_node_id) {
 
 void Coordinator::CheckReplication() {
   if (!client_factory_) return;
-  bool assignments_changed = false;
 
   for (const auto& shard : ReplicatedShards()) {
     auto primary_result = shard_manager_->GetPrimaryNode(shard.shard_id);
@@ -179,13 +183,19 @@ void Coordinator::CheckReplication() {
                                        core::ToUInt32(node->node_id), copied.status().message());
       continue;
     }
-    (void)shard_manager_->AddReplica(shard.shard_id, node->node_id);
-    assignments_changed = true;
+    const auto added = ChangeShards([&](ShardManager& shard_map) {
+      return shard_map.AddReplica(shard.shard_id, node->node_id);
+    });
+    if (!added.ok()) {
+      common::Logger::Instance().Error("Node {} is no replica of shard {}: {}",
+                                       core::ToUInt32(node->node_id),
+                                       core::ToUInt16(shard.shard_id), added.message());
+      continue;
+    }
     common::Logger::Instance().Info("Auto-replicated shard {} of collection {} to node {}",
                                     shard.shard_index, core::ToUInt32(shard.collection_id),
                                     core::ToUInt32(node->node_id));
   }
-  if (assignments_changed) PersistRegistry();
 }
 
 void Coordinator::DetectFailedNodes() {
@@ -205,15 +215,14 @@ void Coordinator::DetectFailedNodes() {
 
 void Coordinator::HandleFailedNode(core::NodeId failed_node_id, bool report) {
   size_t shards_without_primary = 0;
-  bool replicas_changed = false;
+  std::vector<core::ShardId> lost_replicas;
   for (const auto& shard : shard_manager_->GetShardsForNode(failed_node_id)) {
     if (shard.primary_node != failed_node_id) {
       // The primary makes a new replica on another node (CheckReplication). If
       // the primary is down too, this node can have the only other copy, and
       // it becomes the primary when it comes back first.
-      if (node_registry_->IsNodeHealthy(core::ToUInt32(shard.primary_node)) &&
-          shard_manager_->RemoveReplica(shard.shard_id, failed_node_id).ok()) {
-        replicas_changed = true;
+      if (node_registry_->IsNodeHealthy(core::ToUInt32(shard.primary_node))) {
+        lost_replicas.push_back(shard.shard_id);
       }
       continue;
     }
@@ -246,8 +255,17 @@ void Coordinator::HandleFailedNode(core::NodeId failed_node_id, bool report) {
         core::ToUInt32(failed_node_id), shards_without_primary);
   }
 
-  // TransferPrimary saves its own changes.
-  if (replicas_changed) PersistRegistry();
+  if (lost_replicas.empty()) return;
+  const auto removed = ChangeShards([&](ShardManager& shard_map) {
+    for (const auto shard_id : lost_replicas) {
+      RETURN_IF_ERROR(shard_map.RemoveReplica(shard_id, failed_node_id));
+    }
+    return absl::OkStatus();
+  });
+  if (!removed.ok()) {
+    common::Logger::Instance().Warn("Node {} failed and stays in the shard map: {}",
+                                    core::ToUInt32(failed_node_id), removed.message());
+  }
 }
 
 }  // namespace gvdb::cluster

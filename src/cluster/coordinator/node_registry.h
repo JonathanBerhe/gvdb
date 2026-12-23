@@ -8,7 +8,9 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
 #include <unordered_map>
+#include <vector>
 #include "internal.pb.h"
 
 namespace gvdb::cluster {
@@ -67,9 +69,14 @@ class NodeRegistry {
   void UpdateNode(const proto::internal::NodeInfo& node_info);
 
   // Makes DetectFailedNodes report the node if it sends no heartbeat within
-  // `time`. Nothing else in the registry shows the node before its first
-  // heartbeat. No effect on a node that is registered.
-  void ExpectNode(uint32_t node_id, std::chrono::milliseconds time);
+  // `time`. Before its next heartbeat, only AddressOf knows the node too. No
+  // effect on a node that is healthy. An older heartbeat does not count: a
+  // coordinator that was not the leader can miss heartbeats.
+  void ExpectNode(uint32_t node_id, const std::string& address, std::chrono::milliseconds time);
+
+  // The gRPC address of a node with a heartbeat or from ExpectNode. Empty when
+  // the registry does not know it.
+  std::string AddressOf(uint32_t node_id) const;
 
   // Get information about a specific node
   bool GetNode(uint32_t node_id, RegisteredNode* node) const;
@@ -131,7 +138,8 @@ class NodeRegistry {
   std::unordered_map<uint32_t, RegisteredNode> nodes_;
   // The nodes of ExpectNode that sent no heartbeat yet.
   struct ExpectedNode {
-    std::chrono::steady_clock::time_point due;
+    std::string address{};
+    std::chrono::steady_clock::time_point due{};
     uint64_t missed_passes = 0;
   };
   std::unordered_map<uint32_t, ExpectedNode> expected_;

@@ -131,14 +131,15 @@ ReadPath::FanOutTargets ReadPath::RouteFanOut(const std::string& collection_name
   return resolver_.GetShardTargets(collection_name);
 }
 
-const std::vector<ShardTarget>* ReadPath::FansOut(
+absl::StatusOr<const std::vector<ShardTarget>*> ReadPath::FansOut(
     const absl::StatusOr<std::vector<core::SegmentId>>& segment_ids, const FanOutTargets& targets) {
-  if (!targets || !targets->ok() || (*targets)->empty()) return nullptr;
+  if (!targets) return nullptr;
   // A segment that does not load is on this node too.
   if (segment_ids.ok() && !absl::IsNotFound(segment_store_->GetAnySegment(*segment_ids).status())) {
     return nullptr;
   }
-  return &**targets;
+  if (!targets->ok()) return targets->status();
+  return (*targets)->empty() ? nullptr : &**targets;
 }
 
 absl::StatusOr<VectorSpace> ReadPath::CheckQueryVector(const std::string& collection_name,
@@ -190,9 +191,12 @@ grpc::Status ReadPath::Search(const proto::SearchRequest& request,
 
   // Get all segments for this collection
   auto segment_ids_result = resolver_.GetSegmentIds(request.collection_name());
-  if (const auto* shard_targets = FansOut(segment_ids_result, targets)) {
-    return fan_out(*shard_targets);
+  const auto shard_targets = FansOut(segment_ids_result, targets);
+  if (!shard_targets.ok()) {
+    common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), false);
+    return rpc::ToGrpcStatus(shard_targets.status());
   }
+  if (*shard_targets != nullptr) return fan_out(**shard_targets);
   if (!segment_ids_result.ok()) {
     common::MetricsRegistry::Instance().RecordSearch(request.collection_name(), false);
     return rpc::ToGrpcStatus(segment_ids_result.status());
@@ -281,8 +285,10 @@ grpc::Status ReadPath::RangeSearch(const proto::RangeSearchRequest& request,
       request.max_results() > 0 ? request.max_results() : kDefaultRangeResults;
 
   auto segment_ids_result = resolver_.GetSegmentIds(request.collection_name());
-  if (const auto* shard_targets = FansOut(segment_ids_result, targets)) {
-    return RangeSearchDistributed(request, max_results, *shard_targets, response);
+  const auto shard_targets = FansOut(segment_ids_result, targets);
+  if (!shard_targets.ok()) return rpc::ToGrpcStatus(shard_targets.status());
+  if (*shard_targets != nullptr) {
+    return RangeSearchDistributed(request, max_results, **shard_targets, response);
   }
   if (!segment_ids_result.ok()) {
     return rpc::ToGrpcStatus(segment_ids_result.status());
@@ -341,8 +347,10 @@ grpc::Status ReadPath::HybridSearch(const proto::HybridSearchRequest& request,
   }
 
   const auto segment_ids = resolver_.GetSegmentIds(request.collection_name());
-  if (const auto* shard_targets = FansOut(segment_ids, targets)) {
-    return HybridSearchDistributed(request, *query, *shard_targets, response);
+  const auto shard_targets = FansOut(segment_ids, targets);
+  if (!shard_targets.ok()) return rpc::ToGrpcStatus(shard_targets.status());
+  if (*shard_targets != nullptr) {
+    return HybridSearchDistributed(request, *query, **shard_targets, response);
   }
   if (!segment_ids.ok()) return rpc::ToGrpcStatus(segment_ids.status());
 

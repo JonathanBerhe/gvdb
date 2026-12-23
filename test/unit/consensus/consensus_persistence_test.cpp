@@ -238,6 +238,31 @@ TEST_CASE_FIXTURE(GvdbLogStorePersistenceTest, "CompactionPersistence") {
   }
 }
 
+// A node that gets a snapshot from the leader compacts its log up to the index
+// of the snapshot, and its log can end before that index.
+TEST_CASE_FIXTURE(GvdbLogStorePersistenceTest, "Compaction past the end of the log") {
+  const std::string log_path = (test_dir_ / "logs").string();
+  {
+    auto store = GvdbLogStore::Create(log_path);
+    REQUIRE(store.ok());
+    for (int i = 1; i <= 3; ++i) {
+      auto entry = CreateLogEntry(1, "old" + std::to_string(i));
+      (*store)->append(entry);
+    }
+    CHECK((*store)->compact(200));
+    CHECK_EQ((*store)->start_index(), 201);
+    CHECK_EQ((*store)->next_slot(), 201);
+  }
+  // The log is still empty after a restart.
+  auto store = GvdbLogStore::Create(log_path);
+  REQUIRE(store.ok());
+  CHECK_EQ((*store)->start_index(), 201);
+  CHECK_EQ((*store)->next_slot(), 201);
+  auto entry = CreateLogEntry(2, "new");
+  CHECK_EQ((*store)->append(entry), 201);
+  CHECK_EQ((*store)->term_at(201), 2);
+}
+
 // RocksDB orders keys byte by byte, so the log keys must sort in index
 // order past 255 entries, where an index needs a second byte. A restart then
 // finds the last entry, and compaction deletes exactly the compacted range.

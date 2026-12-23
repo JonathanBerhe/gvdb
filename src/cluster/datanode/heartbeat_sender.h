@@ -4,6 +4,8 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -15,18 +17,23 @@ namespace gvdb::cluster {
 
 class PrimaryTermTracker;
 
-// Sends periodic heartbeats to a coordinator node.
-// Used by data nodes and query nodes to register their presence.
+// Sends periodic heartbeats to the coordinators. Used by data nodes and query
+// nodes to register their presence.
+//
+// The leader of the coordinators answers with the shard primaries and with the
+// addresses of the other coordinators. These get each heartbeat too, so any of
+// them knows the nodes when it becomes the leader.
 class HeartbeatSender {
  public:
-  // When primary_term_tracker is set, every successful heartbeat response
+  // `coordinators` is the target of rpc::MakeLeaderChannel. When
+  // primary_term_tracker is set, every successful heartbeat response
   // feeds its shard_primaries field into the tracker, keeping the data
   // node's local "am I primary for shard X at term Y?" view in sync with
   // the coordinator. The caller owns the tracker, and it must outlive this
   // HeartbeatSender. Null skips the update (query nodes, tests). When
   // segment_store is set too, each heartbeat carries the vector counts of the
   // node. The heartbeats use the mutual TLS of `tls`.
-  HeartbeatSender(std::string coordinator_address, std::shared_ptr<const rpc::InternalTls> tls,
+  HeartbeatSender(std::string coordinators, std::shared_ptr<const rpc::InternalTls> tls,
                   int node_id, std::string grpc_address, proto::internal::NodeType node_type,
                   std::atomic<bool>& shutdown_flag,
                   PrimaryTermTracker* primary_term_tracker = nullptr,
@@ -51,14 +58,21 @@ class HeartbeatSender {
   // (normal path: the SIGTERM handler of server::InstallSignalHandlers); otherwise the loop join
   // would hang indefinitely.
   //
-  // Returns true if the drain heartbeat was acknowledged by the coordinator.
+  // Returns true if the drain heartbeat was acknowledged by the leader of the
+  // coordinators.
   bool DrainAndStop();
+
+  // Sends one heartbeat to the leader, and then to the other coordinators.
+  // Returns whether the leader acknowledged it. Not for use while the
+  // background loop runs.
+  bool SendHeartbeat(proto::internal::NodeStatus status);
 
  private:
   void SendLoop();
-  bool SendDrainHeartbeatOnce();
+  bool SendToLeader(const proto::internal::HeartbeatRequest& request);
+  void SendToOthers(const proto::internal::HeartbeatRequest& request);
 
-  std::string coordinator_address_;
+  const std::string coordinators_;
   std::shared_ptr<const rpc::InternalTls> tls_;
   int node_id_;
   std::string grpc_address_;
@@ -67,6 +81,11 @@ class HeartbeatSender {
   std::unique_ptr<std::thread> thread_;
   PrimaryTermTracker* const primary_term_tracker_;
   const std::shared_ptr<const storage::ISegmentStore> segment_store_;
+
+  using Stub = proto::internal::InternalService::Stub;
+  const std::unique_ptr<Stub> leader_;
+  // By address, from the last answer of the leader.
+  std::map<std::string, std::unique_ptr<Stub>> others_;
 };
 
 }  // namespace gvdb::cluster

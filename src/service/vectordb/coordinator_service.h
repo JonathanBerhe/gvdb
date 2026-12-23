@@ -75,6 +75,11 @@ class CoordinatorService final : public proto::VectorDBService::Service {
                         proto::GetStatsResponse* response) override;
 
  private:
+  // UNAVAILABLE when this coordinator is not the leader. Every RPC except
+  // HealthCheck needs the leader.
+  grpc::Status CheckLeader() const;
+
+  std::shared_ptr<cluster::Coordinator> coordinator_;
   // The members are initialized in this order: admin_ and backup_ keep
   // references to resolver_, and backup_ to guard_.
   std::unique_ptr<ICollectionResolver> resolver_;

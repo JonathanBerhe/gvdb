@@ -35,6 +35,22 @@ ShardManager::ShardManager(size_t num_shards, ShardingStrategy strategy)
                                   num_shards, std::to_underlying(strategy));
 }
 
+ShardManager::ShardManager(const ShardManager& other)
+    : num_shards_(other.num_shards_), strategy_(other.strategy_) {
+  const std::shared_lock lock(other.shard_mutex_);
+  shards_ = other.shards_;
+  hash_ring_ = other.hash_ring_;
+}
+
+void ShardManager::SetShards(const std::vector<ShardInfo>& shards) {
+  const std::unique_lock lock(shard_mutex_);
+  for (auto& [shard_id, info] : shards_) info = ShardInfo{.shard_id = shard_id};
+  for (const auto& shard : shards) {
+    const auto it = shards_.find(shard.shard_id);
+    if (it != shards_.end()) it->second = shard;
+  }
+}
+
 void ShardManager::InitializeShards() {
   std::unique_lock lock(shard_mutex_);
   for (size_t i = 0; i < num_shards_; ++i) {
@@ -176,15 +192,16 @@ namespace {
 void MakePrimary(ShardInfo& shard, core::NodeId node_id, uint64_t primary_term) {
   shard.primary_node = node_id;
   shard.primary_term = primary_term;
+  shard.max_term = std::max(shard.max_term, primary_term);
   std::erase(shard.replica_nodes, node_id);
 }
 
 }  // namespace
 
-// Single-arg setter: auto-increments primary_term. The auto-bump is
-// always at least the prior term + 1; callers that want full control
-// over the term value (e.g. the two-phase swap orchestrator) should
-// use the explicit-term overload.
+// Single-arg setter: auto-increments primary_term. The new term is always
+// higher than every term that a data node can know. Callers that want full
+// control over the term value (e.g. the two-phase swap orchestrator) use the
+// explicit-term overload.
 absl::Status ShardManager::SetPrimaryNode(core::ShardId shard_id, core::NodeId node_id) {
   std::unique_lock lock(shard_mutex_);
   auto it = shards_.find(shard_id);
@@ -197,7 +214,7 @@ absl::Status ShardManager::SetPrimaryNode(core::ShardId shard_id, core::NodeId n
   // not skip the bump when node_id matches the current primary because
   // term is also used by drain-and-restore-on-same-node paths to reset
   // the stale-write rejection horizon.
-  MakePrimary(it->second, node_id, it->second.primary_term + 1);
+  MakePrimary(it->second, node_id, it->second.max_term + 1);
   common::Logger::Instance().Info("Set primary node for shard {} to node {} (term={})",
                                   core::ToUInt16(shard_id), core::ToUInt32(node_id),
                                   it->second.primary_term);
@@ -227,6 +244,22 @@ absl::Status ShardManager::SetPrimaryNode(core::ShardId shard_id, core::NodeId n
   common::Logger::Instance().Info("Set primary node for shard {} to node {} (explicit term={})",
                                   core::ToUInt16(shard_id), core::ToUInt32(node_id), primary_term);
   return absl::OkStatus();
+}
+
+absl::StatusOr<uint64_t> ShardManager::ReserveTerm(core::ShardId shard_id) {
+  const std::unique_lock lock(shard_mutex_);
+  const auto it = shards_.find(shard_id);
+  if (it == shards_.end()) {
+    return absl::NotFoundError(absl::StrCat("Shard not found: ", core::ToUInt16(shard_id)));
+  }
+  return ++it->second.max_term;
+}
+
+void ShardManager::EndUnfinishedSwaps() {
+  const std::unique_lock lock(shard_mutex_);
+  for (auto& [shard_id, info] : shards_) {
+    if (info.max_term > info.primary_term) info.primary_term = ++info.max_term;
+  }
 }
 
 absl::Status ShardManager::AddReplica(core::ShardId shard_id, core::NodeId node_id) {

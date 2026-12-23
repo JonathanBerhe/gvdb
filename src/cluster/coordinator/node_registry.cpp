@@ -93,9 +93,25 @@ void NodeRegistry::UpdateNode(const proto::internal::NodeInfo& node_info) {
   }
 }
 
-void NodeRegistry::ExpectNode(uint32_t node_id, std::chrono::milliseconds time) {
+void NodeRegistry::ExpectNode(uint32_t node_id, const std::string& address,
+                              std::chrono::milliseconds time) {
   std::unique_lock lock(mutex_);
-  if (!nodes_.contains(node_id)) expected_[node_id] = {.due = clock_() + time};
+  const auto now = clock_();
+  const auto node = nodes_.find(node_id);
+  if (node != nodes_.end()) {
+    if (node->second.IsHealthy(heartbeat_timeout_, now)) return;
+    nodes_.erase(node);
+  }
+  expected_[node_id] = {.address = address, .due = now + time};
+}
+
+std::string NodeRegistry::AddressOf(uint32_t node_id) const {
+  const std::shared_lock lock(mutex_);
+  if (const auto node = nodes_.find(node_id); node != nodes_.end()) {
+    return node->second.info.grpc_address();
+  }
+  const auto expected = expected_.find(node_id);
+  return expected == expected_.end() ? std::string{} : expected->second.address;
 }
 
 bool NodeRegistry::GetNode(uint32_t node_id, RegisteredNode* node) const {

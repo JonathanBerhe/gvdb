@@ -27,6 +27,7 @@
 #include "storage/segment/segment_manager.h"
 #include "support/grpc_server.h"
 #include "support/hooked_object_store.h"
+#include "support/shared_document.h"
 #include "support/temp_dir.h"
 #include "support/unloadable_segment_store.h"
 #include "support/vectors.h"
@@ -1188,7 +1189,7 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "GetClusterHealth_Degraded") {
 }
 
 TEST_CASE_FIXTURE(InternalServiceRpcTest, "GetClusterHealth_NoRegistry") {
-  // Create service without node registry (single-node mode)
+  // A node that is not a coordinator has no node registry.
   auto service_no_registry = std::make_unique<InternalService>(
       shard_manager_, segment_store_, nullptr, InternalServiceOptions{.coordinator = coordinator_});
 
@@ -1201,6 +1202,78 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "GetClusterHealth_NoRegistry") {
   CHECK(status.ok());
   CHECK_EQ(response.cluster_status(), "healthy");
   CHECK_EQ(response.nodes_size(), 0);
+}
+
+TEST_CASE_FIXTURE(InternalServiceRpcTest, "Only the leader answers from the registry") {
+  test::SharedDocument group;
+  const auto document = group.AddMember();
+  coordinator_ = std::make_shared<Coordinator>(shard_manager_, node_registry_,
+                                               CoordinatorOptions{.document = document});
+  UseTracker(nullptr);
+  group.Elect(document);
+  REQUIRE(coordinator_
+              ->CreateCollection("docs", 4, core::MetricType::L2, core::IndexType::FLAT,
+                                 /*replication_factor=*/1)
+              .ok());
+
+  for (const bool leads : {true, false}) {
+    CAPTURE(leads);
+    if (!leads) group.StepDown();
+    const auto expected = leads ? grpc::StatusCode::OK : grpc::StatusCode::UNAVAILABLE;
+    grpc::ServerContext ctx;
+    {
+      proto::internal::GetShardAssignmentsResponse response;
+      const proto::internal::GetShardAssignmentsRequest request;
+      CHECK_EQ(service_->GetShardAssignments(&ctx, &request, &response).error_code(), expected);
+    }
+    {
+      proto::internal::GetCollectionMetadataRequest request;
+      request.set_collection_name("docs");
+      proto::internal::GetCollectionMetadataResponse response;
+      CHECK_EQ(service_->GetCollectionMetadata(&ctx, &request, &response).error_code(), expected);
+    }
+    {
+      proto::internal::RouteQueryRequest request;
+      request.set_collection_name("docs");
+      proto::internal::RouteQueryResponse response;
+      CHECK_EQ(service_->RouteQuery(&ctx, &request, &response).error_code(), expected);
+    }
+    {
+      const proto::internal::GetClusterHealthRequest request;
+      proto::internal::GetClusterHealthResponse response;
+      CHECK_EQ(service_->GetClusterHealth(&ctx, &request, &response).error_code(), expected);
+    }
+    {
+      // Every coordinator learns about the node.
+      proto::internal::HeartbeatRequest request;
+      request.mutable_node_info()->set_node_id(1);
+      request.mutable_node_info()->set_node_type(proto::internal::NODE_TYPE_DATA_NODE);
+      request.mutable_node_info()->set_status(leads ? proto::internal::NODE_STATUS_READY
+                                                    : proto::internal::NODE_STATUS_DRAINING);
+      proto::internal::HeartbeatResponse response;
+      CHECK(service_->Heartbeat(&ctx, &request, &response).ok());
+      CHECK(response.acknowledged());
+      CHECK_EQ(response.shard_primaries_size(), leads ? 1 : 0);
+      CHECK_EQ(node_registry_->GetDrainingNodes().empty(), leads);
+    }
+  }
+}
+
+TEST_CASE_FIXTURE(InternalServiceRpcTest, "A node without Raft refuses the membership RPCs") {
+  grpc::ServerContext ctx;
+  const auto refuses =
+      [&]<typename Request, typename Response>(grpc::Status (InternalService::*method)(
+          grpc::ServerContext*, const Request*, Response*)) {
+        const Request request;
+        Response response;
+        return ((*service_).*method)(&ctx, &request, &response).error_code() ==
+               grpc::StatusCode::FAILED_PRECONDITION;
+      };
+  CHECK(refuses(&InternalService::GetLeaderInfo));
+  CHECK(refuses(&InternalService::JoinCluster));
+  CHECK(refuses(&InternalService::RemovePeer));
+  CHECK(refuses(&InternalService::GetRaftMembership));
+  CHECK(refuses(&InternalService::TransferLeadership));
 }
 
 // ============================================================================

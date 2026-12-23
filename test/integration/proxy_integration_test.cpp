@@ -110,8 +110,8 @@ class ProxyIntegrationTest {
     query_server_ = StartServer({query_service_.get()}, &query_address_);
 
     // --- Step 4: Start proxy ---
-    proxy_service_ = std::make_unique<service::ProxyService>(
-        std::vector<std::string>{coord_address_}, query_address_, gvdb::test::ClusterTls());
+    proxy_service_ = std::make_unique<service::ProxyService>(coord_address_, query_address_,
+                                                             gvdb::test::ClusterTls());
     proxy_server_ = StartServer({proxy_service_.get()}, &proxy_address_);
 
     // Client connects to proxy

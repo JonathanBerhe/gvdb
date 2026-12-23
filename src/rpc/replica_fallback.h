@@ -75,11 +75,6 @@ ReplicaFallbackResult CallWithReplicaFallback(
     const google::protobuf::RepeatedPtrField<proto::internal::RouteQueryNodeOption>& options,
     std::chrono::milliseconds budget, const std::string& operation_label, ReplicaCallFn call_fn);
 
-// The deadline of a RouteQuery RPC. RouteQuery is a metadata lookup in the
-// memory of the coordinator. The limit makes a request fail fast when the
-// coordinator does not answer.
-inline constexpr std::chrono::milliseconds kRouteQueryRpcDeadline{1000};
-
 // Asks the coordinator for the data nodes that can answer a read, for every
 // shard of the collection. per_shard_options has one entry per shard, in the
 // order of the shard index: the primary, then the routable replicas. OK

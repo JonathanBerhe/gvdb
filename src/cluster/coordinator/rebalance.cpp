@@ -39,7 +39,7 @@ void Coordinator::RebalanceLoop() {
     std::this_thread::sleep_for(std::min(kSleepStep, rebalance_interval_));
     if (std::chrono::steady_clock::now() < next) continue;
     // Only the Raft leader acts.
-    if (IsLeader()) RebalanceShards();
+    if (CheckLeader().ok()) RebalanceShards();
     next = std::chrono::steady_clock::now() + rebalance_interval_;
   }
 }
@@ -71,7 +71,7 @@ Coordinator::RebalanceResult Coordinator::RebalanceShards() {
     result.status = sizes.status();
   } else {
     for (const auto& move : PlanRebalance(shards, nodes, *sizes, kMaxMovesPerPlan)) {
-      if (stopping_.load(std::memory_order_acquire) || !IsLeader()) break;
+      if (stopping_.load(std::memory_order_acquire) || !CheckLeader().ok()) break;
       const auto status = MoveShard(move);
       result.status.Update(status);
       if (status.ok()) ++result.moves;
@@ -140,11 +140,14 @@ absl::Status Coordinator::MoveReplica(core::ShardId shard_id, core::NodeId sourc
     if (shard.shard_id == shard_id) collections[shard.collection_id] = shard.shard_index;
   }
   RETURN_IF_ERROR(CopyShards(collections, primary, target, std::nullopt));
-  RETURN_IF_ERROR(shard_manager_->AddReplica(shard_id, target));
-  // The new replica is good also when the source is no replica any more.
-  const auto status = shard_manager_->RemoveReplica(shard_id, source);
-  PersistRegistry();
-  return status;
+  absl::Status removed;
+  RETURN_IF_ERROR(ChangeShards([&](ShardManager& shards) {
+    RETURN_IF_ERROR(shards.AddReplica(shard_id, target));
+    // The new replica is good also when the source is no replica any more.
+    removed = shards.RemoveReplica(shard_id, source);
+    return absl::OkStatus();
+  }));
+  return removed;
 }
 
 }  // namespace gvdb::cluster

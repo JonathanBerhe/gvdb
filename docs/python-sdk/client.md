@@ -49,7 +49,7 @@ client.drop_collection("my_collection")
 
 A collection name has 1 to 255 characters: ASCII letters, digits, `_` and `-`. The server refuses another name with `INVALID_ARGUMENT`.
 
-On a cluster, `vector_count` comes from the heartbeats of the data nodes, so it can be 10 seconds old.
+On a cluster, `vector_count` comes from the heartbeats of the data nodes, so it can be 2 seconds old.
 
 In a cluster, a create or a drop fails when a data node does not answer. A failed create leaves no collection. After a failed drop, the collection stays in the list without a part of its vectors, and you can drop it again.
 

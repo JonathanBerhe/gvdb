@@ -1,7 +1,7 @@
 // Copyright 2026 jonathanberhe
 // Licensed under the Apache License, Version 2.0
 //
-// Coordinator: construction, start, shutdown and id allocation. The other
+// Coordinator: construction, start and shutdown. The other
 // files in this folder hold the rest of the Coordinator methods, one file
 // per responsibility.
 
@@ -19,9 +19,7 @@ Coordinator::Coordinator(std::shared_ptr<ShardManager> shard_manager,
                          std::shared_ptr<NodeRegistry> node_registry, CoordinatorOptions options)
     : shard_manager_(std::move(shard_manager)),
       node_registry_(std::move(node_registry)),
-      registry_path_(options.registry_dir.empty() ? std::string()
-                                                  : options.registry_dir + "/registry.json"),
-      is_leader_(std::move(options.is_leader)),
+      document_(std::move(options.document)),
       health_check_interval_(options.health_check_interval),
       repair_time_(options.repair_time),
       leftover_time_(options.leftover_time),
@@ -54,10 +52,6 @@ absl::Status Coordinator::Shutdown() {
   StopHealthCheckLoop();
   if (rebalance_thread_ && rebalance_thread_->joinable()) rebalance_thread_->join();
   return absl::OkStatus();
-}
-
-core::CollectionId Coordinator::AllocateCollectionId() {
-  return core::MakeCollectionId(next_collection_id_.fetch_add(1, std::memory_order_relaxed));
 }
 
 core::Timestamp Coordinator::GetCurrentTimestamp() const {

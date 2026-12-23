@@ -212,8 +212,8 @@ class BackupRestoreIntegrationTest {
     node_registry_->UpdateNode(proto_node);
 
     // --- Proxy in front of both ---
-    proxy_service_ = std::make_unique<service::ProxyService>(
-        std::vector<std::string>{coord_address_}, dn_address_, gvdb::test::ClusterTls());
+    proxy_service_ = std::make_unique<service::ProxyService>(coord_address_, dn_address_,
+                                                             gvdb::test::ClusterTls());
     {
       grpc::ServerBuilder builder;
       int port = 0;

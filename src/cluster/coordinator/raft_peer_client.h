@@ -16,16 +16,16 @@
 
 namespace gvdb::cluster {
 
-// IRaftPeerClient over the internal gRPC API: GetLeaderInfo and JoinCluster
-// on the InternalService of another coordinator. Each call opens a new
+// IRaftPeerClient over the internal gRPC API: GetRaftMembership and
+// JoinCluster on the InternalService of another coordinator. Each call opens a new
 // channel with the mutual TLS of `tls`, so the client keeps no other state
 // and is thread-safe.
 class GrpcRaftPeerClient : public consensus::IRaftPeerClient {
  public:
   explicit GrpcRaftPeerClient(std::shared_ptr<const rpc::InternalTls> tls);
 
-  absl::StatusOr<LeaderInfo> GetLeaderInfo(const std::string& address,
-                                           std::chrono::milliseconds timeout) override;
+  absl::StatusOr<GroupInfo> GetGroup(const std::string& address,
+                                     std::chrono::milliseconds timeout) override;
 
   absl::StatusOr<JoinReply> JoinCluster(const std::string& address, int32_t node_id,
                                         const std::string& raft_endpoint,

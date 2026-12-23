@@ -49,6 +49,10 @@ Coordinator::SegmentCheck Coordinator::CheckSegment(
 
 void Coordinator::DeleteLeftoverSegments() {
   if (!client_factory_) return;
+  if (const uint64_t term = loaded_term_; term != leftovers_term_) {
+    leftovers_.clear();
+    leftovers_term_ = term;
+  }
 
   std::map<core::NodeId, NodeSegments> nodes;
   for (const auto& node : GetHealthyNodes(meta::NodeType::DATA_NODE)) {
@@ -95,6 +99,8 @@ void Coordinator::DeleteLeftoverSegments() {
       copy_lock = std::unique_lock(CopyMutex(*shard_id), std::try_to_lock);
       if (!copy_lock) continue;
     }
+    // A new leader can give the shard to this node.
+    if (!CheckLeader().ok()) return;
     if (CheckSegment(node_id, segment, nodes).use != SegmentUse::kLeftover) continue;
 
     const auto status = DeleteSegmentOnNode(segment_id, node_id);

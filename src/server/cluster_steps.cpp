@@ -12,19 +12,16 @@
 #include "cluster/coordinator/raft_peer_client.h"
 #include "common/logger.h"
 #include "internal.grpc.pb.h"
+#include "rpc/leader_channel.h"
 #include "server/bootstrap.h"
 
 namespace gvdb::server {
 
 absl::StatusOr<std::unique_ptr<consensus::RaftNode>> StartRaft(
     const consensus::RaftConfig& config, std::shared_ptr<const rpc::InternalTls> tls) {
-  std::shared_ptr<consensus::IRaftPeerClient> peer_client;
-  consensus::RaftTls raft_tls;
-  if (tls) {
-    raft_tls = cluster::MakeRaftTls(tls);
-    peer_client = std::make_shared<cluster::GrpcRaftPeerClient>(std::move(tls));
-  }
-  auto created = consensus::RaftNode::Create(config, std::move(peer_client), std::move(raft_tls));
+  consensus::RaftTls raft_tls = cluster::MakeRaftTls(tls);
+  auto peer_client = std::make_shared<cluster::GrpcRaftPeerClient>(std::move(tls));
+  auto created = consensus::RaftNode::Create(config, std::move(raft_tls), std::move(peer_client));
   if (!created.ok()) return WithPrefix("Failed to start Raft: ", created.status());
   std::unique_ptr<consensus::RaftNode> raft = std::move(*created);
   if (auto status = raft->Start(); !status.ok()) {
@@ -49,66 +46,96 @@ void WaitForLeaderElection(const consensus::RaftNode& raft, std::chrono::seconds
   }
 }
 
-void RemoveSelfFromRaft(const consensus::RaftNode& raft, int node_id,
+namespace {
+
+// Asks the coordinator at `address` to remove `node_id` from the Raft group.
+// Returns true when the group does not have the node any more.
+bool AskToRemove(const std::string& address, int node_id, const rpc::InternalTls& tls) {
+  const auto stub = proto::internal::InternalService::NewStub(tls.MakeChannel(address));
+  proto::internal::RemovePeerRequest req;
+  req.set_node_id(static_cast<uint32_t>(node_id));
+  proto::internal::RemovePeerResponse resp;
+  grpc::ClientContext ctx;
+  ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(3));
+  const auto status = stub->RemovePeer(&ctx, req, &resp);
+  if (status.ok() && resp.success()) return true;
+  common::Logger::Instance().Info("{} did not remove this node from the Raft group: {}", address,
+                                  status.ok() ? resp.message() : status.error_message());
+  return false;
+}
+
+}  // namespace
+
+void RemoveSelfFromRaft(consensus::RaftNode& raft, int node_id,
                         const std::vector<std::string>& grpc_peers, const rpc::InternalTls& tls) {
-  if (grpc_peers.empty() || raft.IsLeader()) return;
+  if (grpc_peers.empty()) return;
 
-  auto resolve_target = [&](int id) -> std::string {
-    if (id <= 0) return "";
-    const auto index = static_cast<size_t>(id - 1);
-    return index < grpc_peers.size() ? grpc_peers[index] : "";
-  };
+  // This fits in the 30 s grace period that Kubernetes gives a pod by default.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (std::chrono::steady_clock::now() < deadline) {
+    const auto members = raft.GetClusterMembership();
+    if (!raft.HasMember(node_id)) {
+      common::Logger::Instance().Info("This node left the Raft group");
+      return;
+    }
+    if (members.size() == 1) return;  // the last node keeps the group
 
-  // Two attempts with a 3 s deadline each fit in the 30 s grace period that
-  // Kubernetes gives a pod by default.
-  std::string leader_target = resolve_target(raft.GetLeaderId());
-  for (int attempt = 0; attempt < 2 && !leader_target.empty(); ++attempt) {
-    common::Logger::Instance().Info("Self-removing node_id={} via leader {} (attempt {})", node_id,
-                                    leader_target, attempt);
-    auto channel = tls.MakeChannel(leader_target);
-    auto stub = proto::internal::InternalService::NewStub(channel);
-    proto::internal::RemovePeerRequest req;
-    req.set_node_id(static_cast<uint32_t>(node_id));
-    proto::internal::RemovePeerResponse resp;
-    grpc::ClientContext ctx;
-    ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(3));
-    auto status = stub->RemovePeer(&ctx, req, &resp);
-    if (!status.ok()) {
-      // A transport error: the same target is not worth a second call.
-      common::Logger::Instance().Warn("Self-remove RPC failed: {}", status.error_message());
-      break;
+    if (raft.IsLeader()) {
+      // A scale-down stops the nodes with the highest ids, so the lowest id
+      // stays the longest.
+      int successor = 0;
+      for (const auto& member : members) {
+        if (member.node_id == node_id || member.is_learner) continue;
+        if (successor == 0 || member.node_id < successor) successor = member.node_id;
+      }
+      if (raft.YieldLeadership(successor).ok()) continue;
+    } else {
+      const auto index = static_cast<size_t>(raft.GetLeaderId()) - 1;
+      if (index < grpc_peers.size() && AskToRemove(grpc_peers[index], node_id, tls)) continue;
     }
-    if (resp.success()) {
-      common::Logger::Instance().Info("Self-remove succeeded");
-      break;
-    }
-    common::Logger::Instance().Warn("Self-remove denied: {} (leader_id={})", resp.message(),
-                                    resp.current_leader_id());
-    std::string new_target = resolve_target(static_cast<int>(resp.current_leader_id()));
-    if (new_target.empty() || new_target == leader_target) break;
-    leader_target = new_target;
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
   }
+  common::Logger::Instance().Warn("This node is still in the Raft group when it stops");
+}
+
+void ReportLeadership(cluster::Coordinator& coordinator, grpc::Server& server,
+                      const std::atomic<bool>& stop) {
+  // Much shorter than an election, so the clients lose little time.
+  constexpr std::chrono::milliseconds kInterval{100};
+  absl::Status last = absl::UnknownError("not known yet");
+  while (!stop.load()) {
+    auto status = coordinator.CheckLeader();
+    if (status != last) {
+      server.GetHealthCheckService()->SetServingStatus(rpc::kLeaderHealthService, status.ok());
+      common::Logger::Instance().Info("Coordinator role: {}",
+                                      status.ok() ? "leader" : status.ToString());
+      last = std::move(status);
+    }
+    std::this_thread::sleep_for(kInterval);
+  }
+  // The clients send their next calls to another coordinator.
+  server.GetHealthCheckService()->SetServingStatus(rpc::kLeaderHealthService, false);
 }
 
 std::unique_ptr<cluster::HeartbeatSender> StartHeartbeat(
-    const std::vector<std::string>& coordinators, std::shared_ptr<const rpc::InternalTls> tls,
-    int node_id, const std::string& bind_address, const std::string& advertise_address,
+    const std::string& coordinators, std::shared_ptr<const rpc::InternalTls> tls, int node_id,
+    const std::string& bind_address, const std::string& advertise_address,
     proto::internal::NodeType node_type, cluster::PrimaryTermTracker* tracker,
     std::shared_ptr<const storage::ISegmentStore> segment_store) {
   if (coordinators.empty()) return nullptr;
   const std::string& address = advertise_address.empty() ? bind_address : advertise_address;
-  auto heartbeat = std::make_unique<cluster::HeartbeatSender>(
-      coordinators[0], std::move(tls), node_id, address, node_type, ShutdownFlag(), tracker,
-      std::move(segment_store));
+  auto heartbeat = std::make_unique<cluster::HeartbeatSender>(coordinators, std::move(tls), node_id,
+                                                              address, node_type, ShutdownFlag(),
+                                                              tracker, std::move(segment_store));
   heartbeat->Start();
   return heartbeat;
 }
 
-void WaitForDrainCompletion(const std::string& coordinator_address, int node_id,
+void WaitForDrainCompletion(const std::string& coordinators, int node_id,
                             std::chrono::seconds timeout, const rpc::InternalTls& tls) {
-  if (coordinator_address.empty() || timeout.count() <= 0) return;
+  if (coordinators.empty() || timeout.count() <= 0) return;
 
-  auto channel = tls.MakeChannel(coordinator_address);
+  auto channel = rpc::MakeLeaderChannel(tls, coordinators);
   auto stub = proto::internal::InternalService::NewStub(channel);
 
   const auto deadline = std::chrono::steady_clock::now() + timeout;

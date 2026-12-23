@@ -22,10 +22,12 @@ namespace gvdb::test {
 class TestGrpcServer {
  public:
   // Starts a server on localhost with every given service. ok() is false
-  // when the server did not start.
-  explicit TestGrpcServer(std::initializer_list<grpc::Service*> services) {
+  // when the server did not start. Only a test that starts a server again
+  // passes a port: the one that the first server got.
+  explicit TestGrpcServer(std::initializer_list<grpc::Service*> services, int port = 0) {
     grpc::ServerBuilder builder;
-    builder.AddListeningPort("localhost:0", ClusterTls()->ServerCredentials(), &port_);
+    builder.AddListeningPort("localhost:" + std::to_string(port), ClusterTls()->ServerCredentials(),
+                             &port_);
     for (auto* service : services) {
       builder.RegisterService(service);
     }
