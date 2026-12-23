@@ -292,7 +292,10 @@ class Segment {
   uint32_t shard_index_;
   core::Dimension dimension_;
   core::MetricType metric_;
+  // The index type of the collection, so it can be AUTO.
   core::IndexType index_type_ = core::IndexType::FLAT;
+  // The type of the index in the file that a load found. It is never AUTO.
+  core::IndexType saved_index_type_ = core::IndexType::FLAT;
 
   // State management
   mutable std::shared_mutex mutex_;

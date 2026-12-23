@@ -201,7 +201,8 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::Load(const std::string& base_p
     return absl::NotFoundError(absl::StrCat("Metadata file not found: ", metadata_path));
   }
 
-  // vectors.bin has the other values too.
+  // vectors.bin has the other values too, and the index type of the
+  // collection. The index type here is the one of the saved index.
   uint32_t shard_index = 0;
   int index_type_raw = 0;
 
@@ -233,7 +234,7 @@ absl::StatusOr<std::unique_ptr<Segment>> Segment::Load(const std::string& base_p
   bytes << vectors_file.rdbuf();
   ASSIGN_OR_RETURN(auto segment, DeserializeFromBytes(bytes.str()));
   segment->shard_index_ = shard_index;
-  segment->index_type_ = static_cast<core::IndexType>(index_type_raw);
+  segment->saved_index_type_ = static_cast<core::IndexType>(index_type_raw);
   segment->state_ = core::SegmentState::FLUSHED;
 
   return segment;
