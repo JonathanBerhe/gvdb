@@ -27,7 +27,14 @@ Search, range search and hybrid search look in every segment of the collection: 
 
 Only a `GROWING` segment takes new vectors. In every state, you can delete a vector of the segment, replace it with an upsert, and update its metadata.
 
-The index of a sealed segment does not change. The segment keeps a list of the deleted and replaced vectors, and searches skip them. It keeps the new values next to the index, and searches scan them. Thus a sealed segment with many new values has slower searches. The old vectors stay in memory and in the files of the segment.
+The index of a sealed segment does not change. The segment keeps a list of the deleted and replaced vectors, and searches skip them. It keeps the new values next to the index, and searches scan them. Thus a sealed segment with many new values has slower searches. The old vectors stay in memory and in the files of the segment until the server builds the segment again.
+
+The server builds a flushed segment again when more than 20% of its vectors are old. A vector is old if a change deleted or replaced it, or if it expired. The new segment has only the current vectors and a new index.
+
+- The server looks for such segments every 30 seconds. It builds one segment at a time, and only when no full segment waits for its index.
+- Searches and changes go on during the build. Until the end of the build, the old and the new segment are both in memory.
+- If the build fails, the server keeps the old segment and tries again after 10 minutes. The end of the process during the build loses no confirmed write.
+- Each data node does this for its own copies, so the coordinator does not have to copy the segment again.
 
 ## Write-ahead log
 
@@ -39,7 +46,7 @@ Each growing segment has a log file, `<data-dir>/segments/segment_<id>/wal.log`.
 - If the same vectors change many times, the log becomes larger than the segment. When a log is larger than 64 MB and doubled in size, the server writes it again from the current content of the segment.
 - A flush saves the segment and then deletes its log.
 
-A flushed segment that changes has the file `changes.log` next to its other files. It holds only the changes after the seal, and the rules above are the same for it. A flush of a segment that already has such changes writes this file too.
+A flushed segment that changes has the file `changes.log` next to its other files. It holds only the changes after the seal, and the rules above are the same for it. A flush of a segment that already has such changes writes this file too. When the server builds the segment again, it puts the changes into the new files.
 
 The write-ahead log is on the local disk only, also with [tiered storage](tiered-storage.md). A node that loses its local disk loses its growing segments. The object store gets the changes of a flushed segment after about 30 seconds.
 

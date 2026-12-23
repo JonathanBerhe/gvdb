@@ -721,6 +721,62 @@ std::vector<core::SegmentId> SegmentManager::GetAllSegmentIds() const {
   return segments_ | std::views::keys | std::ranges::to<std::vector>();
 }
 
+std::vector<core::SegmentId> SegmentManager::SegmentsToRebuild() const {
+  std::vector<std::shared_ptr<Segment>> segments;
+  {
+    std::shared_lock lock(mutex_);
+    segments.reserve(segments_.size());
+    for (const auto& [id, segment] : segments_) segments.push_back(segment);
+  }
+  std::vector<core::SegmentId> old;
+  for (const auto& segment : segments) {
+    if (segment->NeedsRebuild()) old.push_back(segment->GetId());
+  }
+  return old;
+}
+
+absl::Status SegmentManager::RebuildSegment(core::SegmentId id) {
+  ASSIGN_OR_RETURN(const auto old, GetSegment(id));
+  if (!old->NeedsRebuild()) {
+    return absl::FailedPreconditionError(
+        absl::StrCat("Segment ", core::ToUInt64(id), " needs no rebuild"));
+  }
+  // Unavailable if someone reads the files. Then the build is not worth it.
+  const auto lock_files = [&]() -> absl::StatusOr<std::unique_lock<std::shared_mutex>> {
+    std::unique_lock lock(old->files_mutex_, std::try_to_lock);
+    if (lock.owns_lock()) return lock;
+    return absl::UnavailableError(
+        absl::StrCat("The files of segment ", core::ToUInt64(id), " are in use"));
+  };
+  RETURN_IF_ERROR(lock_files().status());
+
+  const std::shared_ptr<Segment> rebuilt = old->CopyCurrent();
+  RebuildIndexIfMissing(rebuilt.get());
+  if (old->HasIndex() && !rebuilt->HasIndex() && rebuilt->GetVectorCount() > 0) {
+    return absl::InternalError(
+        absl::StrCat("Cannot build a new index for segment ", core::ToUInt64(id)));
+  }
+
+  std::shared_lock files_lock(files_mutex_);
+  if (GetSegment(id).value_or(nullptr) != old) {
+    return absl::AbortedError(
+        absl::StrCat("Segment ", core::ToUInt64(id), " was dropped or replaced"));
+  }
+  ASSIGN_OR_RETURN(const auto old_files_lock, lock_files());
+  RETURN_IF_ERROR(rebuilt->ReplaceBaseFiles(*old));
+  {
+    // Each change holds this lock, so none can come between the last changes
+    // of the old segment and the install.
+    std::unique_lock lock(mutex_);
+    RETURN_IF_ERROR(rebuilt->TakeOver(*old));
+    segments_[id] = rebuilt;
+  }
+  common::Logger::Instance().Info("Rebuilt segment {}: {} vectors, {} before", core::ToUInt64(id),
+                                  rebuilt->GetIndexedCount(), old->GetIndexedCount());
+  const auto log = rebuilt->GetLog();
+  return log != nullptr ? log->Sync() : absl::OkStatus();
+}
+
 void SegmentManager::RunTTLSweepLoop(const std::atomic<bool>& shutdown) {
   common::Logger::Instance().Info("TTL sweep loop started");
   while (!shutdown.load(std::memory_order_relaxed)) {

@@ -4,8 +4,11 @@
 // Segment flush to disk, load from disk, the log of a growing segment, and
 // the byte format for replication.
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
+#include <shared_mutex>
 #include <sstream>
 #include <string_view>
 #include <system_error>
@@ -44,19 +47,44 @@ absl::Status Segment::Flush(const std::string& base_path) {
   }
 
   // Segment directory (must be created by SegmentManager before calling Flush)
-  std::string segment_path = absl::StrCat(base_path, "/segment_", core::ToUInt64(id_));
+  const std::string segment_path = absl::StrCat(base_path, "/segment_", core::ToUInt64(id_));
+  const auto is_flushed = [&] {
+    std::shared_lock lock(mutex_);
+    return flushed_folder_ == segment_path;
+  };
+  // Without this, the flush waits for a backup that reads the files.
+  if (is_flushed()) return absl::OkStatus();
+  const std::scoped_lock files_lock(files_mutex_);
+  // Another flush was faster.
+  if (is_flushed()) return absl::OkStatus();
 
+  // The clients can go on with changes and searches during this write.
+  RETURN_IF_ERROR(WriteBase(segment_path));
+
+  std::unique_lock lock(mutex_);
+  ASSIGN_OR_RETURN(auto changes, WriteChangesUnlocked(segment_path));
+  if (changes != nullptr) RETURN_IF_ERROR(changes->Sync());
   // The flushed segment is valid when metadata.txt is there, so that file
-  // comes last. The large files have the base of the segment, which does not
-  // change, so the clients can go on with changes and searches during the write.
-  const std::string index_path = absl::StrCat(segment_path, "/index.faiss");
-  if (index_) {
-    RETURN_IF_ERROR(common::ReplaceFile(
-        index_path, [&](const std::string& tmp_path) { return index_->Serialize(tmp_path); }));
-  } else {
-    // The folder can have the index of an older copy of this segment.
-    RETURN_IF_ERROR(RemoveFile(index_path));
+  // comes last.
+  RETURN_IF_ERROR(WriteMetadataFile(segment_path));
+  if (log_ != nullptr) {
+    // The next load takes the flushed files and deletes a log that is left.
+    if (auto status = RemoveFile(log_->path()); !status.ok()) {
+      common::Logger::Instance().Warn("{}", status.message());
+    }
   }
+  log_ = std::move(changes);
+  flushed_folder_ = segment_path;
+  return absl::OkStatus();
+}
+
+absl::Status Segment::WriteBase(const std::string& segment_path) const {
+  // The folder can have the index of an older base. After a power loss, an index
+  // must not be there with the vectors of another base, so it goes away first
+  // and comes last. A load builds an index that is not there.
+  const std::string index_path = absl::StrCat(segment_path, "/index.faiss");
+  RETURN_IF_ERROR(RemoveFile(index_path));
+  RETURN_IF_ERROR(common::SyncDirectory(segment_path));
 
   // Persist vectors, ids, metadata, sparse vectors and expiry times to
   // vectors.bin, in the byte format of SerializeToBytes.
@@ -72,20 +100,22 @@ absl::Status Segment::Flush(const std::string& base_path) {
       }));
   RETURN_IF_ERROR(common::SyncDirectory(segment_path));
 
-  std::unique_lock lock(mutex_);
-  const std::string changes_path = absl::StrCat(segment_path, "/changes.log");
-  std::shared_ptr<SegmentLog> changes;
-  if (hidden_.empty()) {
-    // The folder can have the changes of an older copy of this segment.
-    RETURN_IF_ERROR(RemoveFile(changes_path));
-  } else {
-    ASSIGN_OR_RETURN(changes, WriteLogUnlocked(changes_path, Content::kChanges));
-    // A second flush replaced the file of the log.
-    if (log_ != nullptr && log_->path() == changes_path) log_ = changes;
-    RETURN_IF_ERROR(changes->Sync());
-  }
+  if (index_ == nullptr) return absl::OkStatus();
+  RETURN_IF_ERROR(common::ReplaceFile(
+      index_path, [&](const std::string& tmp_path) { return index_->Serialize(tmp_path); }));
+  return common::SyncDirectory(segment_path);
+}
 
-  RETURN_IF_ERROR(common::WriteFileAtomically(
+absl::StatusOr<std::shared_ptr<SegmentLog>> Segment::WriteChangesUnlocked(
+    const std::string& segment_path) const {
+  const std::string path = absl::StrCat(segment_path, "/changes.log");
+  if (!changed_.empty()) return WriteLogUnlocked(path, Content::kChanges);
+  RETURN_IF_ERROR(RemoveFile(path));
+  return nullptr;
+}
+
+absl::Status Segment::WriteMetadataFile(const std::string& segment_path) const {
+  return common::WriteFileAtomically(
       absl::StrCat(segment_path, "/metadata.txt"),
       absl::StrCat("segment_id=", core::ToUInt64(id_), "\n",                //
                    "collection_id=", core::ToUInt32(collection_id_), "\n",  //
@@ -94,26 +124,74 @@ absl::Status Segment::Flush(const std::string& base_path) {
                    "metric=", std::to_underlying(metric_), "\n",            //
                    "vector_count=", vectors_.size(), "\n",                  //
                    "index_type=", std::to_underlying(index_ ? index_->GetIndexType() : index_type_),
-                   "\n")));
-  if (log_ != nullptr && log_->path() != changes_path) {
-    // The next load takes the flushed files and deletes a log that is left.
-    if (auto status = RemoveFile(log_->path()); !status.ok()) {
-      common::Logger::Instance().Warn("{}", status.message());
-    }
-  }
-  log_ = std::move(changes);
-  flushed_folder_ = segment_path;
-  return absl::OkStatus();
+                   "\n"));
 }
 
-absl::StatusOr<bool> Segment::CopyChanges(const std::string& path) const {
+absl::StatusOr<Segment::FlushedFiles> Segment::KeepFiles(const std::string& changes_path) const {
   std::shared_lock lock(mutex_);
-  if (flushed_folder_.empty()) {
-    return absl::NotFoundError(absl::StrCat("Segment ", core::ToUInt64(id_), " is not flushed"));
+  FlushedFiles files{.lock = std::shared_lock(files_mutex_, std::try_to_lock),
+                     .has_changes = !changed_.empty()};
+  if (flushed_folder_.empty() || !files.lock.owns_lock()) {
+    return absl::NotFoundError(
+        absl::StrCat("Segment ", core::ToUInt64(id_), " has no flushed files now"));
   }
-  if (hidden_.empty()) return false;
-  RETURN_IF_ERROR(WriteLogUnlocked(path, Content::kChanges).status());
-  return true;
+  if (files.has_changes) {
+    RETURN_IF_ERROR(WriteLogUnlocked(changes_path, Content::kChanges).status());
+  }
+  return files;
+}
+
+// ========== Rebuild ==========
+
+bool Segment::NeedsRebuild() const {
+  std::shared_lock lock(mutex_);
+  if (flushed_folder_.empty()) return false;
+  const auto expired = ExpiredUnlocked();
+  const auto old_vectors =
+      hidden_count_ + static_cast<size_t>(std::ranges::count_if(
+                          expired, [&](core::VectorId id) { return !changed_.contains(id); }));
+  return old_vectors * 100 > vectors_.size() * kRebuildPercent;
+}
+
+std::unique_ptr<Segment> Segment::CopyCurrent() const {
+  std::shared_lock lock(mutex_);
+  auto copy =
+      std::make_unique<Segment>(id_, collection_id_, dimension_, metric_, max_segment_size_);
+  copy->shard_index_ = shard_index_;
+  copy->index_type_ = index_type_;
+  VisitCurrentUnlocked([&](const SegmentChange& change) {
+    copy->ApplyUnlocked(change);
+    return absl::OkStatus();
+  }).IgnoreError();
+  copy->ApplyUnlocked({.kind = SegmentChangeKind::kDelete,
+                       .ids = copy->ExpiredUnlocked(),
+                       .version = version_.load()});
+  copy->first_version_ = first_version_.load();
+  copy->base_version_ = version_.load();
+  copy->state_ = core::SegmentState::FLUSHED;
+  return copy;
+}
+
+absl::Status Segment::ReplaceBaseFiles(const Segment& old) const {
+  std::string segment_path;
+  {
+    std::shared_lock lock(old.mutex_);
+    segment_path = old.flushed_folder_;
+  }
+  // A load makes the changes in changes.log that are newer than vectors.bin, so
+  // it does not matter which of the two bases it finds.
+  RETURN_IF_ERROR(WriteBase(segment_path));
+  return WriteMetadataFile(segment_path);
+}
+
+absl::Status Segment::TakeOver(Segment& old) {
+  const std::scoped_lock lock(old.mutex_, mutex_);
+  RETURN_IF_ERROR(old.VisitChangesUnlocked(
+      base_version_, [&](const SegmentChange& change) { return CommitUnlocked(change); }));
+  ASSIGN_OR_RETURN(log_, WriteChangesUnlocked(old.flushed_folder_));
+  flushed_folder_ = std::exchange(old.flushed_folder_, {});
+  old.log_ = nullptr;
+  return absl::OkStatus();
 }
 
 // ========== Logs ==========
@@ -137,24 +215,44 @@ absl::StatusOr<std::shared_ptr<SegmentLog>> Segment::WriteLogUnlocked(const std:
                                 .version = only_changes ? base_version_.load() : version_.load(),
                                 .first_version = first_version_.load()};
   return SegmentLog::Create(path, header, [&](SegmentLog& log) -> absl::Status {
-    const auto append = [&](SegmentChange change) {
-      change.version = version_.load();
-      return log.Append(change);
-    };
-    if (!only_changes) {
-      RETURN_IF_ERROR(VisitVectorsUnlocked(SegmentChangeKind::kAdd, append));
-    } else if (!hidden_.empty()) {
-      const std::vector<core::VectorId> hidden(hidden_.begin(), hidden_.end());
-      RETURN_IF_ERROR(append({.kind = SegmentChangeKind::kDelete, .ids = hidden}));
-    }
-    if (patch_ == nullptr) return absl::OkStatus();
-    return patch_->VisitVectorsUnlocked(
-        only_changes ? SegmentChangeKind::kUpsert : SegmentChangeKind::kAdd, append);
+    const auto append = [&](const SegmentChange& change) { return log.Append(change); };
+    return only_changes ? VisitChangesUnlocked(base_version_, append)
+                        : VisitCurrentUnlocked(append);
   });
 }
 
-absl::Status Segment::VisitVectorsUnlocked(
-    SegmentChangeKind kind, absl::FunctionRef<absl::Status(SegmentChange)> visit) const {
+absl::Status Segment::VisitCurrentUnlocked(ChangeVisitor visit) const {
+  RETURN_IF_ERROR(VisitVectorsUnlocked(
+      SegmentChangeKind::kAdd, [&](core::VectorId id) { return changed_.contains(id); }, visit));
+  if (patch_ == nullptr) return absl::OkStatus();
+  return patch_->VisitVectorsUnlocked(
+      SegmentChangeKind::kAdd, [](core::VectorId) { return false; },
+      [&](SegmentChange change) {
+        change.version = version_.load();
+        return visit(change);
+      });
+}
+
+absl::Status Segment::VisitChangesUnlocked(uint64_t version, ChangeVisitor visit) const {
+  std::vector<core::VectorId> changed;
+  for (const auto& [id, last_change] : changed_) {
+    if (last_change > version) changed.push_back(id);
+  }
+  if (changed.empty()) return absl::OkStatus();
+  RETURN_IF_ERROR(
+      visit({.kind = SegmentChangeKind::kDelete, .ids = changed, .version = version_.load()}));
+  if (patch_ == nullptr) return absl::OkStatus();
+  return patch_->VisitVectorsUnlocked(
+      SegmentChangeKind::kUpsert, [&](core::VectorId id) { return changed_.at(id) <= version; },
+      [&](SegmentChange change) {
+        change.version = version_.load();
+        return visit(change);
+      });
+}
+
+absl::Status Segment::VisitVectorsUnlocked(SegmentChangeKind kind,
+                                           absl::FunctionRef<bool(core::VectorId)> skip,
+                                           ChangeVisitor visit) const {
   // The vectors of one change, copied so that they follow each other.
   struct Batch {
     std::vector<core::VectorId> ids;
@@ -172,7 +270,8 @@ absl::Status Segment::VisitVectorsUnlocked(
                            .vectors = batch.vectors,
                            .metadata = batch.metadata,
                            .sparse = &batch.sparse,
-                           .expiry = &batch.expiry}));
+                           .expiry = &batch.expiry,
+                           .version = version_.load()}));
     batch = {};
     return absl::OkStatus();
   };
@@ -181,7 +280,7 @@ absl::Status Segment::VisitVectorsUnlocked(
   Batch with_metadata;
   Batch without_metadata;
   for (size_t i = 0; i < vector_ids_.size(); ++i) {
-    if (hidden_.contains(vector_ids_[i])) continue;
+    if (skip(vector_ids_[i])) continue;
     const uint64_t id = core::ToUInt64(vector_ids_[i]);
     const auto metadata = metadata_map_.find(id);
     Batch& batch = metadata != metadata_map_.end() ? with_metadata : without_metadata;
@@ -200,7 +299,6 @@ absl::Status Segment::LoadChanges() {
   const std::string path = absl::StrCat(flushed_folder_, "/changes.log");
   std::error_code ec;
   if (!std::filesystem::exists(path, ec)) return absl::OkStatus();
-  bool in_base = false;
   ASSIGN_OR_RETURN(
       auto log,
       SegmentLog::Open(
@@ -209,14 +307,14 @@ absl::Status Segment::LoadChanges() {
             if (header.segment_id != id_ || header.version > base_version_.load()) {
               return absl::DataLossError(absl::StrCat(path, " has the changes of another segment"));
             }
-            // A newer copy of the segment has these changes.
-            in_base = header.version < base_version_.load();
             return absl::OkStatus();
           },
+          // The file is older than the base when a rebuild did not end. The base
+          // then has the older changes.
           [&](const SegmentChange& change) {
-            if (!in_base) ApplyUnlocked(change);
+            if (change.version > base_version_) ApplyUnlocked(change);
           }));
-  if (in_base) return RemoveFile(path);
+  if (changed_.empty()) return RemoveFile(path);
   log_ = std::move(log);
   return absl::OkStatus();
 }
@@ -367,7 +465,7 @@ void Segment::WriteBytes(std::ostream& ss, Content content) const {
   std::vector<const Segment*> parts{this};
   if (!only_base && patch_ != nullptr) parts.push_back(patch_.get());
   const auto is_hidden = [&](const Segment* part, core::VectorId id) {
-    return !only_base && part->hidden_.contains(id);
+    return !only_base && part->changed_.contains(id);
   };
   // Writes the number of values that the maps of the parts have, and then each
   // of them with its vector ID.

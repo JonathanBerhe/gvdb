@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
@@ -20,11 +21,16 @@ namespace gvdb::storage {
 // Seals the full segments of a store, builds their indexes and flushes them,
 // one after another in the thread that calls `Run`. A write that fills a
 // segment does not wait for the build. Until the build, the segment stays
-// GROWING: searches scan its vectors, and its log keeps them on the disk.
+// GROWING: searches scan its vectors, and its log keeps them on the disk. When
+// no segment waits, it rebuilds the segments that have many old vectors.
 class IndexBuilder {
  public:
   // From this number of waiting segments in a collection, its writes slow down.
   static constexpr size_t kSlowWritesFrom = 4;
+
+  // After a rebuild that failed, the next look for segments to rebuild comes
+  // after this many intervals, because each try builds an index.
+  static constexpr int kRebuildRetryIntervals = 20;
 
   // The store then schedules each segment that becomes full. The builder also
   // schedules the full segments that the store has already, because the
@@ -48,12 +54,19 @@ class IndexBuilder {
   void PaceWrite(core::CollectionId collection_id, size_t bytes);
 
   // Builds the next scheduled segment. False when there is none. Only one
-  // thread can call this function or `Run`.
+  // thread can call this function, `RebuildSegments` or `Run`.
   bool BuildNext();
 
-  // Builds the scheduled segments until `stop` is true. It ends after the
-  // build that runs. The next `Create` schedules the other ones again.
-  void Run(const std::atomic<bool>& stop);
+  // Rebuilds the segments with many old vectors (Segment::NeedsRebuild), until
+  // a full segment waits for its index or `stop` is true. False when a rebuild
+  // failed.
+  bool RebuildSegments(const std::atomic<bool>& stop);
+
+  // Builds the scheduled segments until `stop` is true. When there is none, it
+  // calls `RebuildSegments` once per `rebuild_interval`. It ends after the build
+  // that runs. The next `Create` schedules the other ones again.
+  void Run(const std::atomic<bool>& stop,
+           std::chrono::milliseconds rebuild_interval = std::chrono::seconds(30));
 
   // Seals and flushes a growing segment in the calling thread.
   [[nodiscard]] absl::Status Build(core::SegmentId segment_id, core::IndexType index_type);

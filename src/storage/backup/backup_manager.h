@@ -225,13 +225,17 @@ class BackupManager {
   // same, so the writes do not have to wait for them. Any other segment has a
   // snapshot.
   struct ChangingPart {
+    std::shared_ptr<const Segment> segment;
     uint64_t vector_count = 0;
     std::optional<SegmentExport> snapshot{};
-    std::optional<std::filesystem::path> changes{};
+    // For a flushed segment. No rebuild replaces its files until the end of the
+    // part.
+    Segment::FlushedFiles files{};
+    std::filesystem::path changes{};
   };
   // Writes the files of the part to `folder`.
   [[nodiscard]] static absl::StatusOr<ChangingPart> CopyChangingPart(
-      const Segment& segment, const std::filesystem::path& folder);
+      std::shared_ptr<const Segment> segment, const std::filesystem::path& folder);
 
   // Every segment of the shard, all from the same moment. A segment that is
   // only in object storage has no value, because its load takes time.

@@ -88,18 +88,19 @@ absl::StatusOr<BackupManager::ResolvedTarget> BackupManager::ResolveTarget(
 }
 
 absl::StatusOr<BackupManager::ChangingPart> BackupManager::CopyChangingPart(
-    const Segment& segment, const std::filesystem::path& folder) {
-  ChangingPart part{.vector_count = segment.GetVectorCount()};
-  const auto changes = folder / absl::StrCat("changes_", core::ToUInt64(segment.GetId()), ".log");
-  const auto copied = segment.CopyChanges(changes.string());
+    std::shared_ptr<const Segment> segment, const std::filesystem::path& folder) {
+  ChangingPart part{.segment = std::move(segment)};
+  part.vector_count = part.segment->GetVectorCount();
+  part.changes = folder / absl::StrCat("changes_", core::ToUInt64(part.segment->GetId()), ".log");
+  auto files = part.segment->KeepFiles(part.changes.string());
   // The segment is growing, or the flush that follows its index build did not
-  // run yet.
-  if (absl::IsNotFound(copied.status())) {
-    ASSIGN_OR_RETURN(part.snapshot, SegmentExporter::Snapshot(segment, folder));
+  // run yet, or a rebuild replaces its files now.
+  if (absl::IsNotFound(files.status())) {
+    ASSIGN_OR_RETURN(part.snapshot, SegmentExporter::Snapshot(*part.segment, folder));
     return part;
   }
-  if (!copied.ok()) return copied.status();
-  if (*copied) part.changes = changes;
+  if (!files.ok()) return files.status();
+  part.files = *std::move(files);
   return part;
 }
 
@@ -118,7 +119,7 @@ absl::StatusOr<BackupManager::ShardSegments> BackupManager::CopyChangingParts(
     const auto segment = segment_store.GetSegment(summary.segment_id);
     if (absl::IsNotFound(segment.status())) continue;
     if (!segment.ok()) return segment.status();
-    ASSIGN_OR_RETURN(auto part, CopyChangingPart(**segment, folder));
+    ASSIGN_OR_RETURN(auto part, CopyChangingPart(*segment, folder));
     segments.emplace(summary.segment_id, std::move(part));
   }
   return segments;
@@ -168,18 +169,31 @@ absl::StatusOr<ShardBackupResult> BackupManager::RunShardBackup(
                    CopyChangingParts(collection_id, shard_id, *segment_store, folder));
 
   for (auto& [segment_id, part] : segments) {
-    std::optional<SegmentExport> exported;
-    if (part) exported = std::move(part->snapshot);
-    if (!exported) {
+    if (!part || !part->snapshot) {
       const auto segment = segment_store->GetSegment(segment_id);
       if (absl::IsNotFound(segment.status())) continue;
       // A backup without the segment would look complete.
       if (!segment.ok()) return segment.status();
       if (!part) {
-        ASSIGN_OR_RETURN(part, CopyChangingPart(**segment, folder));
+        ASSIGN_OR_RETURN(part, CopyChangingPart(*segment, folder));
+      } else if (part->segment != *segment) {
+        // An eviction dropped the segment, and the store loaded its files again.
+        // The changes of the first copy still count, not the ones of now.
+        ASSIGN_OR_RETURN(auto files, (*segment)->KeepFiles((folder / "unused.log").string()));
+        if ((*segment)->GetBaseVersion() != part->segment->GetBaseVersion()) {
+          return absl::UnavailableError(
+              absl::StrCat("Segment ", core::ToUInt64(segment_id), " was rebuilt too early"));
+        }
+        part->files.lock = std::move(files.lock);
+        part->segment = *segment;
       }
-      ASSIGN_OR_RETURN(exported, SegmentExporter::ExportFlushed(
-                                     **segment, opts_.flushed_segments_root, part->changes));
+    }
+    std::optional<SegmentExport> exported = std::move(part->snapshot);
+    if (!exported) {
+      ASSIGN_OR_RETURN(exported,
+                       SegmentExporter::ExportFlushed(
+                           *part->segment, opts_.flushed_segments_root,
+                           part->files.has_changes ? std::optional(part->changes) : std::nullopt));
       exported->vector_count = part->vector_count;
     }
 
@@ -208,6 +222,8 @@ absl::StatusOr<ShardBackupResult> BackupManager::RunShardBackup(
 
     shard_manifest.segments.push_back(std::move(manifest_seg));
     result.segments.push_back(std::move(seg_result));
+    // From here on, a rebuild can replace the files.
+    part.reset();
   }
 
   // Write the per-shard manifest.

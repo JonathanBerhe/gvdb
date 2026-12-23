@@ -14,7 +14,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -34,11 +36,13 @@
 #include "storage/segment/segment_manager.h"
 #include "support/failing_index_factory.h"
 #include "support/hooked_object_store.h"
+#include "support/next_index_factory.h"
 #include "support/segment_changes.h"
 #include "support/temp_dir.h"
 #include "support/unloadable_segment_store.h"
 #include "support/vectors.h"
 #include "support/wait.h"
+#include "support/waiting_index.h"
 #include "support/write_gate.h"
 
 namespace {
@@ -99,7 +103,7 @@ struct BackupFixture {
   std::string test_dir = scoped_dir.str();
   std::string flushed_root;
   std::string tmp_root;
-  std::unique_ptr<index::IndexFactory> factory;
+  std::unique_ptr<gvdb::test::NextIndexFactory> factory;
   std::shared_ptr<WatchedSegmentStore> store;
   std::unique_ptr<gvdb::test::HookedObjectStore> object_store;
   core::CollectionId collection_id{1};
@@ -112,7 +116,7 @@ struct BackupFixture {
     tmp_root = test_dir + "/tmp";
     fs::create_directories(flushed_root);
     fs::create_directories(tmp_root);
-    factory = std::make_unique<index::IndexFactory>();
+    factory = std::make_unique<gvdb::test::NextIndexFactory>();
     store = std::make_shared<WatchedSegmentStore>(flushed_root, factory.get());
     object_store = std::make_unique<gvdb::test::HookedObjectStore>();
   }
@@ -363,6 +367,88 @@ TEST_SUITE("BackupManager") {
     store->on_get = nullptr;
     CHECK_GT(next_id, 1000);
     CHECK_EQ(VectorsInBackup("bk"), 14);
+  }
+
+  TEST_CASE_FIXTURE(BackupFixture, "A backup and a rebuild of a segment can run together") {
+    const auto id = SeedGrowingSegment(6);
+    core::IndexConfig flat;
+    flat.index_type = index_type;
+    flat.dimension = dimension;
+    REQUIRE(store->SealSegment(id, flat).ok());
+    REQUIRE(store->FlushSegment(id).ok());
+    REQUIRE(store->GetSegment(id).value()->DeleteVectors(gvdb::test::SequentialIds(2)).ok());
+    BackupManager backups(MakeBackupOptions());
+
+    size_t other_vectors = 0;
+    SUBCASE("the rebuild comes during the uploads") {
+      // The backup copies this segment after the other one.
+      const auto last = core::MakeSegmentId(std::numeric_limits<uint64_t>::max());
+      REQUIRE(store->CreateSegmentWithId(last, collection_id, dimension, metric, index_type).ok());
+      WriteIds(last, 100, 1);
+      other_vectors = 1;
+      std::vector<absl::StatusCode> rebuilds;
+      object_store->on_upload = [&](const std::string&) {
+        rebuilds.push_back(store->RebuildSegment(id).code());
+        return absl::OkStatus();
+      };
+      REQUIRE(BackUpShard(backups, "bk").ok());
+      object_store->on_upload = nullptr;
+      REQUIRE_GT(rebuilds.size(), 1);
+      CHECK_EQ(rebuilds.front(), absl::StatusCode::kUnavailable);
+      // The backup keeps the files only until their upload.
+      CHECK(std::ranges::contains(rebuilds, absl::StatusCode::kOk));
+    }
+    SUBCASE("the backup comes while the rebuild writes the files") {
+      auto owned = std::make_unique<gvdb::test::WaitingIndex>(
+          dimension, metric, gvdb::test::WaitingIndex::Step::kWrite);
+      auto* index = owned.get();
+      factory->next = std::move(owned);
+      auto rebuild = std::async(std::launch::async, [&] { return store->RebuildSegment(id); });
+      index->started.wait();
+      const auto files = store->GetSegment(id).value()->KeepFiles(test_dir + "/changes_copy.log");
+      const auto status = BackUpShard(backups, "bk");
+      index->go_on.count_down();
+      CHECK(absl::IsNotFound(files.status()));
+      CHECK(status.ok());
+      CHECK(rebuild.get().ok());
+    }
+    CHECK_EQ(VectorsInBackup("bk"), 4 + other_vectors);
+    CHECK_EQ(store->GetSegment(id).value()->GetIndexedCount(), 4);
+  }
+
+  TEST_CASE_FIXTURE(BackupFixture, "A backup sees that a segment was loaded again") {
+    const auto id = SeedGrowingSegment(6);
+    core::IndexConfig flat;
+    flat.index_type = index_type;
+    flat.dimension = dimension;
+    REQUIRE(store->SealSegment(id, flat).ok());
+    REQUIRE(store->FlushSegment(id).ok());
+    REQUIRE(store->GetSegment(id).value()->DeleteVectors(gvdb::test::SequentialIds(2)).ok());
+    bool rebuild = false;
+    SUBCASE("with the same files") {}
+    SUBCASE("with other files") { rebuild = true; }
+
+    BackupManager backups(MakeBackupOptions());
+    bool loaded = false;
+    // The writes run again after the backup has the changes of the segment.
+    store->on_get = [&](core::SegmentId) {
+      if (loaded || !gvdb::test::CanPauseWrites(backups.WriteGate(), 0)) return;
+      loaded = true;
+      REQUIRE(store->DropSegment(id, /*delete_files=*/false).ok());
+      REQUIRE(store->LoadAllSegments().ok());
+      if (rebuild) REQUIRE(store->RebuildSegment(id).ok());
+      // This delete comes after the start of the backup.
+      REQUIRE(store->GetSegment(id).value()->DeleteVectors({core::MakeVectorId(3)}).ok());
+    };
+    const auto status = BackUpShard(backups, "bk");
+    store->on_get = nullptr;
+    REQUIRE(loaded);
+    if (rebuild) {
+      CHECK(absl::IsUnavailable(status));
+    } else {
+      REQUIRE(status.ok());
+      CHECK_EQ(VectorsInBackup("bk"), 4);
+    }
   }
 
   TEST_CASE_FIXTURE(BackupFixture, "Two backups can copy one shard at the same time") {

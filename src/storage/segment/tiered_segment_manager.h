@@ -93,6 +93,10 @@ class TieredSegmentManager : public ISegmentStore {
 
   [[nodiscard]] absl::Status AddSegments(std::vector<std::unique_ptr<Segment>> segments) override;
 
+  [[nodiscard]] std::vector<core::SegmentId> SegmentsToRebuild() const override;
+
+  [[nodiscard]] absl::Status RebuildSegment(core::SegmentId id) override;
+
   void RunTTLSweepLoop(const std::atomic<bool>& shutdown) override;
 
   [[nodiscard]] absl::Status LoadAllSegments() override;
@@ -119,9 +123,10 @@ class TieredSegmentManager : public ISegmentStore {
  private:
   // Files produced by Segment::Flush(), used for object store upload,
   // download and delete.
+  static constexpr std::string_view kIndexFile = "index.faiss";
   static constexpr std::string_view kChangesFile = "changes.log";
   static constexpr std::array<std::string_view, 4> kSegmentFiles = {"metadata.txt", "vectors.bin",
-                                                                    "index.faiss", kChangesFile};
+                                                                    kIndexFile, kChangesFile};
 
   std::unique_ptr<SegmentManager> local_;
   std::unique_ptr<IObjectStore> object_store_;
@@ -216,10 +221,8 @@ class TieredSegmentManager : public ISegmentStore {
 
   // Upload a flushed segment's files to object storage
   absl::Status UploadSegmentToS3(core::SegmentId id);
-  // Uploads the file with the changes, or deletes an old one when the segment
-  // has none.
-  absl::Status UploadChangesFile(const Segment& segment, const std::string& segment_path,
-                                 const std::string& key);
+  // For an object that need not be there.
+  absl::Status DeleteObjectIfExists(const std::string& key);
 
   // Run one upload attempt on the pool and update in-flight/failed tracking.
   // prior_failures is the number of times this segment's upload has already
@@ -229,9 +232,10 @@ class TieredSegmentManager : public ISegmentStore {
   // Background loop that re-enqueues failed uploads once their backoff elapses.
   void RetryLoop();
 
-  // Uploads the changes of an uploaded segment later. It waits, because more
-  // changes can follow. ScheduleChangesUploadLocked needs upload_mutex_.
-  void UploadChanges(core::SegmentId id, uint64_t version);
+  // Uploads the changes or the new base of an uploaded segment later. It waits,
+  // because more changes can follow. ScheduleChangesUploadLocked needs
+  // upload_mutex_.
+  void UploadChanges(const Segment& segment);
   void ScheduleChangesUploadLocked(core::SegmentId id);
 
   // Backoff before the next attempt given the number of failures so far.

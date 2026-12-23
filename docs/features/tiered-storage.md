@@ -39,7 +39,7 @@ graph LR
 
 - `TieredSegmentManager` composes the local `SegmentManager` + `IObjectStore` + an LRU `SegmentCache`.
 - **Sealed** segments upload asynchronously after local flush. When the server stops after a `SIGTERM` or `SIGINT`, it first finishes the uploads in its queue. If the process ends before that, the next start uploads the rest.
-- **Changes** of an uploaded segment (deletes, replaced vectors, metadata updates) are on the local disk first. The server uploads them after 30 seconds as one small file, `changes.log`, and does not upload the vectors and the index again. A node that loses its disk before this upload loses these changes.
+- **Changes** of an uploaded segment (deletes, replaced vectors, metadata updates) are on the local disk first. The server uploads them after 30 seconds as one small file, `changes.log`, and does not upload the vectors and the index again. A node that loses its disk before this upload loses these changes. If the server [builds the segment again](persistence.md) because many of its vectors are old, it uploads all files of the new segment.
 - **Growing** segments are on the local disk only, in their [write-ahead log](persistence.md#write-ahead-log).
 - **Reads** hit local disk first; on miss, the segment downloads to the cache. A request that needs a segment that does not download fails, see [Cache behaviour](#cache-behaviour).
 - A **manifest** in the bucket lists every segment for fast startup discovery (no `ListObjects` scan). A restart uploads only the local segments that the manifest does not list, and the changes that are not in the object store yet.
