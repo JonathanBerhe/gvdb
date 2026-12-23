@@ -34,22 +34,10 @@ using namespace gvdb::cluster;
 
 class ShardManagerTest {
  public:
-  ShardManagerTest() {
-    shard_manager_ = std::make_unique<ShardManager>(16, ShardingStrategy::HASH);
-  }
+  ShardManagerTest() { shard_manager_ = std::make_unique<ShardManager>(16); }
 
   std::unique_ptr<ShardManager> shard_manager_;
 };
-
-TEST_CASE_FIXTURE(ShardManagerTest, "AssignShardConsistency") {
-  // Same vector ID should always map to same shard
-  core::VectorId vid = core::MakeVectorId(12345);
-
-  auto shard1 = shard_manager_->AssignShard(vid);
-  auto shard2 = shard_manager_->AssignShard(vid);
-
-  CHECK_EQ(shard1, shard2);
-}
 
 TEST_CASE_FIXTURE(ShardManagerTest, "ShardToNodeMapping") {
   core::NodeId node1 = core::MakeNodeId(1);
@@ -84,7 +72,7 @@ TEST_CASE_FIXTURE(ShardManagerTest, "ShardToNodeMapping") {
 class CoordinatorTest {
  public:
   CoordinatorTest() {
-    auto shard_manager = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
+    auto shard_manager = std::make_shared<ShardManager>(16);
     node_registry_ = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
     coordinator_ = std::make_unique<Coordinator>(shard_manager, node_registry_);
   }
@@ -288,7 +276,7 @@ TEST_CASE_FIXTURE(CoordinatorTest, "HandleFailedNodePromotesReplica") {
   core::NodeId primary_id = core::MakeNodeId(1);
   core::NodeId replica_id = core::MakeNodeId(2);
 
-  auto shard_manager = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
+  auto shard_manager = std::make_shared<ShardManager>(16);
   auto node_registry = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
   auto coord = std::make_unique<Coordinator>(shard_manager, node_registry);
 
@@ -327,7 +315,7 @@ TEST_CASE_FIXTURE(CoordinatorTest, "HandleFailedNodePromotesReplica") {
 
 TEST_CASE_FIXTURE(CoordinatorTest, "HandleFailedNodeNoReplicaLeavesOrphan") {
   // Set up a coordinator with a shard that has no replicas
-  auto shard_manager = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
+  auto shard_manager = std::make_shared<ShardManager>(16);
   auto node_registry = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
   auto coord = std::make_unique<Coordinator>(shard_manager, node_registry);
 
@@ -365,7 +353,7 @@ TEST_CASE_FIXTURE(CoordinatorTest, "HandleFailedNodeNoReplicaLeavesOrphan") {
 // A draining primary with a routable replica: replica is promoted,
 // draining node is unregistered from ShardManager.
 TEST_CASE_FIXTURE(CoordinatorTest, "HandleDrainingNodePromotesReplica") {
-  auto shard_manager = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
+  auto shard_manager = std::make_shared<ShardManager>(16);
   auto node_registry = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
   auto coord = std::make_unique<Coordinator>(shard_manager, node_registry);
 
@@ -404,7 +392,7 @@ TEST_CASE_FIXTURE(CoordinatorTest, "HandleDrainingNodePromotesReplica") {
 // A draining REPLICA (primary is healthy): the replica entry is simply
 // dropped, no data movement needed.
 TEST_CASE_FIXTURE(CoordinatorTest, "HandleDrainingNodeDropsReplicaEntry") {
-  auto shard_manager = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
+  auto shard_manager = std::make_shared<ShardManager>(16);
   auto node_registry = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
   auto coord = std::make_unique<Coordinator>(shard_manager, node_registry);
 
@@ -452,7 +440,7 @@ TEST_CASE_FIXTURE(CoordinatorTest, "HandleDrainingNodeDropsReplicaEntry") {
 // dropping data; the heartbeat-timeout failure path takes over once the
 // pod exits.
 TEST_CASE_FIXTURE(CoordinatorTest, "HandleDrainingNodeNoReplicaLeavesShardInPlace") {
-  auto shard_manager = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
+  auto shard_manager = std::make_shared<ShardManager>(16);
   auto node_registry = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
   auto coord = std::make_unique<Coordinator>(shard_manager, node_registry);
 
@@ -483,7 +471,7 @@ TEST_CASE_FIXTURE(CoordinatorTest, "HandleDrainingNodeNoReplicaLeavesShardInPlac
 // Idempotency: calling HandleDrainingNode twice after full migration is a
 // no-op (the second call finds no shards).
 TEST_CASE_FIXTURE(CoordinatorTest, "HandleDrainingNodeIsIdempotent") {
-  auto shard_manager = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
+  auto shard_manager = std::make_shared<ShardManager>(16);
   auto node_registry = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
   auto coord = std::make_unique<Coordinator>(shard_manager, node_registry);
 
@@ -739,7 +727,7 @@ class MockClientFactory : public IInternalServiceClientFactory {
 class ReadRepairTest {
  public:
   ReadRepairTest() {
-    shard_manager_ = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
+    shard_manager_ = std::make_shared<ShardManager>(16);
     node_registry_ = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
     factory_ = std::make_shared<MockClientFactory>();
 
@@ -887,7 +875,7 @@ TEST_CASE_FIXTURE(ReadRepairTest, "A copy of a segment reports the node that fai
 class CollectionSegmentsTest {
  public:
   CollectionSegmentsTest() {
-    shard_manager_ = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
+    shard_manager_ = std::make_shared<ShardManager>(16);
     node_registry_ = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
     factory_ = std::make_shared<MockClientFactory>();
     coordinator_ = std::make_unique<Coordinator>(
@@ -1222,7 +1210,7 @@ TEST_CASE_FIXTURE(PrimarySwapTest, "A new leader goes on after a swap that did n
   REQUIRE_EQ(new_->promoted_terms->size(), 1);
   CHECK(old_->promoted_terms->empty());
 
-  const auto shards = std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
+  const auto shards = std::make_shared<ShardManager>(16);
   const auto document = group_.AddMember();
   Coordinator next(shards, node_registry_,
                    CoordinatorOptions{.client_factory = factory_, .document = document});
@@ -1282,7 +1270,7 @@ class LostNodeTest {
   // A second call is a restart: only the saved registry stays.
   void StartCoordinator() {
     coordinator_.reset();
-    shard_manager_ = std::make_shared<ShardManager>(1, ShardingStrategy::HASH);
+    shard_manager_ = std::make_shared<ShardManager>(1);
     node_registry_ =
         std::make_shared<NodeRegistry>(std::chrono::seconds(30), [this] { return now_; });
     coordinator_ = std::make_unique<Coordinator>(
@@ -1771,8 +1759,7 @@ class RebalanceTest {
     return counts;
   }
 
-  std::shared_ptr<ShardManager> shard_manager_ =
-      std::make_shared<ShardManager>(16, ShardingStrategy::HASH);
+  std::shared_ptr<ShardManager> shard_manager_ = std::make_shared<ShardManager>(16);
   std::shared_ptr<NodeRegistry> node_registry_ =
       std::make_shared<NodeRegistry>(std::chrono::seconds(30));
   std::shared_ptr<MockClientFactory> factory_ = std::make_shared<MockClientFactory>();
@@ -2239,7 +2226,7 @@ TEST_CASE("Coordinator health-check loop acts only on the Raft leader") {
   test::SharedDocument group;
   const auto document = group.AddMember();
   Coordinator coordinator(
-      std::make_shared<ShardManager>(4, ShardingStrategy::HASH), registry,
+      std::make_shared<ShardManager>(4), registry,
       CoordinatorOptions{.document = document,
                          .health_check_interval = std::chrono::milliseconds(10)});
   REQUIRE(coordinator.Start("localhost:0").ok());
@@ -2265,7 +2252,7 @@ TEST_CASE("Coordinator handles each failure of a node once") {
   auto registry = std::make_shared<NodeRegistry>(std::chrono::seconds(1), [&offset_ms] {
     return std::chrono::steady_clock::now() + std::chrono::milliseconds(offset_ms.load());
   });
-  auto shards = std::make_shared<ShardManager>(4, ShardingStrategy::HASH);
+  auto shards = std::make_shared<ShardManager>(4);
   auto heartbeat = [&](uint32_t id) {
     proto::internal::NodeInfo node;
     node.set_node_id(id);
@@ -2285,7 +2272,7 @@ TEST_CASE("Coordinator handles each failure of a node once") {
                          .health_check_interval = std::chrono::milliseconds(10)});
   // Makes node 1 the primary of the only shard with a node.
   auto assign_to_node_1 = [&](core::ShardId shard, uint32_t replica) {
-    Registry assigned{.shards = ShardManager(4, ShardingStrategy::HASH)};
+    Registry assigned{.shards = ShardManager(4)};
     REQUIRE(assigned.shards.SetPrimaryNode(shard, core::MakeNodeId(1)).ok());
     REQUIRE(assigned.shards.AddReplica(shard, core::MakeNodeId(replica)).ok());
     group.set_document(ToJson(assigned));

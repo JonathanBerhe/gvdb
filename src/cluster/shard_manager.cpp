@@ -5,41 +5,19 @@
 #include <algorithm>
 #include <mutex>
 #include <ranges>
-#include <utility>
 #include "absl/strings/str_cat.h"
 #include "common/logger.h"
 
 namespace gvdb::cluster {
 
-namespace {
-// FNV-1a hash function for consistent hashing
-constexpr uint64_t kFNVOffsetBasis = 14695981039346656037ULL;
-constexpr uint64_t kFNVPrime = 1099511628211ULL;
-
-uint64_t FNV1aHash(const void* data, size_t len) {
-  uint64_t hash = kFNVOffsetBasis;
-  const auto* bytes = static_cast<const uint8_t*>(data);
-  for (size_t i = 0; i < len; ++i) {
-    hash ^= bytes[i];
-    hash *= kFNVPrime;
-  }
-  return hash;
-}
-
-}  // anonymous namespace
-
-ShardManager::ShardManager(size_t num_shards, ShardingStrategy strategy)
-    : num_shards_(num_shards), strategy_(strategy) {
+ShardManager::ShardManager(size_t num_shards) : num_shards_(num_shards) {
   InitializeShards();
-  common::Logger::Instance().Info("ShardManager initialized with {} shards, strategy: {}",
-                                  num_shards, std::to_underlying(strategy));
+  common::Logger::Instance().Info("ShardManager initialized with {} shards", num_shards);
 }
 
-ShardManager::ShardManager(const ShardManager& other)
-    : num_shards_(other.num_shards_), strategy_(other.strategy_) {
+ShardManager::ShardManager(const ShardManager& other) : num_shards_(other.num_shards_) {
   const std::shared_lock lock(other.shard_mutex_);
   shards_ = other.shards_;
-  hash_ring_ = other.hash_ring_;
 }
 
 void ShardManager::SetShards(const std::vector<ShardInfo>& shards) {
@@ -58,67 +36,6 @@ void ShardManager::InitializeShards() {
     info.shard_id = core::MakeShardId(static_cast<uint16_t>(i));
     shards_[info.shard_id] = info;
   }
-  RebuildHashRing();
-}
-
-void ShardManager::RebuildHashRing() {
-  // Must be called with shard_mutex_ held
-  hash_ring_.clear();
-  for (const auto& [shard_id, info] : shards_) {
-    uint16_t sid = core::ToUInt16(shard_id);
-    for (int v = 0; v < kVirtualNodesPerShard; ++v) {
-      // Create unique key for each virtual node: shard_id * 10000 + v
-      uint64_t vnode_key = static_cast<uint64_t>(sid) * 10000 + v;
-      uint64_t hash = FNV1aHash(&vnode_key, sizeof(vnode_key));
-      hash_ring_[hash] = shard_id;
-    }
-  }
-}
-
-core::ShardId ShardManager::LookupRing(uint64_t hash) const {
-  // Find the first virtual node with hash >= input hash (clockwise walk)
-  auto it = hash_ring_.lower_bound(hash);
-  if (it == hash_ring_.end()) {
-    it = hash_ring_.begin();  // Wrap around
-  }
-  return it->second;
-}
-
-size_t ShardManager::HashKey(uint64_t key) const {
-  return FNV1aHash(&key, sizeof(key)) % num_shards_;
-}
-
-size_t ShardManager::HashKey(const std::string& key) const {
-  return FNV1aHash(key.data(), key.size()) % num_shards_;
-}
-
-core::ShardId ShardManager::AssignShard(core::VectorId vector_id) const {
-  uint64_t id = core::ToUInt64(vector_id);
-
-  switch (strategy_) {
-    case ShardingStrategy::HASH: {
-      // Use consistent hash ring
-      std::shared_lock lock(shard_mutex_);
-      if (!hash_ring_.empty()) {
-        uint64_t hash = FNV1aHash(&id, sizeof(id));
-        return LookupRing(hash);
-      }
-      return core::MakeShardId(static_cast<uint16_t>(HashKey(id)));
-    }
-
-    case ShardingStrategy::ROUND_ROBIN:
-      return core::MakeShardId(static_cast<uint16_t>(id % num_shards_));
-
-    case ShardingStrategy::RANGE:
-    default:
-      return core::MakeShardId(static_cast<uint16_t>(HashKey(id)));
-  }
-}
-
-core::ShardId ShardManager::AssignShard(const std::string& key) const {
-  // Every strategy hashes a string key. Round robin and ranges have no
-  // meaning for strings.
-  return core::MakeShardId(static_cast<uint16_t>(HashKey(key)));
 }
 
 std::vector<ShardInfo> ShardManager::GetAllShards() const {
