@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <iosfwd>
 #include <memory>
 #include <shared_mutex>
@@ -230,11 +231,14 @@ class Segment {
   [[nodiscard]] core::MetricType GetMetric() const { return metric_; }
   [[nodiscard]] core::IndexType GetIndexType() const { return index_type_; }
   [[nodiscard]] size_t GetVectorCount() const { return vector_count_.load(); }
-  // A random number that each change of the content replaces. A copy of the
-  // segment has the same version, so two copies with the same version have
-  // the same content. Only expired vectors can differ, because each copy
+  // A number that each change of the content replaces with a greater one. A
+  // copy of the segment has the same version, so two copies with the same
+  // version have the same content, and the copy with the greater version has
+  // the later change. Only expired vectors can differ, because each copy
   // sweeps them itself. The version is 0 before the first change.
   [[nodiscard]] uint64_t GetVersion() const { return version_.load(); }
+  // The version of a change at the time `now`, after the version `version`.
+  static uint64_t NextVersion(uint64_t version, std::chrono::system_clock::time_point now);
   [[nodiscard]] size_t GetMemoryUsage() const;
 
   // Check if segment can accept more vectors

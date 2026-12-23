@@ -295,6 +295,13 @@ class Coordinator {
 
   // The segments of a data node, by their ID.
   using NodeSegments = std::map<uint64_t, proto::internal::SegmentInfo>;
+  absl::StatusOr<NodeSegments> SegmentsOnNode(core::NodeId node_id);
+
+  // The healthy replica that becomes the primary of a shard after a failure:
+  // the one with the latest version of the most segments. `nodes` keeps the
+  // segments of the replicas for the next shard.
+  std::optional<core::NodeId> NewestReplica(const ShardInfo& shard,
+                                            std::map<core::NodeId, NodeSegments>& nodes);
   enum class SegmentUse {
     kNeeded,    // or the coordinator does not know its collection
     kLeftover,  // the node does not need it

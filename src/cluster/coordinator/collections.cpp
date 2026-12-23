@@ -230,6 +230,14 @@ absl::StatusOr<proto::internal::ListSegmentsResponse> Coordinator::ListSegmentsO
   return response;
 }
 
+absl::StatusOr<Coordinator::NodeSegments> Coordinator::SegmentsOnNode(core::NodeId node_id) {
+  ASSIGN_OR_RETURN(const auto listed,
+                   ListSegmentsOnNode(core::MakeCollectionId(0), std::nullopt, node_id));
+  NodeSegments segments;
+  for (const auto& segment : listed.segments()) segments[segment.segment_id()] = segment;
+  return segments;
+}
+
 absl::Status Coordinator::DeleteSegmentsOnNode(core::CollectionId collection_id,
                                                core::NodeId node_id) {
   // The node also holds segments that the coordinator does not know: the ones

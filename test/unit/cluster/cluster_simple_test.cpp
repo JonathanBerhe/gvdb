@@ -1427,6 +1427,57 @@ TEST_CASE_FIXTURE(LostNodeTest, "The coordinator forgets a node that stopped aft
   }
 }
 
+TEST_CASE_FIXTURE(LostNodeTest, "A failover takes the replica with the newest data") {
+  REQUIRE(
+      coordinator_->CreateCollection("triple", 4, core::MetricType::L2, core::IndexType::FLAT, 3)
+          .ok());
+  Pass();
+  REQUIRE_EQ(Replicas().size(), 2);
+  const uint32_t first = Replicas()[0];
+  const uint32_t second = Replicas()[1];
+  REQUIRE_EQ(Stored(primary_).size(), 2);
+  const uint64_t segment = Stored(primary_).begin()->first;
+  const auto versions = [&](uint32_t id) -> std::map<uint64_t, uint64_t>& {
+    return *nodes_[id - 1].versions;
+  };
+  for (const uint32_t id : {first, second}) {
+    Stored(id) = Stored(primary_);
+    for (const auto& [stored, collection] : Stored(id)) versions(id)[stored] = 5;
+  }
+
+  uint32_t expected = first;
+  SUBCASE("both have the same data") {}
+  SUBCASE("the second one missed a change") { versions(second)[segment] = 4; }
+  SUBCASE("the first one missed a change") {
+    versions(first)[segment] = 4;
+    expected = second;
+    SUBCASE("") {}
+    SUBCASE("and has segments that are not of this shard") {
+      for (const uint64_t other : {99'000, 99'001}) Stored(first)[other] = 99;
+    }
+    SUBCASE("and the second one drains") { draining_ = {second}; }
+  }
+  SUBCASE("the first one misses a segment") {
+    Stored(first).erase(segment);
+    expected = second;
+  }
+  SUBCASE("the first one does not answer") {
+    *nodes_[first - 1].list_fails = true;
+    expected = second;
+  }
+  SUBCASE("the first one drains") {
+    draining_ = {first};
+    expected = second;
+  }
+  SUBCASE("only the first one is there") {
+    versions(first)[segment] = 4;
+    down_ = {second};
+  }
+  down_.insert(primary_);
+  Pass();
+  CHECK_EQ(Primary(), expected);
+}
+
 TEST_CASE_FIXTURE(LostNodeTest, "A failover that fails is tried again") {
   auto& promote_status = *nodes_[replica_ - 1].promote_status;
   promote_status = {grpc::StatusCode::UNAVAILABLE, "node busy"};

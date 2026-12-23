@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <shared_mutex>
 #include <thread>
@@ -146,9 +148,54 @@ void Coordinator::DetectFailedNodes() {
   }
 }
 
+std::optional<core::NodeId> Coordinator::NewestReplica(
+    const ShardInfo& shard, std::map<core::NodeId, NodeSegments>& nodes) {
+  auto replicas = shard.replica_nodes;
+  std::erase_if(replicas, [&](core::NodeId node) {
+    return !node_registry_->IsNodeHealthy(core::ToUInt32(node));
+  });
+  if (replicas.empty()) return std::nullopt;
+  if (replicas.size() == 1) return replicas.front();
+
+  std::map<core::CollectionId, uint32_t> collections;
+  {
+    const std::shared_lock lock(collection_mutex_);
+    collections = CollectionsOnShardLocked(shard.shard_id);
+  }
+  const auto in_shard = [&](const proto::internal::SegmentInfo& segment) {
+    const auto collection = collections.find(core::MakeCollectionId(segment.collection_id()));
+    return collection != collections.end() && collection->second == segment.shard_id();
+  };
+
+  // A repair that fails or that has no time left leaves an old copy on one
+  // replica only.
+  std::map<uint64_t, uint64_t> latest;  // the version of each segment
+  for (const auto node : replicas) {
+    if (!nodes.contains(node)) {
+      auto segments = SegmentsOnNode(node);
+      if (!segments.ok()) {
+        common::Logger::Instance().Warn("Cannot compare the data of replica {}: {}",
+                                        core::ToUInt32(node), segments.status().message());
+      }
+      nodes[node] = std::move(segments).value_or(NodeSegments{});
+    }
+    for (const auto& [segment_id, segment] : nodes[node]) {
+      if (in_shard(segment)) latest[segment_id] = std::max(latest[segment_id], segment.version());
+    }
+  }
+  return std::ranges::max(replicas, {}, [&](core::NodeId node) {
+    const auto up_to_date = std::ranges::count_if(nodes[node], [&](const auto& entry) {
+      return in_shard(entry.second) && entry.second.version() == latest[entry.first];
+    });
+    // A shard on a node that drains must move again.
+    return std::pair(up_to_date, node_registry_->IsNodeRoutable(core::ToUInt32(node)));
+  });
+}
+
 void Coordinator::HandleFailedNode(core::NodeId failed_node_id, bool report) {
   size_t shards_without_primary = 0;
   std::vector<core::ShardId> lost_replicas;
+  std::map<core::NodeId, NodeSegments> replica_segments;
   for (const auto& shard : shard_manager_->GetShardsForNode(failed_node_id)) {
     if (shard.primary_node != failed_node_id) {
       // The primary makes a new replica on another node (CheckReplication). If
@@ -160,18 +207,10 @@ void Coordinator::HandleFailedNode(core::NodeId failed_node_id, bool report) {
       continue;
     }
 
-    auto new_primary = RoutableReplica(shard);
+    const auto new_primary = NewestReplica(shard, replica_segments);
     if (!new_primary) {
-      // A replica that drains has the data too. The shard then moves from there
-      // to a node that stays.
-      const auto draining = std::ranges::find_if(shard.replica_nodes, [&](core::NodeId replica) {
-        return node_registry_->IsNodeHealthy(core::ToUInt32(replica));
-      });
-      if (draining == shard.replica_nodes.end()) {
-        ++shards_without_primary;
-        continue;
-      }
-      new_primary = *draining;
+      ++shards_without_primary;
+      continue;
     }
     // Without an old node, TransferPrimary makes no call to the failed one.
     const auto status = TransferPrimary(shard.shard_id, core::kInvalidNodeId, *new_primary);
