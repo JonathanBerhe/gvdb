@@ -589,6 +589,7 @@ class MockClient : public IInternalServiceClient {
   struct Copy {
     std::string data;
     bool complete = false;
+    std::chrono::system_clock::time_point deadline{};
   };
   // The factory hands out copies of a mock, and the coordinator keeps the
   // copy that it got first. The members below are shared, so they reach the
@@ -640,12 +641,13 @@ class MockClient : public IInternalServiceClient {
     return grpc::Status::OK;
   }
   std::unique_ptr<grpc::ClientWriterInterface<proto::internal::SegmentPart>> ReplicateSegment(
-      grpc::ClientContext*, proto::internal::ReplicateSegmentResponse* resp) override {
+      grpc::ClientContext* context, proto::internal::ReplicateSegmentResponse* resp) override {
     return std::make_unique<test::FakeClientWriter<proto::internal::SegmentPart>>(
-        [this, resp](const std::vector<proto::internal::SegmentPart>& parts, bool complete) {
+        [this, context, resp](const std::vector<proto::internal::SegmentPart>& parts,
+                              bool complete) {
           std::string data;
           for (const auto& part : parts) data += part.data();
-          copies->push_back({.data = data, .complete = complete});
+          copies->push_back({.data = data, .complete = complete, .deadline = context->deadline()});
           if (*on_replicate) (*on_replicate)();
           resp->set_success(true);
           return *replicate_status;
@@ -1317,6 +1319,26 @@ class LostNodeTest {
   // The segments of a node by their ID, with their collection.
   std::map<uint64_t, uint32_t>& Stored(uint32_t id) { return *nodes_[id - 1].stored; }
 
+  std::map<uint64_t, uint64_t>& Versions(uint32_t id) { return *nodes_[id - 1].versions; }
+
+  // The shard gets a second collection and a replica on each of the other
+  // nodes. Every copy of its two segments has version 5.
+  void ReplicateToAllNodes() {
+    REQUIRE(coordinator_
+                ->CreateCollection("triple", 4, core::MetricType::L2, core::IndexType::FLAT,
+                                   /*replication_factor=*/3)
+                .ok());
+    Pass();
+    REQUIRE_EQ(Replicas().size(), 2);
+    REQUIRE_EQ(Stored(primary_).size(), 2);
+    for (const uint32_t id : {primary_, replica_, third_}) {
+      Stored(id) = Stored(primary_);
+      for (const auto& [segment, collection] : Stored(id)) Versions(id)[segment] = 5;
+      nodes_[id - 1].sent->clear();
+      nodes_[id - 1].copies->clear();
+    }
+  }
+
   // The primary fails, and the other two nodes get its shard.
   void ReplacePrimary() {
     down_ = {primary_};
@@ -1428,28 +1450,16 @@ TEST_CASE_FIXTURE(LostNodeTest, "The coordinator forgets a node that stopped aft
 }
 
 TEST_CASE_FIXTURE(LostNodeTest, "A failover takes the replica with the newest data") {
-  REQUIRE(
-      coordinator_->CreateCollection("triple", 4, core::MetricType::L2, core::IndexType::FLAT, 3)
-          .ok());
-  Pass();
-  REQUIRE_EQ(Replicas().size(), 2);
+  ReplicateToAllNodes();
   const uint32_t first = Replicas()[0];
   const uint32_t second = Replicas()[1];
-  REQUIRE_EQ(Stored(primary_).size(), 2);
   const uint64_t segment = Stored(primary_).begin()->first;
-  const auto versions = [&](uint32_t id) -> std::map<uint64_t, uint64_t>& {
-    return *nodes_[id - 1].versions;
-  };
-  for (const uint32_t id : {first, second}) {
-    Stored(id) = Stored(primary_);
-    for (const auto& [stored, collection] : Stored(id)) versions(id)[stored] = 5;
-  }
 
   uint32_t expected = first;
   SUBCASE("both have the same data") {}
-  SUBCASE("the second one missed a change") { versions(second)[segment] = 4; }
+  SUBCASE("the second one missed a change") { Versions(second)[segment] = 4; }
   SUBCASE("the first one missed a change") {
-    versions(first)[segment] = 4;
+    Versions(first)[segment] = 4;
     expected = second;
     SUBCASE("") {}
     SUBCASE("and has segments that are not of this shard") {
@@ -1470,12 +1480,59 @@ TEST_CASE_FIXTURE(LostNodeTest, "A failover takes the replica with the newest da
     expected = second;
   }
   SUBCASE("only the first one is there") {
-    versions(first)[segment] = 4;
+    Versions(first)[segment] = 4;
     down_ = {second};
   }
   down_.insert(primary_);
   Pass();
   CHECK_EQ(Primary(), expected);
+  // It has the latest version of each segment.
+  for (const uint32_t id : {first, second}) CHECK(nodes_[id - 1].sent->empty());
+}
+
+TEST_CASE_FIXTURE(LostNodeTest, "A new primary first gets the newer segments of another replica") {
+  ReplicateToAllNodes();
+  const uint32_t first = Replicas()[0];
+  const uint32_t second = Replicas()[1];
+  auto& target = nodes_[first - 1];
+  auto& source = nodes_[second - 1];
+  const uint64_t missing = Stored(primary_).begin()->first;
+  Versions(first)[missing] = 4;
+  Versions(second)[Stored(primary_).rbegin()->first] = 4;
+  *target.on_replicate = [&] { CHECK(target.promoted_terms->empty()); };
+
+  SUBCASE("it has an older version") {}
+  SUBCASE("it does not have the segment") { Stored(first).erase(missing); }
+  SUBCASE("the copy fails") {
+    *target.replicate_status = {grpc::StatusCode::UNAVAILABLE, "disk full"};
+  }
+  down_ = {primary_};
+  Pass();
+  CHECK_EQ(Primary(), first);
+  CHECK_EQ(*source.sent, std::vector<uint64_t>{missing});
+  CHECK(target.sent->empty());
+  REQUIRE_EQ(target.copies->size(), 1);
+  // The shard takes no writes until then.
+  CHECK_LE(target.copies->front().deadline,
+           std::chrono::system_clock::now() + std::chrono::minutes(1));
+}
+
+TEST_CASE_FIXTURE(LostNodeTest, "A failover does not wait for another copy of the shard") {
+  ReplicateToAllNodes();
+  const uint32_t first = Replicas()[0];
+  const uint32_t second = Replicas()[1];
+  Versions(first)[Stored(primary_).begin()->first] = 4;
+  Versions(second)[Stored(primary_).rbegin()->first] = 4;
+  // The primary fails while the repair copies a segment.
+  int copies = 0;
+  *nodes_[first - 1].on_replicate = [&] {
+    if (++copies > 1) return;
+    std::thread([&] { coordinator_->HandleFailedNode(core::MakeNodeId(primary_)); }).join();
+    CHECK_EQ(Primary(), first);
+  };
+  coordinator_->RunConsistencyCheck();
+  CHECK_EQ(copies, 1);
+  CHECK(nodes_[second - 1].sent->empty());
 }
 
 TEST_CASE_FIXTURE(LostNodeTest, "A failover that fails is tried again") {
@@ -1756,6 +1813,41 @@ TEST_CASE_FIXTURE(RebalanceTest, "A new data node gets shards") {
   auto primaries = Primaries();
   std::ranges::sort(primaries);
   CHECK_EQ(primaries, std::vector<size_t>{2, 3, 3});
+}
+
+TEST_CASE_FIXTURE(RebalanceTest, "A failover starts with the shards that need no copy") {
+  Join(1);
+  Create("first", 1, 2);
+  Join(2);
+  Join(3);
+  Create("second", 3, 2);
+  REQUIRE_EQ(Primaries(), std::vector<size_t>{2, 0, 0});
+  for (int i = 0; i < 4; ++i) coordinator_->RunHealthCheckCycle();
+  const auto primary = [&](uint16_t shard) {
+    return shard_manager_->GetPrimaryNode(core::MakeShardId(shard)).value();
+  };
+  const auto replicas = shard_manager_->GetReplicaNodes(core::MakeShardId(0)).value();
+  REQUIRE_EQ(replicas.size(), 2);
+  REQUIRE_EQ(shard_manager_->GetReplicaNodes(core::MakeShardId(1))->size(), 2);
+  for (const uint32_t id : {2U, 3U}) *Mock(id).stored = *Mock(1).stored;
+
+  // Each replica of shard 0 has one new segment.
+  auto& target = Mock(core::ToUInt32(replicas[0]));
+  auto& source = Mock(core::ToUInt32(replicas[1]));
+  const auto segment = [](uint32_t collection) {
+    return core::ToUInt64(core::ShardSegmentId(core::MakeCollectionId(collection), 0));
+  };
+  (*target.versions)[segment(1)] = 5;
+  (*source.versions)[segment(2)] = 5;
+  int copies = 0;
+  *target.on_replicate = [&] {
+    ++copies;
+    CHECK_EQ(primary(0), core::MakeNodeId(1));
+    CHECK_NE(primary(1), core::MakeNodeId(1));
+  };
+  coordinator_->HandleFailedNode(core::MakeNodeId(1));
+  CHECK_EQ(copies, 1);
+  CHECK_EQ(primary(0), replicas[0]);
 }
 
 TEST_CASE_FIXTURE(RebalanceTest, "A rebalance counts the vectors of each shard") {
