@@ -343,6 +343,7 @@ TEST_CASE_TEMPLATE("SegmentStore contract: ListSegments lists each segment", F,
   CHECK_EQ(segments[first].vectors, 5);
   CHECK_NE(segments[first].version, 0);
   CHECK_EQ(segments[first].version, f.store().GetSegment(first).value()->GetVersion());
+  CHECK_EQ(segments[first].first_version, segments[first].version);
   CHECK_EQ(segments[second].collection_id, other);
   CHECK_EQ(segments[second].vectors, 0);
   CHECK_EQ(segments[second].version, 0);

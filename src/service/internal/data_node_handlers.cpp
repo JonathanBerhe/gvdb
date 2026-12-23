@@ -8,6 +8,7 @@
 #include "cluster/datanode/primary_term_tracker.h"
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
 #include <optional>
 #include <string>
@@ -30,6 +31,7 @@
 #include "service/vectordb/segment_locator.h"
 #include "storage/backup/backup_manager.h"
 #include "storage/backup/restore_manager.h"
+#include "storage/segment/segment.h"
 
 namespace gvdb::service {
 
@@ -156,6 +158,7 @@ grpc::Status InternalService::GetSegment(grpc::ServerContext* /*context*/,
     info->set_shard_id(segment->GetShardIndex());
     info->set_vector_count(segment->GetVectorCount());
     info->set_version(segment->GetVersion());
+    info->set_first_version(segment->GetFirstVersion());
     part.set_total_bytes(data->size());
     for (size_t offset = 0; offset < data->size(); offset += rpc::kSegmentPartBytes) {
       part.set_data(data->data() + offset, std::min(rpc::kSegmentPartBytes, data->size() - offset));
@@ -191,6 +194,7 @@ grpc::Status InternalService::ListSegments(grpc::ServerContext* /*context*/,
       info->set_shard_id(segment.shard_index);
       info->set_vector_count(segment.vectors);
       info->set_version(segment.version);
+      info->set_first_version(segment.first_version);
     }
 
     return grpc::Status::OK;
@@ -561,6 +565,8 @@ grpc::Status InternalService::PreparePromote(grpc::ServerContext* /*context*/,
   }
 
   const auto snap_before = primary_term_tracker_->Get(shard_id);
+  // The first write can come right after the record.
+  response->set_first_version(storage::Segment::VersionAt(std::chrono::system_clock::now()));
   const bool ok = primary_term_tracker_->RecordPrimary(shard_id, new_term);
 
   if (!ok) {

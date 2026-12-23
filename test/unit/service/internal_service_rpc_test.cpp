@@ -472,6 +472,7 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "ListSegments gives the segments of a 
     CHECK_EQ(segment.vector_count(), 3);
     CHECK_EQ(segment.version(),
              segment_store_->GetSegment(core::ShardSegmentId(docs, 1)).value()->GetVersion());
+    CHECK_EQ(segment.first_version(), segment.version());
   }
   CHECK_EQ(listed, expected);
 }
@@ -1470,10 +1471,13 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "PreparePromote_RecordsPrimaryAtTerm")
   req.set_new_term(3);
   proto::internal::PreparePromoteResponse resp;
 
+  const auto before = std::chrono::system_clock::now();
   auto status = service_->PreparePromote(&ctx, &req, &resp);
 
   CHECK(status.ok());
   CHECK(resp.success());
+  CHECK_GE(resp.first_version(), storage::Segment::VersionAt(before));
+  CHECK_LE(resp.first_version(), storage::Segment::VersionAt(std::chrono::system_clock::now()));
 
   auto snap = tracker.Get(7);
   CHECK(snap.has_entry);

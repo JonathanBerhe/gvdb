@@ -33,8 +33,8 @@ std::string EntryToJson(const ManifestEntry& e) {
      << ",\"shard_index\":" << e.shard_index << ",\"dimension\":" << e.dimension
      << ",\"metric\":" << e.metric << ",\"index_type\":" << e.index_type
      << ",\"vector_count\":" << e.vector_count << ",\"version\":" << e.version
-     << ",\"size_bytes\":" << e.size_bytes << ",\"uploaded_at\":\"" << EscapeJson(e.uploaded_at)
-     << "\""
+     << ",\"first_version\":" << e.first_version << ",\"size_bytes\":" << e.size_bytes
+     << ",\"uploaded_at\":\"" << EscapeJson(e.uploaded_at) << "\""
      << "}";
   return ss.str();
 }
@@ -47,7 +47,9 @@ absl::StatusOr<ManifestEntry> ParseEntry(const std::string& json) {
       !ParseInt32(json, "dimension", e.dimension) || !ParseInt32(json, "metric", e.metric) ||
       !ParseInt32(json, "index_type", e.index_type) ||
       !ParseUint64(json, "vector_count", e.vector_count) ||
-      !ParseUint64(json, "version", e.version) || !ParseUint64(json, "size_bytes", e.size_bytes)) {
+      !ParseUint64(json, "version", e.version) ||
+      !ParseUint64(json, "first_version", e.first_version) ||
+      !ParseUint64(json, "size_bytes", e.size_bytes)) {
     return absl::InvalidArgumentError("Failed to parse manifest entry");
   }
   ParseString(json, "uploaded_at", e.uploaded_at);  // optional

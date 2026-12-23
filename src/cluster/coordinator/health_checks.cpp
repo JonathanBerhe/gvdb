@@ -149,14 +149,13 @@ void Coordinator::DetectFailedNodes() {
 }
 
 std::optional<Coordinator::Failover> Coordinator::PlanFailover(
-    const ShardInfo& shard, std::map<core::NodeId, NodeSegments>& nodes) {
+    const ShardInfo& shard, std::map<core::NodeId, std::optional<NodeSegments>>& nodes) {
   auto replicas = shard.replica_nodes;
   std::erase_if(replicas, [&](core::NodeId node) {
     return !node_registry_->IsNodeHealthy(core::ToUInt32(node));
   });
   if (replicas.empty()) return std::nullopt;
-  Failover failover{.shard_id = shard.shard_id, .new_primary = replicas.front()};
-  if (replicas.size() == 1) return failover;
+  Failover failover{.shard_id = shard.shard_id, .last_version = 0};
 
   std::map<core::CollectionId, uint32_t> collections;
   {
@@ -182,10 +181,18 @@ std::optional<Coordinator::Failover> Coordinator::PlanFailover(
         common::Logger::Instance().Warn("Cannot compare the data of replica {}: {}",
                                         core::ToUInt32(node), listed.status().message());
       }
-      nodes[node] = std::move(listed).value_or(NodeSegments{});
+      nodes[node] = listed.ok() ? std::optional(*std::move(listed)) : std::nullopt;
     }
-    for (const auto& [segment_id, segment] : nodes[node]) {
+    const auto& of_node = nodes[node];
+    if (!of_node) {
+      failover.last_version.reset();
+      continue;
+    }
+    for (const auto& [segment_id, segment] : *of_node) {
       if (!in_shard(segment)) continue;
+      if (failover.last_version) {
+        failover.last_version = std::max(*failover.last_version, segment.version());
+      }
       auto& latest = segments[segment_id];
       if (segment.version() > latest.version) latest = {.version = segment.version()};
       if (segment.version() == latest.version) latest.nodes.push_back(node);
@@ -231,7 +238,7 @@ void Coordinator::HandleFailedNode(core::NodeId failed_node_id, bool report) {
   size_t shards_without_primary = 0;
   std::vector<core::ShardId> lost_replicas;
   std::vector<Failover> failovers;
-  std::map<core::NodeId, NodeSegments> replica_segments;
+  std::map<core::NodeId, std::optional<NodeSegments>> replica_segments;
   for (const auto& shard : shard_manager_->GetShardsForNode(failed_node_id)) {
     if (shard.primary_node != failed_node_id) {
       // The primary makes a new replica on another node (CheckReplication). If
@@ -256,9 +263,8 @@ void Coordinator::HandleFailedNode(core::NodeId failed_node_id, bool report) {
   const auto end = std::chrono::system_clock::now() + kPausedCopyTime;
   for (const auto& failover : failovers) {
     CopyNewerSegments(failover, end);
-    // Without an old node, TransferPrimary makes no call to the failed one.
     const auto status =
-        TransferPrimary(failover.shard_id, core::kInvalidNodeId, failover.new_primary);
+        ReplacePrimary(failover.shard_id, failover.new_primary, failover.last_version);
     if (status.ok()) {
       common::Logger::Instance().Info(
           "Promoted node {} to primary for shard {} (was on failed node {})",
@@ -266,7 +272,7 @@ void Coordinator::HandleFailedNode(core::NodeId failed_node_id, bool report) {
           core::ToUInt32(failed_node_id));
     } else {
       common::Logger::Instance().Warn(
-          "Failed-node promotion: TransferPrimary failed for shard {} ({}); "
+          "Failed-node promotion: shard {} gets no new primary ({}); "
           "will retry next health-check cycle",
           core::ToUInt16(failover.shard_id), status.message());
     }

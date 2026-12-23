@@ -29,7 +29,7 @@ namespace gvdb::storage {
 namespace {
 
 // The last character is the version of the format.
-constexpr std::string_view kMark = "GVDBLOG4";
+constexpr std::string_view kMark = "GVDBLOG5";
 constexpr size_t kFrameBytes = sizeof(uint64_t) + sizeof(uint32_t);
 
 absl::Status FileError(std::string_view what, const std::string& path) {
@@ -72,6 +72,7 @@ std::string EncodeHeader(const SegmentLogHeader& header) {
   Write(out, header.metric);
   Write(out, header.index_type);
   Write(out, header.version);
+  Write(out, header.first_version);
   return std::move(out).str();
 }
 
@@ -85,6 +86,7 @@ absl::StatusOr<SegmentLogHeader> DecodeHeader(std::string payload) {
   header.metric = Read<core::MetricType>(in);
   header.index_type = Read<core::IndexType>(in);
   header.version = Read<uint64_t>(in);
+  header.first_version = Read<uint64_t>(in);
   if (!in || header.dimension == 0) return absl::DataLossError("the header is not valid");
   return header;
 }

@@ -463,6 +463,32 @@ TEST_CASE("Each change of a segment gives it a new version") {
   CHECK_EQ(f.segment().GetVersion(), version);
 }
 
+TEST_CASE("A segment keeps the version of its first change") {
+  LogFixture f;
+  CHECK_EQ(f.segment().GetFirstVersion(), 0);
+  const uint64_t before = Segment::VersionAt(std::chrono::system_clock::now());
+  Add(f.segment(), 1);
+  const uint64_t first = f.segment().GetVersion();
+  CHECK_GE(first, before);
+  CHECK_EQ(f.segment().GetFirstVersion(), first);
+  CHECK_EQ(f.AfterKill().GetFirstVersion(), first);
+
+  // Also when nothing of the first change is left.
+  REQUIRE(f.segment().UpsertVectors({VectorOf(2)}, {Id(1)}, {}).ok());
+  CHECK_GT(f.segment().GetVersion(), first);
+  CHECK_EQ(f.segment().GetFirstVersion(), first);
+  const auto copy = Segment::DeserializeFromBytes(*f.segment().SerializeToBytes());
+  REQUIRE(copy.ok());
+  CHECK_EQ((*copy)->GetFirstVersion(), first);
+  // The store writes a new log for the copy.
+  REQUIRE(
+      f.store()
+          .ReplaceSegment(Segment::DeserializeFromBytes(*f.segment().SerializeToBytes()).value(),
+                          [] { return absl::OkStatus(); })
+          .ok());
+  CHECK_EQ(f.Restart().GetFirstVersion(), first);
+}
+
 TEST_CASE("Two copies of a segment have the same version after they delete expired vectors") {
   LogFixture f;
   Add(f.segment(), 1);
@@ -483,6 +509,8 @@ TEST_CASE("Two copies of a segment have the same version after they delete expir
 TEST_CASE("A flushed segment has its version after a restart") {
   LogFixture f;
   Add(f.segment(), 1);
+  const uint64_t first_version = f.segment().GetFirstVersion();
+  REQUIRE(f.segment().UpsertVectors({VectorOf(2)}, {Id(1)}, {}).ok());
   const uint64_t version = f.segment().GetVersion();
   core::IndexConfig config;
   config.index_type = core::IndexType::FLAT;
@@ -491,6 +519,7 @@ TEST_CASE("A flushed segment has its version after a restart") {
   REQUIRE(f.store().SealSegment(kSegment, config).ok());
   REQUIRE(f.store().FlushSegment(kSegment).ok());
   CHECK_EQ(f.Restart().GetVersion(), version);
+  CHECK_EQ(f.segment().GetFirstVersion(), first_version);
 }
 
 TEST_CASE("A copy of a growing segment has the same shard and index type") {

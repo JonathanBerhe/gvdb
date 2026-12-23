@@ -211,6 +211,8 @@ TEST_CASE("A registry stays the same in its document") {
   const auto term = registry.shards.ReserveTerm(shard);
   REQUIRE(term.ok());
   CHECK_EQ(*term, 2);
+  REQUIRE(registry.shards.AddLostWrites(shard, {.first = 5, .end = 9}).ok());
+  REQUIRE(registry.shards.AddLostWrites(shard, {.first = 20, .end = 30}).ok());
   registry.node_addresses = {{core::MakeNodeId(101), "data-1:50060"},
                              {core::MakeNodeId(102), "[::1]:50060"}};
   registry.draining_nodes = {core::MakeNodeId(102), core::MakeNodeId(103)};
@@ -224,6 +226,10 @@ TEST_CASE("A registry stays the same in its document") {
            metadata.collection_name);
   CHECK_EQ(parsed->node_addresses, registry.node_addresses);
   CHECK_EQ(parsed->draining_nodes, registry.draining_nodes);
+  const auto lost = parsed->shards.GetShard(shard);
+  REQUIRE(lost.ok());
+  CHECK_EQ(lost->lost_writes.size(), 2);
+  CHECK(lost->IsLost(29));
 
   // The swap at the reserved term did not end, so the primary gets another one.
   parsed->shards.EndUnfinishedSwaps();
@@ -245,6 +251,10 @@ TEST_CASE("A document with a bad part is no registry") {
   SUBCASE("no next ID") { replace("next_collection_id", "next"); }
   SUBCASE("a collection") { replace(R"("collections":[)", R"("collections":[{"name":"docs"})"); }
   SUBCASE("a shard") { replace(R"("shards":[)", R"("shards":[{"shard_id":1})"); }
+  SUBCASE("the lost writes of a shard") {
+    replace(R"("shards":[)", R"("shards":[{"shard_id":1,"primary_node":1,"primary_term":1,)"
+                             R"("max_term":1,"replicas":[],"lost_writes":[{"first":3}]})");
+  }
   SUBCASE("a node") { replace(R"("nodes":[)", R"("nodes":[{"node_id":1})"); }
   SUBCASE("a shard that the cluster does not have") {
     replace(R"("shards":[)", R"("shards":[{"shard_id":4,"primary_node":1,"primary_term":1,)"
