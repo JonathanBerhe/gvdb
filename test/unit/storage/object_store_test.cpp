@@ -8,12 +8,20 @@
 // and object_store_gcs_test.cpp.
 
 #include <doctest/doctest.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
+#include <array>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
+#include <tuple>
+#include <vector>
 
+#include "absl/strings/str_cat.h"
 #include "config/config.h"
 #include "object_store_contract.h"
 #include "storage/objstore/filesystem_object_store.h"
@@ -155,6 +163,79 @@ TEST_CASE("FilesystemObjectStore: ListObjects hides the reserved .gvdb-tmp subtr
   REQUIRE(result.ok());
   CHECK_EQ(result->size(), 1);
   CHECK_EQ((*result)[0], "real.bin");
+}
+
+TEST_CASE("FilesystemObjectStore: two processes can write to one folder") {
+  const FilesystemObjectStoreFixture f;
+  constexpr int kObjects = 30;
+  const auto key = [](char node, int i) { return absl::StrCat(std::string(1, node), "/", i); };
+  const auto data = [](char node) { return std::string(1'000'000, node); };
+
+  // Both processes wait until the pipe closes, so they write at the same time.
+  std::array<int, 2> start{};
+  REQUIRE_EQ(pipe(start.data()), 0);
+  std::vector<pid_t> children;
+  for (const char node : {'a', 'b'}) {
+    const pid_t child = fork();
+    REQUIRE_GE(child, 0);
+    if (child == 0) {
+      close(start[1]);
+      char byte = 0;
+      std::ignore = read(start[0], &byte, 1);
+      bool ok = true;
+      // A new thread, because fork() copies the random numbers of this one.
+      std::thread([&] {
+        for (int i = 0; i < kObjects; ++i) {
+          if (!f.store->PutObject(key(node, i), data(node)).ok()) ok = false;
+        }
+      }).join();
+      _exit(ok ? 0 : 1);
+    }
+    children.push_back(child);
+  }
+  close(start[0]);
+  close(start[1]);
+  for (const pid_t child : children) {
+    int status = -1;
+    REQUIRE_EQ(waitpid(child, &status, 0), child);
+    CHECK_EQ(status, 0);
+  }
+
+  int missing = 0;
+  int wrong = 0;
+  for (const char node : {'a', 'b'}) {
+    for (int i = 0; i < kObjects; ++i) {
+      const auto object = f.store->GetObject(key(node, i));
+      if (!object.ok()) {
+        ++missing;
+      } else if (*object != data(node)) {
+        ++wrong;
+      }
+    }
+  }
+  CHECK_EQ(missing, 0);
+  CHECK_EQ(wrong, 0);
+}
+
+TEST_CASE("FilesystemObjectStore: a new store deletes the old temporary files") {
+  const FilesystemObjectStoreFixture f;
+  REQUIRE(f.store->PutObject("object", "data").ok());
+  const auto temp_dir = f.store->Root() / ".gvdb-tmp";
+  const auto write_file = [](const std::filesystem::path& path, std::chrono::hours age) {
+    std::ofstream(path) << "part of an object";
+    std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now() - age);
+  };
+  write_file(temp_dir / "crashed", std::chrono::hours(25));
+  write_file(temp_dir / "running", std::chrono::hours(1));
+  std::filesystem::last_write_time(
+      f.store->Root() / "object",
+      std::filesystem::file_time_type::clock::now() - std::chrono::hours(25));
+
+  REQUIRE(FilesystemObjectStore::Create(f.store->Root().string()).ok());
+
+  CHECK_FALSE(std::filesystem::exists(temp_dir / "crashed"));
+  CHECK(std::filesystem::exists(temp_dir / "running"));
+  CHECK(std::filesystem::exists(f.store->Root() / "object"));
 }
 
 TEST_CASE("FilesystemObjectStore: PutObject creates parent directories") {

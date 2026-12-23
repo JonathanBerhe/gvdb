@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -16,6 +17,7 @@
 #include "common/collection_gauges.h"
 #include "common/file_util.h"
 #include "common/logger.h"
+#include "common/random.h"
 #include "common/stop_wait.h"
 #include "common/thread_pool.h"
 #include "common/timer.h"
@@ -373,6 +375,26 @@ TEST_CASE("ReadFileToString returns the whole file, and NotFound for a missing f
   REQUIRE(read.ok());
   CHECK_EQ(*read, contents);
   CHECK(absl::IsNotFound(ReadFileToString((dir / "missing").string()).status()));
+}
+
+TEST_CASE("RandomNumber gives each thread different numbers") {
+  constexpr size_t kThreads = 4;
+  constexpr size_t kNumbers = 1000;
+  std::vector<std::vector<uint64_t>> numbers(kThreads);
+  std::vector<std::thread> threads;
+  threads.reserve(kThreads);
+  for (auto& own : numbers) {
+    threads.emplace_back([&own] {
+      own.reserve(kNumbers);
+      for (size_t i = 0; i < kNumbers; ++i) own.push_back(RandomNumber());
+    });
+  }
+  for (auto& thread : threads) thread.join();
+
+  std::set<uint64_t> all;
+  for (const auto& own : numbers) all.insert(own.begin(), own.end());
+  CHECK_EQ(all.size(), kThreads * kNumbers);
+  CHECK_FALSE(all.contains(0));
 }
 
 TEST_CASE("WriteFileAtomically replaces the file and leaves no temp file") {

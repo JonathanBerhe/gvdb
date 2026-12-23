@@ -11,29 +11,15 @@
 #include <functional>
 #include <iterator>
 #include <mutex>
-#include <random>
 #include <utility>
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/str_cat.h"
 #include "common/logger.h"
+#include "common/random.h"
 #include "core/status.h"
 
 namespace gvdb::storage {
-
-namespace {
-
-// Never 0.
-uint64_t RandomNumber() {
-  thread_local std::mt19937_64 random = [] {
-    std::random_device device;
-    std::seed_seq seed{device(), device(), device(), device()};
-    return std::mt19937_64(seed);
-  }();
-  return std::uniform_int_distribution<uint64_t>(1)(random);
-}
-
-}  // namespace
 
 Segment::Segment(core::SegmentId id, core::CollectionId collection_id, core::Dimension dimension,
                  core::MetricType metric, size_t max_segment_size)
@@ -45,7 +31,7 @@ Segment::Segment(core::SegmentId id, core::CollectionId collection_id, core::Dim
       max_segment_size_(max_segment_size) {}
 
 core::SegmentId Segment::NewId() {
-  return core::MakeSegmentId(core::kFirstStoreSegmentId | RandomNumber());
+  return core::MakeSegmentId(core::kFirstStoreSegmentId | common::RandomNumber());
 }
 
 // ========== Data Operations ==========
@@ -129,7 +115,7 @@ absl::Status Segment::Add(const std::vector<core::Vector>& vectors,
 // ========== Changes ==========
 
 absl::Status Segment::CommitUnlocked(SegmentChange change) {
-  if (change.version == 0) change.version = RandomNumber();
+  if (change.version == 0) change.version = common::RandomNumber();
   if (log_ != nullptr) RETURN_IF_ERROR(log_->Append(change));
   ApplyUnlocked(change);
 
