@@ -115,6 +115,9 @@ message SegmentPart {
   SegmentInfo segment_info = 1;  // Only in the first part
   uint64 total_bytes = 2;        // The size of all data, only in the first part
   bytes data = 3;                // The next bytes of the segment
+  // If it is not 0, the data has only the changes after this version, for a
+  // copy that has this version. Only in the first part.
+  uint64 changes_after = 4;
 }
 
 message ReplicateSegmentResponse {
@@ -124,6 +127,10 @@ message ReplicateSegmentResponse {
 
 message GetSegmentRequest {
   uint64 segment_id = 1;
+  // The version of the copy that the data is for, if this copy takes no new
+  // vectors. The node can then send only the changes after it. 0 asks for the
+  // whole segment.
+  uint64 known_version = 2;
 }
 
 message ListSegmentsRequest {

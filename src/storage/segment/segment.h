@@ -7,6 +7,8 @@
 #include <chrono>
 #include <iosfwd>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <span>
 #include <string>
@@ -200,6 +202,8 @@ class Segment {
   // flushed, or when a rebuild replaces its files now.
   [[nodiscard]] absl::StatusOr<FlushedFiles> KeepFiles(const std::string& changes_path) const;
 
+  [[nodiscard]] bool IsFlushed() const;
+
   // Whether more than kRebuildPercent of the base of a flushed segment are old:
   // a change deleted or replaced the vectors, or they expired. They still take
   // memory and disk space, and each search skips them.
@@ -219,6 +223,17 @@ class Segment {
 
   // Serialize segment data to bytes (for network transfer), with all changes
   [[nodiscard]] absl::StatusOr<std::string> SerializeToBytes() const;
+
+  // Only the changes after `version`, for a sealed copy that has this version.
+  // Nothing when the copy needs the whole segment: this segment is growing, its
+  // base is newer, or it does not know the version. A copy with changes that
+  // this segment never had has such a version.
+  [[nodiscard]] std::optional<std::string> SerializeChanges(uint64_t version) const;
+
+  // Makes the changes of SerializeChanges, all of them or none. The segment
+  // then has the content and the version of the other one. FailedPrecondition
+  // when it is growing or does not have the version `version`.
+  [[nodiscard]] absl::Status ApplyCopiedChanges(uint64_t version, std::string bytes);
 
   // Deserialize segment data from bytes and create segment
   [[nodiscard]] static absl::StatusOr<std::unique_ptr<Segment>> DeserializeFromBytes(
@@ -335,6 +350,9 @@ class Segment {
   // Gives all vectors with their current values to `visit`, as changes that add
   // them. The changes have the version of the segment. The caller holds the lock.
   [[nodiscard]] absl::Status VisitCurrentUnlocked(ChangeVisitor visit) const;
+  // Remembers the current version, because another node can have a copy with
+  // it. The caller holds the lock.
+  void NoteCopyUnlocked() const;
   // Gives changes to `visit` that make this segment from a copy of it with the
   // version `version`. The copy is not older than the base. The changes have
   // the version of the segment. The caller holds the lock.
@@ -420,6 +438,12 @@ class Segment {
   std::atomic<uint64_t> version_{0};
   std::atomic<uint64_t> first_version_{0};
   std::atomic<uint64_t> base_version_{0};
+  // The last versions with which a copy of this segment went to another node or
+  // came from one, the latest at the end. The mutex is for readers that hold
+  // only a shared lock.
+  static constexpr size_t kMaxCopiedVersions = 16;
+  mutable std::mutex copied_versions_mutex_;
+  mutable std::vector<uint64_t> copied_versions_;
   size_t memory_usage_{0};
   size_t max_segment_size_;
 
@@ -472,6 +496,8 @@ class Segment {
   // version a new one. ApplyUnlocked only does the last step, and it cannot
   // fail, so a load from the log uses it too.
   [[nodiscard]] absl::Status CommitUnlocked(SegmentChange change);
+  // The same for changes that have a version. The log gets all of them or none.
+  [[nodiscard]] absl::Status CommitAllUnlocked(std::span<const SegmentChange> changes);
   void ApplyUnlocked(const SegmentChange& change);
   // The last step for a segment that is not GROWING. The change deletes or
   // replaces vectors.

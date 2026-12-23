@@ -388,6 +388,28 @@ TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "A replica gets an index after its 
   const auto copy = replica.GetSegment(id).value();
   CHECK(copy->HasIndex());
   CHECK_EQ(ValuesOf(*copy), ValuesOf(*primary.GetSegment(id).value()));
+
+  // From now on, the replica gets only the changes, and it keeps its index.
+  for (const float x : {10.0F, 20.0F}) {
+    REQUIRE(
+        primary
+            .ChangeSegment(
+                id,
+                [&](storage::Segment& segment) {
+                  return segment.UpsertVectors({VectorOf(x)}, {core::MakeVectorId(2)}, {}).status();
+                })
+            .ok());
+    coordinator_->RunConsistencyCheck();
+    CHECK_EQ(replica.GetSegment(id).value(), copy);
+    CHECK_EQ(ValuesOf(*copy), ValuesOf(*primary.GetSegment(id).value()));
+    CHECK_EQ(copy->GetVersion(), primary.GetSegment(id).value()->GetVersion());
+  }
+
+  // A copy with a change that the primary never had is replaced.
+  REQUIRE(copy->DeleteVectors({core::MakeVectorId(1)}).ok());
+  coordinator_->RunConsistencyCheck();
+  CHECK_NE(replica.GetSegment(id).value(), copy);
+  CHECK_EQ(ValuesOf(*replica.GetSegment(id).value()), ValuesOf(*primary.GetSegment(id).value()));
 }
 
 // Each node is the primary of one shard and has the replica of the other one,

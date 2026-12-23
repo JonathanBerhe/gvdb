@@ -131,9 +131,12 @@ class Coordinator {
 
   // Copies a segment from the source node to the target node, part by part.
   // The coordinator never holds the whole segment. The copy stops at `end`.
+  // With a `known_version`, see KnownVersion, the source can send only the
+  // changes after it.
   absl::Status ReplicateSegmentData(
       core::SegmentId segment_id, core::NodeId source_node, core::NodeId target_node,
-      std::optional<std::chrono::system_clock::time_point> end = std::nullopt);
+      std::optional<std::chrono::system_clock::time_point> end = std::nullopt,
+      uint64_t known_version = 0);
 
   // Handle failed node: reassign shards, promote replicas. `report` logs an
   // error when shards stay without a primary.
@@ -296,6 +299,11 @@ class Coordinator {
 
   // The segments of a data node, by their ID.
   using NodeSegments = std::map<uint64_t, proto::internal::SegmentInfo>;
+  // The version after which a node with this copy needs the changes. 0 when it
+  // needs the whole segment, because its copy is growing and has no index.
+  static uint64_t KnownVersion(const proto::internal::SegmentInfo& copy) {
+    return copy.growing() ? 0 : copy.version();
+  }
   absl::StatusOr<NodeSegments> SegmentsOnNode(core::NodeId node_id);
 
   // The change of the primary of a shard after a failure.
@@ -303,9 +311,12 @@ class Coordinator {
     core::ShardId shard_id{};
     // The healthy replica with the latest version of the most segments.
     core::NodeId new_primary{};
-    // The segments that another replica has in a later version, each with that
-    // replica.
-    std::map<uint64_t, core::NodeId> newer_segments{};
+    struct NewerSegment {
+      core::NodeId source{};
+      uint64_t known_version = 0;  // Of the new primary, see KnownVersion.
+    };
+    // The segments that another replica has in a later version, by id.
+    std::map<uint64_t, NewerSegment> newer_segments{};
     // The latest version that a healthy replica has. Empty when one of them did
     // not answer.
     std::optional<uint64_t> last_version{};

@@ -225,6 +225,34 @@ TEST_CASE_FIXTURE(SegmentRebuildTest, "A segment takes changes during its rebuil
   CHECK_EQ(Get()->GetVersion(), version);
 }
 
+TEST_CASE_FIXTURE(SegmentRebuildTest, "A segment knows its copies after a rebuild") {
+  MakeSegment(2);
+  const auto copy = [&] {
+    REQUIRE(Get()->SerializeToBytes().ok());
+    return Get()->GetVersion();
+  };
+  const auto before_the_new_base = copy();
+  REQUIRE(Delete({core::MakeVectorId(1), core::MakeVectorId(2)}).ok());
+  const auto of_the_new_base = copy();
+  auto owned = std::make_unique<test::WaitingIndex>(test::kChangesDimension, core::MetricType::L2);
+  auto* index = owned.get();
+  factory.next = std::move(owned);
+  auto rebuild = std::async(std::launch::async, [&] { return store->RebuildSegment(id); });
+  index->started.wait();
+  const auto changed = Delete({core::MakeVectorId(3)});
+  const auto during_the_rebuild = copy();
+  const auto changed_again = Delete({core::MakeVectorId(4)});
+  index->go_on.count_down();
+  REQUIRE(changed.ok());
+  REQUIRE(changed_again.ok());
+  REQUIRE(rebuild.get().ok());
+
+  // The new base does not say what changed before it.
+  CHECK_FALSE(Get()->SerializeChanges(before_the_new_base).has_value());
+  CHECK(Get()->SerializeChanges(of_the_new_base).has_value());
+  CHECK(Get()->SerializeChanges(during_the_rebuild).has_value());
+}
+
 TEST_CASE_FIXTURE(SegmentRebuildTest, "A rebuild does not bring a dropped segment back") {
   MakeSegment(0);
   REQUIRE(ChangeFour().ok());
