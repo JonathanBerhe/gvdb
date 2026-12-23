@@ -159,10 +159,19 @@ func podFQDN(cluster *gvdbv1alpha1.GVDBCluster, c Component, ordinal int32) stri
 	)
 }
 
-// CoordinatorAddress returns the pod-0 gRPC address for clients and peers.
-// Mirrors the gvdb.coordinator.address helper.
-func CoordinatorAddress(cluster *gvdbv1alpha1.GVDBCluster) string {
-	return fmt.Sprintf("%s:%d", podFQDN(cluster, CoordinatorComponent, 0), CoordinatorGRPCPort)
+// CoordinatorHost returns the DNS name of the headless service of the
+// coordinators. It resolves to all coordinator pods. Mirrors the
+// gvdb.coordinator.host helper.
+func CoordinatorHost(cluster *gvdbv1alpha1.GVDBCluster) string {
+	return fmt.Sprintf("%s.%s.svc.%s",
+		WorkloadName(cluster, CoordinatorComponent), cluster.Namespace, ClusterDomain(cluster))
+}
+
+// CoordinatorDNSURI returns the gRPC target for the coordinators. The other
+// processes connect to every coordinator behind it and call the one that
+// leads. Mirrors the gvdb.coordinator.dnsUri helper.
+func CoordinatorDNSURI(cluster *gvdbv1alpha1.GVDBCluster) string {
+	return fmt.Sprintf("dns:///%s:%d", CoordinatorHost(cluster), CoordinatorGRPCPort)
 }
 
 // CoordinatorPodAddresses returns every coordinator pod's gRPC address
@@ -212,15 +221,7 @@ func CoordinatorRaftPeers(cluster *gvdbv1alpha1.GVDBCluster) string {
 // corresponds to Raft node_id (i+1) — so the binary can index into this
 // list by (leader_id - 1) when following a NOT_LEADER redirect.
 func CoordinatorGRPCPeers(cluster *gvdbv1alpha1.GVDBCluster) string {
-	replicas := EffectiveReplicas(cluster, CoordinatorComponent)
-	parts := make([]string, 0, replicas)
-	for i := int32(0); i < replicas; i++ {
-		parts = append(parts, fmt.Sprintf("%s:%d",
-			podFQDN(cluster, CoordinatorComponent, i),
-			CoordinatorGRPCPort,
-		))
-	}
-	return strings.Join(parts, ",")
+	return strings.Join(CoordinatorPodAddresses(cluster), ",")
 }
 
 // QueryNodeDNSURI returns a gRPC dns:/// URI pointing at the query-node

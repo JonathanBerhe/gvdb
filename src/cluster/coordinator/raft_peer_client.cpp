@@ -20,17 +20,22 @@ std::unique_ptr<proto::internal::InternalService::Stub> GrpcRaftPeerClient::NewS
   return proto::internal::InternalService::NewStub(tls_->MakeChannel(address));
 }
 
-absl::StatusOr<consensus::IRaftPeerClient::LeaderInfo> GrpcRaftPeerClient::GetLeaderInfo(
+absl::StatusOr<consensus::IRaftPeerClient::GroupInfo> GrpcRaftPeerClient::GetGroup(
     const std::string& address, std::chrono::milliseconds timeout) {
   auto stub = NewStub(address);
-  proto::internal::GetLeaderInfoRequest req;
-  proto::internal::GetLeaderInfoResponse resp;
+  const proto::internal::GetRaftMembershipRequest req;
+  proto::internal::GetRaftMembershipResponse resp;
   grpc::ClientContext ctx;
   ctx.set_deadline(std::chrono::system_clock::now() + timeout);
 
-  auto status = stub->GetLeaderInfo(&ctx, req, &resp);
+  auto status = stub->GetRaftMembership(&ctx, req, &resp);
   if (!status.ok()) return rpc::FromGrpcStatus(status);
-  return LeaderInfo{resp.leader_id(), resp.current_term()};
+  GroupInfo group{.leader_id = resp.current_leader_id(), .member_ids = {}};
+  group.member_ids.reserve(resp.members_size());
+  for (const auto& member : resp.members()) {
+    group.member_ids.push_back(static_cast<int32_t>(member.node_id()));
+  }
+  return group;
 }
 
 absl::StatusOr<consensus::IRaftPeerClient::JoinReply> GrpcRaftPeerClient::JoinCluster(

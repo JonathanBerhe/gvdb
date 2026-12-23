@@ -40,6 +40,7 @@ client.create_collection(
     index_type="hnsw",        # "flat" | "hnsw" | "ivf_flat" | "ivf_pq"
                               # | "ivf_sq" | "turboquant" | "ivf_turboquant" | "auto"
     num_shards=0,             # 0 = server default, at most 1000
+    replication_factor=0,     # copies of each shard, 0 = server default (1)
 )
 # returns the new collection_id (int)
 
@@ -47,9 +48,11 @@ client.list_collections()     # -> list[CollectionInfo(name, id, dimension, vect
 client.drop_collection("my_collection")
 ```
 
-A collection name has 1 to 255 characters: ASCII letters, digits, `_` and `-`. The server refuses another name with `INVALID_ARGUMENT`.
+A collection name has 1 to 255 characters: ASCII letters, digits, `_` and `-`. The server refuses another name with `INVALID_ARGUMENT`. It also refuses `"ivf_pq"` with a dimension that is not a multiple of 8.
 
-On a cluster, `vector_count` comes from the heartbeats of the data nodes, so it can be 10 seconds old.
+On a cluster, `vector_count` comes from the heartbeats of the data nodes, so it can be 2 seconds old.
+
+`replication_factor` can be at most the number of data nodes. A single node takes only 1. See [Replication and fault tolerance](../getting-started/distributed-cluster.md#replication-and-fault-tolerance).
 
 In a cluster, a create or a drop fails when a data node does not answer. A failed create leaves no collection. After a failed drop, the collection stays in the list without a part of its vectors, and you can drop it again.
 
@@ -88,7 +91,7 @@ result = client.upsert(
 # result == {"upserted_count": 2, "inserted_count": 1, "updated_count": 1}
 ```
 
-`upsert` replaces an existing id in the segment that holds it, and adds a new id. The new record replaces the whole old one. An existing vector loses its old metadata, sparse vector and TTL when the call does not give new ones. When an id comes twice in one call, the last entry wins. When a sealed segment holds one of the ids, the call fails with `FAILED_PRECONDITION` and writes nothing. See [Segment lifecycle](../features/persistence.md#segment-lifecycle).
+`upsert` replaces an existing id in the segment that holds it, and adds a new id. The new record replaces the whole old one. An existing vector loses its old metadata, sparse vector and TTL when the call does not give new ones. When an id comes twice in one call, the last entry wins.
 
 ### Stream insert
 

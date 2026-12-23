@@ -48,8 +48,7 @@ The chart is intentionally minimal. Exposed keys mirror [`deploy/helm/gvdb/value
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `coordinator.replicas` | `1` | Coordinators (use 3 for Raft quorum in production) |
-| `coordinator.singleNode` | `true` | Run as single-node embedded coordinator |
+| `coordinator.replicas` | `1` | Coordinators. In production, use 3: the cluster then survives the loss of one. |
 | `coordinator.resources` | see values.yaml | CPU/memory requests and limits |
 | `coordinator.storage.size` | `1Gi` | PVC size for Raft log |
 | `coordinator.storage.storageClass` | `""` (cluster default) | StorageClass override |
@@ -62,6 +61,7 @@ The chart is intentionally minimal. Exposed keys mirror [`deploy/helm/gvdb/value
 | `dataNode.resources` | see values.yaml | CPU/memory requests and limits |
 | `dataNode.storage.size` | `5Gi` | PVC size per data node |
 | `dataNode.storage.storageClass` | `""` | StorageClass override |
+| `dataNode.terminationGracePeriodSeconds` | `60` | Seconds between `SIGTERM` and `SIGKILL`. A data node that stops has this time minus 15 seconds to give its shards to other data nodes. See [Stop a data node](../getting-started/distributed-cluster.md#stop-a-data-node). |
 
 ### `queryNode`
 
@@ -126,7 +126,6 @@ Example: 3 coordinator replicas across 3 AZs, with a PDB protecting Raft quorum.
 ```yaml title="values.prod.yaml"
 coordinator:
   replicas: 3
-  singleNode: false
   podDisruptionBudget:
     enabled: true
     minAvailable: 2          # quorum = floor(3/2)+1 = 2; never go below
@@ -188,7 +187,6 @@ image:
 
 coordinator:
   replicas: 3
-  singleNode: false
   podDisruptionBudget: { enabled: true, minAvailable: 2 }
   podAntiAffinity: { enabled: true, type: required, topologyKey: topology.kubernetes.io/zone }
   zoneSpread: { enabled: true, maxSkew: 1 }

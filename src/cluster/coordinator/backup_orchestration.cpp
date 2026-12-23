@@ -18,13 +18,12 @@ namespace gvdb::cluster {
 //
 // The actual per-shard work runs on the data-node hosting each shard's
 // primary (BackupShard / RestoreShard handlers). The coordinator's job
-// is only orchestration: pick the primary, bracket BackupShard with
-// FreezeWrites / UnfreezeWrites, and stitch the top-level manifest.
+// is only orchestration: pick the primary, call it, and stitch the
+// top-level manifest.
 //
 // Async job tracking lives in the storage-layer BackupManager /
 // RestoreManager (one source of truth). Coordinator just provides a
-// per-shard executor lambda that turns "do this shard" into a sequence
-// of gRPC calls.
+// per-shard executor lambda that turns "do this shard" into a gRPC call.
 
 namespace {
 
@@ -50,8 +49,6 @@ storage::ShardBackupResult FromBackupShardResponse(
   return r;
 }
 
-constexpr int64_t kBackupFreezeLeaseMs = 60'000;  // 60 s, matches gate cap
-
 }  // namespace
 
 absl::StatusOr<std::string> Coordinator::StartBackupDistributed(
@@ -75,9 +72,6 @@ absl::StatusOr<std::string> Coordinator::StartBackupDistributed(
     primary_terms.push_back(view->term);
   }
 
-  // Per-shard executor: dialed on demand, freezes the shard, calls
-  // BackupShard, then unfreezes. UnfreezeWrites failure is non-fatal:
-  // the data-node's lease auto-expires, and the upload is already done.
   auto* self = this;
   const auto collection_id = coll.collection_id;
   auto executor =
@@ -95,57 +89,14 @@ absl::StatusOr<std::string> Coordinator::StartBackupDistributed(
                                                  core::ToUInt16(shard_id)));
     }
 
-    // 1. Freeze.
-    {
-      proto::internal::FreezeWritesRequest req;
-      req.set_shard_id(core::ToUInt16(shard_id));
-      req.set_fence_token(backup_id);
-      req.set_lease_ms(kBackupFreezeLeaseMs);
-      proto::internal::FreezeWritesResponse resp;
-      grpc::ClientContext ctx;
-      auto status = client->FreezeWrites(&ctx, req, &resp);
-      if (!status.ok()) {
-        return absl::UnavailableError(absl::StrCat("FreezeWrites for shard ",
-                                                   core::ToUInt16(shard_id),
-                                                   " failed: ", status.error_message()));
-      }
-      if (!resp.success()) {
-        return absl::FailedPreconditionError(absl::StrCat(
-            "FreezeWrites for shard ", core::ToUInt16(shard_id), " refused: ", resp.message()));
-      }
-    }
-
-    // 2. BackupShard. On failure we still attempt to Unfreeze so the
-    //    data-node doesn't sit frozen for the full lease.
+    proto::internal::BackupShardRequest req;
+    req.set_backup_id(backup_id);
+    req.set_collection_id(core::ToUInt32(collection_id));
+    req.set_shard_id(core::ToUInt16(shard_id));
+    RETURN_IF_ERROR(rpc::ToProto(target_inner, req.mutable_target()));
     proto::internal::BackupShardResponse backup_resp;
-    grpc::Status backup_status;
-    {
-      proto::internal::BackupShardRequest req;
-      req.set_backup_id(backup_id);
-      req.set_collection_id(core::ToUInt32(collection_id));
-      req.set_shard_id(core::ToUInt16(shard_id));
-      RETURN_IF_ERROR(rpc::ToProto(target_inner, req.mutable_target()));
-      grpc::ClientContext ctx;
-      backup_status = client->BackupShard(&ctx, req, &backup_resp);
-    }
-
-    // 3. Unfreeze (best effort).
-    {
-      proto::internal::UnfreezeWritesRequest req;
-      req.set_shard_id(core::ToUInt16(shard_id));
-      req.set_fence_token(backup_id);
-      proto::internal::UnfreezeWritesResponse resp;
-      grpc::ClientContext ctx;
-      auto unfreeze_status = client->UnfreezeWrites(&ctx, req, &resp);
-      if (!unfreeze_status.ok()) {
-        common::Logger::Instance().Warn(
-            "UnfreezeWrites for shard {} after backup {} failed: {}; "
-            "lease will auto-expire",
-            core::ToUInt16(shard_id), backup_id, unfreeze_status.error_message());
-      }
-    }
-
-    // 4. Propagate the backup result.
+    grpc::ClientContext ctx;
+    const auto backup_status = client->BackupShard(&ctx, req, &backup_resp);
     if (!backup_status.ok()) {
       return absl::UnavailableError(absl::StrCat("BackupShard for shard ", core::ToUInt16(shard_id),
                                                  " failed: ", backup_status.error_message()));
@@ -191,6 +142,8 @@ absl::StatusOr<std::string> Coordinator::StartRestoreDistributed(
             absl::StrCat("Target collection '", target_collection_name,
                          "' already exists; pass overwrite=true to drop and recreate"));
       }
+      // The create below fails without them, and then the old data is gone.
+      RETURN_IF_ERROR(DataNodesFor(m.collection.replication_factor).status());
       RETURN_IF_ERROR(DropCollection(target_collection_name));
     }
   }

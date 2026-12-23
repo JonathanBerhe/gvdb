@@ -4,6 +4,9 @@
 # service when a test creates an S3 client off EC2.
 gvdb_add_test(storage_tests DISCOVER
   SOURCES
+    sealed_segment_test.cpp
+    segment_copy_test.cpp
+    segment_rebuild_test.cpp
     storage_test.cpp
     object_store_test.cpp
     segment_cache_test.cpp
@@ -14,6 +17,10 @@ gvdb_add_test(storage_tests DISCOVER
     bulk_import_test.cpp
     backup_manifest_test.cpp
     backup_manager_test.cpp
+    index_builder_test.cpp
+    write_pace_test.cpp
+    shard_write_gate_test.cpp
+    hybrid_indexes_test.cpp
   DEPS gvdb::storage gvdb::index gvdb::config gvdb::common gvdb::core
   ENVIRONMENT AWS_EC2_METADATA_DISABLED=true
   TIMEOUT 120 LABELS unit)

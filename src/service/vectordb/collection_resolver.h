@@ -79,11 +79,9 @@ class ICollectionResolver {
   virtual absl::StatusOr<VectorSpace> GetVectorSpace(const std::string& name) = 0;
 
   // Create a new collection, returning its ID
-  virtual absl::StatusOr<core::CollectionId> CreateCollection(const std::string& name,
-                                                              core::Dimension dimension,
-                                                              core::MetricType metric_type,
-                                                              core::IndexType index_type,
-                                                              size_t num_shards = 1) = 0;
+  virtual absl::StatusOr<core::CollectionId> CreateCollection(
+      const std::string& name, core::Dimension dimension, core::MetricType metric_type,
+      core::IndexType index_type, size_t num_shards = 1, size_t replication_factor = 1) = 0;
 
   // Drop a collection by name
   virtual absl::Status DropCollection(const std::string& name) = 0;
@@ -121,10 +119,11 @@ std::unique_ptr<ICollectionResolver> MakeLocalResolver(
 std::unique_ptr<ICollectionResolver> MakeCoordinatorResolver(
     std::shared_ptr<cluster::Coordinator> coordinator);
 
-// Reads the registry of the coordinator at `coordinator_address` over the
-// mutual TLS of `tls`, and caches it.
-std::unique_ptr<ICollectionResolver> MakeCachedCoordinatorResolver(
-    const std::string& coordinator_address, const rpc::InternalTls& tls);
+// Reads the registry from the leader of the coordinators over the mutual TLS
+// of `tls`, and caches it. `coordinators` is the target of
+// rpc::MakeLeaderChannel.
+std::unique_ptr<ICollectionResolver> MakeCachedCoordinatorResolver(const std::string& coordinators,
+                                                                   const rpc::InternalTls& tls);
 
 }  // namespace service
 }  // namespace gvdb

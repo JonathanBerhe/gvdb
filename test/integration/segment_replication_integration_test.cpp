@@ -14,6 +14,7 @@
 
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/coordinator/node_registry.h"
+#include "cluster/datanode/primary_term_tracker.h"
 #include "cluster/shard_manager.h"
 #include "common/logger.h"
 #include "compute/query_executor.h"
@@ -37,7 +38,7 @@ class SegmentReplicationIntegrationTest {
     index_factory_ = std::make_unique<index::IndexFactory>();
 
     // Create shard manager and coordinator
-    shard_manager_ = std::make_shared<cluster::ShardManager>(8, cluster::ShardingStrategy::HASH);
+    shard_manager_ = std::make_shared<cluster::ShardManager>(8);
     node_registry_ = std::make_shared<cluster::NodeRegistry>(std::chrono::seconds(30));
     coordinator_ = std::make_shared<cluster::Coordinator>(shard_manager_, node_registry_);
 
@@ -198,7 +199,7 @@ class ReadRepairIntegrationTest {
     auto replica_qe = std::make_shared<compute::QueryExecutor>(*replica_segment_store_);
 
     // Shard manager and node registry
-    shard_manager_ = std::make_shared<cluster::ShardManager>(8, cluster::ShardingStrategy::HASH);
+    shard_manager_ = std::make_shared<cluster::ShardManager>(8);
     node_registry_ = std::make_shared<cluster::NodeRegistry>(std::chrono::seconds(30));
 
     // Register two data nodes in node registry
@@ -223,10 +224,12 @@ class ReadRepairIntegrationTest {
     // with its own segment manager
     primary_internal_ = std::make_unique<service::InternalService>(
         shard_manager_, primary_segment_store_, primary_qe,
-        service::InternalServiceOptions{.coordinator = coordinator_});
+        service::InternalServiceOptions{.coordinator = coordinator_,
+                                        .primary_term_tracker = &primary_tracker_});
     replica_internal_ = std::make_unique<service::InternalService>(
         shard_manager_, replica_segment_store_, replica_qe,
-        service::InternalServiceOptions{.coordinator = coordinator_});
+        service::InternalServiceOptions{.coordinator = coordinator_,
+                                        .primary_term_tracker = &replica_tracker_});
 
     grpc::ServerBuilder builder1;
     builder1.AddListeningPort("localhost:0", gvdb::test::ClusterTls()->ServerCredentials(),
@@ -304,6 +307,8 @@ class ReadRepairIntegrationTest {
 
   std::shared_ptr<storage::ISegmentStore> primary_segment_store_;
   std::shared_ptr<storage::ISegmentStore> replica_segment_store_;
+  cluster::PrimaryTermTracker primary_tracker_;
+  cluster::PrimaryTermTracker replica_tracker_;
 
   std::unique_ptr<service::InternalService> primary_internal_;
   std::unique_ptr<service::InternalService> replica_internal_;
@@ -322,16 +327,18 @@ TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "The repair makes a replica equal t
   const auto collection_id = coordinator_->CreateCollection(
       "repair", kDimension, core::MetricType::L2, core::IndexType::FLAT, /*replication_factor=*/2);
   REQUIRE(collection_id.ok());
+  coordinator_->RunHealthCheckCycle();
   auto [primary, replica] = StoresOf("repair", 0);
   const auto segment_id = core::ShardSegmentId(*collection_id, 0);
-  const auto segment = primary.GetSegment(segment_id);
+  const auto segment = primary.GetSegment(segment_id).value_or(nullptr);
   REQUIRE_NE(segment, nullptr);
 
-  // The replica gets its first copy.
+  // The replica has the segment before its first vectors.
+  REQUIRE(replica.GetSegment(segment_id).ok());
   REQUIRE(segment->AddVectors(VectorsOf(1, 3), SequentialIds(3)).ok());
   coordinator_->RunConsistencyCheck();
-  REQUIRE_NE(replica.GetSegment(segment_id), nullptr);
-  REQUIRE_EQ(ValuesOf(*replica.GetSegment(segment_id)), ValuesOf(*segment));
+  REQUIRE(replica.GetSegment(segment_id).ok());
+  REQUIRE_EQ(ValuesOf(*replica.GetSegment(segment_id).value()), ValuesOf(*segment));
 
   SUBCASE("after new vectors") {
     REQUIRE(segment->AddVectors(VectorsOf(2, 4), SequentialIds(4, 4)).ok());
@@ -354,10 +361,164 @@ TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "The repair makes a replica equal t
   const auto expected = primary.GetShardSegments(*collection_id, 0);
   CHECK_EQ(replica.GetShardSegments(*collection_id, 0).size(), expected.size());
   for (const auto id : expected) {
-    CAPTURE(core::ToUInt32(id));
-    const auto copy = replica.GetSegment(id);
+    CAPTURE(core::ToUInt64(id));
+    const auto copy = replica.GetSegment(id).value_or(nullptr);
     REQUIRE_NE(copy, nullptr);
-    CHECK_EQ(ValuesOf(*copy), ValuesOf(*primary.GetSegment(id)));
+    CHECK_EQ(ValuesOf(*copy), ValuesOf(*primary.GetSegment(id).value()));
+  }
+}
+
+TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "A replica gets an index after its primary") {
+  const auto collection_id = coordinator_->CreateCollection(
+      "sealed", kDimension, core::MetricType::L2, core::IndexType::FLAT, /*replication_factor=*/2);
+  REQUIRE(collection_id.ok());
+  coordinator_->RunHealthCheckCycle();
+  auto [primary, replica] = StoresOf("sealed", 0);
+  const auto id = core::ShardSegmentId(*collection_id, 0);
+  REQUIRE(primary.WriteVectors(id, VectorsOf(1, 3), SequentialIds(3)).ok());
+  coordinator_->RunConsistencyCheck();
+  REQUIRE_EQ(ValuesOf(*replica.GetSegment(id).value()), ValuesOf(*primary.GetSegment(id).value()));
+
+  // No write comes after the index build.
+  core::IndexConfig config;
+  config.index_type = core::IndexType::FLAT;
+  config.dimension = kDimension;
+  REQUIRE(primary.SealSegment(id, config).ok());
+  coordinator_->RunConsistencyCheck();
+  const auto copy = replica.GetSegment(id).value();
+  CHECK(copy->HasIndex());
+  CHECK_EQ(ValuesOf(*copy), ValuesOf(*primary.GetSegment(id).value()));
+
+  // From now on, the replica gets only the changes, and it keeps its index.
+  for (const float x : {10.0F, 20.0F}) {
+    REQUIRE(
+        primary
+            .ChangeSegment(
+                id,
+                [&](storage::Segment& segment) {
+                  return segment.UpsertVectors({VectorOf(x)}, {core::MakeVectorId(2)}, {}).status();
+                })
+            .ok());
+    coordinator_->RunConsistencyCheck();
+    CHECK_EQ(replica.GetSegment(id).value(), copy);
+    CHECK_EQ(ValuesOf(*copy), ValuesOf(*primary.GetSegment(id).value()));
+    CHECK_EQ(copy->GetVersion(), primary.GetSegment(id).value()->GetVersion());
+  }
+
+  // A copy with a change that the primary never had is replaced.
+  REQUIRE(copy->DeleteVectors({core::MakeVectorId(1)}).ok());
+  coordinator_->RunConsistencyCheck();
+  CHECK_NE(replica.GetSegment(id).value(), copy);
+  CHECK_EQ(ValuesOf(*replica.GetSegment(id).value()), ValuesOf(*primary.GetSegment(id).value()));
+}
+
+// Each node is the primary of one shard and has the replica of the other one,
+// and both nodes make new segments because the old ones are full.
+TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "A copy never replaces a segment of another shard") {
+  constexpr uint32_t kShards = 2;
+  constexpr size_t kNewSegments = 3;
+  const auto collection_id =
+      coordinator_->CreateCollection("both", kDimension, core::MetricType::L2,
+                                     core::IndexType::FLAT, /*replication_factor=*/2, kShards);
+  REQUIRE(collection_id.ok());
+  coordinator_->RunHealthCheckCycle();
+  std::map<core::SegmentId, std::map<uint64_t, float>> written;
+  for (uint32_t shard = 0; shard < kShards; ++shard) {
+    auto [primary, replica] = StoresOf("both", shard);
+    for (size_t i = 0; i < kNewSegments; ++i) {
+      const auto segment =
+          primary.GetWritableSegment(*collection_id, shard, storage::Segment::kMaxSegmentSize);
+      REQUIRE_NE(segment, nullptr);
+      const uint64_t first_id = 1 + (100 * shard) + (10 * i);
+      REQUIRE(
+          segment
+              ->AddVectors(VectorsOf(static_cast<float>(first_id), 2), SequentialIds(2, first_id))
+              .ok());
+      written[segment->GetId()] = ValuesOf(*segment);
+    }
+  }
+  CHECK_EQ(written.size(), kShards * kNewSegments);
+
+  coordinator_->RunConsistencyCheck();
+  for (const auto* store : {&primary_segment_store_, &replica_segment_store_}) {
+    for (const auto& [id, values] : written) {
+      CAPTURE(core::ToUInt64(id));
+      const auto segment = (*store)->GetSegment(id).value_or(nullptr);
+      REQUIRE_NE(segment, nullptr);
+      CHECK_EQ(ValuesOf(*segment), values);
+    }
+  }
+}
+
+// The collections of a shard have the same replicas, also a collection that
+// asks for none.
+TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "A failover keeps every collection of the shard") {
+  const auto single = coordinator_->CreateCollection(
+      "single", kDimension, core::MetricType::L2, core::IndexType::FLAT, /*replication_factor=*/1);
+  REQUIRE(single.ok());
+  const auto shard = core::MakeShardId(0);
+  const auto old_primary = shard_manager_->GetPrimaryNode(shard);
+  REQUIRE(old_primary.ok());
+  auto [source, target] = StoresOf("single", 0);
+  const auto first = source.GetSegment(core::ShardSegmentId(*single, 0)).value_or(nullptr);
+  REQUIRE_NE(first, nullptr);
+  REQUIRE(first->AddVectors(VectorsOf(1, 3), SequentialIds(3)).ok());
+  const auto replicated =
+      coordinator_->CreateCollection("replicated", kDimension, core::MetricType::L2,
+                                     core::IndexType::FLAT, /*replication_factor=*/2);
+  REQUIRE(replicated.ok());
+  coordinator_->RunHealthCheckCycle();
+  // The repair copies the later writes of both collections.
+  REQUIRE(first->AddVectors(VectorsOf(2, 4), SequentialIds(4, 4)).ok());
+  const auto second = source.GetSegment(core::ShardSegmentId(*replicated, 0)).value_or(nullptr);
+  REQUIRE_NE(second, nullptr);
+  REQUIRE(second->AddVectors(VectorsOf(3, 5), SequentialIds(5)).ok());
+  coordinator_->RunConsistencyCheck();
+
+  coordinator_->HandleFailedNode(*old_primary);
+  REQUIRE_NE(shard_manager_->GetPrimaryNode(shard).value(), *old_primary);
+  for (const auto& segment : {first, second}) {
+    CAPTURE(core::ToUInt64(segment->GetId()));
+    const auto copy = target.GetSegment(segment->GetId()).value_or(nullptr);
+    REQUIRE_NE(copy, nullptr);
+    CHECK_EQ(ValuesOf(*copy), ValuesOf(*segment));
+  }
+}
+
+// The repair runs every 30 seconds, so a replica does not have the last
+// writes.
+TEST_CASE_FIXTURE(ReadRepairIntegrationTest, "A drain gives every write to the new primary") {
+  const auto replicated =
+      coordinator_->CreateCollection("replicated", kDimension, core::MetricType::L2,
+                                     core::IndexType::FLAT, /*replication_factor=*/2);
+  REQUIRE(replicated.ok());
+  coordinator_->RunHealthCheckCycle();
+  const auto single = coordinator_->CreateCollection(
+      "single", kDimension, core::MetricType::L2, core::IndexType::FLAT, /*replication_factor=*/1);
+  REQUIRE(single.ok());
+  const auto shard = core::MakeShardId(0);
+  const auto old_primary = shard_manager_->GetPrimaryNode(shard);
+  REQUIRE(old_primary.ok());
+  auto [source, target] = StoresOf("replicated", 0);
+
+  const auto replicated_segment =
+      source.GetSegment(core::ShardSegmentId(*replicated, 0)).value_or(nullptr);
+  REQUIRE_NE(replicated_segment, nullptr);
+  REQUIRE(replicated_segment->AddVectors(VectorsOf(1, 3), SequentialIds(3)).ok());
+  coordinator_->RunConsistencyCheck();
+  REQUIRE(replicated_segment->AddVectors(VectorsOf(2, 4), SequentialIds(4, 4)).ok());
+  const auto single_segment = source.GetSegment(core::ShardSegmentId(*single, 0)).value_or(nullptr);
+  REQUIRE_NE(single_segment, nullptr);
+  REQUIRE(single_segment->AddVectors(VectorsOf(3, 5), SequentialIds(5)).ok());
+
+  coordinator_->HandleDrainingNode(*old_primary);
+
+  REQUIRE_NE(shard_manager_->GetPrimaryNode(shard).value(), *old_primary);
+  for (const auto& segment : {replicated_segment, single_segment}) {
+    CAPTURE(core::ToUInt64(segment->GetId()));
+    const auto copy = target.GetSegment(segment->GetId()).value_or(nullptr);
+    REQUIRE_NE(copy, nullptr);
+    CHECK_EQ(ValuesOf(*copy), ValuesOf(*segment));
   }
 }
 

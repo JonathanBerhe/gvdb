@@ -328,6 +328,9 @@ pub struct CreateCollectionOptions {
     pub index_type: IndexType,
     /// Number of shards, at most 1000. Zero uses the server default.
     pub num_shards: u32,
+    /// How many data nodes have a copy of each shard. Zero uses the server
+    /// default, 1. Only a cluster can have more.
+    pub replication_factor: u32,
 }
 
 impl Default for CreateCollectionOptions {
@@ -336,6 +339,7 @@ impl Default for CreateCollectionOptions {
             metric: Metric::L2,
             index_type: IndexType::Hnsw,
             num_shards: 0,
+            replication_factor: 0,
         }
     }
 }
@@ -356,6 +360,12 @@ impl CreateCollectionOptions {
     /// Set the shard count.
     pub fn num_shards(mut self, num_shards: u32) -> Self {
         self.num_shards = num_shards;
+        self
+    }
+
+    /// Set how many data nodes have a copy of each shard.
+    pub fn replication_factor(mut self, replication_factor: u32) -> Self {
+        self.replication_factor = replication_factor;
         self
     }
 }

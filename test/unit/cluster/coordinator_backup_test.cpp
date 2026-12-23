@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,7 @@
 #include "storage/backup/restore_manager.h"
 #include "storage/objstore/object_store.h"
 #include "support/fake_streams.h"
+#include "support/node_info.h"
 #include "support/temp_dir.h"
 #include "support/wait.h"
 
@@ -35,12 +37,11 @@ namespace {
 using namespace gvdb;
 using namespace gvdb::cluster;
 
-// Per-call record. The tests inspect this to assert the
-// Freeze → Backup → Unfreeze order and the create-time primary push.
+// Per-call record. The tests inspect this to assert the backup calls and the
+// create-time primary push.
 struct RecordedCall {
-  std::string method;  // "FreezeWrites" | "BackupShard" | ...
+  std::string method;  // "BackupShard" | "PreparePromote" | ...
   uint32_t shard_id = 0;
-  std::string fence_token;
   std::string backup_id;
   uint32_t collection_id = 0;
   uint64_t term = 0;  // PreparePromote only
@@ -102,7 +103,7 @@ class MockClient : public IInternalServiceClient {
   grpc::Status PreparePromote(grpc::ClientContext*,
                               const proto::internal::PreparePromoteRequest& req,
                               proto::internal::PreparePromoteResponse* r) override {
-    state_->Record(RecordedCall{"PreparePromote", req.shard_id(), "", "", 0, req.new_term()});
+    state_->Record(RecordedCall{"PreparePromote", req.shard_id(), "", 0, req.new_term()});
     if (state_->fail_prepare_promote.load()) {
       return grpc::Status(grpc::StatusCode::UNAVAILABLE, "mock: PreparePromote unavailable");
     }
@@ -110,16 +111,10 @@ class MockClient : public IInternalServiceClient {
     return grpc::Status::OK;
   }
 
-  grpc::Status FreezeWrites(grpc::ClientContext*, const proto::internal::FreezeWritesRequest& req,
-                            proto::internal::FreezeWritesResponse* r) override {
-    state_->Record(RecordedCall{"FreezeWrites", req.shard_id(), req.fence_token(), "", 0});
-    r->set_success(true);
-    return grpc::Status::OK;
-  }
   grpc::Status BackupShard(grpc::ClientContext*, const proto::internal::BackupShardRequest& req,
                            proto::internal::BackupShardResponse* r) override {
     state_->Record(
-        RecordedCall{"BackupShard", req.shard_id(), "", req.backup_id(), req.collection_id()});
+        RecordedCall{"BackupShard", req.shard_id(), req.backup_id(), req.collection_id()});
     r->set_success(true);
     // Return a synthetic shard manifest key the coordinator will record
     // in the top-level manifest. The body of that manifest is never
@@ -137,17 +132,10 @@ class MockClient : public IInternalServiceClient {
   }
   grpc::Status RestoreShard(grpc::ClientContext*, const proto::internal::RestoreShardRequest& req,
                             proto::internal::RestoreShardResponse* r) override {
-    state_->Record(RecordedCall{"RestoreShard", req.shard_id(), "", req.backup_id(),
-                                req.target_collection_id()});
+    state_->Record(
+        RecordedCall{"RestoreShard", req.shard_id(), req.backup_id(), req.target_collection_id()});
     r->set_success(true);
     r->set_segments_restored(1);
-    return grpc::Status::OK;
-  }
-  grpc::Status UnfreezeWrites(grpc::ClientContext*,
-                              const proto::internal::UnfreezeWritesRequest& req,
-                              proto::internal::UnfreezeWritesResponse* r) override {
-    state_->Record(RecordedCall{"UnfreezeWrites", req.shard_id(), req.fence_token(), "", 0});
-    r->set_success(true);
     return grpc::Status::OK;
   }
 
@@ -168,8 +156,8 @@ class MockFactory : public IInternalServiceClientFactory {
 };
 
 // Tightly-scoped fixture: 1 collection, 2 shards, primaries on
-// different mock data-nodes. Backup orchestration must hit each shard
-// once with FreezeWrites → BackupShard → UnfreezeWrites in that order.
+// different mock data-nodes. Backup orchestration must call BackupShard once
+// for each shard.
 struct CoordinatorBackupFixture {
   // Holds the backup tmp folder and the restore staging folder. Declared
   // first, so it is removed after the managers are destroyed.
@@ -186,7 +174,7 @@ struct CoordinatorBackupFixture {
   CoordinatorBackupFixture() {
     mock_state = std::make_shared<MockState>();
     factory = std::make_shared<MockFactory>(mock_state);
-    shard_manager = std::make_shared<ShardManager>(2, ShardingStrategy::HASH);
+    shard_manager = std::make_shared<ShardManager>(2);
     node_registry = std::make_shared<NodeRegistry>(std::chrono::seconds(30));
 
     object_store = std::make_unique<storage::InMemoryObjectStore>();
@@ -212,23 +200,8 @@ struct CoordinatorBackupFixture {
                                                          .backup_manager = backup_manager,
                                                          .restore_manager = restore_manager});
 
-    // Register through the coordinator so ShardManager's hash ring is
-    // populated, otherwise AssignShard falls back to a degenerate
-    // HashKey that collides for small num_shards and produces a single
-    // shard_id for multi-shard collections.
-    meta::NodeInfo info1;
-    info1.node_id = core::MakeNodeId(1);
-    info1.type = meta::NodeType::DATA_NODE;
-    info1.status = meta::NodeStatus::HEALTHY;
-    info1.address = "node1:50051";
-    REQUIRE(coordinator->RegisterNode(info1).ok());
-
-    meta::NodeInfo info2;
-    info2.node_id = core::MakeNodeId(2);
-    info2.type = meta::NodeType::DATA_NODE;
-    info2.status = meta::NodeStatus::HEALTHY;
-    info2.address = "node2:50051";
-    REQUIRE(coordinator->RegisterNode(info2).ok());
+    node_registry->UpdateNode(gvdb::test::DataNodeInfo(1, "node1:50051"));
+    node_registry->UpdateNode(gvdb::test::DataNodeInfo(2, "node2:50051"));
   }
 };
 
@@ -247,8 +220,7 @@ storage::BackupState WaitForBackup(storage::BackupManager& mgr, const std::strin
 }
 
 TEST_SUITE("CoordinatorBackup") {
-  TEST_CASE_FIXTURE(CoordinatorBackupFixture,
-                    "two-shard backup issues Freeze → Backup → Unfreeze per shard") {
+  TEST_CASE_FIXTURE(CoordinatorBackupFixture, "two-shard backup calls BackupShard once per shard") {
     // 2 shards, single-replica, primaries land on node1 and node2 by
     // round-robin in AssignShardsToCollection.
     auto coll_or =
@@ -264,41 +236,20 @@ TEST_SUITE("CoordinatorBackup") {
     auto final_state = WaitForBackup(*backup_manager, *bid_or);
     REQUIRE_EQ(final_state, storage::BackupState::COMPLETED);
 
-    // Verify per-shard call sequence: each distinct shard must see
-    // exactly Freeze → Backup → Unfreeze in that order. Scope the check
-    // to the three backup methods; collection creation also pushes a
-    // PreparePromote per shard, which is asserted by its own tests below.
-    std::map<uint32_t, std::vector<std::string>> per_shard_methods;
+    // Each call has the right backup_id and a non-zero collection_id
+    // (regression guard: an earlier draft hardcoded 0).
+    std::multiset<uint32_t> shards;
     {
       std::scoped_lock lk(mock_state->mu);
       for (const auto& c : mock_state->calls) {
-        if (c.method == "FreezeWrites" || c.method == "BackupShard" ||
-            c.method == "UnfreezeWrites") {
-          per_shard_methods[c.shard_id].push_back(c.method);
-        }
+        if (c.method != "BackupShard") continue;
+        shards.insert(c.shard_id);
+        CHECK_EQ(c.backup_id, "bk-fixed");
+        CHECK_NE(c.collection_id, 0);
       }
     }
-    REQUIRE_EQ(per_shard_methods.size(), 2u);
-    for (const auto& [shard_id, methods] : per_shard_methods) {
-      REQUIRE_EQ(methods.size(), 3u);
-      CHECK_EQ(methods[0], "FreezeWrites");
-      CHECK_EQ(methods[1], "BackupShard");
-      CHECK_EQ(methods[2], "UnfreezeWrites");
-    }
-
-    // Verify that BackupShard carried the right backup_id and a non-zero
-    // collection_id (regression guard: an earlier draft hardcoded 0).
-    bool saw_nonzero_collection = false;
-    {
-      std::scoped_lock lk(mock_state->mu);
-      for (const auto& c : mock_state->calls) {
-        if (c.method == "BackupShard") {
-          CHECK_EQ(c.backup_id, "bk-fixed");
-          if (c.collection_id != 0) saw_nonzero_collection = true;
-        }
-      }
-    }
-    CHECK(saw_nonzero_collection);
+    REQUIRE_EQ(shards.size(), 2);
+    CHECK_NE(*shards.begin(), *shards.rbegin());
 
     // Verify the top-level manifest was uploaded to the InMemoryObjectStore
     // and references both shards.

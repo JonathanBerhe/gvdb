@@ -17,6 +17,7 @@
 #include "common/file_util.h"
 #include "common/metrics.h"
 #include "core/status.h"
+#include "rpc/interceptors/metrics_interceptor.h"
 #include "rpc/tls_files.h"
 
 namespace gvdb::server {
@@ -120,9 +121,8 @@ absl::StatusOr<std::unique_ptr<grpc::Server>> StartGrpcServer(
   builder.SetMaxReceiveMessageSize(max_message_bytes);
   builder.SetMaxSendMessageSize(max_message_bytes);
   builder.AddChannelArgument(GRPC_ARG_MAX_CONCURRENT_STREAMS, config.max_concurrent_streams);
-  if (!interceptors.empty()) {
-    builder.experimental().SetInterceptorCreators(std::move(interceptors));
-  }
+  interceptors.push_back(std::make_unique<rpc::MetricsInterceptorFactory>());
+  builder.experimental().SetInterceptorCreators(std::move(interceptors));
 
   auto server = builder.BuildAndStart();
   if (!server) {

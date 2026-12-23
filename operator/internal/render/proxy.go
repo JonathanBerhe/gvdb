@@ -41,7 +41,7 @@ func ProxyDeployment(cluster *gvdbv1alpha1.GVDBCluster, opts Options) *appsv1.De
 				"--node-id", "1",
 				"--bind-address", "0.0.0.0:" + strconv.Itoa(ProxyGRPCPort),
 				"--data-dir", "/tmp/gvdb/proxy",
-				"--coordinators", CoordinatorAddress(cluster),
+				"--coordinators", CoordinatorDNSURI(cluster),
 				// Single dns:/// URI for the query-node headless service;
 				// gRPC's built-in round_robin LB fans out across all live
 				// pods and re-resolves on scale / restart (roadmap 1.7).

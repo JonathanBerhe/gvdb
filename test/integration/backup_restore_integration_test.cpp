@@ -25,7 +25,6 @@
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/coordinator/internal_client.h"
 #include "cluster/coordinator/node_registry.h"
-#include "cluster/datanode/shard_write_gate.h"
 #include "cluster/shard_manager.h"
 #include "compute/query_executor.h"
 #include "index/index_factory.h"
@@ -100,7 +99,7 @@ class BackupRestoreIntegrationTest {
     shared_object_store_ = std::make_unique<storage::InMemoryObjectStore>();
 
     // --- Coordinator: shard manager, registry, factory, services ---
-    shard_manager_ = std::make_shared<cluster::ShardManager>(8, cluster::ShardingStrategy::HASH);
+    shard_manager_ = std::make_shared<cluster::ShardManager>(8);
     node_registry_ = std::make_shared<cluster::NodeRegistry>(std::chrono::seconds(30));
 
     coord_segment_store_ = std::make_shared<storage::SegmentManager>(
@@ -155,8 +154,7 @@ class BackupRestoreIntegrationTest {
     dn_segment_store_ = std::make_shared<storage::SegmentManager>(
         (dir_ / "data_node" / "segments").string(), index_factory_.get());
     dn_query_executor_ = std::make_shared<compute::QueryExecutor>(*dn_segment_store_);
-    auto dn_shard_manager =
-        std::make_shared<cluster::ShardManager>(8, cluster::ShardingStrategy::HASH);
+    auto dn_shard_manager = std::make_shared<cluster::ShardManager>(8);
 
     // Backup/restore engines on the data-node, same object store so
     // the per-shard uploads end up where the coordinator's top
@@ -178,18 +176,16 @@ class BackupRestoreIntegrationTest {
       opts.staging_dir = (dir_ / "data_node" / "tmp" / "restore").string();
       dn_restore_mgr_ = std::make_shared<storage::RestoreManager>(std::move(opts));
     }
-    shard_write_gate_ = std::make_unique<cluster::ShardWriteGate>();
     dn_internal_service_ = std::make_unique<service::InternalService>(
         dn_shard_manager, dn_segment_store_, dn_query_executor_,
         service::InternalServiceOptions{.backup_manager = dn_backup_mgr_,
-                                        .restore_manager = dn_restore_mgr_,
-                                        .shard_write_gate = shard_write_gate_.get()});
+                                        .restore_manager = dn_restore_mgr_});
 
     auto dn_resolver =
         service::MakeCachedCoordinatorResolver(coord_address_, *gvdb::test::ClusterTls());
     dn_vectordb_service_ = std::make_unique<service::VectorDBService>(
         dn_segment_store_, dn_query_executor_, std::move(dn_resolver),
-        service::VectorDBServiceOptions{.shard_write_gate = shard_write_gate_.get()});
+        service::VectorDBServiceOptions{.backup_manager = dn_backup_mgr_});
 
     {
       grpc::ServerBuilder builder;
@@ -204,17 +200,11 @@ class BackupRestoreIntegrationTest {
 
     // Register the data node with the coordinator so the orchestration
     // can dial it for BackupShard / RestoreShard.
-    proto::internal::NodeInfo proto_node;
-    proto_node.set_node_id(100);
-    proto_node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
-    proto_node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
-    proto_node.set_grpc_address(dn_address_);
-    node_registry_->UpdateNode(proto_node);
-    REQUIRE(shard_manager_->RegisterNode(core::MakeNodeId(100)).ok());
+    SendHeartbeat(100, proto::internal::NodeStatus::NODE_STATUS_READY);
 
     // --- Proxy in front of both ---
-    proxy_service_ = std::make_unique<service::ProxyService>(
-        std::vector<std::string>{coord_address_}, dn_address_, gvdb::test::ClusterTls());
+    proxy_service_ = std::make_unique<service::ProxyService>(coord_address_, dn_address_,
+                                                             gvdb::test::ClusterTls());
     {
       grpc::ServerBuilder builder;
       int port = 0;
@@ -255,22 +245,32 @@ class BackupRestoreIntegrationTest {
 
     dn_vectordb_service_.reset();
     dn_internal_service_.reset();
-    // Drop managers / gate before the segment stores so background
+    // Drop the managers before the segment stores so background
     // worker threads finish before the stores they reference die.
     coord_backup_mgr_.reset();
     coord_restore_mgr_.reset();
     dn_backup_mgr_.reset();
     dn_restore_mgr_.reset();
-    shard_write_gate_.reset();
   }
 
   // ===========================================================================
   // Helpers
   // ===========================================================================
 
-  void CreateCollection(const std::string& name, uint32_t dim) {
+  // Every node ID has the address of the only data node.
+  void SendHeartbeat(uint32_t node_id, proto::internal::NodeStatus status) {
+    proto::internal::NodeInfo node;
+    node.set_node_id(node_id);
+    node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
+    node.set_status(status);
+    node.set_grpc_address(dn_address_);
+    node_registry_->UpdateNode(node);
+  }
+
+  void CreateCollection(const std::string& name, uint32_t dim, uint32_t replication_factor = 1) {
     proto::CreateCollectionRequest req;
     req.set_collection_name(name);
+    req.set_replication_factor(replication_factor);
     req.set_dimension(dim);
     req.set_metric(proto::CreateCollectionRequest::L2);
     req.set_index_type(proto::CreateCollectionRequest::FLAT);
@@ -344,7 +344,6 @@ class BackupRestoreIntegrationTest {
   std::shared_ptr<compute::QueryExecutor> dn_query_executor_;
   std::shared_ptr<storage::BackupManager> dn_backup_mgr_;
   std::shared_ptr<storage::RestoreManager> dn_restore_mgr_;
-  std::unique_ptr<cluster::ShardWriteGate> shard_write_gate_;
   std::unique_ptr<service::InternalService> dn_internal_service_;
   std::unique_ptr<service::VectorDBService> dn_vectordb_service_;
   std::unique_ptr<grpc::Server> dn_server_;
@@ -437,7 +436,7 @@ TEST_CASE_FIXTURE(BackupRestoreIntegrationTest,
   // auto-seal callback and flush-after-seal do in the server mains.
   size_t sealed = 0;
   for (auto sid : dn_segment_store_->GetAllSegmentIds()) {
-    auto seg = dn_segment_store_->GetSegment(sid);
+    auto seg = dn_segment_store_->GetSegment(sid).value();
     if (!seg || seg->GetState() != core::SegmentState::GROWING || seg->GetVectorCount() == 0) {
       continue;
     }
@@ -471,9 +470,9 @@ TEST_CASE_FIXTURE(BackupRestoreIntegrationTest,
 
   // Snapshot the data node's segments so the restored ones can be singled
   // out afterwards.
-  std::set<uint32_t> before_restore;
+  std::set<uint64_t> before_restore;
   for (auto sid : dn_segment_store_->GetAllSegmentIds()) {
-    before_restore.insert(core::ToUInt32(sid));
+    before_restore.insert(core::ToUInt64(sid));
   }
 
   const std::string kRestoredName = "products_sealed_restored";
@@ -505,11 +504,11 @@ TEST_CASE_FIXTURE(BackupRestoreIntegrationTest,
   // local disk, not just installed in memory, or a restart loses the
   // restored collection.
   const std::string dn_segments_dir = (dir_ / "data_node" / "segments").string();
-  std::vector<uint32_t> restored_ids;
+  std::vector<uint64_t> restored_ids;
   for (auto sid : dn_segment_store_->GetAllSegmentIds()) {
-    auto key = core::ToUInt32(sid);
+    auto key = core::ToUInt64(sid);
     if (before_restore.contains(key)) continue;
-    auto seg = dn_segment_store_->GetSegment(sid);
+    auto seg = dn_segment_store_->GetSegment(sid).value();
     if (!seg || seg->GetState() == core::SegmentState::GROWING) continue;
     restored_ids.push_back(key);
     auto seg_dir = dn_segments_dir + "/segment_" + std::to_string(key);
@@ -524,11 +523,54 @@ TEST_CASE_FIXTURE(BackupRestoreIntegrationTest,
     storage::SegmentManager reloaded(dn_segments_dir, index_factory_.get());
     REQUIRE(reloaded.LoadAllSegments().ok());
     for (auto key : restored_ids) {
-      auto seg = reloaded.GetSegment(static_cast<core::SegmentId>(key));
+      auto seg = reloaded.GetSegment(static_cast<core::SegmentId>(key)).value_or(nullptr);
       REQUIRE(seg != nullptr);
       CHECK_GT(seg->GetVectorCount(), 0);
     }
   }
+}
+
+TEST_CASE_FIXTURE(BackupRestoreIntegrationTest,
+                  "A restore that has too few data nodes keeps the old collection") {
+  constexpr uint32_t kDim = 4;
+  SendHeartbeat(101, proto::internal::NodeStatus::NODE_STATUS_READY);
+  CreateCollection("docs", kDim, /*replication_factor=*/2);
+  proto::BackupCollectionRequest backup;
+  backup.set_collection_name("docs");
+  backup.mutable_target()->mutable_s3()->set_bucket("test-bucket");
+  proto::BackupCollectionResponse backup_response;
+  {
+    grpc::ClientContext context;
+    REQUIRE(client_->BackupCollection(&context, backup, &backup_response).ok());
+  }
+  REQUIRE_EQ(WaitForBackup(client_.get(), backup_response.backup_id()), proto::BACKUP_COMPLETED);
+
+  const auto old_id = coordinator_->GetCollectionMetadata("docs")->collection_id;
+  proto::RestoreCollectionRequest restore;
+  *restore.mutable_source() = backup.target();
+  restore.set_backup_id(backup_response.backup_id());
+  restore.set_target_collection_name("docs");
+  restore.set_overwrite(true);
+  proto::RestoreCollectionResponse response;
+  const auto start_restore = [&] {
+    grpc::ClientContext context;
+    return client_->RestoreCollection(&context, restore, &response);
+  };
+  SendHeartbeat(101, proto::internal::NodeStatus::NODE_STATUS_DRAINING);
+  const auto refused = start_restore();
+  CHECK_EQ(refused.error_code(), grpc::StatusCode::FAILED_PRECONDITION);
+  CHECK_EQ(refused.error_message(),
+           "Not enough data nodes for replication factor 2 (have 1 nodes)");
+  const auto kept = coordinator_->GetCollectionMetadata("docs");
+  REQUIRE(kept.ok());
+  CHECK_EQ(kept->collection_id, old_id);
+
+  SendHeartbeat(101, proto::internal::NodeStatus::NODE_STATUS_READY);
+  const auto restored = start_restore();
+  INFO(restored.error_message());
+  REQUIRE(restored.ok());
+  CHECK_EQ(WaitForRestore(client_.get(), response.restore_id()), proto::BACKUP_COMPLETED);
+  CHECK_EQ(coordinator_->GetCollectionMetadata("docs")->replication_factor, 2);
 }
 
 }  // namespace gvdb::test

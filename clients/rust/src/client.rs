@@ -275,6 +275,7 @@ impl GvdbClient {
             metric: options.metric.to_proto(),
             index_type: options.index_type.to_proto(),
             num_shards: options.num_shards,
+            replication_factor: options.replication_factor,
         };
         let response = stub
             .create_collection(self.prepare_request(request))

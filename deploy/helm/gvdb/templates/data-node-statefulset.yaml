@@ -57,9 +57,10 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      # Give the pod time to send a drain heartbeat to the coordinator and
-      # finish in-flight work before K8s sends SIGKILL.
-      terminationGracePeriodSeconds: {{ .Values.dataNode.terminationGracePeriodSeconds | default 30 }}
+      # The node gives its shards to the other data nodes before it stops. It
+      # keeps 15 seconds of this time for the rest of its shutdown.
+      {{- $grace := int (.Values.dataNode.terminationGracePeriodSeconds | default 60) }}
+      terminationGracePeriodSeconds: {{ $grace }}
       initContainers:
         - name: wait-for-coordinator
           image: "{{ include "gvdb.image" . }}"
@@ -68,7 +69,7 @@ spec:
           args:
             - |
               echo "Waiting for coordinator..."
-              until nc -z {{ include "gvdb.coordinator.address" . | replace ":50051" "" }} 50051; do
+              until nc -z {{ include "gvdb.coordinator.host" . }} 50051; do
                 sleep 2
               done
               echo "Coordinator is ready"
@@ -91,7 +92,8 @@ spec:
                 --bind-address 0.0.0.0:50060 \
                 --advertise-address $ADVERTISE \
                 --data-dir /data/gvdb/data_node \
-                --coordinator {{ include "gvdb.coordinator.address" . }} \
+                --coordinator {{ include "gvdb.coordinator.dnsUri" . }} \
+                --drain-wait-seconds {{ max 5 (sub $grace 15) }} \
                 --config /etc/gvdb/config.yaml
           ports:
             - containerPort: 50060

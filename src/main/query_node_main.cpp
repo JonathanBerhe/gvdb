@@ -3,6 +3,7 @@
 //
 // gvdb-query-node: serves reads from a segment cache in its data folder.
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <utility>
@@ -30,7 +31,8 @@ struct Args {
   std::string advertise_address;
   std::string data_dir = "/tmp/gvdb/query_node";
   std::string config_file;
-  std::vector<std::string> coordinator_addresses;
+  // One target for all coordinators. See rpc::MakeLeaderChannel.
+  std::string coordinators;
 };
 
 absl::Status Run(const Args& args) {
@@ -49,10 +51,9 @@ absl::Status Run(const Args& args) {
       storage::SegmentManager::GrowingSegments::kForget);
   auto query_executor = std::make_shared<compute::QueryExecutor>(*segment_manager);
 
-  auto resolver =
-      args.coordinator_addresses.empty()
-          ? service::MakeLocalResolver(segment_manager)
-          : service::MakeCachedCoordinatorResolver(args.coordinator_addresses[0], *internal_tls);
+  auto resolver = args.coordinators.empty()
+                      ? service::MakeLocalResolver(segment_manager)
+                      : service::MakeCachedCoordinatorResolver(args.coordinators, *internal_tls);
   auto vectordb_service = std::make_unique<service::VectorDBService>(
       segment_manager, query_executor, std::move(resolver),
       service::VectorDBServiceOptions{.fan_out_tls = internal_tls});
@@ -69,15 +70,13 @@ absl::Status Run(const Args& args) {
                           "Cache Directory: " + args.data_dir,
                       });
 
-  auto heartbeat = server::StartHeartbeat(args.coordinator_addresses, internal_tls, args.node_id,
+  auto heartbeat = server::StartHeartbeat(args.coordinators, internal_tls, args.node_id,
                                           args.bind_address, args.advertise_address,
                                           proto::internal::NodeType::NODE_TYPE_QUERY_NODE);
   server::WaitForShutdown();
 
-  // Tell the coordinator that this node drains, so it stops routing new
-  // work at once. DrainAndStop joins the heartbeat loop first, so no READY
-  // heartbeat can overwrite the DRAINING one.
-  if (heartbeat) heartbeat->DrainAndStop();
+  // Tell the coordinator that this node stops on purpose.
+  if (heartbeat) heartbeat->Drain(std::chrono::seconds(5));
   heartbeat.reset();
   server::StopServing(*grpc_server);
   return absl::OkStatus();
@@ -97,8 +96,11 @@ int main(int argc, char** argv) {
                   &args.advertise_address, "GVDB_ADVERTISE_ADDRESS");
   flags.AddString("--data-dir", "PATH", "Data directory for cache (default: /tmp/gvdb/query_node)",
                   &args.data_dir, "GVDB_DATA_DIR");
-  flags.AddList("--coordinator", "ADDR", "Coordinator addresses (comma-separated)",
-                &args.coordinator_addresses);
+  flags.AddString("--coordinator", "TARGET",
+                  "One gRPC target for all coordinators: host:port,\n"
+                  "dns:///svc:port (one address for each coordinator) or\n"
+                  "ipv4:IP1:port,IP2:port. Calls go to the leader.",
+                  &args.coordinators);
   flags.AddString("--config", "FILE", "YAML configuration file", &args.config_file);
   if (auto exit_code = flags.Parse(argc, argv)) return *exit_code;
   return gvdb::server::RunMain([&] { return gvdb::Run(args); });

@@ -43,7 +43,7 @@ BulkImporter::BulkImporter(std::shared_ptr<ISegmentStore> segment_store, IObject
 
 absl::StatusOr<std::string> BulkImporter::StartImport(
     const std::string& collection_name, core::CollectionId collection_id, core::Dimension dimension,
-    uint32_t num_shards, const std::string& source_uri, std::function<void()> on_imported) {
+    uint32_t num_shards, const std::string& source_uri, ImportCommit commit) {
   if (!object_store_) {
     return absl::FailedPreconditionError(
         "Bulk import requires object storage (S3/MinIO). "
@@ -94,7 +94,7 @@ absl::StatusOr<std::string> BulkImporter::StartImport(
   job->collection_name = collection_name;
   job->source_uri = source_uri;
   job->fingerprint = fingerprint;
-  job->on_imported = std::move(on_imported);
+  job->commit = std::move(commit);
   job->start_time = std::chrono::steady_clock::now();
 
   {
@@ -191,7 +191,7 @@ void BulkImporter::ExecuteImport(const std::shared_ptr<ImportJob>& job,
                                     status.message());
   }
 
-  job->on_imported = nullptr;
+  job->commit = nullptr;
   active_imports_.fetch_sub(1);
 }
 
@@ -279,13 +279,14 @@ absl::Status BulkImporter::ImportNpy(const std::shared_ptr<ImportJob>& job,
     start_row += chunk.size();
     next_id += chunk.size();
   }
-  if (job->cancelled.load()) return absl::CancelledError("Import cancelled by user");
 
   std::vector<std::unique_ptr<Segment>> all;
   for (auto& shard : segments) std::ranges::move(shard, std::back_inserter(all));
-  RETURN_IF_ERROR(segment_store_->AddSegments(std::move(all)));
-  if (job->on_imported) job->on_imported();
-  return absl::OkStatus();
+  const auto add = [&]() -> absl::Status {
+    if (job->cancelled.load()) return absl::CancelledError("Import cancelled by user");
+    return segment_store_->AddSegments(std::move(all));
+  };
+  return job->commit ? job->commit(add) : add();
 }
 
 absl::Status BulkImporter::WriteShard(const std::shared_ptr<ImportJob>& job,

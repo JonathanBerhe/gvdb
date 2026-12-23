@@ -3,6 +3,8 @@
 gvdb_add_library(storage
   SOURCES
     segment/batch_splitter.cpp
+    segment/hybrid_indexes.cpp
+    segment/index_builder.cpp
     segment/segment.cpp
     segment/segment_search.cpp
     segment/segment_io.cpp
@@ -11,8 +13,10 @@ gvdb_add_library(storage
     segment/scalar_index.cpp
     segment/segment_cache.cpp
     segment/segment_manifest.cpp
+    segment/segment_store.cpp
     segment/tiered_segment_manager.cpp
     segment/tiered_segment_sync.cpp
+    segment/write_pace.cpp
     objstore/object_store.cpp
     objstore/object_store_factory.cpp
     objstore/filesystem_object_store.cpp
@@ -21,6 +25,7 @@ gvdb_add_library(storage
     import/bulk_importer.cpp
     backup/backup_manifest.cpp
     backup/segment_export.cpp
+    backup/shard_write_gate.cpp
     backup/backup_manager.cpp
     backup/restore_manager.cpp
     backup/backup_util.cpp

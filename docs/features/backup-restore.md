@@ -13,16 +13,17 @@ and operator-driven flows all use the same on-disk format.
 - **Compliance snapshots.** Retain a tamper-evident copy of the
   collection on object storage.
 
-The point-in-time semantics are **per shard**: each shard is briefly
-write-fenced while its segments are uploaded, then immediately released.
-Reads continue throughout.
+The point-in-time semantics are **per shard**: the backup has all of a
+write to a shard, or nothing of it. Writes to a shard wait while the node
+copies the segments of that shard that can still change. They do not wait
+for the upload. Reads continue throughout.
 
 ## Architecture in one paragraph
 
-A backup is a fan-out: the coordinator picks each shard's primary, calls
-`FreezeWrites` on it, dispatches `BackupShard` to upload that shard's
-segments to the target object store, then `UnfreezeWrites`. Once every
-shard succeeds, the coordinator writes a top-level
+A backup is a fan-out: the coordinator calls `BackupShard` on the primary
+of each shard, and that node uploads the segments of the shard to the
+target object store. Once every shard succeeds, the coordinator writes a
+top-level
 `backup.manifest.json` that ties the per-shard manifests together. A
 restore is the inverse: read the top manifest, drop-and-recreate the
 target collection from the recorded metadata, then dispatch
@@ -32,6 +33,11 @@ Each segment holds the vectors of one shard, so the backup of a shard
 contains only the segments of that shard. The shards can thus go to
 other nodes than before, and a single node can restore the backup of a
 cluster.
+
+A restored segment is a write to its shard, so only the primary of the
+shard takes it. If the primary of a shard moves to another node during the
+restore, the restore fails and the target collection holds only a part of
+the vectors. Start the restore again in overwrite mode.
 
 The top-level manifest is written **last**. A backup that crashes
 mid-flight leaves orphan segment objects but no manifest, so a restore
@@ -171,24 +177,30 @@ collection.
 | TTL expiry timestamps | yes |
 | Collection metadata (dimension, metric, index type, shard count, replication factor) | yes |
 | Indexes (`index.faiss`) | yes, copied as-is for sealed segments. A restore builds the index again from the vectors. |
-| GROWING segment state | yes, snapshotted via `Segment::SerializeToBytes` under a shared lock |
+| GROWING segment state | yes, as a copy that the node makes while no write to the shard runs |
 | Coordinator metadata for collections **other** than the one being backed up | no |
 | Raft state / cluster topology | no |
 | API keys / RBAC config | no |
 
 ## Operating notes
 
-- **Write fence is per shard, not per collection.** Each shard is
-  frozen only while its own upload is in flight (~milliseconds to
-  seconds, depending on segment size and bandwidth). A multi-shard
-  backup interleaves the fences; the collection as a whole is never
-  fully blocked.
-- **Lease auto-expiry caps the blast radius.** A `FreezeWrites` lease
-  is 60 s by default. If the coordinator crashes mid-backup, the
-  data-node releases the fence on its own and writes resume.
+- **Writes wait for a short time, one shard at a time.** The node waits for
+  the running writes to the shard, and then copies the growing segments of
+  the shard to `<data_dir>/tmp/backup`. New writes to the shard wait until
+  this copy is complete. The files of a flushed segment do not change, so the
+  node uploads them without a copy. It copies only the file with the later
+  changes of the segment.
+- **A long write can stop a backup.** If a write to the shard still runs
+  after 20 seconds, the backup fails and writes continue. Start the backup
+  again.
+- **A restore needs enough data nodes.** The new collection has the
+  replication factor of the backup. If the cluster has fewer data nodes
+  that are ready, the restore fails with `FAILED_PRECONDITION`. It then
+  keeps an existing collection, also with `overwrite`.
 - **Crash-safety across coordinator restart is best-effort.** The
-  multi-shard job state lives in the coordinator's memory; if the
-  coordinator restarts mid-backup, the operator marks the CR
+  multi-shard job state lives in the memory of the leading coordinator; if
+  it stops, or if another coordinator becomes the leader mid-backup, the
+  operator marks the CR
   `Failed` (status RPC returns NotFound) and the backup is retried.
   Partial uploads under the target prefix are cleaned up on failure.
 
@@ -209,7 +221,7 @@ collection.
 ```bash
 # C++ unit and integration tests for backup and restore
 make test                                              # all tests
-ctest --preset dev -R '[Bb]ackup|[Rr]estore|[Ff]reeze|WriteGate'
+ctest --preset dev -R '[Bb]ackup|[Rr]estore|WriteGate'
 
 # Coordinator fan-out cases of cluster_tests
 ctest --preset dev -R '^cluster_tests:.*(Distributed|two-shard backup)'

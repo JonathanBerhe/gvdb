@@ -74,7 +74,7 @@ float BM25Index::ComputeTermScore(uint32_t term_freq, uint32_t doc_len, float id
   return idf * numerator / denominator;
 }
 
-absl::StatusOr<core::SearchResult> BM25Index::Search(const std::string& query, int k) {
+absl::StatusOr<core::SearchResult> BM25Index::Search(const std::string& query, int k) const {
   if (k <= 0) {
     return absl::InvalidArgumentError("k must be positive");
   }

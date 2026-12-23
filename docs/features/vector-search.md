@@ -76,8 +76,6 @@ client.create_collection(
     "medium",
     dimension=768,
     index_type="hnsw",
-    # optional tuning (defaults work well):
-    # hnsw_m=16, hnsw_ef_construction=200, hnsw_ef_search=64,
 )
 ```
 
@@ -90,9 +88,10 @@ client.create_collection(
     "large",
     dimension=768,
     index_type="ivf_pq",
-    # nlist=16384, nprobe=32, pq_m=96, pq_nbits=8,
 )
 ```
+
+`IVF_PQ` cuts each vector into 8 parts of the same length. If the dimension is not a multiple of 8, the server refuses the collection with `INVALID_ARGUMENT`.
 
 ### TurboQuant
 

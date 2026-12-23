@@ -5,6 +5,7 @@
 
 #include <utility>
 
+#include "absl/strings/str_cat.h"
 #include "core/status.h"
 #include "rpc/proto_conversions.h"
 #include "service/vectordb/collection_resolver.h"
@@ -13,14 +14,17 @@
 namespace gvdb::service {
 
 ImportOps::ImportOps(ICollectionResolver& resolver, const RequestGuard& guard,
+                     const WritePath& write_path,
                      std::shared_ptr<compute::QueryExecutor> query_executor,
                      std::shared_ptr<storage::BulkImporter> bulk_importer)
     : resolver_(resolver),
       guard_(guard),
+      write_path_(write_path),
       query_executor_(std::move(query_executor)),
       bulk_importer_(std::move(bulk_importer)) {}
 
-grpc::Status ImportOps::BulkImport(const proto::BulkImportRequest& request,
+grpc::Status ImportOps::BulkImport(const rpc::PrimaryTermFromHeader& header,
+                                   const proto::BulkImportRequest& request,
                                    proto::BulkImportResponse* response) {
   if (request.collection_name().empty()) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "collection_name is required");
@@ -51,12 +55,18 @@ grpc::Status ImportOps::BulkImport(const proto::BulkImportRequest& request,
     return rpc::ToGrpcStatus(shard_segments.status());
   }
 
+  const auto num_shards = static_cast<uint32_t>(shard_segments->size());
+  {
+    // The import itself is no running write: it can take hours, and a primary
+    // swap must not wait for it.
+    WritePath::RunningWrites running;
+    RETURN_IF_ERROR(write_path_.BeginWriteToAll(header, num_shards, &running));
+  }
+
   auto result = bulk_importer_->StartImport(
-      request.collection_name(), *collection_id, space->dimension,
-      static_cast<uint32_t>(shard_segments->size()), request.source_uri(),
-      // A search before the end of the import must not hide its vectors.
-      [executor = query_executor_, id = core::ToUInt32(*collection_id)] {
-        if (auto* cache = executor->GetCache()) cache->InvalidateCollection(id);
+      request.collection_name(), *collection_id, space->dimension, num_shards, request.source_uri(),
+      [this, id = *collection_id, num_shards](absl::FunctionRef<absl::Status()> add) {
+        return Commit(id, num_shards, add);
       });
 
   if (!result.ok()) {
@@ -66,6 +76,23 @@ grpc::Status ImportOps::BulkImport(const proto::BulkImportRequest& request,
   response->set_import_id(*result);
   response->set_message("Import job started");
   return grpc::Status::OK;
+}
+
+absl::Status ImportOps::Commit(core::CollectionId collection_id, uint32_t num_shards,
+                               absl::FunctionRef<absl::Status()> add) const {
+  WritePath::RunningWrites running;
+  if (const auto gate = write_path_.BeginWriteToAll({}, num_shards, &running); !gate.ok()) {
+    return absl::AbortedError(
+        absl::StrCat("The collection moved to another data node during the import, so it did not "
+                     "get the vectors. Start the import again (",
+                     gate.error_message(), ")"));
+  }
+  RETURN_IF_ERROR(add());
+  // A search before the end of the import must not hide its vectors.
+  if (auto* cache = query_executor_->GetCache()) {
+    cache->InvalidateCollection(core::ToUInt32(collection_id));
+  }
+  return absl::OkStatus();
 }
 
 grpc::Status ImportOps::GetImportStatus(const proto::GetImportStatusRequest& request,

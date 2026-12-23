@@ -4,6 +4,8 @@
 #pragma once
 
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -15,6 +17,7 @@
 #include "core/types.h"
 #include "internal.grpc.pb.h"
 #include "rpc/internal_tls.h"
+#include "rpc/replica_fallback.h"
 #include "service/vectordb/request_guard.h"
 #include "vectordb.grpc.pb.h"
 
@@ -39,7 +42,9 @@ class ProxyService final : public proto::VectorDBService::Service {
   // proxy forwards it; the nodes behind the proxy run without RBAC. Null
   // turns off the role check. The proxy connects to the coordinators, the
   // query nodes and the data nodes with the mutual TLS of `tls`.
-  ProxyService(const std::vector<std::string>& coordinator_addrs, std::string query_node_uri,
+  // `coordinators` is the target of rpc::MakeLeaderChannel. When it is empty,
+  // the calls that need a coordinator fail with UNAVAILABLE.
+  ProxyService(const std::string& coordinators, std::string query_node_uri,
                std::shared_ptr<const rpc::InternalTls> tls,
                std::shared_ptr<auth::RbacStore> rbac_store = nullptr);
 
@@ -61,7 +66,10 @@ class ProxyService final : public proto::VectorDBService::Service {
                                const proto::ListCollectionsRequest* request,
                                proto::ListCollectionsResponse* response) override;
 
-  // Data operations → Data Nodes (shard-aware)
+  // Data operations → Data Nodes. Each handler splits the request into parts
+  // (shard_parts.h), one for each shard that it needs, and merges the answers.
+  // A read fails when one shard cannot answer. A write to several shards is
+  // not atomic: when some shards fail, the error says so.
   grpc::Status Insert(grpc::ServerContext* context, const proto::InsertRequest* request,
                       proto::InsertResponse* response) override;
 
@@ -85,16 +93,15 @@ class ProxyService final : public proto::VectorDBService::Service {
   grpc::Status ListVectors(grpc::ServerContext* context, const proto::ListVectorsRequest* request,
                            proto::ListVectorsResponse* response) override;
 
-  // Hybrid search → Data Nodes (shard-aware)
-  grpc::Status HybridSearch(grpc::ServerContext* context, const proto::HybridSearchRequest* request,
-                            proto::HybridSearchResponse* response) override;
-
   // Query operations → Query Nodes (load balanced)
   grpc::Status Search(grpc::ServerContext* context, const proto::SearchRequest* request,
                       proto::SearchResponse* response) override;
 
   grpc::Status RangeSearch(grpc::ServerContext* context, const proto::RangeSearchRequest* request,
                            proto::RangeSearchResponse* response) override;
+
+  grpc::Status HybridSearch(grpc::ServerContext* context, const proto::HybridSearchRequest* request,
+                            proto::HybridSearchResponse* response) override;
 
   // Stats aggregation
   grpc::Status GetStats(grpc::ServerContext* context, const proto::GetStatsRequest* request,
@@ -142,23 +149,21 @@ class ProxyService final : public proto::VectorDBService::Service {
   RequestGuard guard_;
 
   // Backend targets
-  std::vector<std::string> coordinator_addrs_;
   std::shared_ptr<const rpc::InternalTls> tls_;
   // Single dns:///<headless-svc>:<port> URI (or a bare host:port for
   // single-node / non-K8s deployments). Empty means query-node ops should
   // fail with UNAVAILABLE.
   std::string query_node_uri_;
 
-  // gRPC clients (lazy initialized). The three stubs below are written
-  // exactly once under clients_mutex_, then hot-path reads are lock-free via
-  // acquire loads on the atomic "ready" flags: stubs are thread-safe for
-  // concurrent invocations once constructed (gRPC guarantee).
-  std::mutex clients_mutex_;
-  std::atomic<bool> coordinator_client_ready_{false};
-  std::atomic<bool> coordinator_internal_client_ready_{false};
-  std::atomic<bool> query_node_client_ready_{false};
+  // The clients of the leader of the coordinators. Null without coordinators.
   std::unique_ptr<proto::VectorDBService::Stub> coordinator_client_;
   std::unique_ptr<proto::internal::InternalService::Stub> coordinator_internal_client_;
+
+  // The query-node stub is written once under clients_mutex_, then hot-path
+  // reads are lock-free via an acquire load on the "ready" flag: stubs are
+  // thread-safe for concurrent invocations once constructed (gRPC guarantee).
+  std::mutex clients_mutex_;
+  std::atomic<bool> query_node_client_ready_{false};
   // Single round_robin channel for the query-node headless service: gRPC
   // handles fan-out across all resolved A records.
   std::unique_ptr<proto::VectorDBService::Stub> query_node_client_;
@@ -168,31 +173,28 @@ class ProxyService final : public proto::VectorDBService::Service {
   std::map<std::string, std::unique_ptr<proto::VectorDBService::Stub>> data_client_by_addr_;
 
   // Helper methods
-  proto::VectorDBService::Stub* GetCoordinatorClient();
-  proto::internal::InternalService::Stub* GetCoordinatorInternalClient();
   proto::VectorDBService::Stub* GetQueryNodeClient();
-  // The primary data node of the first shard of a collection, from the
-  // coordinator's RouteQuery, for a write. client is null when the
-  // coordinator gave no route.
-  struct WriteRoute {
+  // Writes the vectors of `request` to the primaries in `routes`, and sets
+  // `inserted` to their number.
+  grpc::Status InsertIntoShards(const proto::InsertRequest& request,
+                                std::vector<rpc::PrimaryRoute>* routes, uint64_t* inserted);
+  // The primary data node of an import into the collection.
+  struct ImportTarget {
     proto::VectorDBService::Stub* client = nullptr;
-    core::CollectionId collection_id{};
-    // The primary_term of the shard, or 0 when the coordinator sent none.
-    uint64_t primary_term = 0;
-    // The number of shards of the collection.
-    int num_shards = 0;
-
-    // Stamps the gvdb-shard-term header, so the data node refuses a write
-    // that races a primary swap, and the gvdb-collection-id header.
-    void Stamp(grpc::ClientContext* context) const;
+    rpc::PrimaryRoute route;
+    size_t num_shards = 0;
   };
-  WriteRoute RouteWriteToDataNode(const std::string& collection_name);
+  grpc::Status RouteImport(const std::string& collection_name, ImportTarget* target);
   // The data node of the import job `import_id`, after the check of
   // `permission` on the collection that the id names. An id without a
   // collection gets NOT_FOUND.
   grpc::Status RouteImportJob(const std::string& import_id, auth::Permission permission,
-                              WriteRoute* route);
+                              ImportTarget* target);
   proto::VectorDBService::Stub* GetOrCreateDataClient(const std::string& address);
+  // GetOrCreateDataClient as an argument of the shard calls.
+  auto Dialer() {
+    return [this](const std::string& address) { return GetOrCreateDataClient(address); };
+  }
 };
 
 }  // namespace gvdb::service

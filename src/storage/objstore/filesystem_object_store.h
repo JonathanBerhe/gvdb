@@ -38,11 +38,12 @@ namespace gvdb::storage {
 //     InvalidArgumentError.
 //   - The prefix ".gvdb-tmp/" under the root is reserved for in-flight
 //     atomic-write temp files. User keys starting with this prefix are
-//     rejected; entries under it are never returned by ListObjects.
+//     rejected; entries under it are never returned by ListObjects. Create
+//     deletes the entries that are older than one day.
 //
-// Thread-safety: safe for concurrent calls. Concurrency is provided by the
-// filesystem itself: writes use unique temp paths + atomic rename, so no
-// store-level mutex is required.
+// Thread-safety: safe for concurrent calls, also from several nodes that share
+// the root. Concurrency is provided by the filesystem itself: writes use
+// unique temp paths + atomic rename, so no store-level mutex is required.
 class FilesystemObjectStore : public IObjectStore {
  public:
   // Construct a store rooted at `root`. Creates the directory (and any

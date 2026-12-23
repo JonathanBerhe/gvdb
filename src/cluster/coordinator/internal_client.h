@@ -6,11 +6,21 @@
 #include <grpcpp/grpcpp.h>
 #include <memory>
 #include <string>
+#include "absl/status/status.h"
 #include "core/types.h"
 #include "internal.grpc.pb.h"
 #include "rpc/internal_tls.h"
+#include "rpc/proto_conversions.h"
 
 namespace gvdb::cluster {
+
+// The error of an RPC whose response also reports success.
+template <typename Response>
+absl::Status RpcResult(const grpc::Status& status, const Response& response) {
+  if (!status.ok()) return rpc::FromGrpcStatus(status);
+  if (!response.success()) return absl::InternalError(response.message());
+  return absl::OkStatus();
+}
 
 // Abstract interface for calling InternalService RPCs
 // This enables mocking in tests and dependency injection
@@ -40,11 +50,9 @@ class IInternalServiceClient {
                                     const proto::internal::ListSegmentsRequest& request,
                                     proto::internal::ListSegmentsResponse* response) = 0;
 
-  // Two-phase primary swap RPCs. Called by the coordinator's
-  // TransferPrimary orchestrator: PausePrimary on the outgoing primary
-  // first, then PreparePromote on the incoming primary, then commit
-  // via ShardManager. Both are idempotent on the data-node side so a
-  // retried call after a transient failure is safe.
+  // The RPCs of a primary swap (Coordinator::TransferPrimary): PausePrimary
+  // on the old primary and PreparePromote on the new one. A repeated call
+  // changes nothing on the data node, so a retry is safe.
   virtual grpc::Status PausePrimary(grpc::ClientContext* context,
                                     const proto::internal::PausePrimaryRequest& request,
                                     proto::internal::PausePrimaryResponse* response) = 0;
@@ -53,11 +61,8 @@ class IInternalServiceClient {
                                       const proto::internal::PreparePromoteRequest& request,
                                       proto::internal::PreparePromoteResponse* response) = 0;
 
-  // Backup / restore orchestration RPCs. Per-shard fan-out from the
-  // coordinator: FreezeWrites brackets BackupShard; UnfreezeWrites
-  // matches the freeze token. RestoreShard runs the inverse path on
-  // the receiving data-node. All four are idempotent on the data-node
-  // side so coordinator retries are safe.
+  // The backup and the restore of one shard, on the primary node of the
+  // shard.
   virtual grpc::Status BackupShard(grpc::ClientContext* context,
                                    const proto::internal::BackupShardRequest& request,
                                    proto::internal::BackupShardResponse* response) = 0;
@@ -65,14 +70,6 @@ class IInternalServiceClient {
   virtual grpc::Status RestoreShard(grpc::ClientContext* context,
                                     const proto::internal::RestoreShardRequest& request,
                                     proto::internal::RestoreShardResponse* response) = 0;
-
-  virtual grpc::Status FreezeWrites(grpc::ClientContext* context,
-                                    const proto::internal::FreezeWritesRequest& request,
-                                    proto::internal::FreezeWritesResponse* response) = 0;
-
-  virtual grpc::Status UnfreezeWrites(grpc::ClientContext* context,
-                                      const proto::internal::UnfreezeWritesRequest& request,
-                                      proto::internal::UnfreezeWritesResponse* response) = 0;
 };
 
 // Abstract factory for creating IInternalServiceClient instances
@@ -124,14 +121,6 @@ class GrpcInternalServiceClient : public IInternalServiceClient {
   grpc::Status RestoreShard(grpc::ClientContext* context,
                             const proto::internal::RestoreShardRequest& request,
                             proto::internal::RestoreShardResponse* response) override;
-
-  grpc::Status FreezeWrites(grpc::ClientContext* context,
-                            const proto::internal::FreezeWritesRequest& request,
-                            proto::internal::FreezeWritesResponse* response) override;
-
-  grpc::Status UnfreezeWrites(grpc::ClientContext* context,
-                              const proto::internal::UnfreezeWritesRequest& request,
-                              proto::internal::UnfreezeWritesResponse* response) override;
 
  private:
   std::unique_ptr<proto::internal::InternalService::Stub> stub_;

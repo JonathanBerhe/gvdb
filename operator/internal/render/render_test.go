@@ -85,6 +85,23 @@ func TestQueryNodeDNSURI(t *testing.T) {
 	}
 }
 
+func TestCoordinatorDNSURI(t *testing.T) {
+	// The target names all coordinator pods, so a client finds the next leader.
+	c := testCluster("prod", "gvdb", 3, 3, 2)
+	want := "dns:///prod-coordinator.gvdb.svc.cluster.local:50051"
+	if got := CoordinatorDNSURI(c); got != want {
+		t.Fatalf("coordinatorDNSURI: got %q, want %q", got, want)
+	}
+	for _, args := range [][]string{
+		DataNodeStatefulSet(c, Options{}).Spec.Template.Spec.Containers[0].Args,
+		QueryNodeStatefulSet(c, Options{}).Spec.Template.Spec.Containers[0].Args,
+	} {
+		if !strings.Contains(args[0], "--coordinator "+want+"\n") {
+			t.Fatalf("node args must include --coordinator %s, got %q", want, args[0])
+		}
+	}
+}
+
 func TestCoordinatorStatefulSet_ParallelAndPeersFlag(t *testing.T) {
 	c := testCluster("prod", "gvdb", 3, 2, 1)
 	sts := CoordinatorStatefulSet(c, Options{})
@@ -162,6 +179,26 @@ func TestDataNodeStatefulSet(t *testing.T) {
 	}
 }
 
+// A data node that waits longer than its grace period gets a SIGKILL in the
+// middle of its drain.
+func TestDataNodeDrainWaitFitsTheGracePeriod(t *testing.T) {
+	for _, tc := range []struct {
+		grace int64
+		want  string
+	}{
+		{0, "--drain-wait-seconds 45 "},
+		{300, "--drain-wait-seconds 285 "},
+		{10, "--drain-wait-seconds 5 "},
+	} {
+		c := testCluster("prod", "gvdb", 1, 3, 1)
+		c.Spec.DataNode.TerminationGracePeriodSeconds = tc.grace
+		args := DataNodeStatefulSet(c, Options{}).Spec.Template.Spec.Containers[0].Args[0]
+		if !strings.Contains(args, tc.want) {
+			t.Errorf("grace %d: args must contain %q, got %q", tc.grace, tc.want, args)
+		}
+	}
+}
+
 func TestQueryNodeStatefulSet(t *testing.T) {
 	c := testCluster("prod", "gvdb", 1, 2, 2)
 	sts := QueryNodeStatefulSet(c, Options{})
@@ -189,8 +226,8 @@ func TestProxyDeployment(t *testing.T) {
 	found := false
 	for i, a := range args {
 		if a == "--coordinators" && i+1 < len(args) {
-			if args[i+1] != CoordinatorAddress(c) {
-				t.Fatalf("proxy --coordinators: got %q, want %q", args[i+1], CoordinatorAddress(c))
+			if args[i+1] != CoordinatorDNSURI(c) {
+				t.Fatalf("proxy --coordinators: got %q, want %q", args[i+1], CoordinatorDNSURI(c))
 			}
 			found = true
 			break
@@ -206,6 +243,9 @@ func TestCoordinatorService(t *testing.T) {
 	svc := CoordinatorService(c)
 	if svc.Spec.ClusterIP != corev1.ClusterIPNone {
 		t.Fatalf("coordinator service must be headless, got clusterIP=%q", svc.Spec.ClusterIP)
+	}
+	if !svc.Spec.PublishNotReadyAddresses {
+		t.Fatal("coordinator service must publish the pods that are not ready: the election needs them")
 	}
 	wantPorts := map[string]int32{"grpc": 50051, "raft": 8300, "metrics": 9091}
 	if len(svc.Spec.Ports) != len(wantPorts) {

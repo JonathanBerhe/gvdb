@@ -67,7 +67,9 @@ absl::StatusOr<std::shared_ptr<const rpc::InternalTls>> LoadInternalTls(
 
 // Starts a gRPC server with the message size and the number of concurrent
 // streams in `config`. It listens on `address`, not on the address in
-// `config`, because only the single node takes its address from there.
+// `config`, because only the single node takes its address from there. The
+// server counts each call of the client API in the metrics, after
+// `interceptors`.
 absl::StatusOr<std::unique_ptr<grpc::Server>> StartGrpcServer(
     const std::string& address, const config::ServerConfig& config,
     const std::vector<grpc::Service*>& services,

@@ -7,6 +7,9 @@ metadata:
     {{- include "gvdb.coordinator.labels" . | nindent 4 }}
 spec:
   clusterIP: None
+  # A coordinator is ready only after the election of a leader, and the
+  # election needs the DNS names of the other coordinators.
+  publishNotReadyAddresses: true
   selector:
     {{- include "gvdb.coordinator.selectorLabels" . | nindent 4 }}
   ports:

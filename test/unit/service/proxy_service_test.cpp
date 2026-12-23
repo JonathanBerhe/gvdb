@@ -3,20 +3,27 @@
 
 #include <doctest/doctest.h>
 #include <grpcpp/grpcpp.h>
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <initializer_list>
 #include <memory>
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "auth/auth_context.h"
 #include "auth/rbac.h"
 #include "internal.grpc.pb.h"
+#include "rpc/interceptors/metrics_interceptor.h"
 #include "service/proxy/proxy_service.h"
+#include "service/proxy/shard_parts.h"
+#include "service/vectordb/request_checks.h"
 #include "storage/import/import_id.h"
 #include "support/grpc_server.h"
+#include "support/metrics.h"
 #include "vectordb.grpc.pb.h"
 
 namespace {
@@ -163,10 +170,13 @@ class MockDataNodeService : public proto::VectorDBService::Service {
   std::atomic<int> get_calls{0};
   std::atomic<int> delete_calls{0};
   std::atomic<int> update_metadata_calls{0};
+  // Writes of an id below this value fail with UNAVAILABLE.
+  std::atomic<uint64_t> first_writable_id{0};
 
   grpc::Status Insert(grpc::ServerContext* /*context*/, const proto::InsertRequest* request,
                       proto::InsertResponse* response) override {
     insert_calls++;
+    if (request->vectors(0).id() < first_writable_id) return Unavailable();
     response->set_inserted_count(request->vectors_size());
     return grpc::Status::OK;
   }
@@ -183,8 +193,13 @@ class MockDataNodeService : public proto::VectorDBService::Service {
   grpc::Status Delete(grpc::ServerContext* /*context*/, const proto::DeleteRequest* request,
                       proto::DeleteResponse* response) override {
     delete_calls++;
+    if (request->ids(0) < first_writable_id) return Unavailable();
     response->set_deleted_count(request->ids_size());
     return grpc::Status::OK;
+  }
+
+  static grpc::Status Unavailable() {
+    return grpc::Status(grpc::StatusCode::UNAVAILABLE, "the disk is full");
   }
 
   grpc::Status UpdateMetadata(grpc::ServerContext* /*context*/,
@@ -258,9 +273,8 @@ struct ProxyServiceTest {
     query_node_server_ = StartServer({mock_query_node_.get()});
     query_node_address_ = query_node_server_->address();
 
-    proxy_service_ =
-        std::make_unique<service::ProxyService>(std::vector<std::string>{coordinator_address_},
-                                                query_node_address_, gvdb::test::ClusterTls());
+    proxy_service_ = std::make_unique<service::ProxyService>(
+        coordinator_address_, query_node_address_, gvdb::test::ClusterTls());
   }
 
   ~ProxyServiceTest() {
@@ -539,6 +553,148 @@ TEST_CASE_FIXTURE(ProxyServiceTest,
 }
 
 // ============================================================================
+// Requests for several shards
+// ============================================================================
+
+struct ShardedProxyServiceTest : ProxyServiceTest {
+  ShardedProxyServiceTest() { mock_coordinator_internal_->num_shards = 4; }
+
+  // One vector or id in each of the four shards.
+  grpc::Status Insert() {
+    grpc::ServerContext context;
+    proto::InsertRequest request;
+    request.set_collection_name("test_collection");
+    for (uint64_t id = 4; id < 8; ++id) request.add_vectors()->set_id(id);
+    proto::InsertResponse response;
+    return proxy_service_->Insert(&context, &request, &response);
+  }
+  grpc::Status Delete() {
+    grpc::ServerContext context;
+    proto::DeleteRequest request;
+    request.set_collection_name("test_collection");
+    for (uint64_t id = 4; id < 8; ++id) request.add_ids(id);
+    proto::DeleteResponse response;
+    return proxy_service_->Delete(&context, &request, &response);
+  }
+};
+
+TEST_CASE_FIXTURE(ProxyServiceTest, "The metrics of the proxy have the collection and the items") {
+  std::vector<std::unique_ptr<grpc::experimental::ServerInterceptorFactoryInterface>> creators;
+  creators.push_back(std::make_unique<rpc::MetricsInterceptorFactory>());
+  grpc::ServerBuilder builder;
+  int port = 0;
+  builder.AddListeningPort("localhost:0", grpc::InsecureServerCredentials(), &port);
+  builder.RegisterService(proxy_service_.get());
+  builder.experimental().SetInterceptorCreators(std::move(creators));
+  const auto server = builder.BuildAndStart();
+  REQUIRE(server != nullptr);
+  // Closed before the server stops, because the server waits for it.
+  auto stub = proto::VectorDBService::NewStub(
+      grpc::CreateChannel("localhost:" + std::to_string(port), grpc::InsecureChannelCredentials()));
+
+  // The data node of this test has no ListVectors, so only the count matters.
+  grpc::ClientContext list_context;
+  proto::ListVectorsRequest list;
+  list.set_collection_name("proxy_listed");
+  proto::ListVectorsResponse vectors;
+  (void)stub->ListVectors(&list_context, list, &vectors);
+  const auto listed =
+      test::FindMetric("gvdb_request_duration_seconds",
+                       {{"operation", "ListVectors"}, {"collection", "proxy_listed"}});
+  REQUIRE(listed.has_value());
+  CHECK_EQ(listed->histogram.sample_count, 1);
+
+  grpc::ClientContext stream_context;
+  proto::InsertResponse inserted;
+  auto writer = stub->StreamInsert(&stream_context, &inserted);
+  for (uint64_t first_id : {1, 4}) {
+    proto::InsertRequest message;
+    message.set_collection_name("proxy_streamed");
+    for (uint64_t id = first_id; id < first_id + 3; ++id) message.add_vectors()->set_id(id);
+    writer->Write(message);
+  }
+  writer->WritesDone();
+  REQUIRE(writer->Finish().ok());
+  CHECK_EQ(test::RequestCount("StreamInsert", "proxy_streamed", "OK"), 1);
+  const auto items = test::FindMetric("gvdb_request_items", {{"operation", "StreamInsert"}});
+  REQUIRE(items.has_value());
+  CHECK_EQ(items->histogram.sample_sum, 6);
+
+  writer.reset();
+  stub.reset();
+  server->Shutdown();
+}
+
+TEST_CASE_FIXTURE(ShardedProxyServiceTest, "The error of a write says that some shards wrote") {
+  CHECK(Insert().ok());
+  CHECK(Delete().ok());
+
+  // Shards 0 and 1 fail. A client can send the same delete again, but not the
+  // same insert, so an insert gets an error that no client retries.
+  mock_data_node_->first_writable_id = 6;
+  auto status = Insert();
+  CHECK_EQ(status.error_code(), grpc::StatusCode::INTERNAL);
+  CHECK_EQ(status.error_message(),
+           "The insert failed on 2 of 4 shards, and the other shards wrote their part. The error "
+           "of shard 0: the disk is full");
+  status = Delete();
+  CHECK_EQ(status.error_code(), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(status.error_message(),
+           "The delete failed on 2 of 4 shards, and the other shards wrote their part. The error "
+           "of shard 0: the disk is full");
+
+  // Nothing is written, so the error is the one of the data node.
+  mock_data_node_->first_writable_id = 100;
+  for (const auto& all_failed : {Insert(), Delete()}) {
+    CHECK_EQ(all_failed.error_code(), grpc::StatusCode::UNAVAILABLE);
+    CHECK_EQ(all_failed.error_message(), "the disk is full");
+  }
+}
+
+// The limit counts the whole request. Each part is under the limit, or only
+// some of the parts are over it.
+TEST_CASE_FIXTURE(ShardedProxyServiceTest, "A request over the limit reaches no shard") {
+  using Code = grpc::StatusCode;
+  grpc::ServerContext context;
+  {
+    proto::InsertRequest request;
+    request.set_collection_name("test_collection");
+    for (uint64_t id = 0; id <= service::kMaxInsertBatch; ++id) request.add_vectors()->set_id(id);
+    proto::InsertResponse response;
+    CHECK_EQ(proxy_service_->Insert(&context, &request, &response).error_code(),
+             Code::INVALID_ARGUMENT);
+  }
+  {
+    proto::DeleteRequest request;
+    request.set_collection_name("test_collection");
+    for (uint64_t id = 0; id <= service::kMaxIdsPerRequest; ++id) request.add_ids(id);
+    proto::DeleteResponse response;
+    CHECK_EQ(proxy_service_->Delete(&context, &request, &response).error_code(),
+             Code::INVALID_ARGUMENT);
+  }
+  {
+    proto::GetRequest request;
+    request.set_collection_name("test_collection");
+    for (uint64_t id = 0; id <= service::kMaxIdsPerRequest; ++id) request.add_ids(id);
+    proto::GetResponse response;
+    CHECK_EQ(proxy_service_->Get(&context, &request, &response).error_code(),
+             Code::INVALID_ARGUMENT);
+  }
+  CHECK_EQ(mock_data_node_->insert_calls, 0);
+  CHECK_EQ(mock_data_node_->delete_calls, 0);
+  CHECK_EQ(mock_data_node_->get_calls, 0);
+}
+
+TEST_CASE("InParallel calls each index once") {
+  for (const size_t count : {0, 1, 5, 200}) {
+    CAPTURE(count);
+    std::vector<std::atomic<int>> calls(count);
+    service::InParallel(count, [&](size_t index) { calls[index]++; });
+    CHECK(std::ranges::all_of(calls, [](const auto& c) { return c == 1; }));
+  }
+}
+
+// ============================================================================
 // Error Handling Tests
 // ============================================================================
 
@@ -550,24 +706,21 @@ TEST_CASE_FIXTURE(ProxyServiceTest, "NoCoordinatorAvailable") {
   coordinator_server_->Shutdown();
   coordinator_server_.reset();
 
-  // Create new proxy whose coordinator address has nothing listening
-  auto proxy =
-      std::make_unique<service::ProxyService>(std::vector<std::string>{coordinator_address_},
-                                              query_node_address_, gvdb::test::ClusterTls());
+  service::ProxyService proxy(coordinator_address_, query_node_address_, test::ClusterTls());
+  const test::TestGrpcServer server({&proxy});
+  REQUIRE(server.ok());
+  const auto client = proto::VectorDBService::NewStub(server.NewChannel());
 
-  grpc::ServerContext context;
+  // The proxy waits for a coordinator only as long as its client waits. If it
+  // waited longer, the server would not stop.
+  grpc::ClientContext context;
+  context.set_deadline(std::chrono::system_clock::now() + std::chrono::milliseconds(300));
   proto::CreateCollectionRequest request;
   request.set_collection_name("test");
   request.set_dimension(128);
   proto::CreateCollectionResponse response;
-
-  // Should fail because coordinator is unavailable
-  auto status = proxy->CreateCollection(&context, &request, &response);
-
-  // The status might be OK initially due to lazy connection
-  // but the response will indicate failure
-  // Or it might return UNAVAILABLE immediately
-  CHECK((!status.ok() || response.collection_id() == 0));
+  CHECK_EQ(client->CreateCollection(&context, request, &response).error_code(),
+           grpc::StatusCode::DEADLINE_EXCEEDED);
 }
 
 TEST_CASE_FIXTURE(ProxyServiceTest, "NoQueryNodeReturnsUnavailable") {
@@ -576,10 +729,9 @@ TEST_CASE_FIXTURE(ProxyServiceTest, "NoQueryNodeReturnsUnavailable") {
   // query-node URI fails Search cleanly rather than silently fanning out
   // to a random data-node. Users deploying without query-nodes are an
   // unsupported configuration; failure here is the correct surface.
-  auto proxy =
-      std::make_unique<service::ProxyService>(std::vector<std::string>{coordinator_address_},
-                                              std::string{},  // empty URI = no query-node target
-                                              gvdb::test::ClusterTls());
+  auto proxy = std::make_unique<service::ProxyService>(
+      coordinator_address_, std::string{},  // empty URI = no query-node target
+      gvdb::test::ClusterTls());
 
   grpc::ServerContext context;
   proto::SearchRequest request;
@@ -659,9 +811,9 @@ struct ProxyRbacTest : ProxyServiceTest {
                     {"admin-key", "admin", {}}};
     auto rbac_store = auth::RbacStore::Create(config);
     REQUIRE(rbac_store.ok());
-    proxy_service_ = std::make_unique<service::ProxyService>(
-        std::vector<std::string>{coordinator_address_}, query_node_address_,
-        gvdb::test::ClusterTls(), std::move(*rbac_store));
+    proxy_service_ =
+        std::make_unique<service::ProxyService>(coordinator_address_, query_node_address_,
+                                                gvdb::test::ClusterTls(), std::move(*rbac_store));
   }
 
   ~ProxyRbacTest() { auth::AuthContext::Clear(); }

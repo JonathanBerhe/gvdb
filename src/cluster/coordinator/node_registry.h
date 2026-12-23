@@ -7,8 +7,12 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
+#include <string>
 #include <unordered_map>
+#include <vector>
+#include "core/types.h"
 #include "internal.pb.h"
 
 namespace gvdb::cluster {
@@ -22,6 +26,8 @@ struct RegisteredNode {
   // The failure-detection passes in a row that found the heartbeat stale. A
   // heartbeat resets it to 0, so 1 marks the first pass of a failure.
   uint64_t missed_heartbeats = 0;
+  // The node is in the set of NodeRegistry::RequestDrain.
+  bool drain_requested = false;
 
   // Calculated status. `now` is the time to measure the heartbeat age
   // against: the time from the clock of the registry that set
@@ -31,13 +37,13 @@ struct RegisteredNode {
     return TimeSinceLastHeartbeat(now) < timeout;
   }
 
+  // The node said that it stops, or somebody wants to stop it.
   bool IsDraining() const {
-    return info.status() == proto::internal::NodeStatus::NODE_STATUS_DRAINING;
+    return drain_requested || info.status() == proto::internal::NodeStatus::NODE_STATUS_DRAINING;
   }
 
   // A node is considered "routable" only if it is healthy AND not actively
-  // draining. Draining nodes have sent a graceful-shutdown heartbeat and
-  // should not receive new work.
+  // draining. A draining node must not receive new work.
   bool IsRoutable(std::chrono::milliseconds timeout,
                   std::chrono::steady_clock::time_point now) const {
     return IsHealthy(timeout, now) && !IsDraining();
@@ -66,14 +72,33 @@ class NodeRegistry {
   // Register or update a node from heartbeat
   void UpdateNode(const proto::internal::NodeInfo& node_info);
 
+  // Makes DetectFailedNodes report the node if it sends no heartbeat within
+  // `time`. Before its next heartbeat, only AddressOf knows the node too. No
+  // effect on a node that is healthy. An older heartbeat does not count: a
+  // coordinator that was not the leader can miss heartbeats.
+  void ExpectNode(uint32_t node_id, const std::string& address, std::chrono::milliseconds time);
+
+  // The gRPC address of a node with a heartbeat or from ExpectNode. Empty when
+  // the registry does not know it.
+  std::string AddressOf(uint32_t node_id) const;
+
+  // Replaces the set of the nodes that drain by request. A node stays in it
+  // while it is down and after a restart.
+  void RequestDrain(std::set<core::NodeId> node_ids);
+  std::set<core::NodeId> DrainRequests() const;
+
   // Get information about a specific node
   bool GetNode(uint32_t node_id, RegisteredNode* node) const;
 
   // Get all nodes
   std::vector<RegisteredNode> GetAllNodes() const;
 
+  // The highest ID of a collection that has a segment on a node, by the last
+  // heartbeats. 0 without a segment.
+  uint32_t HighestCollectionId() const;
+
   // Get only healthy nodes (alive per heartbeat timeout). Includes nodes that
-  // have sent NODE_STATUS_DRAINING. Use GetRoutableNodesByType() or
+  // drain. Use GetRoutableNodesByType() or
   // IsNodeRoutable() if you need to filter those out for routing decisions.
   std::vector<RegisteredNode> GetHealthyNodes() const;
   std::vector<RegisteredNode> GetHealthyNodesByType(proto::internal::NodeType type) const;
@@ -81,6 +106,10 @@ class NodeRegistry {
   // Get only nodes that are healthy AND not draining. Prefer this when
   // selecting targets for new work (insert, query routing, replica placement).
   std::vector<RegisteredNode> GetRoutableNodesByType(proto::internal::NodeType type) const;
+
+  // Whether the node sent a heartbeat within the timeout. A node that drains
+  // is healthy too.
+  bool IsNodeHealthy(uint32_t node_id) const;
 
   // Convenience: "is this specific node routable right now?" using the
   // registry's configured heartbeat timeout. Callers that only have a node_id
@@ -109,12 +138,27 @@ class NodeRegistry {
   };
   ClusterStats GetClusterStats() const;
 
-  // Check for failed nodes and return their IDs
-  std::vector<uint32_t> DetectFailedNodes();
+  struct FailedNode {
+    uint32_t node_id = 0;
+    // The calls of DetectFailedNodes in a row that found the node down.
+    uint64_t passes = 0;
+    // The node was draining, so it stopped on purpose.
+    bool drained = false;
+  };
+  // Returns the nodes without a heartbeat in time.
+  std::vector<FailedNode> DetectFailedNodes();
 
  private:
   mutable std::shared_mutex mutex_;
   std::unordered_map<uint32_t, RegisteredNode> nodes_;
+  // The nodes of ExpectNode that sent no heartbeat yet.
+  struct ExpectedNode {
+    std::string address{};
+    std::chrono::steady_clock::time_point due{};
+    uint64_t missed_passes = 0;
+  };
+  std::unordered_map<uint32_t, ExpectedNode> expected_;
+  std::set<core::NodeId> drain_requests_;
   std::chrono::milliseconds heartbeat_timeout_;
   Clock clock_;
 };

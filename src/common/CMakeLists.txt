@@ -1,5 +1,5 @@
-# Common module: logging, metrics, timers, the thread pool, JSON helpers and
-# file helpers.
+# Common module: logging, metrics, timers, the thread pool, random numbers,
+# JSON helpers and file helpers.
 gvdb_add_library(common
   SOURCES
     collection_gauges.cpp
@@ -8,6 +8,7 @@ gvdb_add_library(common
     thread_pool.cpp
     json_util.cpp
     file_util.cpp
+    random.cpp
   PUBLIC_DEPS
     gvdb::core
     spdlog::spdlog

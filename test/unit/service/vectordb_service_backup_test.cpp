@@ -11,6 +11,7 @@
 
 #include <doctest/doctest.h>
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -20,6 +21,7 @@
 
 #include "auth/auth_context.h"
 #include "auth/rbac.h"
+#include "compute/query_cache.h"
 #include "compute/query_executor.h"
 #include "core/types.h"
 #include "index/index_factory.h"
@@ -27,10 +29,10 @@
 #include "service/vectordb/vectordb_service.h"
 #include "storage/backup/backup_manager.h"
 #include "storage/backup/restore_manager.h"
-#include "storage/objstore/object_store.h"
 #include "storage/segment/segment_cache.h"
 #include "storage/segment/segment_manager.h"
 #include "storage/segment/tiered_segment_manager.h"
+#include "support/hooked_object_store.h"
 #include "support/temp_dir.h"
 #include "support/wait.h"
 
@@ -93,7 +95,7 @@ class BackupServiceFixtureBase {
       fs::create_directories(backup_root_);
       bucket = kBucket;
 
-      auto object_store = std::make_unique<storage::InMemoryObjectStore>();
+      auto object_store = std::make_unique<gvdb::test::HookedObjectStore>();
       object_store_ = object_store.get();
       auto cache =
           std::make_unique<storage::SegmentCache>(data_dir_ + "/cache", size_t{64} * 1024 * 1024);
@@ -102,7 +104,8 @@ class BackupServiceFixtureBase {
     } else {
       segment_store_ = std::shared_ptr<storage::SegmentManager>(std::move(local));
     }
-    query_executor_ = std::make_shared<compute::QueryExecutor>(*segment_store_);
+    query_executor_ = std::make_shared<compute::QueryExecutor>(
+        *segment_store_, nullptr, std::make_shared<compute::QueryCache>());
 
     storage::BackupManagerOptions backup_options;
     backup_options.default_object_store = object_store_;
@@ -366,7 +369,7 @@ class BackupServiceFixtureBase {
   std::string data_dir_;
   std::string backup_root_;  // empty without backup storage
   std::unique_ptr<index::IndexFactory> index_factory_;
-  storage::IObjectStore* object_store_ = nullptr;  // owned by segment_store_
+  gvdb::test::HookedObjectStore* object_store_ = nullptr;  // owned by segment_store_
   std::shared_ptr<storage::ISegmentStore> segment_store_;
   std::shared_ptr<compute::QueryExecutor> query_executor_;
   std::shared_ptr<storage::BackupManager> backup_manager_;
@@ -399,6 +402,24 @@ TEST_CASE_FIXTURE(BackupServiceTest, "S3TargetBackupDropRestoreAndSearch") {
   auto exists = object_store_->ObjectExists(manifest_key);
   REQUIRE(exists.ok());
   CHECK(*exists);
+}
+
+TEST_CASE_FIXTURE(BackupServiceTest, "A search during a restore does not hide its data") {
+  // The restored collection is empty here, and the cache keeps the result.
+  std::atomic<bool> searched = false;
+  object_store_->on_download = [&](const std::string& /*key*/) {
+    grpc::ServerContext context;
+    proto::SearchRequest request;
+    request.set_collection_name(kRestored);
+    request.mutable_query_vector()->set_dimension(kDim);
+    for (float v : VectorFor(1)) request.mutable_query_vector()->add_values(v);
+    request.set_top_k(1);
+    proto::SearchResponse response;
+    if (service_->Search(&context, &request, &response).ok()) searched = true;
+    return absl::OkStatus();
+  };
+  BackupDropRestoreAndCheck(S3Target());
+  CHECK(searched);
 }
 
 TEST_CASE_FIXTURE(BackupServiceTest, "LocalTargetBackupDropRestoreAndSearch") {

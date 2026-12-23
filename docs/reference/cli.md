@@ -42,11 +42,11 @@ gvdb-coordinator \
 | `--bind-address ADDR` | gRPC bind address. Default `0.0.0.0:50051`. |
 | `--raft-address ADDR` | Raft bind address. Only the port is used, because NuRaft binds `0.0.0.0`. Default `0.0.0.0:8300`. Raft traffic uses the mutual TLS of `cluster.internal_tls`. |
 | `--raft-advertise-address ADDR` | The Raft address that peers dial. In Kubernetes, set it to the pod FQDN. Default: `--raft-address`. |
-| `--raft-peers LIST` | Raft peers as `id:host:port`. The flag turns on multi-node mode. |
-| `--coordinator-grpc-peers LIST` | Coordinator gRPC addresses for the startup peer probe and for the self-remove at shutdown. List them in the same order as `--raft-peers`: node ID 1 is the first. |
+| `--raft-peers LIST` | Raft peers as `id:host:port`. Without this flag, the coordinator is a Raft group of one. |
+| `--coordinator-grpc-peers LIST` | Coordinator gRPC addresses. The coordinator uses them to join and to leave a Raft group that runs. List them in the same order as `--raft-peers`: node ID 1 is the first. |
 | `--data-dir PATH` | Data folder. Default `/tmp/gvdb/coordinator`. |
 | `--config FILE` | YAML configuration file: the cluster certificate (`cluster.internal_tls`), the object store and the Raft timeouts. Required. |
-| `--single-node` | Run Raft in single-node mode. This is the default when `--raft-peers` is not given. |
+| `--single-node` | Ignore `--raft-peers`. The coordinator is a Raft group of one. |
 | `--help`, `-h` | Show the usage text. |
 
 ## `gvdb-data-node`
@@ -65,9 +65,9 @@ gvdb-data-node \
 | `--bind-address ADDR` | gRPC bind address. Default `0.0.0.0:50060`. |
 | `--advertise-address ADDR` | Address advertised to the coordinator. Default: the bind address. |
 | `--data-dir PATH` | Data folder. Default `/tmp/gvdb/data_node`. |
-| `--coordinator LIST` | Coordinator addresses. The node sends its heartbeat to the first one. Without this flag, the node runs alone. |
+| `--coordinator TARGET` | One [gRPC target for all coordinators](#target-for-the-coordinators). Without this flag, the node runs alone. |
 | `--config FILE` | YAML configuration file: the cluster certificate (`cluster.internal_tls`), the object store and the audit log. Required. |
-| `--drain-wait-seconds SEC` | At shutdown, the longest time to wait for the coordinator to move the shards off the node. Default `15`. |
+| `--drain-wait-seconds SEC` | At shutdown, the longest time to wait until the shards of the node are on other data nodes. If your shards are large, increase the value. See [Stop a data node](../getting-started/distributed-cluster.md#stop-a-data-node). Default `15`. |
 | `--help`, `-h` | Show the usage text. |
 
 ## `gvdb-query-node`
@@ -86,7 +86,7 @@ gvdb-query-node \
 | `--bind-address ADDR` | gRPC bind address. Default `0.0.0.0:50070`. |
 | `--advertise-address ADDR` | Address advertised to the coordinator. Default: the bind address. |
 | `--data-dir PATH` | Cache folder. Default `/tmp/gvdb/query_node`. |
-| `--coordinator LIST` | Coordinator addresses. The node sends its heartbeat to the first one. |
+| `--coordinator TARGET` | One [gRPC target for all coordinators](#target-for-the-coordinators). |
 | `--config FILE` | YAML configuration file: the cluster certificate (`cluster.internal_tls`). Required. |
 | `--help`, `-h` | Show the usage text. |
 
@@ -106,9 +106,19 @@ gvdb-proxy \
 | `--bind-address ADDR` | gRPC bind address. Default `0.0.0.0:50050`. |
 | `--data-dir PATH` | Data folder for the log. Default `/tmp/gvdb/proxy`. |
 | `--config FILE` | YAML configuration file: the cluster certificate (`cluster.internal_tls`), and the auth, TLS and audit log of the client listener. Required. |
-| `--coordinators LIST` | Coordinator addresses. Required. |
+| `--coordinators TARGET` | One [gRPC target for all coordinators](#target-for-the-coordinators). Required. |
 | `--query-nodes URI` | One gRPC target for all query nodes, for example `dns:///service:port` or `host:port`. The proxy sends reads to it. With a `dns:///` URI, gRPC balances the calls across all pods of the service. |
 | `--help`, `-h` | Show the usage text. |
+
+## Target for the coordinators
+
+A data node, a query node and the proxy need one gRPC target for all coordinators. They connect to each address behind the target and send their calls to the coordinator that leads. When another coordinator becomes the leader, the calls go to it.
+
+| Target | Use it for |
+|--------|------------|
+| `dns:///gvdb-coordinator.gvdb.svc.cluster.local:50051` | A DNS name with one record for each coordinator, for example a headless Service in Kubernetes. |
+| `ipv4:10.0.0.1:50051,10.0.0.2:50051` | A fixed list of IP addresses. The certificate of each coordinator must be valid for the first address of the list. |
+| `localhost:50051` | One coordinator. |
 
 ## Environment variables
 

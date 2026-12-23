@@ -4,7 +4,7 @@
 #include "storage/objstore/filesystem_object_store.h"
 
 #include <algorithm>
-#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
@@ -18,6 +18,7 @@
 
 #include "absl/strings/str_cat.h"
 #include "common/file_util.h"
+#include "common/random.h"
 
 namespace gvdb::storage {
 
@@ -71,13 +72,27 @@ absl::StatusOr<std::string> ReadEntireFile(const stdfs::path& path) {
 //     atomic because both paths live on the same filesystem.
 constexpr const char* kReservedTempPrefix = ".gvdb-tmp/";
 
-// Generate a unique path under {root}/.gvdb-tmp/ for atomic rename. Uniqueness
-// comes from a process-wide monotonic counter so no two in-flight writes can
-// collide, even when targeting the same destination.
+stdfs::path TempDir(const stdfs::path& root) { return root / ".gvdb-tmp"; }
+
+// A path under {root}/.gvdb-tmp/ that no other write uses. Several nodes can
+// share the root, so the name is random.
 stdfs::path UniqueTempPath(const stdfs::path& root) {
-  static std::atomic<std::uint64_t> counter{0};
-  const std::uint64_t n = counter.fetch_add(1, std::memory_order_relaxed);
-  return root / ".gvdb-tmp" / std::to_string(n);
+  return TempDir(root) / absl::StrCat(absl::Hex(common::RandomNumber(), absl::kZeroPad16));
+}
+
+// A process that crashes leaves its temporary files in the root, and no later
+// write reuses their names. A younger file can belong to a write that runs.
+constexpr std::chrono::hours kMaxTempFileAge{24};
+
+// Best effort: a file that stays only uses space.
+void DeleteOldTempFiles(const stdfs::path& root) {
+  const auto oldest = stdfs::file_time_type::clock::now() - kMaxTempFileAge;
+  std::error_code ec;
+  for (stdfs::directory_iterator it(TempDir(root), ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code file_ec;
+    const auto written = it->last_write_time(file_ec);
+    if (!file_ec && written < oldest) stdfs::remove(it->path(), file_ec);
+  }
 }
 
 // Write `data` to `dest` atomically: write to a temp file inside the
@@ -92,7 +107,7 @@ absl::Status AtomicWrite(const stdfs::path& root, const stdfs::path& dest,
         absl::StrCat("FilesystemObjectStore: failed to create parent dir for ", dest.string(), ": ",
                      ec.message()));
   }
-  stdfs::create_directories(root / ".gvdb-tmp", ec);
+  stdfs::create_directories(TempDir(root), ec);
   if (ec) {
     return absl::InternalError(
         absl::StrCat("FilesystemObjectStore: failed to create reserved temp dir: ", ec.message()));
@@ -180,6 +195,8 @@ absl::StatusOr<std::unique_ptr<FilesystemObjectStore>> FilesystemObjectStore::Cr
         absl::StrCat("FilesystemObjectStore: failed to resolve root to absolute path: ", root, ": ",
                      abs_ec.message()));
   }
+
+  DeleteOldTempFiles(abs_root);
 
   // Cannot use std::make_unique here because the constructor is private.
   return std::unique_ptr<FilesystemObjectStore>(new FilesystemObjectStore(std::move(abs_root)));
@@ -334,7 +351,7 @@ absl::Status FilesystemObjectStore::PutObjectFromFile(const std::string& key,
         absl::StrCat("FilesystemObjectStore: failed to create parent dir for ", dest->string(),
                      ": ", ec.message()));
   }
-  stdfs::create_directories(root_ / ".gvdb-tmp", ec);
+  stdfs::create_directories(TempDir(root_), ec);
   if (ec) {
     return absl::InternalError(
         absl::StrCat("FilesystemObjectStore: failed to create reserved temp dir: ", ec.message()));

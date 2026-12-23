@@ -17,10 +17,9 @@ coordinator:
   # Set replicas: 3 (or 5, 7...) for Raft HA. Each pod derives its node-id
   # from the StatefulSet ordinal + 1, and --raft-peers is populated from
   # the headless service DNS in "id:host:port" format.
-  # replicas: 1 keeps --single-node mode (dev / kind default).
+  # With one replica (dev / kind default), the cluster has no coordinator
+  # while the pod restarts.
   replicas: 1
-  # Legacy toggle retained for clarity — ignored when replicas > 1.
-  singleNode: true
   resources:
     requests:
       memory: "256Mi"
@@ -71,10 +70,10 @@ coordinator:
 
 dataNode:
   replicas: 2
-  # Seconds between SIGTERM and SIGKILL. Pod uses this window to send a
-  # draining heartbeat to the coordinator, wait for in-flight index builds
-  # to finish (IVF can take tens of seconds), and close gRPC connections
-  # cleanly.
+  # Seconds between SIGTERM and SIGKILL. In this time, the pod gives its
+  # shards to the other data nodes and ends the index build that runs. When the
+  # shards are large, use a higher value: a shard without replicas that did not
+  # move is not available until the pod runs again.
   terminationGracePeriodSeconds: 60
   resources:
     requests:

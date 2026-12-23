@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <numeric>
+#include <optional>
 #include <ranges>
 #include <span>
 #include <string>
@@ -17,12 +18,11 @@
 #include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
-#include "cluster/datanode/primary_term_tracker.h"
-#include "cluster/datanode/shard_write_gate.h"
 #include "common/logger.h"
 #include "common/metrics.h"
 #include "core/vector.h"
 #include "rpc/proto_conversions.h"
+#include "service/vectordb/request_checks.h"
 #include "storage/segment/batch_splitter.h"
 
 namespace gvdb::service {
@@ -52,26 +52,29 @@ WritePath::WritePath(std::shared_ptr<storage::ISegmentStore> segment_store,
                      std::shared_ptr<compute::QueryExecutor> query_executor,
                      ICollectionResolver& resolver, SegmentLocator& locator,
                      cluster::PrimaryTermTracker* primary_term_tracker,
-                     cluster::ShardWriteGate* shard_write_gate)
+                     storage::ShardWriteGate* shard_write_gate,
+                     std::shared_ptr<storage::IndexBuilder> index_builder)
     : segment_store_(std::move(segment_store)),
       query_executor_(std::move(query_executor)),
       resolver_(resolver),
       locator_(locator),
       primary_term_tracker_(primary_term_tracker),
-      shard_write_gate_(shard_write_gate) {}
+      shard_write_gate_(shard_write_gate),
+      index_builder_(std::move(index_builder)) {}
 
-grpc::Status WritePath::CheckGate(const rpc::PrimaryTermFromHeader& header,
-                                  const std::string& collection_name,
-                                  uint64_t sample_vector_id) const {
-  // Single-node / tests / query-nodes: no tracker plumbed in, gate is
-  // a no-op for the primary-term check. The shard-freeze fence is
-  // consulted independently: a single-node BackupManager binary can
-  // still freeze writes during a snapshot even without a tracker.
-  const bool has_tracker = primary_term_tracker_ != nullptr;
-  const bool has_freeze_gate = shard_write_gate_ != nullptr;
-  if (!has_tracker && !has_freeze_gate) return grpc::Status::OK;
+void WritePath::WaitForIndexBuilds(const std::string& collection_name, size_t bytes) const {
+  if (index_builder_ == nullptr) return;
+  // The handler returns its own error for an unknown collection.
+  const auto collection_id = resolver_.GetCollectionId(collection_name);
+  if (collection_id.ok()) index_builder_->PaceWrite(*collection_id, bytes);
+}
 
-  // Map the request to a shard via the same hash the proxy uses
+grpc::Status WritePath::BeginWrite(const rpc::PrimaryTermFromHeader& header,
+                                   const std::string& collection_name,
+                                   std::span<const uint64_t> ids, RunningWrites* running) const {
+  if (primary_term_tracker_ == nullptr && shard_write_gate_ == nullptr) return grpc::Status::OK;
+
+  // Map the ids to shards via the same hash the proxy uses
   // (core::ShardIndexForVector). num_shards comes from the resolver's segment
   // list: every shard owns one segment by the ShardSegmentId scheme.
   // If the resolver can't answer (collection unknown locally), fall
@@ -85,39 +88,51 @@ grpc::Status WritePath::CheckGate(const rpc::PrimaryTermFromHeader& header,
     return grpc::Status::OK;
   }
   const auto num_shards = static_cast<uint32_t>(seg_ids->size());
-  const uint32_t shard_id = core::ShardIndexForVector(sample_vector_id, num_shards);
-
-  // Per-shard backup freeze: a frozen shard rejects writes for the
-  // duration of an in-flight backup, regardless of primary-term state.
-  // Checked BEFORE the primary-term check because a frozen shard's
-  // term is fine: we just need writes to back off briefly.
-  if (has_freeze_gate &&
-      shard_write_gate_->IsFrozen(core::MakeShardId(static_cast<uint16_t>(shard_id)))) {
-    return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED,
-                        absl::StrCat("shard ", shard_id,
-                                     " is frozen for backup; retry after the backup completes"));
+  std::vector<bool> written(num_shards);
+  for (const uint64_t id : ids) written[core::ShardIndexForVector(id, num_shards)] = true;
+  for (uint32_t shard_id = 0; shard_id < num_shards; ++shard_id) {
+    if (written[shard_id]) RETURN_IF_ERROR(BeginWriteToShard(header, shard_id, running));
   }
+  return grpc::Status::OK;
+}
 
-  if (!has_tracker) return grpc::Status::OK;
-  // A client that does not send the header is either an older proxy (rolling
-  // upgrade) or a single-node tool that talks directly to the data node.
-  // Accept it with a debug log, so a real misconfiguration shows in the
-  // metrics instead of breaking the request.
-  if (!header.has_term) {
-    common::Logger::Instance().Debug("Write to '{}' has no {} header; accepting (back-compat path)",
-                                     collection_name, rpc::kPrimaryTermHeader);
+std::vector<uint64_t> WritePath::IdsOf(
+    const google::protobuf::RepeatedPtrField<proto::VectorWithId>& vectors) {
+  return vectors | std::views::transform(&proto::VectorWithId::id) | std::ranges::to<std::vector>();
+}
+
+grpc::Status WritePath::BeginWriteToAll(const rpc::PrimaryTermFromHeader& header,
+                                        uint32_t num_shards, RunningWrites* running) const {
+  for (uint32_t shard_id = 0; shard_id < num_shards; ++shard_id) {
+    RETURN_IF_ERROR(BeginWriteToShard(header, shard_id, running));
+  }
+  return grpc::Status::OK;
+}
+
+grpc::Status WritePath::BeginWriteToShard(const rpc::PrimaryTermFromHeader& header,
+                                          uint32_t shard_id, RunningWrites* running) const {
+  // This can wait for a backup, and the shard can get another primary in the
+  // meantime. So it comes before the look at the primary term.
+  RunningWrite write;
+  if (shard_write_gate_ != nullptr) write.for_backup = shard_write_gate_->BeginWrite(shard_id);
+
+  if (primary_term_tracker_ == nullptr) {
+    running->push_back(std::move(write));
     return grpc::Status::OK;
   }
-  if (header.parse_error) {
+  if (header.has_term && header.parse_error) {
     return grpc::Status(
         grpc::StatusCode::INVALID_ARGUMENT,
         std::string("malformed ") + rpc::kPrimaryTermHeader + " header (must be decimal uint64)");
   }
 
   using D = cluster::PrimaryTermTracker::AcceptDecision;
-  const D decision = primary_term_tracker_->EvaluateWrite(shard_id, header.term);
-  switch (decision) {
+  auto start = primary_term_tracker_->BeginWrite(
+      shard_id, header.has_term ? std::optional(header.term) : std::nullopt);
+  switch (start.decision) {
     case D::Accept:
+      write.for_swap = std::move(start.running);
+      running->push_back(std::move(write));
       return grpc::Status::OK;
     case D::StaleTerm: {
       // The proxy's cached routing has the wrong term. ABORTED tells
@@ -149,22 +164,12 @@ grpc::Status WritePath::CheckGate(const rpc::PrimaryTermFromHeader& header,
 
 grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
                                const proto::InsertRequest& request, size_t* inserted) {
-  if (request.vectors().empty()) {
-    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Cannot insert empty vector batch");
-  }
-  if (static_cast<size_t>(request.vectors().size()) > kMaxInsertBatch) {
-    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
-                        absl::StrCat("Batch size exceeds maximum (", kMaxInsertBatch,
-                                     " vectors). Current batch: ", request.vectors().size()));
-  }
+  RETURN_IF_ERROR(CheckRequest(request));
+  WaitForIndexBuilds(request.collection_name(), request.ByteSizeLong());
 
-  // The first vector's id is the shard sample: the proxy splits per shard
-  // before it sends, so all vectors in an RPC share a shard. A malformed
-  // client that sends mixed shards still gets the gate of the dominant one.
-  if (auto gate = CheckGate(header, request.collection_name(), request.vectors(0).id());
-      !gate.ok()) {
-    return gate;
-  }
+  RunningWrites running;
+  RETURN_IF_ERROR(
+      BeginWrite(header, request.collection_name(), IdsOf(request.vectors()), &running));
 
   // Get all segment IDs for this collection
   auto segment_ids_result = resolver_.GetSegmentIds(request.collection_name());
@@ -176,14 +181,9 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
 
   // Any segment gives the dimension and the metric of the collection. A data
   // node has only the segments of its own shards.
-  std::shared_ptr<const storage::Segment> first_segment;
-  for (const auto& id : segment_ids) {
-    first_segment = segment_store_->GetSegment(id);
-    if (first_segment != nullptr) break;
-  }
-  if (!first_segment) {
-    return rpc::ToGrpcStatus(absl::NotFoundError("Segment not found"));
-  }
+  const auto any_segment = segment_store_->GetAnySegment(segment_ids);
+  if (!any_segment.ok()) return rpc::ToGrpcStatus(any_segment.status());
+  const std::shared_ptr<const storage::Segment> first_segment = *any_segment;
 
   // Convert proto vectors and group by shard
   struct ShardBatch {
@@ -247,8 +247,10 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
   const size_t max_segment_bytes = segment_store_->GetMaxSegmentSize();
   size_t total_inserted = 0;
   // A range can fail after other ranges were written, so every return from
-  // here on clears the cache.
-  absl::Cleanup clear_cache = [this, collection_id] { InvalidateCache(collection_id); };
+  // here on clears the cache and counts the vectors.
+  absl::Cleanup finish = [&] {
+    FinishWrite(collection_id, request.collection_name(), total_inserted);
+  };
   for (uint32_t i = 0; i < num_shards; ++i) {
     auto& batch = shard_batches[i];
     if (batch.ids.empty()) continue;
@@ -265,7 +267,6 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
     }
     auto ranges_or = storage::SplitBatchBySize(item_costs, max_segment_bytes);
     if (!ranges_or.ok()) {
-      common::MetricsRegistry::Instance().RecordInsert(request.collection_name(), false, 0);
       return rpc::ToGrpcStatus(ranges_or.status());
     }
 
@@ -301,15 +302,7 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
       const auto& range_sparse = single_range ? batch.sparse_map : sliced_sparse;
       const auto& range_expiry = single_range ? batch.expiry_entries : sliced_expiry;
 
-      // Get a writable segment that can fit this range
-      const auto shard_index = static_cast<uint32_t>(i);
-      auto segment = segment_store_->GetWritableSegment(collection_id, shard_index, range_bytes);
-      if (!segment) {
-        common::MetricsRegistry::Instance().RecordInsert(request.collection_name(), false, 0);
-        return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "No writable segment available");
-      }
-
-      auto write_range = [&](storage::Segment& seg) {
+      const auto status = WriteToShard(collection_id, i, range_bytes, [&](storage::Segment& seg) {
         if (batch.has_sparse) {
           return seg.AddVectorsWithSparse(range_vectors, range_ids, range_metadata, range_sparse,
                                           range_expiry);
@@ -318,20 +311,8 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
           return seg.AddVectorsWithMetadata(range_vectors, range_ids, range_metadata, range_expiry);
         }
         return seg.AddVectors(range_vectors, range_ids, range_expiry);
-      };
-
-      absl::Status status = write_range(*segment);
-
-      // Safety net: if segment is full despite hint, rotate and retry once
-      if (absl::IsResourceExhausted(status)) {
-        segment = segment_store_->GetWritableSegment(collection_id, shard_index, range_bytes);
-        if (segment) {
-          status = write_range(*segment);
-        }
-      }
-
+      });
       if (!status.ok()) {
-        common::MetricsRegistry::Instance().RecordInsert(request.collection_name(), false, 0);
         return rpc::ToGrpcStatus(status);
       }
 
@@ -339,7 +320,6 @@ grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
     }
   }
 
-  common::MetricsRegistry::Instance().RecordInsert(request.collection_name(), true, total_inserted);
   *inserted = total_inserted;
   return grpc::Status::OK;
 }
@@ -386,8 +366,7 @@ grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
     }
   }
 
-  const std::scoped_lock lock(upsert_mutexes_[std::hash<std::string>{}(request.collection_name()) %
-                                              upsert_mutexes_.size()]);
+  const std::scoped_lock lock(ChangeMutex(request.collection_name()));
 
   auto segments_result = locator_.CollectionSegments(request.collection_name());
   if (!segments_result.ok()) {
@@ -412,15 +391,7 @@ grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
   }
   std::unordered_map<uint64_t, size_t> owners;
   for (size_t s = 0; s < segments.size() && !missing.empty(); ++s) {
-    const auto& segment = segments[s];
-    const auto held = segment->HeldIds(missing);
-    if (held.empty()) continue;
-    if (segment->GetState() != core::SegmentState::GROWING) {
-      return rpc::ToGrpcStatus(absl::FailedPreconditionError(
-          absl::StrCat("Cannot upsert vector ", core::ToUInt64(held.front()), ": segment ",
-                       core::ToUInt32(segment->GetId()), " holds it, and that segment is sealed")));
-    }
-    for (const auto& id : held) {
+    for (const auto& id : segments[s]->HeldIds(missing)) {
       owners[core::ToUInt64(id)] = s;
       missing.erase(core::ToUInt64(id));
     }
@@ -491,9 +462,12 @@ grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
   }
 
   // A batch can fail after other batches were written, so every return from
-  // here on clears the cache.
+  // here on clears the cache and counts the vectors.
   const core::CollectionId collection_id = segments.front()->GetCollectionId();
-  absl::Cleanup clear_cache = [this, collection_id] { InvalidateCache(collection_id); };
+  absl::Cleanup finish = [&] {
+    FinishWrite(collection_id, request.collection_name(),
+                written.inserted_count + written.updated_count);
+  };
 
   auto write_batch = [&](storage::Segment& segment, const Batch& batch) {
     auto upserted = segment.UpsertVectors(batch.vectors, batch.ids, batch.metadata, batch.sparse,
@@ -507,21 +481,18 @@ grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
 
   for (size_t s = 0; s < segments.size(); ++s) {
     if (updates[s].ids.empty()) continue;
-    if (auto status = write_batch(*segments[s], updates[s]); !status.ok()) {
-      return rpc::ToGrpcStatus(status);
-    }
+    const auto status = segment_store_->ChangeSegment(
+        segments[s]->GetId(),
+        [&](storage::Segment& segment) { return write_batch(segment, updates[s]); });
+    if (!status.ok()) return rpc::ToGrpcStatus(status);
   }
   for (const auto& new_batch : new_batches) {
     Batch batch;
     for (const size_t i : new_batch.entries) add_entry(i, batch);
-    auto segment =
-        segment_store_->GetWritableSegment(collection_id, new_batch.shard_index, new_batch.bytes);
-    if (!segment) {
-      return grpc::Status(grpc::StatusCode::RESOURCE_EXHAUSTED, "No writable segment available");
-    }
-    if (auto status = write_batch(*segment, batch); !status.ok()) {
-      return rpc::ToGrpcStatus(status);
-    }
+    const auto status =
+        WriteToShard(collection_id, new_batch.shard_index, new_batch.bytes,
+                     [&](storage::Segment& segment) { return write_batch(segment, batch); });
+    if (!status.ok()) return rpc::ToGrpcStatus(status);
   }
 
   *result = written;
@@ -529,6 +500,8 @@ grpc::Status WritePath::Upsert(const proto::UpsertRequest& request,
 }
 
 grpc::Status WritePath::Delete(const proto::DeleteRequest& request, DeleteOutcome* outcome) {
+  const std::scoped_lock lock(ChangeMutex(request.collection_name()));
+
   // A vector may live in any segment of the collection, so route each id to
   // the segment that actually holds it rather than the resolver's active one.
   auto segments_result = locator_.CollectionSegments(request.collection_name());
@@ -550,18 +523,17 @@ grpc::Status WritePath::Delete(const proto::DeleteRequest& request, DeleteOutcom
   for (const auto& segment : segments) {
     if (remaining.empty()) break;
 
-    // Only touch this segment for the ids it holds. Locating first keeps the
-    // segment's own state rule intact: an id that lives in a sealed segment
-    // routes here and DeleteVectors returns its FailedPrecondition error
-    // rather than being silently reported as not found.
+    // Only touch this segment for the ids it holds.
     auto present = segment->GetVectors(remaining, /*include_metadata=*/false);
     if (present.found_ids.empty()) continue;
 
-    auto result = segment->DeleteVectors(present.found_ids);
-    if (!result.ok()) {
-      return rpc::ToGrpcStatus(result.status());
-    }
-    deleted_count += result->deleted_count;
+    const auto status = segment_store_->ChangeSegment(
+        segment->GetId(), [&](storage::Segment& holder) -> absl::Status {
+          ASSIGN_OR_RETURN(const auto deleted, holder.DeleteVectors(present.found_ids));
+          deleted_count += deleted.deleted_count;
+          return absl::OkStatus();
+        });
+    if (!status.ok()) return rpc::ToGrpcStatus(status);
 
     std::unordered_set<uint64_t> just_deleted;
     just_deleted.reserve(present.found_ids.size());
@@ -585,6 +557,8 @@ grpc::Status WritePath::Delete(const proto::DeleteRequest& request, DeleteOutcom
 
 grpc::Status WritePath::UpdateMetadata(const proto::UpdateMetadataRequest& request,
                                        proto::UpdateMetadataResponse* response) {
+  const std::scoped_lock lock(ChangeMutex(request.collection_name()));
+
   auto segments_result = locator_.CollectionSegments(request.collection_name());
   if (!segments_result.ok()) {
     return rpc::ToGrpcStatus(segments_result.status());
@@ -598,11 +572,7 @@ grpc::Status WritePath::UpdateMetadata(const proto::UpdateMetadataRequest& reque
 
   auto vector_id = core::MakeVectorId(request.id());
 
-  // Find the segment that actually holds the id, then apply the update there.
-  // Locating first (state-independent) rather than trying each segment blindly
-  // keeps a sealed segment's own FailedPrecondition error attached to the
-  // segment that owns the id, and avoids a sealed segment that lacks the id
-  // masking a later growing segment that has it.
+  // Find the segment that holds the id, then apply the update there.
   std::shared_ptr<storage::Segment> owner;
   for (const auto& segment : segments) {
     auto present = segment->GetVectors({vector_id}, /*include_metadata=*/false);
@@ -621,7 +591,9 @@ grpc::Status WritePath::UpdateMetadata(const proto::UpdateMetadataRequest& reque
   }
 
   // A failed update changes nothing.
-  auto status = owner->UpdateMetadata(vector_id, *metadata_result, request.merge());
+  const auto status = segment_store_->ChangeSegment(owner->GetId(), [&](storage::Segment& segment) {
+    return segment.UpdateMetadata(vector_id, *metadata_result, request.merge());
+  });
   if (!status.ok()) {
     response->set_updated(false);
     response->set_message(std::string(status.message()));
@@ -631,10 +603,29 @@ grpc::Status WritePath::UpdateMetadata(const proto::UpdateMetadataRequest& reque
   return grpc::Status::OK;
 }
 
+absl::Status WritePath::WriteToShard(core::CollectionId collection_id, uint32_t shard_index,
+                                     size_t bytes,
+                                     absl::FunctionRef<absl::Status(storage::Segment&)> write) {
+  while (true) {
+    const auto segment = segment_store_->GetWritableSegment(collection_id, shard_index, bytes);
+    if (segment == nullptr) return absl::ResourceExhaustedError("No writable segment available");
+    auto status = write(*segment);
+    // The segment had room before. If it still has, the error has another
+    // cause, and a second try does not help.
+    if (status.ok() || segment->CanFit(bytes)) return status;
+  }
+}
+
 void WritePath::InvalidateCache(core::CollectionId collection_id) const {
   if (auto* cache = query_executor_->GetCache()) {
     cache->InvalidateCollection(core::ToUInt32(collection_id));
   }
+}
+
+void WritePath::FinishWrite(core::CollectionId collection_id, const std::string& collection_name,
+                            size_t count) const {
+  InvalidateCache(collection_id);
+  common::MetricsRegistry::Instance().AddVectorsWritten(collection_name, count);
 }
 
 }  // namespace gvdb::service

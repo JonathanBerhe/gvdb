@@ -8,14 +8,16 @@
 #include "cluster/datanode/primary_term_tracker.h"
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include "absl/functional/function_ref.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
-#include "cluster/datanode/shard_write_gate.h"
 #include "common/logger.h"
 #include "core/filter.h"
 #include "core/status.h"
@@ -25,8 +27,11 @@
 #include "rpc/message_limits.h"
 #include "rpc/proto_conversions.h"
 #include "service/internal/internal_service.h"
+#include "service/vectordb/hybrid_search.h"
+#include "service/vectordb/segment_locator.h"
 #include "storage/backup/backup_manager.h"
 #include "storage/backup/restore_manager.h"
+#include "storage/segment/segment.h"
 
 namespace gvdb::service {
 
@@ -44,8 +49,10 @@ grpc::Status InternalService::ReplicateSegment(
     }
     const uint64_t segment_id = part.segment_info().segment_id();
     const uint64_t total_bytes = part.total_bytes();
-    common::Logger::Instance().Info("ReplicateSegment: segment={}, collection={}, data_size={}",
-                                    segment_id, part.segment_info().collection_id(), total_bytes);
+    const uint64_t changes_after = part.changes_after();
+    common::Logger::Instance().Info(
+        "ReplicateSegment: segment={}, collection={}, data_size={}, only_changes={}", segment_id,
+        part.segment_info().collection_id(), total_bytes, changes_after != 0);
     if (segment_id == 0) {
       return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Invalid segment_id");
     }
@@ -68,15 +75,21 @@ grpc::Status InternalService::ReplicateSegment(
                                           segment_id, total_bytes, data.size()));
     }
 
-    auto segment = storage::Segment::DeserializeFromBytes(data);
-    if (!segment.ok()) {
-      response->set_success(false);
-      response->set_message(
-          absl::StrCat("Failed to deserialize segment: ", segment.status().message()));
-      common::Logger::Instance().Error("Deserialization failed: {}", segment.status().message());
-      return grpc::Status::OK;
+    absl::Status status;
+    if (changes_after != 0) {
+      status = ChangeCopy(core::MakeSegmentId(segment_id), changes_after, std::move(data));
+    } else {
+      auto segment = storage::Segment::DeserializeFromBytes(data);
+      if (!segment.ok()) {
+        response->set_success(false);
+        response->set_message(
+            absl::StrCat("Failed to deserialize segment: ", segment.status().message()));
+        common::Logger::Instance().Error("Deserialization failed: {}", segment.status().message());
+        return grpc::Status::OK;
+      }
+      status = InstallCopy(std::move(*segment));
     }
-    if (auto status = InstallCopy(std::move(*segment)); !status.ok()) {
+    if (!status.ok()) {
       response->set_success(false);
       response->set_message(absl::StrCat("Failed to install segment: ", status.message()));
       common::Logger::Instance().Error("ReplicateSegment: cannot install segment {}: {}",
@@ -97,27 +110,51 @@ grpc::Status InternalService::ReplicateSegment(
   }
 }
 
+absl::Status InternalService::CheckTakesCopies(uint32_t shard) const {
+  if (primary_term_tracker_ == nullptr || !primary_term_tracker_->Get(shard).is_primary) {
+    return absl::OkStatus();
+  }
+  return absl::FailedPreconditionError(
+      absl::StrCat("this node is the primary of shard ", shard, " and takes no copy of it"));
+}
+
+absl::Status InternalService::ChangeCopy(core::SegmentId id, uint64_t version,
+                                         std::string changes) {
+  core::CollectionId collection_id{};
+  bool flushed = false;
+  RETURN_IF_ERROR(segment_store_->ChangeSegment(id, [&](storage::Segment& segment) -> absl::Status {
+    RETURN_IF_ERROR(CheckTakesCopies(segment.GetShardIndex()));
+    collection_id = segment.GetCollectionId();
+    flushed = segment.IsFlushed();
+    return segment.ApplyCopiedChanges(version, std::move(changes));
+  }));
+  if (auto* cache = query_executor_->GetCache()) {
+    cache->InvalidateCollection(core::ToUInt32(collection_id));
+  }
+  // An earlier flush of the copy can have failed.
+  return flushed ? absl::OkStatus() : FlushCopy(id);
+}
+
+absl::Status InternalService::FlushCopy(core::SegmentId id) {
+  const auto flushed = segment_store_->FlushSegment(id);
+  // The collection can be gone since the install.
+  return absl::IsNotFound(flushed) ? absl::OkStatus() : flushed;
+}
+
 absl::Status InternalService::InstallCopy(std::unique_ptr<storage::Segment> segment) {
   const auto id = segment->GetId();
   const auto collection_id = segment->GetCollectionId();
   const uint32_t shard = segment->GetShardIndex();
-  RETURN_IF_ERROR(segment_store_->ReplaceSegment(std::move(segment), [&]() -> absl::Status {
-    // A primary can have writes that the sender of the copy does not have.
-    if (primary_term_tracker_ == nullptr || !primary_term_tracker_->Get(shard).is_primary) {
-      return absl::OkStatus();
-    }
-    return absl::FailedPreconditionError(
-        absl::StrCat("this node is the primary of shard ", shard, " and takes no copy of it"));
-  }));
+  const bool growing = segment->GetState() == core::SegmentState::GROWING;
+  RETURN_IF_ERROR(
+      segment_store_->ReplaceSegment(std::move(segment), [&] { return CheckTakesCopies(shard); }));
   if (auto* cache = query_executor_->GetCache()) {
     cache->InvalidateCollection(core::ToUInt32(collection_id));
   }
 
   // A growing segment has its log on disk. A sealed one is in memory only
   // until its flush.
-  const auto installed = segment_store_->GetSegment(id);
-  if (installed == nullptr || !installed->HasIndex()) return absl::OkStatus();
-  return segment_store_->FlushSegment(id);
+  return growing ? absl::OkStatus() : FlushCopy(id);
 }
 
 grpc::Status InternalService::GetSegment(grpc::ServerContext* /*context*/,
@@ -130,13 +167,20 @@ grpc::Status InternalService::GetSegment(grpc::ServerContext* /*context*/,
       return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Invalid segment_id");
     }
 
-    auto segment = segment_store_->GetSegment(static_cast<core::SegmentId>(segment_id));
-    if (!segment) {
-      common::Logger::Instance().Debug("GetSegment: segment={} not found", segment_id);
-      return grpc::Status(grpc::StatusCode::NOT_FOUND,
-                          absl::StrFormat("Segment %d not found", segment_id));
+    const auto found = segment_store_->GetSegment(static_cast<core::SegmentId>(segment_id));
+    if (!found.ok()) {
+      common::Logger::Instance().Debug("GetSegment: {}", found.status().message());
+      return rpc::ToGrpcStatus(found.status());
     }
-    auto data = segment->SerializeToBytes();
+    const auto& segment = *found;
+    proto::internal::SegmentPart part;
+    absl::StatusOr<std::string> data;
+    if (auto changes = segment->SerializeChanges(request->known_version())) {
+      part.set_changes_after(request->known_version());
+      data = *std::move(changes);
+    } else {
+      data = segment->SerializeToBytes();
+    }
     if (!data.ok()) {
       common::Logger::Instance().Error("GetSegment: serialization failed: {}",
                                        data.status().message());
@@ -144,20 +188,20 @@ grpc::Status InternalService::GetSegment(grpc::ServerContext* /*context*/,
                           absl::StrCat("Failed to serialize segment: ", data.status().message()));
     }
 
-    proto::internal::SegmentPart part;
     auto* info = part.mutable_segment_info();
     info->set_segment_id(segment_id);
     info->set_collection_id(core::ToUInt32(segment->GetCollectionId()));
     info->set_shard_id(segment->GetShardIndex());
     info->set_vector_count(segment->GetVectorCount());
     info->set_version(segment->GetVersion());
+    info->set_first_version(segment->GetFirstVersion());
     part.set_total_bytes(data->size());
     for (size_t offset = 0; offset < data->size(); offset += rpc::kSegmentPartBytes) {
       part.set_data(data->data() + offset, std::min(rpc::kSegmentPartBytes, data->size() - offset));
       if (!writer->Write(part)) {
         return grpc::Status(grpc::StatusCode::CANCELLED, "The reader ended the call");
       }
-      // Only the first part has the info and the size.
+      // Only the first part has the info, the size and the version.
       part.Clear();
     }
     common::Logger::Instance().Debug("GetSegment: sent segment={} ({} bytes)", segment_id,
@@ -181,11 +225,13 @@ grpc::Status InternalService::ListSegments(grpc::ServerContext* /*context*/,
       if (collection_id != 0 && core::ToUInt32(segment.collection_id) != collection_id) continue;
       if (request->has_shard_id() && segment.shard_index != request->shard_id()) continue;
       auto* info = response->add_segments();
-      info->set_segment_id(core::ToUInt32(segment.segment_id));
+      info->set_segment_id(core::ToUInt64(segment.segment_id));
       info->set_collection_id(core::ToUInt32(segment.collection_id));
       info->set_shard_id(segment.shard_index);
       info->set_vector_count(segment.vectors);
       info->set_version(segment.version);
+      info->set_first_version(segment.first_version);
+      info->set_growing(segment.growing);
     }
 
     return grpc::Status::OK;
@@ -212,22 +258,23 @@ grpc::Status InternalService::DeleteSegment(grpc::ServerContext* /*context*/,
       return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Invalid segment_id");
     }
 
-    // Check if segment exists
-    auto seg_id = static_cast<core::SegmentId>(segment_id);
-    auto segment = segment_store_->GetSegment(seg_id);
-    if (!segment) {
+    // GetSegment downloads a segment that is only in the object store, and it
+    // fails for a damaged one. Neither must stop the delete.
+    const auto seg_id = core::MakeSegmentId(segment_id);
+    const auto segments = segment_store_->ListSegments();
+    const auto segment =
+        std::ranges::find(segments, seg_id, &storage::ISegmentStore::SegmentSummary::segment_id);
+    if (segment == segments.end()) {
       response->set_success(false);
-      response->set_message(absl::StrFormat("Segment %lu not found", segment_id));
+      response->set_message(absl::StrCat("Segment not found: ", segment_id));
       return grpc::Status::OK;
     }
 
-    // Check segment state before deletion
-    auto state = segment->GetState();
-    common::Logger::Instance().Info("DeleteSegment: segment={} state={}", segment_id,
-                                    std::to_underlying(state));
-
     // Delete segment from memory and disk
     auto drop_status = segment_store_->DropSegment(seg_id, true /* delete_files */);
+    if (auto* cache = query_executor_->GetCache()) {
+      cache->InvalidateCollection(core::ToUInt32(segment->collection_id));
+    }
     if (!drop_status.ok()) {
       response->set_success(false);
       response->set_message(absl::StrFormat("Failed to delete segment %lu: %s", segment_id,
@@ -327,6 +374,26 @@ grpc::Status InternalService::CreateSegment(grpc::ServerContext* /*context*/,
   }
 }
 
+namespace {
+
+grpc::Status NoShardSegment(uint32_t collection_id, uint32_t shard_id) {
+  return grpc::Status(grpc::StatusCode::NOT_FOUND,
+                      absl::StrCat("This node has no segment for shard ", shard_id,
+                                   " of collection ", collection_id));
+}
+
+// INVALID_ARGUMENT when the query vector does not fit the segment.
+grpc::Status CheckQueryVector(const storage::Segment& segment, const core::Vector& query) {
+  if (query.dimension() != segment.GetDimension()) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
+                        absl::StrCat("Query dimension mismatch: expected ", segment.GetDimension(),
+                                     ", got ", query.dimension()));
+  }
+  return rpc::ToGrpcStatus(core::CheckVectorForMetric(segment.GetMetric(), query));
+}
+
+}  // namespace
+
 grpc::Status InternalService::ExecuteShardQuery(
     grpc::ServerContext* /*context*/, const proto::internal::ExecuteShardQueryRequest* request,
     proto::internal::ExecuteShardQueryResponse* response) {
@@ -339,17 +406,11 @@ grpc::Status InternalService::ExecuteShardQuery(
 
     const uint32_t shard_id = request->shard_id();
 
-    // A shard has more than one segment after its first one was full.
-    std::vector<std::shared_ptr<const storage::Segment>> segments;
-    for (const auto& segment_id :
-         segment_store_->GetShardSegments(core::MakeCollectionId(collection_id), shard_id)) {
-      if (auto segment = segment_store_->GetSegment(segment_id)) segments.push_back(segment);
-    }
-    if (segments.empty()) {
-      return grpc::Status(grpc::StatusCode::NOT_FOUND,
-                          absl::StrCat("This node has no segment for shard ", shard_id,
-                                       " of collection ", collection_id));
-    }
+    const auto shard_segments = SegmentLocator::LocalShardSegments(
+        *segment_store_, core::MakeCollectionId(collection_id), shard_id);
+    if (!shard_segments.ok()) return rpc::ToGrpcStatus(shard_segments.status());
+    const auto& segments = *shard_segments;
+    if (segments.empty()) return NoShardSegment(collection_id, shard_id);
 
     // Convert query vector from proto
     if (request->query_vector().empty()) {
@@ -359,16 +420,7 @@ grpc::Status InternalService::ExecuteShardQuery(
     std::vector<float> query_data(request->query_vector().begin(), request->query_vector().end());
     core::Vector query(query_data);
 
-    // Validate dimension
-    const auto& first = segments.front();
-    if (query.dimension() != first->GetDimension()) {
-      return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
-                          absl::StrCat("Query dimension mismatch: expected ", first->GetDimension(),
-                                       ", got ", query.dimension()));
-    }
-    if (auto status = core::CheckVectorForMetric(first->GetMetric(), query); !status.ok()) {
-      return rpc::ToGrpcStatus(status);
-    }
+    RETURN_IF_ERROR(CheckQueryVector(*segments.front(), query));
 
     // A bad filter is an INVALID_ARGUMENT error.
     std::unique_ptr<core::FilterNode> filter;
@@ -426,6 +478,38 @@ grpc::Status InternalService::ExecuteShardQuery(
   }
 }
 
+grpc::Status InternalService::ExecuteHybridShardQuery(
+    grpc::ServerContext* /*context*/,
+    const proto::internal::ExecuteHybridShardQueryRequest* request,
+    proto::internal::ExecuteHybridShardQueryResponse* response) {
+  const auto shard_segments = SegmentLocator::LocalShardSegments(
+      *segment_store_, core::MakeCollectionId(request->collection_id()), request->shard_id());
+  if (!shard_segments.ok()) return rpc::ToGrpcStatus(shard_segments.status());
+  const auto& segments = *shard_segments;
+  if (segments.empty()) return NoShardSegment(request->collection_id(), request->shard_id());
+
+  const auto query = ParseHybridQuery(request->query());
+  if (!query.ok()) return rpc::ToGrpcStatus(query.status());
+  if (query->dense) RETURN_IF_ERROR(CheckQueryVector(*segments.front(), *query->dense));
+
+  const auto candidates = CollectHybridCandidates(segments, *query);
+  if (!candidates.ok()) return rpc::ToGrpcStatus(candidates.status());
+  ToProto(*candidates, response);
+
+  if (request->query().return_metadata()) {
+    auto& metadata = *response->mutable_metadata();
+    for (const auto* list : {&candidates->dense, &candidates->text, &candidates->sparse}) {
+      for (const auto& entry : *list) {
+        const auto [slot, is_new] = metadata.try_emplace(core::ToUInt64(entry.id));
+        if (!is_new) continue;
+        const auto found = SegmentLocator::FindMetadata(entry.id, segments);
+        if (found) rpc::ToProto(*found, &slot->second);
+      }
+    }
+  }
+  return grpc::Status::OK;
+}
+
 // =============================================================================
 // Two-Phase Primary Swap
 // =============================================================================
@@ -436,7 +520,8 @@ grpc::Status InternalService::ExecuteShardQuery(
 //   PausePrimary: stop accepting writes for `shard_id`. Records
 //     last_known_term = new_term - 1 so a subsequent stale-routing write
 //     tagged with `term ≤ last_known_term` is rejected with the right
-//     error. Replay (already-not-primary) returns OK.
+//     error. Then waits for the running writes, so after success the data
+//     of the shard stays as it is. Replay (already-not-primary) returns OK.
 //
 //   PreparePromote: claim primary status at `new_term`. Strictly
 //     monotonic: re-promote at an equal or older term returns
@@ -478,18 +563,22 @@ grpc::Status InternalService::PausePrimary(grpc::ServerContext* /*context*/,
       "PausePrimary: shard={} stepping_down_from_term={} new_primary_node={} record_ok={}",
       shard_id, last_known_term, new_primary, ok);
 
-  // RecordNotPrimary returns false only on term regression: a coordinator
-  // bug or a stale retry from a swap that already advanced beyond this
-  // term. Either way the local view is already correct (or fresher), so
-  // surface the regression as success=true with a diagnostic message
-  // rather than failing the swap. Idempotency depends on this.
-  response->set_success(true);
-  if (!ok) {
-    response->set_message(
-        "term regression detected; local view already at or beyond new_term, idempotent ok");
-  } else {
-    response->set_message("paused");
+  // A term that is too old changes nothing. After a repeated call this node is
+  // not the primary, and that is what the caller wants. But when it is the
+  // primary at a newer term, it still takes writes.
+  if (!ok && primary_term_tracker_->Get(shard_id).is_primary) {
+    response->set_success(false);
+    response->set_message(absl::StrCat("this node is the primary of shard ", shard_id, " at term ",
+                                       primary_term_tracker_->Get(shard_id).term));
+    return grpc::Status::OK;
   }
+  if (!primary_term_tracker_->WaitForWrites(shard_id, running_write_limit_)) {
+    response->set_success(false);
+    response->set_message(absl::StrCat("a write to shard ", shard_id, " still runs"));
+    return grpc::Status::OK;
+  }
+  response->set_success(true);
+  response->set_message("paused");
   return grpc::Status::OK;
 }
 
@@ -513,6 +602,8 @@ grpc::Status InternalService::PreparePromote(grpc::ServerContext* /*context*/,
   }
 
   const auto snap_before = primary_term_tracker_->Get(shard_id);
+  // The first write can come right after the record.
+  response->set_first_version(storage::Segment::VersionAt(std::chrono::system_clock::now()));
   const bool ok = primary_term_tracker_->RecordPrimary(shard_id, new_term);
 
   if (!ok) {
@@ -603,9 +694,28 @@ grpc::Status InternalService::RestoreShard(grpc::ServerContext* /*context*/,
     return rpc::ToGrpcStatus(source.status());
   }
 
+  // Each segment is a write to the shard. A pause of the primary waits for it,
+  // and after the pause a new segment would stay on this node only.
+  const auto commit = [&](absl::FunctionRef<absl::Status()> add) -> absl::Status {
+    cluster::PrimaryTermTracker::WriteStart write;
+    if (primary_term_tracker_ != nullptr) {
+      write = primary_term_tracker_->BeginWrite(request->shard_id(), std::nullopt);
+      if (write.decision != cluster::PrimaryTermTracker::AcceptDecision::Accept) {
+        return absl::AbortedError(
+            absl::StrCat("this node is not the primary of shard ", request->shard_id(),
+                         ", so the restore is not complete. Start the restore again."));
+      }
+    }
+    auto status = add();
+    // A search before the end of the restore must not hide its vectors.
+    if (auto* cache = query_executor_->GetCache()) {
+      cache->InvalidateCollection(request->target_collection_id());
+    }
+    return status;
+  };
   auto status = restore_manager_->RunShardRestore(
       *source, request->backup_id(), core::MakeCollectionId(request->target_collection_id()),
-      core::MakeShardId(static_cast<uint16_t>(request->shard_id())), segment_store_);
+      core::MakeShardId(static_cast<uint16_t>(request->shard_id())), segment_store_, commit);
   if (!status.ok()) {
     response->set_success(false);
     response->set_message(std::string(status.message()));
@@ -616,47 +726,6 @@ grpc::Status InternalService::RestoreShard(grpc::ServerContext* /*context*/,
   // Segment count is captured by the per-shard manifest the caller already
   // wrote at backup time; we surface zero here and rely on GetRestoreStatus
   // for progress reporting in a multi-shard restore.
-  return grpc::Status::OK;
-}
-
-grpc::Status InternalService::FreezeWrites(grpc::ServerContext* /*context*/,
-                                           const proto::internal::FreezeWritesRequest* request,
-                                           proto::internal::FreezeWritesResponse* response) {
-  if (!shard_write_gate_) {
-    return grpc::Status(grpc::StatusCode::UNIMPLEMENTED,
-                        "Write fence is not configured on this server");
-  }
-  if (request->fence_token().empty()) {
-    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "fence_token is required");
-  }
-  if (request->lease_ms() <= 0) {
-    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "lease_ms must be positive");
-  }
-  const auto shard_id = core::MakeShardId(static_cast<uint16_t>(request->shard_id()));
-  const bool ok = shard_write_gate_->Freeze(shard_id, request->fence_token(), request->lease_ms());
-  response->set_success(ok);
-  if (!ok) {
-    response->set_message("Shard already frozen by another backup token");
-    return grpc::Status::OK;
-  }
-  response->set_message("Writes frozen");
-  return grpc::Status::OK;
-}
-
-grpc::Status InternalService::UnfreezeWrites(grpc::ServerContext* /*context*/,
-                                             const proto::internal::UnfreezeWritesRequest* request,
-                                             proto::internal::UnfreezeWritesResponse* response) {
-  if (!shard_write_gate_) {
-    return grpc::Status(grpc::StatusCode::UNIMPLEMENTED,
-                        "Write fence is not configured on this server");
-  }
-  if (request->fence_token().empty()) {
-    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "fence_token is required");
-  }
-  const auto shard_id = core::MakeShardId(static_cast<uint16_t>(request->shard_id()));
-  const bool ok = shard_write_gate_->Unfreeze(shard_id, request->fence_token());
-  response->set_success(ok);
-  response->set_message(ok ? "Writes unfrozen" : "No matching freeze for token");
   return grpc::Status::OK;
 }
 

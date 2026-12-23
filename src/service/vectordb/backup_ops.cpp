@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "cluster/coordinator/coordinator.h"
 #include "core/status.h"
 #include "rpc/proto_conversions.h"
@@ -19,12 +20,14 @@ namespace gvdb::service {
 
 BackupOps::BackupOps(ICollectionResolver& resolver,
                      std::shared_ptr<storage::ISegmentStore> segment_store,
+                     std::shared_ptr<compute::QueryExecutor> query_executor,
                      const RequestGuard& guard,
                      std::shared_ptr<storage::BackupManager> backup_manager,
                      std::shared_ptr<storage::RestoreManager> restore_manager,
                      std::shared_ptr<cluster::Coordinator> coordinator)
     : resolver_(resolver),
       segment_store_(std::move(segment_store)),
+      query_executor_(std::move(query_executor)),
       guard_(guard),
       backup_manager_(std::move(backup_manager)),
       restore_manager_(std::move(restore_manager)),
@@ -155,8 +158,16 @@ grpc::Status BackupOps::RestoreCollection(const proto::RestoreCollectionRequest&
   for (const auto& shard : manifest->shards) {
     shard_ids.push_back(core::MakeShardId(static_cast<uint16_t>(shard.shard_id)));
   }
-  auto result = restore_manager_->StartRestoreLocal(*source, request.backup_id(), *create_or,
-                                                    target_name, shard_ids, segment_store_);
+  // A search before the end of the restore must not hide its vectors.
+  auto commit = [query_executor = query_executor_, collection = core::ToUInt32(*create_or)](
+                    absl::FunctionRef<absl::Status()> add) -> absl::Status {
+    auto status = add();
+    if (auto* cache = query_executor->GetCache()) cache->InvalidateCollection(collection);
+    return status;
+  };
+  auto result =
+      restore_manager_->StartRestoreLocal(*source, request.backup_id(), *create_or, target_name,
+                                          shard_ids, segment_store_, std::move(commit));
   if (!result.ok()) {
     return rpc::ToGrpcStatus(result.status());
   }

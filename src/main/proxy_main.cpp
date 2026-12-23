@@ -26,7 +26,8 @@ struct Args {
   std::string bind_address = "0.0.0.0:50050";
   std::string data_dir = "/tmp/gvdb/proxy";
   std::string config_file;
-  std::vector<std::string> coordinator_addresses;
+  // One target for all coordinators. See rpc::MakeLeaderChannel.
+  std::string coordinators;
   // One URI for all query nodes. In Kubernetes, a dns:/// URI of the
   // headless service makes gRPC balance across every pod and pick up new
   // pods without a proxy restart. A bare host:port also works.
@@ -53,7 +54,7 @@ absl::Status Run(const Args& args) {
   // of each request. Clients connect with server.tls, and the proxy connects
   // to the cluster with the mutual TLS of cluster.internal_tls.
   auto proxy_service = std::make_unique<service::ProxyService>(
-      args.coordinator_addresses, args.query_node_uri, internal_tls, std::move(rbac_store));
+      args.coordinators, args.query_node_uri, internal_tls, std::move(rbac_store));
   ASSIGN_OR_RETURN(auto grpc_server,
                    server::StartGrpcServer(args.bind_address, config.server, {proxy_service.get()},
                                            *credentials, std::move(interceptors)));
@@ -62,7 +63,7 @@ absl::Status Run(const Args& args) {
       "Node ID: " + std::to_string(args.node_id),
       "gRPC Service: " + args.bind_address,
       "Metrics: http://0.0.0.0:" + std::to_string(metrics_port) + "/metrics",
-      "Coordinators: " + std::to_string(args.coordinator_addresses.size()) + " node(s)",
+      "Coordinators: " + args.coordinators,
   };
   if (!args.query_node_uri.empty()) {
     banner_lines.push_back("Query Nodes URI: " + args.query_node_uri);
@@ -86,15 +87,18 @@ int main(int argc, char** argv) {
   flags.AddString("--data-dir", "PATH", "Data directory (default: /tmp/gvdb/proxy)", &args.data_dir,
                   "GVDB_DATA_DIR");
   flags.AddString("--config", "FILE", "YAML configuration file", &args.config_file);
-  flags.AddList("--coordinators", "ADDRS", "Coordinator addresses (comma-separated)",
-                &args.coordinator_addresses);
+  flags.AddString("--coordinators", "TARGET",
+                  "One gRPC target for all coordinators: host:port,\n"
+                  "dns:///svc:port (one address for each coordinator) or\n"
+                  "ipv4:IP1:port,IP2:port. Calls go to the leader.",
+                  &args.coordinators);
   // One URI, not a list: a dns:/// URI has no commas, and gRPC round robin
   // on the DNS resolver balances the calls.
   flags.AddString("--query-nodes", "URI", "Query node target URI (dns:///svc:port or host:port)",
                   &args.query_node_uri);
   if (auto exit_code = flags.Parse(argc, argv)) return *exit_code;
-  if (args.coordinator_addresses.empty()) {
-    std::cerr << "Error: At least one coordinator address must be specified" << std::endl;
+  if (args.coordinators.empty()) {
+    std::cerr << "Error: --coordinators is not set" << std::endl;
     return 1;
   }
   return gvdb::server::RunMain([&] { return gvdb::Run(args); });

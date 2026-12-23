@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <utility>
 #include "absl/strings/numbers.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "cluster/coordinator/coordinator.h"
 #include "common/file_util.h"
@@ -18,6 +19,7 @@
 #include "core/status.h"
 #include "core/type_names.h"
 #include "internal.grpc.pb.h"
+#include "rpc/leader_channel.h"
 #include "rpc/proto_conversions.h"
 #include "service/vectordb/collection_metadata_cache.h"
 #include "storage/segment/segment_store.h"
@@ -68,11 +70,14 @@ class LocalCollectionResolver : public ICollectionResolver {
     return VectorSpace{static_cast<core::Dimension>(it->second.dimension), it->second.metric};
   }
 
-  absl::StatusOr<core::CollectionId> CreateCollection(const std::string& name,
-                                                      core::Dimension dimension,
-                                                      core::MetricType metric_type,
-                                                      core::IndexType index_type,
-                                                      size_t num_shards = 1) override {
+  absl::StatusOr<core::CollectionId> CreateCollection(
+      const std::string& name, core::Dimension dimension, core::MetricType metric_type,
+      core::IndexType index_type, size_t num_shards = 1, size_t replication_factor = 1) override {
+    if (replication_factor > 1) {
+      return absl::FailedPreconditionError(
+          absl::StrCat("Not enough data nodes for replication factor ", replication_factor,
+                       " (a single node has one copy of the data)"));
+    }
     RETURN_IF_ERROR(core::CheckCollectionName(name));
     std::unique_lock lock(mutex_);
     if (entries_.contains(name)) {
@@ -178,7 +183,7 @@ class LocalCollectionResolver : public ICollectionResolver {
          << ",\"num_shards\":" << entry.num_shards << ",\"segment_ids\":[";
       for (size_t i = 0; i < entry.segment_ids.size(); ++i) {
         if (i) ss << ",";
-        ss << core::ToUInt32(entry.segment_ids[i]);
+        ss << core::ToUInt64(entry.segment_ids[i]);
       }
       ss << "]}";
     }
@@ -237,7 +242,7 @@ class LocalCollectionResolver : public ICollectionResolver {
       if (segs.size() >= 2) {
         std::string inner(segs.substr(1, segs.size() - 2));
         for (absl::string_view piece : absl::StrSplit(inner, ',', absl::SkipEmpty())) {
-          uint32_t sid = 0;
+          uint64_t sid = 0;
           if (absl::SimpleAtoi(piece, &sid)) {
             entry.segment_ids.push_back(core::MakeSegmentId(sid));
           }
@@ -279,12 +284,11 @@ class CoordinatorCollectionResolver : public ICollectionResolver {
     return VectorSpace{result->dimension, result->metric_type};
   }
 
-  absl::StatusOr<core::CollectionId> CreateCollection(const std::string& name,
-                                                      core::Dimension dimension,
-                                                      core::MetricType metric_type,
-                                                      core::IndexType index_type,
-                                                      size_t num_shards = 1) override {
-    return coordinator_->CreateCollection(name, dimension, metric_type, index_type, 1, num_shards);
+  absl::StatusOr<core::CollectionId> CreateCollection(
+      const std::string& name, core::Dimension dimension, core::MetricType metric_type,
+      core::IndexType index_type, size_t num_shards = 1, size_t replication_factor = 1) override {
+    return coordinator_->CreateCollection(name, dimension, metric_type, index_type,
+                                          replication_factor, num_shards);
   }
 
   absl::Status DropCollection(const std::string& name) override {
@@ -322,12 +326,11 @@ class CoordinatorCollectionResolver : public ICollectionResolver {
 
 class CachedCoordinatorResolver : public ICollectionResolver {
  public:
-  CachedCoordinatorResolver(const std::string& coordinator_address, const rpc::InternalTls& tls)
+  CachedCoordinatorResolver(const std::string& coordinators, const rpc::InternalTls& tls)
       : cache_(std::make_unique<CollectionMetadataCache>()) {
-    auto channel = tls.MakeChannel(coordinator_address);
+    auto channel = rpc::MakeLeaderChannel(tls, coordinators);
     stub_ = proto::internal::InternalService::NewStub(channel);
-    common::Logger::Instance().Info("CachedCoordinatorResolver connected to {}",
-                                    coordinator_address);
+    common::Logger::Instance().Info("CachedCoordinatorResolver connected to {}", coordinators);
   }
 
   absl::StatusOr<core::CollectionId> GetCollectionId(const std::string& name) override {
@@ -351,7 +354,7 @@ class CachedCoordinatorResolver : public ICollectionResolver {
   }
 
   absl::StatusOr<core::CollectionId> CreateCollection(const std::string&, core::Dimension,
-                                                      core::MetricType, core::IndexType,
+                                                      core::MetricType, core::IndexType, size_t,
                                                       size_t) override {
     return absl::UnimplementedError(
         "CreateCollection not supported on distributed data/query nodes. "
@@ -384,7 +387,6 @@ class CachedCoordinatorResolver : public ICollectionResolver {
 
   absl::StatusOr<std::vector<ShardTarget>> GetShardTargets(
       const std::string& collection_name) override {
-    grpc::ClientContext context;
     proto::internal::RouteQueryRequest request;
     request.set_collection_name(collection_name);
     // GetShardTargets is only invoked from read-paths today
@@ -394,7 +396,8 @@ class CachedCoordinatorResolver : public ICollectionResolver {
     request.set_prefer_routable_replica(true);
     proto::internal::RouteQueryResponse response;
 
-    auto status = stub_->RouteQuery(&context, request, &response);
+    auto status = rpc::LookUpAtLeader(*stub_, &proto::internal::InternalService::Stub::RouteQuery,
+                                      request, &response);
     if (!status.ok()) {
       // The collection was dropped: a later create of the name is another
       // collection.
@@ -454,12 +457,12 @@ class CachedCoordinatorResolver : public ICollectionResolver {
   }
 
   absl::StatusOr<core::CollectionId> FetchFromCoordinator(const std::string& name) {
-    grpc::ClientContext context;
     proto::internal::GetCollectionMetadataRequest request;
     request.set_collection_name(name);
     proto::internal::GetCollectionMetadataResponse response;
 
-    auto status = stub_->GetCollectionMetadata(&context, request, &response);
+    auto status = rpc::LookUpAtLeader(
+        *stub_, &proto::internal::InternalService::Stub::GetCollectionMetadata, request, &response);
     if (!status.ok()) {
       return rpc::FromGrpcStatus(status);
     }
@@ -506,9 +509,9 @@ std::unique_ptr<ICollectionResolver> MakeCoordinatorResolver(
   return std::make_unique<CoordinatorCollectionResolver>(std::move(coordinator));
 }
 
-std::unique_ptr<ICollectionResolver> MakeCachedCoordinatorResolver(
-    const std::string& coordinator_address, const rpc::InternalTls& tls) {
-  return std::make_unique<CachedCoordinatorResolver>(coordinator_address, tls);
+std::unique_ptr<ICollectionResolver> MakeCachedCoordinatorResolver(const std::string& coordinators,
+                                                                   const rpc::InternalTls& tls) {
+  return std::make_unique<CachedCoordinatorResolver>(coordinators, tls);
 }
 
 }  // namespace gvdb::service

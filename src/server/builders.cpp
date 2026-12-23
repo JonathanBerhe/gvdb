@@ -7,7 +7,6 @@
 
 #include "absl/strings/str_cat.h"
 #include "common/logger.h"
-#include "core/config.h"
 #include "rpc/interceptors/audit_interceptor.h"
 #include "rpc/interceptors/auth_processor.h"
 #include "storage/objstore/object_store_factory.h"
@@ -69,31 +68,6 @@ absl::StatusOr<SegmentStoreParts> BuildSegmentStore(const config::StorageConfig&
                                     status.message());
   }
   return parts;
-}
-
-void SealFullSegmentsInline(const std::shared_ptr<storage::ISegmentStore>& segment_store) {
-  segment_store->SetSealCallback([segment_store](core::SegmentId sid, core::IndexType idx_type) {
-    auto seg = segment_store->GetSegment(sid);
-    if (!seg) return;
-    auto config = core::ResolveAutoIndexConfig(idx_type, seg->GetVectorCount(), seg->GetDimension(),
-                                               seg->GetMetric());
-    common::Logger::Instance().Info("Auto-sealing segment {} ({} vectors, index={})",
-                                    core::ToUInt32(sid), seg->GetVectorCount(),
-                                    std::to_underlying(config.index_type));
-    auto status = segment_store->SealSegment(sid, config);
-    if (!status.ok()) {
-      common::Logger::Instance().Error("Auto-seal failed: {}", status.message());
-      return;
-    }
-    // Persist the sealed segment. The plain manager writes it to local
-    // disk. The tiered manager also schedules the upload to object storage.
-    // Without the flush, a sealed segment stays in memory only.
-    auto flush_status = segment_store->FlushSegment(sid);
-    if (!flush_status.ok()) {
-      common::Logger::Instance().Error("Auto-flush failed for segment {}: {}", core::ToUInt32(sid),
-                                       flush_status.message());
-    }
-  });
 }
 
 std::shared_ptr<storage::BulkImporter> MakeBulkImporter(const SegmentStoreParts& parts,

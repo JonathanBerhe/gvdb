@@ -4,7 +4,8 @@
 
 gvdb_add_test(raft_auto_join_tests
   SOURCES raft_auto_join_test.cpp
-  DEPS gvdb::test_cluster_tls gvdb::consensus gvdb::service gvdb::cluster gvdb::core gvdb::proto
+  DEPS gvdb::test_cluster_tls gvdb::server gvdb::consensus gvdb::service gvdb::cluster gvdb::rpc
+       gvdb::core gvdb::proto
   TIMEOUT 60 LABELS integration)
 # Raft elections use real-time timeouts that a test cannot inject, so this
 # test runs alone: other tests in parallel can delay heartbeats enough to

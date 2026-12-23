@@ -4,6 +4,7 @@
 #include "cluster/coordinator/node_registry.h"
 #include "common/logger.h"
 
+#include <algorithm>
 #include <ranges>
 #include <utility>
 
@@ -27,6 +28,7 @@ void NodeRegistry::UpdateNode(const proto::internal::NodeInfo& node_info) {
   auto now = clock_();
   const bool is_draining = node_info.status() == proto::internal::NodeStatus::NODE_STATUS_DRAINING;
 
+  expected_.erase(node_id);
   auto it = nodes_.find(node_id);
   if (it != nodes_.end()) {
     // Merge incoming heartbeat into the existing record rather than wholesale
@@ -83,6 +85,7 @@ void NodeRegistry::UpdateNode(const proto::internal::NodeInfo& node_info) {
     node.registered_at = now;
     node.total_heartbeats = 1;
     node.missed_heartbeats = 0;
+    node.drain_requested = drain_requests_.contains(core::MakeNodeId(node_id));
 
     nodes_[node_id] = std::move(node);
 
@@ -90,6 +93,40 @@ void NodeRegistry::UpdateNode(const proto::internal::NodeInfo& node_info) {
                                     std::to_underlying(node_info.node_type()),
                                     node_info.grpc_address(), is_draining ? ", DRAINING" : "");
   }
+}
+
+void NodeRegistry::ExpectNode(uint32_t node_id, const std::string& address,
+                              std::chrono::milliseconds time) {
+  std::unique_lock lock(mutex_);
+  const auto now = clock_();
+  const auto node = nodes_.find(node_id);
+  if (node != nodes_.end()) {
+    if (node->second.IsHealthy(heartbeat_timeout_, now)) return;
+    nodes_.erase(node);
+  }
+  expected_[node_id] = {.address = address, .due = now + time};
+}
+
+std::string NodeRegistry::AddressOf(uint32_t node_id) const {
+  const std::shared_lock lock(mutex_);
+  if (const auto node = nodes_.find(node_id); node != nodes_.end()) {
+    return node->second.info.grpc_address();
+  }
+  const auto expected = expected_.find(node_id);
+  return expected == expected_.end() ? std::string{} : expected->second.address;
+}
+
+void NodeRegistry::RequestDrain(std::set<core::NodeId> node_ids) {
+  const std::unique_lock lock(mutex_);
+  drain_requests_ = std::move(node_ids);
+  for (auto& [id, node] : nodes_) {
+    node.drain_requested = drain_requests_.contains(core::MakeNodeId(id));
+  }
+}
+
+std::set<core::NodeId> NodeRegistry::DrainRequests() const {
+  const std::shared_lock lock(mutex_);
+  return drain_requests_;
 }
 
 bool NodeRegistry::GetNode(uint32_t node_id, RegisteredNode* node) const {
@@ -112,6 +149,14 @@ std::vector<RegisteredNode> NodeRegistry::GetAllNodes() const {
   auto result = nodes_ | std::views::values | std::ranges::to<std::vector>();
 
   return result;
+}
+
+uint32_t NodeRegistry::HighestCollectionId() const {
+  uint32_t highest = 0;
+  for (const auto& node : GetAllNodes()) {
+    highest = std::max(highest, node.info.vector_counts().highest_collection_id());
+  }
+  return highest;
 }
 
 std::vector<RegisteredNode> NodeRegistry::GetHealthyNodes() const {
@@ -159,6 +204,12 @@ std::vector<RegisteredNode> NodeRegistry::GetRoutableNodesByType(
   return result;
 }
 
+bool NodeRegistry::IsNodeHealthy(uint32_t node_id) const {
+  std::shared_lock lock(mutex_);
+  const auto it = nodes_.find(node_id);
+  return it != nodes_.end() && it->second.IsHealthy(heartbeat_timeout_, clock_());
+}
+
 bool NodeRegistry::IsNodeRoutable(uint32_t node_id) const {
   std::shared_lock lock(mutex_);
   auto it = nodes_.find(node_id);
@@ -172,8 +223,8 @@ std::vector<RegisteredNode> NodeRegistry::GetDrainingNodes() const {
   const auto now = clock_();
   std::vector<RegisteredNode> result;
   for (const auto& [id, node] : nodes_) {
-    // Only include nodes that are *actively* draining: status = DRAINING
-    // AND last heartbeat is still within the timeout. A draining node whose
+    // Only include nodes that are *actively* draining: the last heartbeat is
+    // still within the timeout. A draining node whose
     // heartbeat has expired is stale: the failure-detection path handles it.
     if (node.IsDraining() && node.IsHealthy(heartbeat_timeout_, now)) {
       result.push_back(node);
@@ -185,6 +236,7 @@ std::vector<RegisteredNode> NodeRegistry::GetDrainingNodes() const {
 void NodeRegistry::RemoveNode(uint32_t node_id) {
   std::unique_lock lock(mutex_);
 
+  expected_.erase(node_id);
   auto it = nodes_.find(node_id);
   if (it != nodes_.end()) {
     common::Logger::Instance().Info("Removed node {} from registry", node_id);
@@ -227,21 +279,22 @@ NodeRegistry::ClusterStats NodeRegistry::GetClusterStats() const {
   return stats;
 }
 
-std::vector<uint32_t> NodeRegistry::DetectFailedNodes() {
+std::vector<NodeRegistry::FailedNode> NodeRegistry::DetectFailedNodes() {
   std::unique_lock lock(mutex_);
 
   const auto now = clock_();
-  std::vector<uint32_t> failed_node_ids;
+  std::vector<FailedNode> failed;
 
   for (auto& [id, node] : nodes_) {
     if (!node.IsHealthy(heartbeat_timeout_, now)) {
-      failed_node_ids.push_back(id);
       node.missed_heartbeats++;
+      failed.push_back(
+          {.node_id = id, .passes = node.missed_heartbeats, .drained = node.IsDraining()});
 
       // Warn once per failure. A node that stays down is reported on every
       // pass, so later passes log at debug level.
       const auto since_ms = node.TimeSinceLastHeartbeat(now).count();
-      if (node.missed_heartbeats == 1) {
+      if (node.missed_heartbeats == 1 && !node.IsDraining()) {
         common::Logger::Instance().Warn(
             "Node {} appears to have failed (last heartbeat {}ms ago, missed={})", id, since_ms,
             node.missed_heartbeats);
@@ -253,7 +306,13 @@ std::vector<uint32_t> NodeRegistry::DetectFailedNodes() {
     }
   }
 
-  return failed_node_ids;
+  for (auto& [id, node] : expected_) {
+    if (now < node.due) continue;
+    ++node.missed_passes;
+    failed.push_back({.node_id = id, .passes = node.missed_passes});
+  }
+
+  return failed;
 }
 
 }  // namespace gvdb::cluster

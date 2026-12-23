@@ -9,7 +9,10 @@
 #include <filesystem>
 #include <mutex>
 #include <ranges>
+#include <string>
+#include <system_error>
 #include <vector>
+#include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_cat.h"
 #include "common/logger.h"
 #include "common/metrics.h"
@@ -45,7 +48,9 @@ bool DescribesSegment(const ManifestEntry& entry, const Segment& segment) {
 
 std::vector<core::SegmentId> TieredSegmentManager::GetFailedUploads() const {
   std::scoped_lock lock(upload_mutex_);
-  return failed_uploads_ | std::views::keys |
+  return waiting_uploads_ |
+         std::views::filter([](const auto& upload) { return upload.second.attempts > 0; }) |
+         std::views::keys |
          std::views::transform([](auto key) { return static_cast<core::SegmentId>(key); }) |
          std::ranges::to<std::vector>();
 }
@@ -54,32 +59,96 @@ std::vector<core::SegmentId> TieredSegmentManager::GetFailedUploads() const {
 // Internal S3 methods
 // ============================================================================
 
-bool TieredSegmentManager::IsDropping(uint32_t seg_key) const {
+bool TieredSegmentManager::IsRemote(core::SegmentId id) const {
+  std::shared_lock lock(remote_mutex_);
+  return remote_segments_.contains(core::ToUInt64(id));
+}
+
+bool TieredSegmentManager::IsUploaded(core::SegmentId id) const {
+  std::shared_lock lock(remote_mutex_);
+  const auto it = remote_segments_.find(core::ToUInt64(id));
+  return it != remote_segments_.end() && !it->second.changed;
+}
+
+void TieredSegmentManager::UploadChanges(const Segment& segment) {
+  const auto id = segment.GetId();
+  {
+    std::unique_lock lock(remote_mutex_);
+    const auto it = remote_segments_.find(core::ToUInt64(id));
+    // The first upload of the segment did not end yet. It sees the change.
+    if (it == remote_segments_.end()) return;
+    if (it->second.version == segment.GetVersion() &&
+        it->second.base_version == segment.GetBaseVersion()) {
+      return;
+    }
+    it->second.changed = true;
+  }
+  const std::scoped_lock lock(upload_mutex_);
+  ScheduleChangesUploadLocked(id);
+}
+
+void TieredSegmentManager::ScheduleChangesUploadLocked(core::SegmentId id) {
+  const auto seg_key = core::ToUInt64(id);
+  // When a running upload ends, it looks for changes. A waiting one takes them.
+  if (uploading_.contains(seg_key) || waiting_uploads_.contains(seg_key) ||
+      dropping_.contains(seg_key)) {
+    return;
+  }
+  waiting_uploads_[seg_key] = {.start = std::chrono::steady_clock::now() + changes_upload_delay_};
+  retry_cv_.notify_one();
+}
+
+bool TieredSegmentManager::IsDropping(uint64_t seg_key) const {
   std::scoped_lock lock(upload_mutex_);
   return dropping_.contains(seg_key);
 }
 
 absl::Status TieredSegmentManager::UploadSegmentToS3(core::SegmentId id) {
-  auto seg_key = core::ToUInt32(id);
+  auto seg_key = core::ToUInt64(id);
   const auto dropped = [&] {
     return absl::AbortedError(absl::StrCat("Segment ", seg_key, " is dropped; upload stopped"));
   };
   if (IsDropping(seg_key)) return dropped();
-  auto seg = local_->GetSegment(id);
-  if (seg == nullptr) {
-    return absl::NotFoundError(absl::StrCat("Segment not found for upload: ", seg_key));
-  }
+  ASSIGN_OR_RETURN(const auto seg, local_->GetSegment(id));
 
   auto col_id = core::ToUInt32(seg->GetCollectionId());
   auto seg_path = absl::StrCat(local_->GetBasePath(), "/segment_", seg_key);
 
-  // Upload each file
-  for (const auto& filename : kSegmentFiles) {
+  // A client can change the segment during the upload. The files then have more
+  // than this version, and the segment needs another upload.
+  const uint64_t version = seg->GetVersion();
+  const uint64_t base_version = seg->GetBaseVersion();
+  bool has_base = false;
+  {
+    std::shared_lock lock(remote_mutex_);
+    const auto it = remote_segments_.find(seg_key);
+    has_base = it != remote_segments_.end() && it->second.base_version == base_version;
+  }
+
+  const auto changes_copy = absl::StrCat(seg_path, "/changes.upload");
+  const absl::Cleanup remove_copy = [&] {
+    std::error_code ec;
+    std::filesystem::remove(changes_copy, ec);
+  };
+  ASSIGN_OR_RETURN(const auto files, seg->KeepFiles(changes_copy));
+
+  // The object store can have the files of an older base. Its index must not be
+  // there with the new vectors, also when this upload stops in the middle.
+  if (!has_base) {
+    RETURN_IF_ERROR(DeleteObjectIfExists(MakeS3Key(col_id, seg_key, kIndexFile)));
+  }
+  // Upload each file. Only the changes are new after the upload of the base.
+  for (const auto filename : kSegmentFiles) {
     if (IsDropping(seg_key)) return dropped();
+    auto s3_key = MakeS3Key(col_id, seg_key, filename);
+    if (filename == kChangesFile) {
+      RETURN_IF_ERROR(files.has_changes ? object_store_->PutObjectFromFile(s3_key, changes_copy)
+                                        : DeleteObjectIfExists(s3_key));
+      continue;
+    }
+    if (has_base) continue;
     auto local_file = absl::StrCat(seg_path, "/", filename);
     if (!std::filesystem::exists(local_file)) continue;
-
-    auto s3_key = MakeS3Key(col_id, seg_key, filename);
     RETURN_IF_ERROR(object_store_->PutObjectFromFile(s3_key, local_file));
   }
 
@@ -94,7 +163,9 @@ absl::Status TieredSegmentManager::UploadSegmentToS3(core::SegmentId id) {
   entry.metric = static_cast<int32_t>(seg->GetMetric());
   entry.index_type = static_cast<int32_t>(seg->GetIndexType());
   entry.vector_count = seg->GetVectorCount();
-  entry.version = seg->GetVersion();
+  entry.version = version;
+  entry.first_version = seg->GetFirstVersion();
+  entry.base_version = base_version;
   // Approximate size
   entry.size_bytes = seg->GetVectorCount() * seg->GetDimension() * sizeof(float);
 
@@ -102,26 +173,39 @@ absl::Status TieredSegmentManager::UploadSegmentToS3(core::SegmentId id) {
   // upload without its entry is a failed upload, and the retry repeats it.
   RETURN_IF_ERROR(UpdateManifest(entry));
 
-  // Register in cache
-  if (cache_) {
-    (void)cache_->RegisterSegment(id, entry.size_bytes);
-  }
-
   // Track as remote
   {
     std::unique_lock lock(remote_mutex_);
-    remote_segments_[seg_key] = RemoteSegmentInfo{
-        seg->GetCollectionId(), seg->GetShardIndex(), seg->GetDimension(), seg->GetMetric(),
-        seg->GetIndexType(),    entry.vector_count,   entry.version,       entry.size_bytes};
+    remote_segments_[seg_key] = {.collection_id = seg->GetCollectionId(),
+                                 .shard_index = seg->GetShardIndex(),
+                                 .dimension = seg->GetDimension(),
+                                 .metric = seg->GetMetric(),
+                                 .index_type = seg->GetIndexType(),
+                                 .vector_count = entry.vector_count,
+                                 .version = entry.version,
+                                 .first_version = entry.first_version,
+                                 .base_version = entry.base_version,
+                                 .size_bytes = entry.size_bytes,
+                                 .changed = seg->GetVersion() != entry.version};
+  }
+
+  // From here on, an eviction can drop the local copy.
+  if (cache_) {
+    (void)cache_->RegisterSegment(id, entry.size_bytes);
   }
 
   // Segment uploaded successfully
   return absl::OkStatus();
 }
 
+absl::Status TieredSegmentManager::DeleteObjectIfExists(const std::string& key) {
+  auto status = object_store_->DeleteObject(key);
+  return absl::IsNotFound(status) ? absl::OkStatus() : status;
+}
+
 void TieredSegmentManager::RunUpload(core::SegmentId id, uint32_t prior_failures) {
   auto upload_status = UploadSegmentToS3(id);
-  auto seg_key = core::ToUInt32(id);
+  auto seg_key = core::ToUInt64(id);
 
   std::scoped_lock lock(upload_mutex_);
   uploading_.erase(seg_key);
@@ -137,14 +221,15 @@ void TieredSegmentManager::RunUpload(core::SegmentId id, uint32_t prior_failures
           "attempt(s)",
           seg_key, prior_failures);
     }
+    if (!IsUploaded(id)) ScheduleChangesUploadLocked(id);
     UpdateFailedUploadsMetricLocked();
     return;
   }
 
   // Record the failure with a fresh backoff so the retry thread re-drives it.
   uint32_t attempts = prior_failures + 1;
-  failed_uploads_[seg_key] =
-      FailedUploadState{attempts, std::chrono::steady_clock::now() + BackoffDelay(attempts)};
+  waiting_uploads_[seg_key] = {.attempts = attempts,
+                               .start = std::chrono::steady_clock::now() + BackoffDelay(attempts)};
 
   if (attempts >= kUploadErrorThreshold) {
     common::Logger::Instance().Error(
@@ -176,29 +261,29 @@ void TieredSegmentManager::RetryLoop() {
   while (!retry_stop_) {
     auto now = std::chrono::steady_clock::now();
 
-    // Collect segments whose backoff has elapsed and find the next wake time.
+    // Collect the uploads that can start now and find the next wake time.
     std::vector<std::pair<core::SegmentId, uint32_t>> ready;
     bool have_pending = false;
     auto next_wake = now + kMaxRetryDelay;
-    for (const auto& [key, state] : failed_uploads_) {
-      if (state.next_retry <= now) {
-        ready.emplace_back(static_cast<core::SegmentId>(key), state.attempts);
+    for (const auto& [key, upload] : waiting_uploads_) {
+      if (upload.start <= now) {
+        ready.emplace_back(static_cast<core::SegmentId>(key), upload.attempts);
       } else {
         have_pending = true;
-        next_wake = std::min(next_wake, state.next_retry);
+        next_wake = std::min(next_wake, upload.start);
       }
     }
 
     if (!ready.empty()) {
       // Move each eligible segment back to in-flight and re-enqueue. The pool is
       // guaranteed alive here: the destructor joins this thread before resetting
-      // it. RunUpload will re-add to failed_uploads_ if the attempt fails again.
+      // it. RunUpload will re-add to waiting_uploads_ if the attempt fails again.
       for (const auto& entry : ready) {
         core::SegmentId seg_id = entry.first;
         uint32_t attempts = entry.second;
-        failed_uploads_.erase(core::ToUInt32(seg_id));
-        if (dropping_.contains(core::ToUInt32(seg_id))) continue;
-        uploading_.insert(core::ToUInt32(seg_id));
+        waiting_uploads_.erase(core::ToUInt64(seg_id));
+        if (dropping_.contains(core::ToUInt64(seg_id))) continue;
+        uploading_.insert(core::ToUInt64(seg_id));
         upload_pool_->Enqueue([this, seg_id, attempts]() { RunUpload(seg_id, attempts); });
       }
       UpdateFailedUploadsMetricLocked();
@@ -216,10 +301,10 @@ void TieredSegmentManager::RetryLoop() {
 void TieredSegmentManager::RedriveUnuploadedSegments() {
   // Segments recovered from local disk report SEALED once their index is
   // rebuilt on load (or FLUSHED if the rebuild was skipped); either way their
-  // flush files exist on disk. Any such segment that the remote manifest does
-  // not describe never reached the cold tier (the process died or the
-  // object store was unreachable during the original upload), so re-enqueue
-  // it to restore durability. Only called from LoadAllSegments, where every
+  // flush files exist on disk. The cold tier does not have such a segment, or
+  // not its last changes, when the remote manifest does not describe it (the
+  // process died or the object store was unreachable during the upload), so
+  // re-enqueue it to restore durability. Only called from LoadAllSegments, where every
   // in-memory segment came from disk; a SEALED-but-never-flushed segment
   // cannot appear here.
   auto local_ids = local_->GetAllSegmentIds();
@@ -228,10 +313,11 @@ void TieredSegmentManager::RedriveUnuploadedSegments() {
   {
     std::shared_lock rlock(remote_mutex_);
     for (auto id : local_ids) {
-      if (remote_segments_.contains(core::ToUInt32(id))) continue;
-      auto seg = local_->GetSegment(id);
-      if (seg == nullptr) continue;
-      auto state = seg->GetState();
+      const auto remote = remote_segments_.find(core::ToUInt64(id));
+      if (remote != remote_segments_.end() && !remote->second.changed) continue;
+      const auto seg = local_->GetSegment(id);
+      if (!seg.ok()) continue;
+      auto state = (*seg)->GetState();
       if (state != core::SegmentState::FLUSHED && state != core::SegmentState::SEALED) {
         continue;
       }
@@ -240,71 +326,83 @@ void TieredSegmentManager::RedriveUnuploadedSegments() {
   }
 
   for (auto id : to_upload) {
-    auto seg_key = core::ToUInt32(id);
+    auto seg_key = core::ToUInt64(id);
     {
       std::scoped_lock lock(upload_mutex_);
       // Skip if already tracked to avoid enqueuing a segment twice.
-      if (uploading_.contains(seg_key) || failed_uploads_.contains(seg_key) ||
+      if (uploading_.contains(seg_key) || waiting_uploads_.contains(seg_key) ||
           dropping_.contains(seg_key)) {
         continue;
       }
       uploading_.insert(seg_key);
     }
     common::Logger::Instance().Info(
-        "Re-driving segment {} to object storage (flushed locally but missing "
-        "from remote manifest)",
+        "Re-driving segment {} to object storage (the remote manifest does not "
+        "have it or its last changes)",
         seg_key);
     upload_pool_->Enqueue([this, id]() { RunUpload(id, 0); });
   }
 }
 
 void TieredSegmentManager::UpdateFailedUploadsMetricLocked() const {
-  common::MetricsRegistry::Instance().SetPendingFailedUploads(failed_uploads_.size());
+  common::MetricsRegistry::Instance().SetPendingFailedUploads(
+      static_cast<size_t>(std::ranges::count_if(
+          waiting_uploads_, [](const auto& upload) { return upload.second.attempts > 0; })));
 }
 
-absl::Status TieredSegmentManager::DownloadSegmentFromS3(core::SegmentId id) const {
-  auto seg_key = core::ToUInt32(id);
+absl::StatusOr<std::shared_ptr<Segment>> TieredSegmentManager::LoadRemoteSegment(
+    core::SegmentId id, core::CollectionId collection_id) {
+  const auto seg_key = core::ToUInt64(id);
+  // A restart loads every segment folder. So the files get their own folder,
+  // and it becomes the segment folder only when it is complete.
+  const auto download_path = absl::StrCat(local_->GetBasePath(), "/download_", seg_key);
+  const auto segment_path = absl::StrCat(local_->GetBasePath(), "/segment_", seg_key);
+  std::error_code ec;
+  const absl::Cleanup remove_download = [&] { std::filesystem::remove_all(download_path, ec); };
+  std::filesystem::remove_all(download_path, ec);
+  std::filesystem::create_directories(download_path, ec);
+  if (ec) {
+    return absl::InternalError(
+        absl::StrCat("Cannot make the folder ", download_path, ": ", ec.message()));
+  }
 
-  RemoteSegmentInfo info;
-  {
-    std::shared_lock lock(remote_mutex_);
-    auto it = remote_segments_.find(seg_key);
-    if (it == remote_segments_.end()) {
-      return absl::NotFoundError(absl::StrCat("Segment not in remote index: ", seg_key));
+  for (const auto filename : kSegmentFiles) {
+    const auto status =
+        object_store_->GetObjectToFile(MakeS3Key(core::ToUInt32(collection_id), seg_key, filename),
+                                       absl::StrCat(download_path, "/", filename));
+    // The local store builds a missing index again, and a segment without
+    // changes has no changes.log.
+    if (absl::IsNotFound(status) && (filename == kIndexFile || filename == kChangesFile)) {
+      continue;
     }
-    info = it->second;
+    RETURN_IF_ERROR(status);
   }
 
-  auto col_id = core::ToUInt32(info.collection_id);
-  auto local_seg_path = absl::StrCat(local_->GetBasePath(), "/segment_", seg_key);
-  std::filesystem::create_directories(local_seg_path);
-
-  // Download each file
-  for (const auto& filename : kSegmentFiles) {
-    auto s3_key = MakeS3Key(col_id, seg_key, filename);
-    auto exists = object_store_->ObjectExists(s3_key);
-    if (!exists.ok() || !*exists) continue;
-
-    auto local_file = absl::StrCat(local_seg_path, "/", filename);
-    RETURN_IF_ERROR(object_store_->GetObjectToFile(s3_key, local_file));
+  std::filesystem::remove_all(segment_path, ec);
+  std::filesystem::rename(download_path, segment_path, ec);
+  if (ec) {
+    return absl::InternalError(
+        absl::StrCat("Cannot rename ", download_path, " to ", segment_path, ": ", ec.message()));
   }
+  return local_->LoadSegment(id);
+}
 
-  // Register in cache
-  if (cache_) {
-    // Evict if needed before registering
-    if (cache_->GetCachedSize() + info.size_bytes > cache_->GetMaxCacheBytes()) {
-      auto evicted = cache_->Evict(info.size_bytes);
-      if (evicted.ok()) {
-        for (auto evicted_id : *evicted) {
-          (void)local_->DropSegment(evicted_id, /*delete_files=*/true);
-        }
+void TieredSegmentManager::AddToCache(core::SegmentId id, size_t size_bytes) {
+  if (!cache_) return;
+  if (cache_->GetCachedSize() + size_bytes > cache_->GetMaxCacheBytes()) {
+    const auto evicted = cache_->Evict(size_bytes);
+    if (evicted.ok()) {
+      for (const auto evicted_id : *evicted) {
+        const std::scoped_lock lock(FolderMutex(evicted_id));
+        // The cache can list a segment that was dropped or replaced during its
+        // load. The local copy of the new segment can be the only one, and so
+        // can the changes of a segment.
+        if (!IsUploaded(evicted_id)) continue;
+        (void)local_->DropSegment(evicted_id, /*delete_files=*/true);
       }
     }
-    (void)cache_->RegisterSegment(id, info.size_bytes);
   }
-
-  // Segment downloaded successfully
-  return absl::OkStatus();
+  (void)cache_->RegisterSegment(id, size_bytes);
 }
 
 absl::Status TieredSegmentManager::LoadManifest() {
@@ -327,23 +425,24 @@ absl::Status TieredSegmentManager::LoadManifestLocked() {
   std::unique_lock lock(remote_mutex_);
   for (const auto& e : entries) {
     const auto segment_id = static_cast<core::SegmentId>(e.segment_id);
-    // A new segment with this id would replace the uploaded one.
-    local_->ReserveSegmentId(segment_id);
-    if (const auto segment = local_->GetSegment(segment_id)) {
-      // A segment that differs from its entry needs a new upload, so it
-      // does not count as remote.
-      if (!DescribesSegment(e, *segment)) continue;
-      if (cache_) (void)cache_->RegisterSegment(segment_id, e.size_bytes);
+    // A local segment that differs from its entry needs a new upload.
+    const auto segment = local_->GetSegment(segment_id);
+    const bool changed = segment.ok() && !DescribesSegment(e, **segment);
+    if (segment.ok() && !changed && cache_) {
+      (void)cache_->RegisterSegment(segment_id, e.size_bytes);
     }
-    remote_segments_[e.segment_id] =
-        RemoteSegmentInfo{static_cast<core::CollectionId>(e.collection_id),
-                          e.shard_index,
-                          static_cast<core::Dimension>(e.dimension),
-                          static_cast<core::MetricType>(e.metric),
-                          static_cast<core::IndexType>(e.index_type),
-                          e.vector_count,
-                          e.version,
-                          e.size_bytes};
+    remote_segments_[e.segment_id] = {
+        .collection_id = static_cast<core::CollectionId>(e.collection_id),
+        .shard_index = e.shard_index,
+        .dimension = static_cast<core::Dimension>(e.dimension),
+        .metric = static_cast<core::MetricType>(e.metric),
+        .index_type = static_cast<core::IndexType>(e.index_type),
+        .vector_count = e.vector_count,
+        .version = e.version,
+        .first_version = e.first_version,
+        .base_version = e.base_version,
+        .size_bytes = e.size_bytes,
+        .changed = changed};
   }
   manifest_json_ = std::move(*manifest);
   manifest_loaded_ = true;
@@ -368,34 +467,8 @@ std::string TieredSegmentManager::ManifestKey() const {
   return absl::StrCat(prefix_, "/manifest.json");
 }
 
-absl::Status TieredSegmentManager::EnsureSegmentLoaded(core::SegmentId id) const {
-  // Already loaded locally?
-  if (local_->GetSegment(id) != nullptr) return absl::OkStatus();
-
-  // Known remote segment?
-  auto seg_key = core::ToUInt32(id);
-  {
-    std::shared_lock lock(remote_mutex_);
-    if (!remote_segments_.contains(seg_key)) {
-      return absl::NotFoundError(absl::StrCat("Segment not found locally or remotely: ", seg_key));
-    }
-  }
-
-  // Check if already in local cache
-  if (cache_ && cache_->HasSegment(id)) {
-    cache_->Touch(id);
-    return local_->LoadSegment(id);
-  }
-
-  // Download from S3
-  RETURN_IF_ERROR(DownloadSegmentFromS3(id));
-
-  // Load into memory
-  return local_->LoadSegment(id);
-}
-
-std::string TieredSegmentManager::MakeS3Key(uint32_t collection_id, uint32_t segment_id,
-                                            const std::string& filename) const {
+std::string TieredSegmentManager::MakeS3Key(uint32_t collection_id, uint64_t segment_id,
+                                            std::string_view filename) const {
   return absl::StrCat(prefix_, "/collections/", collection_id, "/segments/", segment_id, "/",
                       filename);
 }

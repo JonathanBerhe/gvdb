@@ -17,6 +17,7 @@
 #include "core/vector.h"
 #include "rpc/internal_tls.h"
 #include "service/vectordb/collection_resolver.h"
+#include "service/vectordb/hybrid_search.h"
 #include "service/vectordb/segment_locator.h"
 #include "storage/segment/segment_store.h"
 #include "vectordb.pb.h"
@@ -31,9 +32,9 @@ namespace gvdb::service {
                                                       const proto::RangeSearchRequest& request);
 
 // The read side of VectorDBService: search, range search, hybrid search, get
-// and list. Search and range search run on the local segments. On a query
-// node, which holds no segments, they fan out to the data nodes of the
-// shards. The handlers check the permission and the request shape first,
+// and list. The three searches run on the local segments. On a query node,
+// which holds no segments, they fan out to the data nodes of the shards. The
+// handlers check the permission and the request shape first,
 // then call these functions. The functions take proto requests but no gRPC
 // context, so tests call them without a server.
 //
@@ -49,13 +50,20 @@ class ReadPath {
 
   [[nodiscard]] grpc::Status Search(const proto::SearchRequest& request,
                                     proto::SearchResponse* response);
-  [[nodiscard]] grpc::Status RangeSearch(const proto::RangeSearchRequest& request,
-                                         proto::RangeSearchResponse* response);
+
   [[nodiscard]] grpc::Status HybridSearch(const proto::HybridSearchRequest& request,
                                           proto::HybridSearchResponse* response);
-  [[nodiscard]] grpc::Status Get(const proto::GetRequest& request, proto::GetResponse* response);
+
+  // With a `shard_index`, these three read only that shard of the collection.
+  // Otherwise they read every shard that this node holds.
+  [[nodiscard]] grpc::Status RangeSearch(const proto::RangeSearchRequest& request,
+                                         proto::RangeSearchResponse* response,
+                                         std::optional<uint32_t> shard_index = std::nullopt);
+  [[nodiscard]] grpc::Status Get(const proto::GetRequest& request, proto::GetResponse* response,
+                                 std::optional<uint32_t> shard_index = std::nullopt);
   [[nodiscard]] grpc::Status ListVectors(const proto::ListVectorsRequest& request,
-                                         proto::ListVectorsResponse* response);
+                                         proto::ListVectorsResponse* response,
+                                         std::optional<uint32_t> shard_index = std::nullopt);
 
   // The number of searches and range searches since start, and the summed
   // time of the searches. GetStats reports them.
@@ -76,9 +84,10 @@ class ReadPath {
   [[nodiscard]] FanOutTargets RouteFanOut(const std::string& collection_name);
 
   // The shard targets to fan the read out to, when this node has none of
-  // the segments of the collection and `targets` holds at least one.
-  // Otherwise null, and the read runs on the local segments.
-  [[nodiscard]] const std::vector<ShardTarget>* FansOut(
+  // the segments of the collection and `targets` holds at least one. The error
+  // of `targets` when this node has no segment and no target. Otherwise null,
+  // and the read runs on the local segments.
+  [[nodiscard]] absl::StatusOr<const std::vector<ShardTarget>*> FansOut(
       const absl::StatusOr<std::vector<core::SegmentId>>& segment_ids,
       const FanOutTargets& targets);
 
@@ -87,10 +96,18 @@ class ReadPath {
                                  proto::SearchResponse* response, const core::Vector& query,
                                  const std::vector<ShardTarget>& targets);
 
-  // Fan out range search to the data nodes of `targets`, which is not empty.
-  grpc::Status RangeSearchDistributed(const proto::RangeSearchRequest* request,
-                                      proto::RangeSearchResponse* response,
-                                      const std::vector<ShardTarget>& targets);
+  // Collects the candidates of every shard in `targets`, which is not empty,
+  // and fuses the ranks.
+  grpc::Status HybridSearchDistributed(const proto::HybridSearchRequest& request,
+                                       const HybridQuery& query,
+                                       const std::vector<ShardTarget>& targets,
+                                       proto::HybridSearchResponse* response);
+
+  // Merges the nearest `max_results` of every shard in `targets`, which is
+  // not empty.
+  grpc::Status RangeSearchDistributed(const proto::RangeSearchRequest& request, size_t max_results,
+                                      const std::vector<ShardTarget>& targets,
+                                      proto::RangeSearchResponse* response);
 
   // The vector space of the collection when the query fits it. Otherwise
   // InvalidArgument: the query has another dimension, or the metric cannot

@@ -64,7 +64,7 @@ spec:
           args:
             - |
               echo "Waiting for coordinator..."
-              until nc -z {{ include "gvdb.coordinator.address" . | replace ":50051" "" }} 50051; do
+              until nc -z {{ include "gvdb.coordinator.host" . }} 50051; do
                 sleep 2
               done
               echo "Coordinator is ready"
@@ -97,7 +97,7 @@ spec:
             - "--data-dir"
             - "/tmp/gvdb/proxy"
             - "--coordinators"
-            - {{ include "gvdb.coordinator.address" . | quote }}
+            - {{ include "gvdb.coordinator.dnsUri" . | quote }}
             # Single dns:/// URI for the query-node headless service;
             # gRPC's round_robin LB fans out across all Ready pods and
             # picks up scale-up without a helm upgrade.

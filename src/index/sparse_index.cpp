@@ -19,7 +19,8 @@ absl::Status SparseIndex::AddVector(core::VectorId id, const core::SparseVector&
   return absl::OkStatus();
 }
 
-absl::StatusOr<core::SearchResult> SparseIndex::Search(const core::SparseVector& query, int k) {
+absl::StatusOr<core::SearchResult> SparseIndex::Search(const core::SparseVector& query,
+                                                       int k) const {
   if (k <= 0) {
     return absl::InvalidArgumentError("k must be positive");
   }

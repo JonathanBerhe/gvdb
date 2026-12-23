@@ -166,7 +166,7 @@ TEST_CASE_FIXTURE(VectorDBServiceDistributedTest, "MetadataCacheReusedOnSecondSe
     ids.push_back(core::MakeVectorId(i + 1));
   }
 
-  auto segment = segment_store_->GetSegment(segment_id);
+  auto segment = segment_store_->GetSegment(segment_id).value_or(nullptr);
   REQUIRE_NE(segment, nullptr);
   auto add_status = segment->AddVectors(vectors, ids);
   REQUIRE(add_status.ok());
@@ -178,7 +178,7 @@ TEST_CASE_FIXTURE(VectorDBServiceDistributedTest, "MetadataCacheReusedOnSecondSe
   index_config.metric_type = core::MetricType::L2;
   auto index_result = index_factory_->CreateIndex(index_config);
   REQUIRE(index_result.ok());
-  auto seal_status = segment->Seal(index_result.value().release());
+  auto seal_status = segment->Seal(std::move(*index_result));
   REQUIRE(seal_status.ok());
 
   // First search - pulls metadata
@@ -253,7 +253,7 @@ TEST_CASE_FIXTURE(VectorDBServiceDistributedTest, "CoordinatorLookupErrorIsNotCa
               ->CreateSegmentWithId(segment_id, core::MakeCollectionId(42), 128,
                                     core::MetricType::L2, core::IndexType::FLAT)
               .ok());
-  auto segment = segment_store_->GetSegment(segment_id);
+  auto segment = segment_store_->GetSegment(segment_id).value_or(nullptr);
   REQUIRE_NE(segment, nullptr);
   REQUIRE(
       segment->AddVectors({core::Vector(std::vector<float>(128, 1.0f))}, {core::MakeVectorId(1)})
@@ -282,7 +282,8 @@ TEST_CASE_FIXTURE(VectorDBServiceDistributedTest, "CoordinatorLookupErrorIsNotCa
     CHECK_NE(status.error_code(), grpc::StatusCode::NOT_FOUND);
     CHECK_EQ(response.results_size(), 0);
   }
-  CHECK_EQ(mock_coordinator_->get_collection_metadata_calls.load(), 1);
+  const int failed_calls = mock_coordinator_->get_collection_metadata_calls;
+  CHECK_GE(failed_calls, 1);
 
   // Once the coordinator answers again, the next search asks it again and
   // succeeds: the failed lookup was not cached.
@@ -295,7 +296,7 @@ TEST_CASE_FIXTURE(VectorDBServiceDistributedTest, "CoordinatorLookupErrorIsNotCa
     REQUIRE_EQ(response.results_size(), 1);
     CHECK_EQ(response.results(0).id(), 1);
   }
-  CHECK_EQ(mock_coordinator_->get_collection_metadata_calls.load(), 2);
+  CHECK_EQ(mock_coordinator_->get_collection_metadata_calls.load(), failed_calls + 1);
 }
 
 // ============================================================================
@@ -352,7 +353,7 @@ TEST_CASE_FIXTURE(VectorDBServiceDistributedTest, "GetVectors in distributed mod
     ids.push_back(core::MakeVectorId(i + 1));
   }
 
-  auto segment = segment_store_->GetSegment(segment_id);
+  auto segment = segment_store_->GetSegment(segment_id).value_or(nullptr);
   REQUIRE_NE(segment, nullptr);
   REQUIRE(segment->AddVectors(vectors, ids).ok());
 
@@ -391,7 +392,7 @@ TEST_CASE_FIXTURE(VectorDBServiceDistributedTest, "DeleteVectors in distributed 
     ids.push_back(core::MakeVectorId(i + 1));
   }
 
-  auto segment = segment_store_->GetSegment(segment_id);
+  auto segment = segment_store_->GetSegment(segment_id).value_or(nullptr);
   REQUIRE_NE(segment, nullptr);
   REQUIRE(segment->AddVectors(vectors, ids).ok());
 

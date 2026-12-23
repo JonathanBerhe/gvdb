@@ -6,6 +6,8 @@
 #include <cstring>
 #include <functional>
 
+#include "storage/segment/segment.h"
+
 namespace gvdb::compute {
 
 // FNV-1a hash for float vectors (fast, good distribution)
@@ -45,10 +47,9 @@ std::optional<core::SearchResult> QueryCache::Get(const CacheKey& key, uint32_t 
     return std::nullopt;
   }
 
-  // Check version (invalidation)
-  auto ver_it = collection_versions_.find(collection_id);
-  uint64_t current_version = (ver_it != collection_versions_.end()) ? ver_it->second : 0;
-  if (it->second->collection_version != current_version) {
+  // Expiry uses the clock and the rule of the segments.
+  const bool expired = storage::Segment::NowEpochSeconds() >= it->second->result.expires_at;
+  if (expired || it->second->collection_version != VersionLocked(collection_id)) {
     // Stale entry: evict
     lru_list_.erase(it->second);
     map_.erase(it);
@@ -60,14 +61,26 @@ std::optional<core::SearchResult> QueryCache::Get(const CacheKey& key, uint32_t 
   return it->second->result;
 }
 
-void QueryCache::Put(const CacheKey& key, const core::SearchResult& result,
-                     uint32_t collection_id) {
+uint64_t QueryCache::Version(uint32_t collection_id) const {
+  std::shared_lock lock(mutex_);
+  return VersionLocked(collection_id);
+}
+
+uint64_t QueryCache::VersionLocked(uint32_t collection_id) const {
+  const auto it = collection_versions_.find(collection_id);
+  return it != collection_versions_.end() ? it->second : 0;
+}
+
+void QueryCache::Put(const CacheKey& key, const core::SearchResult& result, uint32_t collection_id,
+                     uint64_t version) {
   std::unique_lock lock(mutex_);
+  if (version != VersionLocked(collection_id)) return;
 
   auto it = map_.find(key);
   if (it != map_.end()) {
     // Update existing
     it->second->result = result;
+    it->second->collection_version = version;
     lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
     return;
   }
@@ -77,13 +90,6 @@ void QueryCache::Put(const CacheKey& key, const core::SearchResult& result,
     auto& back = lru_list_.back();
     map_.erase(back.key);
     lru_list_.pop_back();
-  }
-
-  // Get current version
-  uint64_t version = 0;
-  auto ver_it = collection_versions_.find(collection_id);
-  if (ver_it != collection_versions_.end()) {
-    version = ver_it->second;
   }
 
   // Insert at front

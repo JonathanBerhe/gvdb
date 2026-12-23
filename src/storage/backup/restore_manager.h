@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "absl/functional/function_ref.h"
 #include "common/thread_pool.h"
 #include "core/status.h"
 #include "core/types.h"
@@ -21,6 +22,12 @@
 #include "storage/segment/segment_store.h"
 
 namespace gvdb::storage {
+
+// Gives one restored segment to the collection with a call of `add`. The
+// function can return an error without the call: the restore then stops, and
+// the collection keeps only the segments that it already has. A null function
+// adds each segment.
+using RestoreCommit = std::function<absl::Status(absl::FunctionRef<absl::Status()> add)>;
 
 // Progress of one restore job. The atomics have the same shape as the
 // BackupJob and BulkImporter jobs.
@@ -93,7 +100,7 @@ class RestoreManager {
       const BackupTarget& source, const std::string& backup_id,
       core::CollectionId target_collection_id, const std::string& target_collection_name,
       const std::vector<core::ShardId>& shard_ids,
-      const std::shared_ptr<ISegmentStore>& segment_store);
+      const std::shared_ptr<ISegmentStore>& segment_store, RestoreCommit commit = nullptr);
 
   // Per-shard restore executor used by the multi-shard orchestration
   // path. Caller (Coordinator) dispatches RestoreShard to the data-node
@@ -119,7 +126,8 @@ class RestoreManager {
                                              const std::string& backup_id,
                                              core::CollectionId target_collection_id,
                                              core::ShardId shard_id,
-                                             const std::shared_ptr<ISegmentStore>& segment_store);
+                                             const std::shared_ptr<ISegmentStore>& segment_store,
+                                             const RestoreCommit& commit = nullptr);
 
  private:
   struct ResolvedTarget {

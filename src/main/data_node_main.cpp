@@ -10,16 +10,13 @@
 #include <utility>
 #include <vector>
 
-#include "cluster/datanode/data_node.h"
 #include "cluster/datanode/primary_term_tracker.h"
-#include "cluster/datanode/shard_write_gate.h"
 #include "cluster/shard_manager.h"
 #include "common/logger.h"
 #include "compute/query_cache.h"
 #include "compute/query_executor.h"
 #include "config/config.h"
 #include "core/status.h"
-#include "core/types.h"
 #include "internal.pb.h"
 #include "server/background_threads.h"
 #include "server/bootstrap.h"
@@ -29,6 +26,7 @@
 #include "service/internal/internal_service.h"
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/vectordb_service.h"
+#include "storage/segment/index_builder.h"
 
 namespace gvdb {
 namespace {
@@ -39,9 +37,10 @@ struct Args {
   std::string advertise_address;
   std::string data_dir = "/tmp/gvdb/data_node";
   std::string config_file;
-  std::vector<std::string> coordinator_addresses;
+  // One target for all coordinators. See rpc::MakeLeaderChannel.
+  std::string coordinators;
   // How long shutdown waits for the coordinator to move the shards off this
-  // node. In Kubernetes, terminationGracePeriodSeconds bounds it.
+  // node. In Kubernetes, it must be less than terminationGracePeriodSeconds.
   int drain_wait_seconds = 15;
 };
 
@@ -54,7 +53,7 @@ absl::Status Run(const Args& args) {
   server::StartMetricsServer(metrics_port);
 
   ASSIGN_OR_RETURN(auto internal_tls, server::LoadInternalTls(config.cluster.internal_tls));
-  const bool in_cluster = !args.coordinator_addresses.empty();
+  const bool in_cluster = !args.coordinators.empty();
 
   ASSIGN_OR_RETURN(server::SegmentStoreParts storage,
                    server::BuildSegmentStore(config.storage, args.data_dir,
@@ -62,24 +61,19 @@ absl::Status Run(const Args& args) {
                                              "node-" + std::to_string(args.node_id)));
   auto segment_store = storage.segment_store;
   auto bulk_importer = server::MakeBulkImporter(storage, args.data_dir);
-  auto data_node =
-      std::make_shared<cluster::DataNode>(std::move(storage.index_factory), segment_store);
-  // A full segment goes to the background index builder.
-  segment_store->SetSealCallback([data_node](core::SegmentId sid, core::IndexType idx_type) {
-    (void)data_node->ScheduleBuildTask({sid, idx_type, 100});
-  });
+  const auto index_builder = storage::IndexBuilder::Create(segment_store);
   auto query_executor = std::make_shared<compute::QueryExecutor>(
       *segment_store, nullptr, std::make_shared<compute::QueryCache>(10000));
 
-  // Both services and the heartbeat keep raw pointers to the write fence and
-  // to the primary-term tracker, so these two outlive all three. The fence
-  // blocks writes to a shard while the coordinator backs it up. The tracker
-  // tells the write path whether this node is the primary of a shard and at
-  // which term. The heartbeat fills it from the coordinator, and the primary
-  // swap RPCs change it.
-  cluster::ShardWriteGate shard_write_gate;
+  // Both services and the heartbeat keep a raw pointer to the primary-term
+  // tracker, so it outlives all three. The tracker tells the write path
+  // whether this node is the primary of a shard and at which term. The
+  // heartbeat fills it from the coordinator, and the primary swap RPCs change
+  // it.
   cluster::PrimaryTermTracker primary_term_tracker;
 
+  // Both services share the backup manager: the writes of one wait for a
+  // backup that the other one runs.
   auto backup = server::BuildBackupEngines(config.storage, {.object_store = storage.object_store,
                                                             .data_dir = args.data_dir,
                                                             .version = "data-node",
@@ -88,23 +82,21 @@ absl::Status Run(const Args& args) {
   // no heartbeat fills it, and every shard would be unknown to it.
   cluster::PrimaryTermTracker* tracker = in_cluster ? &primary_term_tracker : nullptr;
   auto internal_service = std::make_unique<service::InternalService>(
-      std::make_shared<cluster::ShardManager>(16, cluster::ShardingStrategy::HASH), segment_store,
-      query_executor,
+      std::make_shared<cluster::ShardManager>(16), segment_store, query_executor,
       service::InternalServiceOptions{.backup_manager = backup.backup,
                                       .restore_manager = backup.restore,
-                                      .primary_term_tracker = tracker,
-                                      .shard_write_gate = &shard_write_gate});
+                                      .primary_term_tracker = tracker});
 
-  auto resolver = in_cluster ? service::MakeCachedCoordinatorResolver(args.coordinator_addresses[0],
-                                                                      *internal_tls)
-                             : service::MakeLocalResolver(segment_store, args.data_dir);
+  auto resolver = in_cluster
+                      ? service::MakeCachedCoordinatorResolver(args.coordinators, *internal_tls)
+                      : service::MakeLocalResolver(segment_store, args.data_dir);
   auto vectordb_service = std::make_unique<service::VectorDBService>(
       segment_store, query_executor, std::move(resolver),
-      service::VectorDBServiceOptions{.bulk_importer = bulk_importer,
+      service::VectorDBServiceOptions{.bulk_importer = std::move(bulk_importer),
                                       .backup_manager = backup.backup,
                                       .restore_manager = backup.restore,
                                       .primary_term_tracker = tracker,
-                                      .shard_write_gate = &shard_write_gate});
+                                      .index_builder = index_builder});
 
   server::InterceptorFactories interceptors;
   server::AddAuditInterceptor(config.logging.audit, interceptors);
@@ -115,8 +107,8 @@ absl::Status Run(const Args& args) {
                               internal_tls->ServerCredentials(), std::move(interceptors)));
 
   server::BackgroundThreads background(server::ShutdownFlag());
-  background.Start([data_node] { data_node->RunBuildLoop(server::ShutdownFlag()); });
-  background.Start([data_node] { data_node->RunTTLSweepLoop(server::ShutdownFlag()); });
+  background.Start([index_builder] { index_builder->Run(server::ShutdownFlag()); });
+  background.Start([segment_store] { segment_store->RunTTLSweepLoop(server::ShutdownFlag()); });
 
   server::PrintBanner("GVDB Data Node",
                       {
@@ -126,26 +118,20 @@ absl::Status Run(const Args& args) {
                           "Data Directory: " + args.data_dir,
                       });
 
-  auto heartbeat = server::StartHeartbeat(args.coordinator_addresses, internal_tls, args.node_id,
-                                          args.bind_address, args.advertise_address,
-                                          proto::internal::NodeType::NODE_TYPE_DATA_NODE,
-                                          &primary_term_tracker, segment_store);
+  auto heartbeat = server::StartHeartbeat(
+      args.coordinators, internal_tls, args.node_id, args.bind_address, args.advertise_address,
+      proto::internal::NodeType::NODE_TYPE_DATA_NODE, &primary_term_tracker, segment_store);
   server::WaitForShutdown();
 
-  // Tell the coordinator that this node drains, so it stops routing new
-  // work at once. DrainAndStop joins the heartbeat loop first, so no READY
-  // heartbeat can overwrite the DRAINING one.
-  if (heartbeat) heartbeat->DrainAndStop();
+  // The coordinator gives a node that drains no new work and moves its shards
+  // to other nodes. This node answers and sends heartbeats until then.
+  if (heartbeat) {
+    server::DrainNode(*heartbeat, args.coordinators, args.node_id,
+                      {.timeout = std::chrono::seconds(args.drain_wait_seconds)}, *internal_tls);
+  }
+  // The index build that ran at the signal went on in the meantime.
   background.StopAndJoin();
   heartbeat.reset();
-
-  // Keep serving until the coordinator moved the shards off this node:
-  // other data nodes still pull segments from it to promote replicas. After
-  // the timeout the coordinator evicts the node when its heartbeat times out.
-  if (in_cluster) {
-    server::WaitForDrainCompletion(args.coordinator_addresses[0], args.node_id,
-                                   std::chrono::seconds(args.drain_wait_seconds), *internal_tls);
-  }
   server::StopServing(*grpc_server);
   return absl::OkStatus();
 }
@@ -164,8 +150,11 @@ int main(int argc, char** argv) {
                   &args.advertise_address, "GVDB_ADVERTISE_ADDRESS");
   flags.AddString("--data-dir", "PATH", "Data directory (default: /tmp/gvdb/data_node)",
                   &args.data_dir, "GVDB_DATA_DIR");
-  flags.AddList("--coordinator", "ADDR", "Coordinator addresses (comma-separated)",
-                &args.coordinator_addresses);
+  flags.AddString("--coordinator", "TARGET",
+                  "One gRPC target for all coordinators: host:port,\n"
+                  "dns:///svc:port (one address for each coordinator) or\n"
+                  "ipv4:IP1:port,IP2:port. Calls go to the leader.",
+                  &args.coordinators);
   flags.AddString("--config", "FILE", "YAML config file (for S3/MinIO settings)",
                   &args.config_file);
   flags.AddInt("--drain-wait-seconds", "SEC",

@@ -1,17 +1,14 @@
 // Copyright 2026 jonathanberhe
 // Licensed under the Apache License, Version 2.0
 //
-// Node registration, the healthy-node lists and the clients to the data
-// nodes.
+// The healthy-node lists and the clients to the data nodes.
 
 #include <mutex>
 #include <ranges>
 #include <utility>
-#include "absl/strings/str_cat.h"
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/coordinator/internal_client.h"
 #include "common/logger.h"
-#include "core/status.h"
 #include "rpc/proto_conversions.h"
 
 namespace gvdb::cluster {
@@ -24,29 +21,6 @@ meta::NodeInfo ConvertRegisteredNode(const RegisteredNode& reg_node) {
 }
 
 }  // namespace
-
-absl::Status Coordinator::RegisterNode(const meta::NodeInfo& node_info) {
-  // Check if node already exists in NodeRegistry
-  RegisteredNode existing;
-  if (node_registry_->GetNode(core::ToUInt32(node_info.node_id), &existing)) {
-    return absl::AlreadyExistsError(
-        absl::StrCat("Node already registered: ", core::ToUInt32(node_info.node_id)));
-  }
-
-  // Register with shard manager first (can fail)
-  RETURN_IF_ERROR(shard_manager_->RegisterNode(node_info.node_id));
-
-  // Register with NodeRegistry (updates heartbeat timestamp automatically)
-  proto::internal::NodeInfo proto_info;
-  rpc::ToProto(node_info, &proto_info);
-  node_registry_->UpdateNode(proto_info);
-
-  common::Logger::Instance().Info("Registered node {} (type: {}, address: {})",
-                                  core::ToUInt32(node_info.node_id),
-                                  std::to_underlying(node_info.type), node_info.address);
-
-  return absl::OkStatus();
-}
 
 std::vector<meta::NodeInfo> Coordinator::GetHealthyNodes(meta::NodeType type) const {
   // Convert Coordinator::NodeType to proto::internal::NodeType
@@ -110,15 +84,12 @@ IInternalServiceClient* Coordinator::GetOrCreateDataNodeClient(core::NodeId node
     return it->second.get();
   }
 
-  // Get node info from NodeRegistry
-  RegisteredNode node;
-  if (!node_registry_->GetNode(core::ToUInt32(node_id), &node)) {
+  const std::string address = node_registry_->AddressOf(core::ToUInt32(node_id));
+  if (address.empty()) {
     common::Logger::Instance().Error("Cannot create client for unknown node {}",
                                      core::ToUInt32(node_id));
     return nullptr;
   }
-
-  const std::string& address = node.info.grpc_address();
 
   // Use factory to create client
   auto client = client_factory_->CreateClient(node_id, address);

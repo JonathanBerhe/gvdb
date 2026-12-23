@@ -6,10 +6,11 @@
 
 #include <grpcpp/grpcpp.h>
 
-#include "absl/strings/str_cat.h"
 #include "common/logger.h"
-#include "common/metrics.h"
 #include "core/status.h"
+#include "rpc/proto_conversions.h"
+#include "rpc/shard_index_header.h"
+#include "service/vectordb/request_checks.h"
 #include "service/vectordb/vectordb_service.h"
 
 namespace gvdb::service {
@@ -26,7 +27,9 @@ grpc::Status VectorDBService::RangeSearch(grpc::ServerContext* context,
   if (!request->has_query_vector()) {
     return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Query vector is required");
   }
-  return read_path_.RangeSearch(*request, response);
+  const auto shard_index = rpc::ReadShardIndexHeader(context);
+  if (!shard_index.ok()) return rpc::ToGrpcStatus(shard_index.status());
+  return read_path_.RangeSearch(*request, response, *shard_index);
 }
 
 grpc::Status VectorDBService::Search(grpc::ServerContext* context,
@@ -34,10 +37,6 @@ grpc::Status VectorDBService::Search(grpc::ServerContext* context,
                                      proto::SearchResponse* response) {
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::SEARCH, request->collection_name()));
   RETURN_IF_ERROR(ObserveRoutedCollection(context, request->collection_name()));
-
-  common::MetricsTimer metrics_timer(common::MetricsRegistry::Instance(),
-                                     common::MetricsTimer::OperationType::SEARCH,
-                                     request->collection_name());
 
   return read_path_.Search(*request, response);
 }
@@ -51,16 +50,6 @@ grpc::Status VectorDBService::HybridSearch(grpc::ServerContext* context,
   common::Logger::Instance().Info("HybridSearch: collection={}, text_query='{}'",
                                   request->collection_name(), request->text_query());
 
-  bool has_vector = request->has_query_vector() && request->query_vector().dimension() > 0;
-  bool has_text = !request->text_query().empty();
-  bool has_sparse = request->has_sparse_query() && request->sparse_query().indices_size() > 0;
-
-  if (!has_vector && !has_text && !has_sparse) {
-    return grpc::Status(
-        grpc::StatusCode::INVALID_ARGUMENT,
-        "At least one of query_vector, text_query, or sparse_query must be provided");
-  }
-
   return read_path_.HybridSearch(*request, response);
 }
 
@@ -73,28 +62,11 @@ grpc::Status VectorDBService::Get(grpc::ServerContext* context, const proto::Get
   common::Logger::Instance().Info("Get: {} IDs from {}", request->ids().size(),
                                   request->collection_name());
 
-  common::MetricsTimer timer(common::MetricsRegistry::Instance(),
-                             common::MetricsTimer::OperationType::GET, request->collection_name());
+  RETURN_IF_ERROR(CheckRequest(*request));
 
-  // Records a failed get in the metrics and returns `status`.
-  auto fail = [&](grpc::Status status) {
-    common::MetricsRegistry::Instance().RecordGet(request->collection_name(), false);
-    return status;
-  };
-
-  if (request->ids().empty()) {
-    return fail(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "IDs list cannot be empty"));
-  }
-
-  constexpr size_t kMaxGetBatchSize = 10000;
-  if (static_cast<size_t>(request->ids().size()) > kMaxGetBatchSize) {
-    return fail(
-        grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
-                     absl::StrCat("Cannot get more than ", kMaxGetBatchSize,
-                                  " vectors in one request. Requested: ", request->ids().size())));
-  }
-
-  return read_path_.Get(*request, response);
+  const auto shard_index = rpc::ReadShardIndexHeader(context);
+  if (!shard_index.ok()) return rpc::ToGrpcStatus(shard_index.status());
+  return read_path_.Get(*request, response, *shard_index);
 }
 
 grpc::Status VectorDBService::ListVectors(grpc::ServerContext* context,
@@ -103,7 +75,9 @@ grpc::Status VectorDBService::ListVectors(grpc::ServerContext* context,
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::LIST_VECTORS, request->collection_name()));
   RETURN_IF_ERROR(ObserveRoutedCollection(context, request->collection_name()));
 
-  return read_path_.ListVectors(*request, response);
+  const auto shard_index = rpc::ReadShardIndexHeader(context);
+  if (!shard_index.ok()) return rpc::ToGrpcStatus(shard_index.status());
+  return read_path_.ListVectors(*request, response, *shard_index);
 }
 
 }  // namespace gvdb::service

@@ -4,7 +4,10 @@
 #include "cluster/datanode/primary_term_tracker.h"
 
 #include <atomic>
+#include <chrono>
+#include <optional>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <doctest/doctest.h>
@@ -16,26 +19,26 @@ using D = PrimaryTermTracker::AcceptDecision;
 
 TEST_CASE("PrimaryTermTracker: bare tracker returns UnknownShard for any write") {
   PrimaryTermTracker t;
-  CHECK(t.EvaluateWrite(0, 0) == D::UnknownShard);
-  CHECK(t.EvaluateWrite(7, 100) == D::UnknownShard);
+  CHECK(t.BeginWrite(0, 0).decision == D::UnknownShard);
+  CHECK(t.BeginWrite(7, 100).decision == D::UnknownShard);
 }
 
 TEST_CASE("PrimaryTermTracker: write at older term returns StaleTerm") {
   PrimaryTermTracker t;
   CHECK(t.RecordPrimary(0, 5));
-  CHECK(t.EvaluateWrite(0, 4) == D::StaleTerm);
+  CHECK(t.BeginWrite(0, 4).decision == D::StaleTerm);
   // Sanity: write at the future term that hasn't been recorded yet is
   // ALSO StaleTerm: local view says "I'm primary at term 5", and a
   // request claiming term 6 must be rejected (it would let a misbehaving
   // proxy bypass the heartbeat sync).
-  CHECK(t.EvaluateWrite(0, 6) == D::StaleTerm);
+  CHECK(t.BeginWrite(0, 6).decision == D::StaleTerm);
 }
 
 TEST_CASE("PrimaryTermTracker: RecordPrimary is idempotent at same term") {
   PrimaryTermTracker t;
   CHECK(t.RecordPrimary(0, 5));
   CHECK(t.RecordPrimary(0, 5));  // re-record same term: ok
-  CHECK(t.EvaluateWrite(0, 5) == D::Accept);
+  CHECK(t.BeginWrite(0, 5).decision == D::Accept);
 }
 
 TEST_CASE("PrimaryTermTracker: RecordPrimary rejects term regression") {
@@ -44,16 +47,16 @@ TEST_CASE("PrimaryTermTracker: RecordPrimary rejects term regression") {
   // Stale heartbeat landing after a fresher one: refuse to walk back.
   CHECK_FALSE(t.RecordPrimary(0, 5));
   // The earlier (term=10) state must still be in effect.
-  CHECK(t.EvaluateWrite(0, 10) == D::Accept);
-  CHECK(t.EvaluateWrite(0, 5) == D::StaleTerm);
+  CHECK(t.BeginWrite(0, 10).decision == D::Accept);
+  CHECK(t.BeginWrite(0, 5).decision == D::StaleTerm);
 }
 
 TEST_CASE("PrimaryTermTracker: RecordNotPrimary makes future writes NotPrimary") {
   PrimaryTermTracker t;
   CHECK(t.RecordPrimary(0, 5));
   CHECK(t.RecordNotPrimary(0, 6));
-  CHECK(t.EvaluateWrite(0, 6) == D::NotPrimary);
-  CHECK(t.EvaluateWrite(0, 5) == D::NotPrimary);
+  CHECK(t.BeginWrite(0, 6).decision == D::NotPrimary);
+  CHECK(t.BeginWrite(0, 5).decision == D::NotPrimary);
 }
 
 TEST_CASE("PrimaryTermTracker: RecordNotPrimary advances last-known term") {
@@ -64,22 +67,22 @@ TEST_CASE("PrimaryTermTracker: RecordNotPrimary advances last-known term") {
   CHECK_FALSE(t.RecordPrimary(0, 7));
   // But a forward step is fine, same node may be re-promoted later.
   CHECK(t.RecordPrimary(0, 9));
-  CHECK(t.EvaluateWrite(0, 9) == D::Accept);
+  CHECK(t.BeginWrite(0, 9).decision == D::Accept);
 }
 
 TEST_CASE("PrimaryTermTracker: distinct shards are independent") {
   PrimaryTermTracker t;
   CHECK(t.RecordPrimary(0, 5));
   CHECK(t.RecordPrimary(1, 99));
-  CHECK(t.EvaluateWrite(0, 5) == D::Accept);
-  CHECK(t.EvaluateWrite(1, 99) == D::Accept);
-  CHECK(t.EvaluateWrite(0, 99) == D::StaleTerm);
-  CHECK(t.EvaluateWrite(1, 5) == D::StaleTerm);
+  CHECK(t.BeginWrite(0, 5).decision == D::Accept);
+  CHECK(t.BeginWrite(1, 99).decision == D::Accept);
+  CHECK(t.BeginWrite(0, 99).decision == D::StaleTerm);
+  CHECK(t.BeginWrite(1, 5).decision == D::StaleTerm);
 }
 
 TEST_CASE("PrimaryTermTracker: concurrent readers + writers stay consistent") {
-  // Stress the shared_mutex: N writer threads bump the term forward
-  // monotonically, M reader threads call EvaluateWrite. The contract:
+  // Stress the mutex: N writer threads bump the term forward
+  // monotonically, M reader threads call Get. The contract:
   // (a) no data race / TSAN catch (run with -fsanitize=thread locally
   //     to confirm, not enforced by CI),
   // (b) every successful RecordPrimary must observe a term ≥ all
@@ -137,6 +140,42 @@ TEST_CASE("PrimaryTermTracker: concurrent readers + writers stay consistent") {
   CHECK(final_snap.has_entry);
   CHECK(final_snap.is_primary);
   CHECK(final_snap.term == max_seen.load());
+}
+
+TEST_CASE("PrimaryTermTracker: a write without a term needs the primary at any term") {
+  PrimaryTermTracker t;
+  CHECK(t.BeginWrite(0, std::nullopt).decision == D::UnknownShard);
+  CHECK(t.RecordPrimary(0, 5));
+  CHECK(t.BeginWrite(0, std::nullopt).decision == D::Accept);
+  CHECK(t.RecordNotPrimary(0, 5));
+  CHECK(t.BeginWrite(0, std::nullopt).decision == D::NotPrimary);
+}
+
+TEST_CASE("PrimaryTermTracker: WaitForWrites waits for the accepted writes of the shard") {
+  constexpr std::chrono::milliseconds kNoWait{0};
+  PrimaryTermTracker t;
+  CHECK(t.RecordPrimary(0, 5));
+  CHECK(t.RecordPrimary(1, 5));
+  CHECK(t.WaitForWrites(0, kNoWait));
+
+  auto first = t.BeginWrite(0, 5);
+  auto second = t.BeginWrite(0, 5);
+  const auto other = t.BeginWrite(1, 5);
+  // A refused write does not run.
+  CHECK(t.BeginWrite(0, 4).decision == D::StaleTerm);
+  CHECK_FALSE(t.WaitForWrites(0, kNoWait));
+
+  first.running = {};
+  CHECK_FALSE(t.WaitForWrites(0, kNoWait));
+  auto moved = std::move(second.running);
+  CHECK_FALSE(t.WaitForWrites(0, kNoWait));
+  std::thread writer([running = std::move(moved)]() mutable {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    running = {};
+  });
+  CHECK(t.WaitForWrites(0, std::chrono::seconds(30)));
+  writer.join();
+  CHECK_FALSE(t.WaitForWrites(1, kNoWait));
 }
 
 TEST_CASE("PrimaryTermTracker: Get snapshot reflects state") {

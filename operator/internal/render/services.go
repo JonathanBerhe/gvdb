@@ -20,11 +20,15 @@ import (
 // CoordinatorService renders the headless service fronting the coordinator
 // StatefulSet. Matches deploy/helm/gvdb/templates/coordinator-service.yaml.
 func CoordinatorService(cluster *gvdbv1alpha1.GVDBCluster) *corev1.Service {
-	return headlessService(cluster, CoordinatorComponent, []corev1.ServicePort{
+	svc := headlessService(cluster, CoordinatorComponent, []corev1.ServicePort{
 		port("grpc", CoordinatorGRPCPort),
 		port("raft", CoordinatorRaftPort),
 		port("metrics", CoordinatorMetricsPort),
 	})
+	// A coordinator is ready only after the election of a leader, and the
+	// election needs the DNS names of the other coordinators.
+	svc.Spec.PublishNotReadyAddresses = true
+	return svc
 }
 
 // DataNodeService renders the headless service fronting the data-node

@@ -18,6 +18,7 @@
 #include "service/vectordb/segment_locator.h"
 #include "service/vectordb/write_path.h"
 #include "storage/import/bulk_importer.h"
+#include "storage/segment/index_builder.h"
 #include "storage/segment/segment_store.h"
 #include "vectordb.grpc.pb.h"
 
@@ -38,19 +39,22 @@ struct VectorDBServiceOptions {
 
   // Checks the permission of each request. Null turns off RBAC.
   std::shared_ptr<auth::RbacStore> rbac_store = nullptr;
-  // Runs BulkImport. Null makes the import RPCs return UNIMPLEMENTED.
+  // Runs BulkImport. Null makes the import RPCs return UNIMPLEMENTED. The
+  // service ends the running imports in its destructor, so the caller keeps no
+  // reference to the importer.
   std::shared_ptr<storage::BulkImporter> bulk_importer = nullptr;
   // Run the local backup and restore. Null makes these RPCs return
-  // UNIMPLEMENTED.
+  // UNIMPLEMENTED. A write waits while the backup manager copies its shard,
+  // also for a backup that another service started.
   std::shared_ptr<storage::BackupManager> backup_manager = nullptr;
   std::shared_ptr<storage::RestoreManager> restore_manager = nullptr;
   // The local view of the shard primaries. The write path rejects a write
   // when this node is not the primary of the shard at the term of the
   // request. Null skips the check (single node, query node, tests).
   cluster::PrimaryTermTracker* primary_term_tracker = nullptr;
-  // The backup write fence. The write path returns ABORTED while a backup
-  // freezes the shard. Null skips the check.
-  cluster::ShardWriteGate* shard_write_gate = nullptr;
+  // Builds the indexes of the segments that the writes fill. Inserts and
+  // upserts wait when it is far behind. Null turns off this wait.
+  std::shared_ptr<storage::IndexBuilder> index_builder = nullptr;
   // The mutual TLS of the fan-out of a search to the data nodes of the
   // shards. Only a query node sets it, because it holds no segments. A data
   // node and a single node search only their own segments.
@@ -170,8 +174,8 @@ class VectorDBService final : public proto::VectorDBService::Service {
                                        const std::string& collection_name);
 
   // The members are initialized in this order: the parts below resolver_
-  // keep references to it, the paths to locator_, and backup_ and import_ to
-  // guard_.
+  // keep references to it, the paths to locator_, backup_ and import_ to
+  // guard_, and import_ to write_path_.
   std::shared_ptr<storage::ISegmentStore> segment_store_;
   std::shared_ptr<compute::QueryExecutor> query_executor_;
   std::unique_ptr<ICollectionResolver> resolver_;

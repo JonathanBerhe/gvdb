@@ -70,8 +70,7 @@ class SegmentManager : public ISegmentStore {
                                                  core::Dimension dimension, core::MetricType metric,
                                                  core::IndexType index_type) override;
 
-  [[nodiscard]] std::shared_ptr<Segment> GetSegment(core::SegmentId id) override;
-  [[nodiscard]] std::shared_ptr<const Segment> GetSegment(core::SegmentId id) const override;
+  [[nodiscard]] absl::StatusOr<std::shared_ptr<Segment>> GetSegment(core::SegmentId id) override;
 
   [[nodiscard]] absl::Status SealSegment(core::SegmentId id,
                                          const core::IndexConfig& index_config) override;
@@ -80,14 +79,13 @@ class SegmentManager : public ISegmentStore {
 
   [[nodiscard]] absl::Status DropSegment(core::SegmentId id, bool delete_files = false) override;
 
-  [[nodiscard]] absl::Status LoadSegment(core::SegmentId id);
+  // Loads a segment from its files. AlreadyExists when the store has it.
+  [[nodiscard]] absl::StatusOr<std::shared_ptr<Segment>> LoadSegment(core::SegmentId id);
 
   [[nodiscard]] absl::Status AddReplicatedSegment(std::unique_ptr<Segment> segment) override;
 
   [[nodiscard]] absl::Status ReplaceSegment(std::unique_ptr<Segment> segment,
                                             absl::FunctionRef<absl::Status()> check) override;
-
-  [[nodiscard]] core::SegmentId NewSegmentId() override;
 
   // ========== Data Operations ==========
 
@@ -95,8 +93,8 @@ class SegmentManager : public ISegmentStore {
                                           const std::vector<core::Vector>& vectors,
                                           const std::vector<core::VectorId>& ids) override;
 
-  [[nodiscard]] absl::StatusOr<core::SearchResult> SearchCollection(
-      core::CollectionId collection_id, const core::Vector& query, int k) const override;
+  [[nodiscard]] absl::Status ChangeSegment(
+      core::SegmentId id, absl::FunctionRef<absl::Status(Segment&)> change) override;
 
   // ========== Active Segment Rotation ==========
 
@@ -113,9 +111,9 @@ class SegmentManager : public ISegmentStore {
 
   [[nodiscard]] std::vector<core::SegmentId> GetAllSegmentIds() const;
 
-  // Never gives `id` to a new segment. A store with a second tier calls this
-  // for the segments that exist only there.
-  void ReserveSegmentId(core::SegmentId id);
+  [[nodiscard]] std::vector<core::SegmentId> SegmentsToRebuild() const override;
+
+  [[nodiscard]] absl::Status RebuildSegment(core::SegmentId id) override;
 
   void RunTTLSweepLoop(const std::atomic<bool>& shutdown) override;
 
@@ -184,12 +182,10 @@ class SegmentManager : public ISegmentStore {
 
   // Thread safety
   mutable std::shared_mutex mutex_;
-  // One segment is installed at a time, because two copies of a segment write
-  // the same temporary log. Taken before mutex_.
-  std::mutex install_mutex_;
-
-  // The id of the next segment that this store makes itself.
-  uint32_t next_segment_id_;
+  // For the files of the segments. Flushes and rebuilds share it. A drop has it
+  // alone, and so does a new copy, because two copies of a segment write the
+  // same temporary log. Taken before mutex_.
+  std::shared_mutex files_mutex_;
 
   // Maximum segment size (passed to new segments)
   size_t max_segment_size_;
@@ -205,9 +201,6 @@ class SegmentManager : public ISegmentStore {
   std::thread log_sync_thread_;
 
   // Helper methods
-  // Both need the exclusive lock.
-  [[nodiscard]] core::SegmentId AllocateSegmentId();
-  void ReserveSegmentIdLocked(core::SegmentId id);
   [[nodiscard]] std::string GetSegmentPath(core::SegmentId id) const;
 
   // A new segment with the configuration of the collection, or null when the

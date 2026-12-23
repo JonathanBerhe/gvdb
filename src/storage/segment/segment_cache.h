@@ -66,7 +66,7 @@ class SegmentCache {
     size_t size_bytes;
     std::list<core::SegmentId>::iterator lru_it;
   };
-  std::unordered_map<uint32_t, CacheEntry> entries_;
+  std::unordered_map<uint64_t, CacheEntry> entries_;
 
   // Move segment to front of LRU list (caller must hold write lock)
   void TouchLocked(core::SegmentId id);

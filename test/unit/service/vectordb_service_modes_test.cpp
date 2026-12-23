@@ -25,6 +25,7 @@
 #include "service/vectordb/coordinator_service.h"
 #include "service/vectordb/vectordb_service.h"
 #include "storage/segment/segment_manager.h"
+#include "support/shared_document.h"
 #include "support/temp_dir.h"
 
 namespace {
@@ -117,7 +118,7 @@ struct SingleNodeFixture : ServiceModeFixture {
 // factory, so it makes no RPC to the data node that it knows.
 struct CoordinatorFixture : ServiceModeFixture {
   CoordinatorFixture() {
-    shard_manager_ = std::make_shared<cluster::ShardManager>(16, cluster::ShardingStrategy::HASH);
+    shard_manager_ = std::make_shared<cluster::ShardManager>(16);
     node_registry_ = std::make_shared<cluster::NodeRegistry>(std::chrono::seconds(30));
     coordinator_ = std::make_shared<cluster::Coordinator>(shard_manager_, node_registry_);
 
@@ -221,6 +222,13 @@ TEST_CASE_TEMPLATE("VectorDBService modes: CreateCollection rejects invalid argu
     auto status = f.CreateCollection("too_wide", 8193);
     CHECK_FALSE(status.ok());
     CHECK_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+  }
+
+  SUBCASE("IVF_PQ with a dimension that is not a multiple of 8") {
+    auto status = f.CreateCollection("pq", 100, proto::CreateCollectionRequest::L2,
+                                     proto::CreateCollectionRequest::IVF_PQ);
+    CHECK_EQ(status.error_code(), grpc::StatusCode::INVALID_ARGUMENT);
+    CHECK_EQ(status.error_message(), "IVF_PQ needs a dimension that is a multiple of 8, got 100");
   }
 
   // A rejected create leaves nothing behind.
@@ -391,6 +399,34 @@ TEST_CASE_FIXTURE(CoordinatorFixture, "Coordinator mode refuses Insert") {
     CHECK_FALSE(status.ok());
     CHECK_EQ(status.error_code(), grpc::StatusCode::UNIMPLEMENTED);
   }
+}
+
+TEST_CASE_FIXTURE(CoordinatorFixture, "A coordinator that is not the leader refuses its clients") {
+  test::SharedDocument group;
+  coordinator_ = std::make_shared<cluster::Coordinator>(
+      shard_manager_, node_registry_, cluster::CoordinatorOptions{.document = group.AddMember()});
+  service_ = std::make_unique<service::CoordinatorService>(coordinator_, query_executor_);
+
+  const auto call = [&]<typename Request, typename Response>(
+                        grpc::Status (proto::VectorDBService::Service::*method)(
+                            grpc::ServerContext*, const Request*, Response*)) {
+    grpc::ServerContext context;
+    const Request request;
+    Response response;
+    return ((*service_).*method)(&context, &request, &response).error_code();
+  };
+  using Service = proto::VectorDBService::Service;
+  CHECK_EQ(call(&Service::CreateCollection), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(call(&Service::DropCollection), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(call(&Service::ListCollections), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(call(&Service::BackupCollection), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(call(&Service::RestoreCollection), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(call(&Service::GetBackupStatus), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(call(&Service::GetRestoreStatus), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(call(&Service::ListBackups), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(call(&Service::CancelBackup), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(call(&Service::GetStats), grpc::StatusCode::UNAVAILABLE);
+  CHECK_EQ(call(&Service::HealthCheck), grpc::StatusCode::OK);
 }
 
 }  // namespace

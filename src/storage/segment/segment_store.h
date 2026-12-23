@@ -6,6 +6,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include "absl/functional/function_ref.h"
@@ -31,8 +32,13 @@ class ISegmentStore {
     core::CollectionId collection_id{};
     uint32_t shard_index = 0;
     uint64_t vectors = 0;
-    // See Segment::GetVersion.
+    // See Segment::GetVersion and Segment::GetFirstVersion.
     uint64_t version = 0;
+    uint64_t first_version = 0;
+    // The segment takes new vectors, now or after an index build that fails.
+    bool growing = false;
+    // The segment is in object storage and not on this node.
+    bool only_remote = false;
   };
 
   virtual ~ISegmentStore() = default;
@@ -56,11 +62,26 @@ class ISegmentStore {
                                                          core::MetricType metric,
                                                          core::IndexType index_type) = 0;
 
-  // Get a segment by ID (returns nullptr if not found). The caller shares the
-  // segment with the store, so the segment stays valid when the store drops
-  // it in the meantime.
-  [[nodiscard]] virtual std::shared_ptr<Segment> GetSegment(core::SegmentId id) = 0;
-  [[nodiscard]] virtual std::shared_ptr<const Segment> GetSegment(core::SegmentId id) const = 0;
+  // Get a segment by ID. The store loads a segment that is only in object
+  // storage. NotFound when the store has no segment with this id. Unavailable
+  // when it has the segment but cannot load it: a caller that goes on without
+  // the segment gives an incomplete answer. The caller shares the segment with
+  // the store, so the segment stays valid when the store drops it in the
+  // meantime.
+  [[nodiscard]] virtual absl::StatusOr<std::shared_ptr<Segment>> GetSegment(core::SegmentId id) = 0;
+
+  // The first of the segments that GetSegment gives, for a caller that needs
+  // only the configuration of the collection. When it gives none, the error of
+  // a segment that did not load, or else NotFound.
+  [[nodiscard]] absl::StatusOr<std::shared_ptr<Segment>> GetAnySegment(
+      std::span<const core::SegmentId> ids);
+
+  // Calls `visit` with one segment after another. Skips a segment that was
+  // dropped in the meantime. Stops at the first error, of a segment that did
+  // not load or of `visit`.
+  [[nodiscard]] absl::Status ForEachSegment(
+      std::span<const core::SegmentId> ids,
+      absl::FunctionRef<absl::Status(const std::shared_ptr<Segment>&)> visit);
 
   // Seal a segment (build index, make immutable)
   [[nodiscard]] virtual absl::Status SealSegment(core::SegmentId id,
@@ -83,10 +104,6 @@ class ISegmentStore {
   [[nodiscard]] virtual absl::Status ReplaceSegment(std::unique_ptr<Segment> segment,
                                                     absl::FunctionRef<absl::Status()> check) = 0;
 
-  // An id that no segment of this store has, for a segment that
-  // AddReplicatedSegment installs next.
-  [[nodiscard]] virtual core::SegmentId NewSegmentId() = 0;
-
   // ========== Data Operations ==========
 
   // Write vectors to a segment
@@ -94,9 +111,19 @@ class ISegmentStore {
                                                   const std::vector<core::Vector>& vectors,
                                                   const std::vector<core::VectorId>& ids) = 0;
 
-  // Search across all segments in a collection
+  // Calls `change` with the segment, in any state, for a change of the vectors
+  // that it has. The store keeps the segment during the call, and it saves the
+  // change where it keeps the segment. NotFound when the store has no segment
+  // with this id, Unavailable when the segment does not load, or the error of
+  // `change`.
+  [[nodiscard]] virtual absl::Status ChangeSegment(
+      core::SegmentId id, absl::FunctionRef<absl::Status(Segment&)> change) = 0;
+
+  // Search across all segments in a collection. Fails when one of them cannot
+  // be searched, because a result without its vectors would look complete. The
+  // result is empty when the store has no segment of the collection.
   [[nodiscard]] virtual absl::StatusOr<core::SearchResult> SearchCollection(
-      core::CollectionId collection_id, const core::Vector& query, int k) const = 0;
+      core::CollectionId collection_id, const core::Vector& query, int k);
 
   // ========== Active Segment Rotation ==========
 
@@ -104,7 +131,9 @@ class ISegmentStore {
   // Parameters: (old_segment_id, index_type_to_build)
   using SealCallback = std::function<void(core::SegmentId, core::IndexType)>;
 
-  // Register a callback for segment rotation events.
+  // Register a callback for segment rotation events. The store owns the
+  // callback, so the callback must not own the store: such a cycle keeps the
+  // store and its threads alive until the process ends.
   virtual void SetSealCallback(SealCallback callback) = 0;
 
   // Get a writable GROWING segment for one shard of a collection. The caller
@@ -130,6 +159,20 @@ class ISegmentStore {
   // invokes the seal callback for them.
   [[nodiscard]] virtual absl::Status AddSegments(
       std::vector<std::unique_ptr<Segment>> segments) = 0;
+
+  // ========== Rebuild ==========
+
+  // The segments in this process that need a rebuild, see
+  // Segment::NeedsRebuild.
+  [[nodiscard]] virtual std::vector<core::SegmentId> SegmentsToRebuild() const = 0;
+
+  // Replaces a flushed segment and its files with a segment that has the
+  // current vectors only, and builds a new index for it. Searches and changes go
+  // on during the build. The version of the segment stays the same. After an
+  // error, the store still has the old segment: Unavailable when a backup or an
+  // upload reads its files, Aborted when it was dropped or replaced during the
+  // build, FailedPrecondition when it needs no rebuild.
+  [[nodiscard]] virtual absl::Status RebuildSegment(core::SegmentId id) = 0;
 
   // Run TTL sweep loop: blocks until shutdown. Sweeps expired vectors from
   // GROWING segments at periodic interval.

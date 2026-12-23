@@ -7,10 +7,11 @@
 #include <grpcpp/grpcpp.h>
 
 #include "absl/strings/str_cat.h"
+#include "auth/request_details.h"
 #include "common/logger.h"
-#include "common/metrics.h"
 #include "core/status.h"
 #include "rpc/primary_term_header.h"
+#include "service/vectordb/request_checks.h"
 #include "service/vectordb/vectordb_service.h"
 
 namespace gvdb::service {
@@ -24,12 +25,6 @@ grpc::Status VectorDBService::Insert(grpc::ServerContext* context,
 
   common::Logger::Instance().Info("Insert: {} vectors into {}", request->vectors().size(),
                                   request->collection_name());
-
-  common::MetricsRegistry::Instance().RecordBatchSize(request->vectors().size());
-
-  common::MetricsTimer timer(common::MetricsRegistry::Instance(),
-                             common::MetricsTimer::OperationType::INSERT,
-                             request->collection_name());
 
   size_t inserted = 0;
   RETURN_IF_ERROR(write_path_.Insert(rpc::ReadPrimaryTermHeader(context), *request, &inserted));
@@ -45,8 +40,6 @@ grpc::Status VectorDBService::StreamInsert(grpc::ServerContext* context,
   // The collection is known only from the first message, so the permission
   // is checked before the stream is read, and the collection after.
   RETURN_IF_ERROR(guard_.Check(auth::Permission::STREAM_INSERT, ""));
-  common::MetricsTimer timer(common::MetricsRegistry::Instance(),
-                             common::MetricsTimer::OperationType::INSERT, "stream");
 
   // Each message goes through the checks and the write of Insert. A stream
   // writes to one collection: the collection of its first message.
@@ -63,20 +56,17 @@ grpc::Status VectorDBService::StreamInsert(grpc::ServerContext* context,
       status = guard_.Authorize(auth::Permission::STREAM_INSERT, collection_name);
       if (status.ok()) status = ObserveRoutedCollection(context, collection_name);
       if (!status.ok()) break;
-    } else if (chunk.collection_name() != collection_name) {
-      status = grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
-                            absl::StrCat("A StreamInsert writes to one collection: a message for '",
-                                         chunk.collection_name(), "' came after messages for '",
-                                         collection_name, "'"));
-      break;
+    } else {
+      status = CheckStreamCollection(collection_name, chunk);
+      if (!status.ok()) break;
     }
     size_t inserted = 0;
     status = write_path_.Insert(header, chunk, &inserted);
     total_inserted += inserted;
   }
+  auth::RequestDetails::SetItemCount(static_cast<int64_t>(total_inserted));
   if (!status.ok()) return status;
 
-  common::MetricsRegistry::Instance().RecordBatchSize(total_inserted);
   response->set_inserted_count(total_inserted);
   response->set_message("Vectors inserted successfully");
   return grpc::Status::OK;
@@ -88,15 +78,13 @@ grpc::Status VectorDBService::Upsert(grpc::ServerContext* context,
   RETURN_IF_ERROR(guard_.Authorize(auth::Permission::UPSERT, request->collection_name(),
                                    request->vectors().size()));
   RETURN_IF_ERROR(ObserveRoutedCollection(context, request->collection_name()));
-  if (request->collection_name().empty()) {
-    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Collection name is required");
-  }
-  if (request->vectors().empty()) {
-    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "No vectors provided");
-  }
+  RETURN_IF_ERROR(CheckRequest(*request));
+  write_path_.WaitForIndexBuilds(request->collection_name(), request->ByteSizeLong());
 
-  RETURN_IF_ERROR(write_path_.CheckGate(rpc::ReadPrimaryTermHeader(context),
-                                        request->collection_name(), request->vectors(0).id()));
+  WritePath::RunningWrites running;
+  RETURN_IF_ERROR(write_path_.BeginWrite(rpc::ReadPrimaryTermHeader(context),
+                                         request->collection_name(),
+                                         WritePath::IdsOf(request->vectors()), &running));
 
   storage::Segment::UpsertResult result{0, 0};
   RETURN_IF_ERROR(write_path_.Upsert(*request, &result));
@@ -122,38 +110,14 @@ grpc::Status VectorDBService::Delete(grpc::ServerContext* context,
   common::Logger::Instance().Info("Delete: {} IDs from {}", request->ids().size(),
                                   request->collection_name());
 
-  common::MetricsTimer timer(common::MetricsRegistry::Instance(),
-                             common::MetricsTimer::OperationType::DELETE,
-                             request->collection_name());
+  RETURN_IF_ERROR(CheckRequest(*request));
 
-  // Records a failed delete in the metrics and returns `status`.
-  auto fail = [&](grpc::Status status) {
-    common::MetricsRegistry::Instance().RecordDelete(request->collection_name(), false);
-    return status;
-  };
-
-  if (request->ids().empty()) {
-    return fail(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "IDs list cannot be empty"));
-  }
-
-  constexpr size_t kMaxDeleteBatchSize = 10000;
-  if (static_cast<size_t>(request->ids().size()) > kMaxDeleteBatchSize) {
-    return fail(
-        grpc::Status(grpc::StatusCode::INVALID_ARGUMENT,
-                     absl::StrCat("Cannot delete more than ", kMaxDeleteBatchSize,
-                                  " vectors in one request. Requested: ", request->ids().size())));
-  }
-
-  if (auto gate = write_path_.CheckGate(rpc::ReadPrimaryTermHeader(context),
-                                        request->collection_name(), request->ids(0));
-      !gate.ok()) {
-    return fail(gate);
-  }
+  WritePath::RunningWrites running;
+  RETURN_IF_ERROR(write_path_.BeginWrite(rpc::ReadPrimaryTermHeader(context),
+                                         request->collection_name(), request->ids(), &running));
 
   WritePath::DeleteOutcome outcome;
-  if (auto status = write_path_.Delete(*request, &outcome); !status.ok()) {
-    return fail(status);
-  }
+  RETURN_IF_ERROR(write_path_.Delete(*request, &outcome));
 
   response->set_deleted_count(outcome.deleted_count);
   for (const auto& id : outcome.not_found_ids) {
@@ -163,7 +127,6 @@ grpc::Status VectorDBService::Delete(grpc::ServerContext* context,
                                      " vector(s) from collection '", request->collection_name(),
                                      "'"));
 
-  common::MetricsRegistry::Instance().RecordDelete(request->collection_name(), true);
   return grpc::Status::OK;
 }
 
@@ -176,35 +139,20 @@ grpc::Status VectorDBService::UpdateMetadata(grpc::ServerContext* context,
   common::Logger::Instance().Info("UpdateMetadata: ID {} in {}", request->id(),
                                   request->collection_name());
 
-  common::MetricsTimer timer(common::MetricsRegistry::Instance(),
-                             common::MetricsTimer::OperationType::UPDATE_METADATA,
-                             request->collection_name());
-
-  // Records a failed update in the metrics and returns `status`.
-  auto fail = [&](grpc::Status status) {
-    common::MetricsRegistry::Instance().RecordUpdateMetadata(request->collection_name(), false);
-    return status;
-  };
-
-  if (request->id() == 0) {
-    return fail(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Vector ID cannot be 0"));
+  const uint64_t id = request->id();
+  if (id == 0) {
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Vector ID cannot be 0");
   }
 
   if (request->metadata().fields().empty()) {
-    return fail(grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Metadata cannot be empty"));
+    return grpc::Status(grpc::StatusCode::INVALID_ARGUMENT, "Metadata cannot be empty");
   }
 
-  if (auto gate = write_path_.CheckGate(rpc::ReadPrimaryTermHeader(context),
-                                        request->collection_name(), request->id());
-      !gate.ok()) {
-    return fail(gate);
-  }
+  WritePath::RunningWrites running;
+  RETURN_IF_ERROR(write_path_.BeginWrite(rpc::ReadPrimaryTermHeader(context),
+                                         request->collection_name(), {&id, 1}, &running));
 
-  if (auto status = write_path_.UpdateMetadata(*request, response); !status.ok()) {
-    return fail(status);
-  }
-
-  common::MetricsRegistry::Instance().RecordUpdateMetadata(request->collection_name(), true);
+  RETURN_IF_ERROR(write_path_.UpdateMetadata(*request, response));
 
   response->set_updated(true);
   response->set_message(absl::StrCat("Updated metadata for vector ID ", request->id(),

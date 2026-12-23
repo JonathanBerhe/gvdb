@@ -15,6 +15,7 @@
 #include "absl/strings/str_cat.h"
 #include "cluster/coordinator/coordinator.h"
 #include "cluster/coordinator/internal_client.h"
+#include "cluster/coordinator/registry.h"
 #include "common/logger.h"
 #include "core/status.h"
 
@@ -36,14 +37,13 @@ void Coordinator::RunConsistencyCheck() { CheckConsistency(); }
 
 std::vector<Coordinator::ReplicatedShard> Coordinator::ReplicatedShards() const {
   std::shared_lock lock(collection_mutex_);
+  const auto copies = CopiesOfShards(collections_);
   std::vector<ReplicatedShard> shards;
   for (const auto& [collection_id, metadata] : collections_) {
-    if (metadata.replication_factor <= 1) continue;
     for (uint32_t i = 0; i < metadata.shard_ids.size(); ++i) {
-      shards.push_back({.collection_id = collection_id,
-                        .shard_index = i,
-                        .shard_id = metadata.shard_ids[i],
-                        .replication_factor = metadata.replication_factor});
+      if (copies.at(metadata.shard_ids[i]) <= 1) continue;
+      shards.push_back(
+          {.collection_id = collection_id, .shard_index = i, .shard_id = metadata.shard_ids[i]});
     }
   }
   return shards;
@@ -78,10 +78,13 @@ void Coordinator::RepairReplicas(const ReplicatedShard& shard) {
   if (!primary.ok() || *primary == core::kInvalidNodeId) return;
   const auto replicas = shard_manager_->GetReplicaNodes(shard.shard_id);
   if (!replicas.ok()) return;
+  // The shard moves to another node. The next check repairs it.
+  const std::unique_lock copy_lock(CopyMutex(shard.shard_id), std::try_to_lock);
+  if (!copy_lock) return;
 
   for (const auto& replica : *replicas) {
     if (replica == core::kInvalidNodeId) continue;
-    const auto copied = CopyShard(shard.collection_id, shard.shard_index, *primary, replica);
+    const auto copied = CopyShard(shard, *primary, replica);
     if (!copied.ok()) {
       common::Logger::Instance().Error(
           "ReadRepair: node {} does not have all data of shard {} of collection {}: {}",
@@ -95,9 +98,10 @@ void Coordinator::RepairReplicas(const ReplicatedShard& shard) {
   }
 }
 
-absl::StatusOr<size_t> Coordinator::CopyShard(core::CollectionId collection_id,
-                                              uint32_t shard_index, core::NodeId source,
-                                              core::NodeId target) {
+absl::StatusOr<size_t> Coordinator::CopyShard(
+    const ReplicatedShard& shard, core::NodeId source, core::NodeId target,
+    std::optional<std::chrono::system_clock::time_point> end) {
+  const auto [collection_id, shard_index, shard_id] = shard;
   ASSIGN_OR_RETURN(const auto source_segments,
                    ListSegmentsOnNode(collection_id, shard_index, source));
   if (source_segments.segments().empty()) {
@@ -107,45 +111,63 @@ absl::StatusOr<size_t> Coordinator::CopyShard(core::CollectionId collection_id,
   }
   ASSIGN_OR_RETURN(const auto target_segments,
                    ListSegmentsOnNode(collection_id, shard_index, target));
-  std::map<uint64_t, uint64_t> target_versions;
-  for (const auto& segment : target_segments.segments()) {
-    target_versions[segment.segment_id()] = segment.version();
-  }
+  NodeSegments of_target;
+  for (const auto& segment : target_segments.segments()) of_target[segment.segment_id()] = segment;
+  ASSIGN_OR_RETURN(const auto shard_info, shard_manager_->GetShard(shard_id));
 
   size_t copied = 0;
   absl::Status result;
   for (const auto& segment : source_segments.segments()) {
-    if (const auto old = target_versions.find(segment.segment_id()); old != target_versions.end()) {
-      const uint64_t old_version = old->second;
-      target_versions.erase(old);
-      if (old_version == segment.version()) continue;
-      if (segment.version() == 0) {
+    uint64_t known_version = 0;
+    if (const auto old = of_target.extract(segment.segment_id())) {
+      // The index build of the source does not change the version. The target
+      // builds an index only for a copy that is not growing.
+      const bool needs_index = old.mapped().growing() && !segment.growing();
+      if (old.mapped().version() == segment.version() && !needs_index) continue;
+      if (segment.version() == 0 && !shard_info.IsLost(old.mapped().first_version())) {
         // The source lost the content of the segment.
         common::Logger::Instance().Warn(
             "Segment {} is new and empty on node {}, but node {} has data for it. The data stays",
             segment.segment_id(), core::ToUInt32(source), core::ToUInt32(target));
         continue;
       }
+      known_version = KnownVersion(old.mapped());
     }
-    const auto status = ReplicateSegmentData(
-        core::MakeSegmentId(static_cast<uint32_t>(segment.segment_id())), source, target);
+    const auto status = ReplicateSegmentData(core::MakeSegmentId(segment.segment_id()), source,
+                                             target, end, known_version);
     result.Update(status);
     if (status.ok()) ++copied;
   }
 
-  if (!target_versions.empty()) {
+  size_t only_on_target = 0;
+  for (const auto& [segment_id, segment] : of_target) {
+    if (!shard_info.IsLost(segment.first_version())) {
+      ++only_on_target;
+      continue;
+    }
+    const auto status = DeleteSegmentOnNode(segment_id, target);
+    result.Update(status);
+    if (!status.ok()) continue;
+    common::Logger::Instance().Warn(
+        "Deleted segment {} of shard {} of collection {} on node {}: its {} vectors came just "
+        "before a failure, and no other node got them",
+        segment_id, shard_index, core::ToUInt32(collection_id), core::ToUInt32(target),
+        segment.vector_count());
+  }
+  if (only_on_target > 0) {
     // They can be the only good copies, so nothing deletes them.
     common::Logger::Instance().Warn(
         "Node {} has {} segments of shard {} of collection {} that node {} does not have",
-        core::ToUInt32(target), target_versions.size(), shard_index, core::ToUInt32(collection_id),
+        core::ToUInt32(target), only_on_target, shard_index, core::ToUInt32(collection_id),
         core::ToUInt32(source));
   }
   if (!result.ok()) return result;
   return copied;
 }
 
-absl::Status Coordinator::ReplicateSegmentData(core::SegmentId segment_id, core::NodeId source_node,
-                                               core::NodeId target_node) {
+absl::Status Coordinator::ReplicateSegmentData(
+    core::SegmentId segment_id, core::NodeId source_node, core::NodeId target_node,
+    std::optional<std::chrono::system_clock::time_point> end, uint64_t known_version) {
   if (!client_factory_) {
     return absl::FailedPreconditionError("Distributed mode not enabled");
   }
@@ -161,14 +183,17 @@ absl::Status Coordinator::ReplicateSegmentData(core::SegmentId segment_id, core:
         absl::StrCat("Cannot reach target node ", core::ToUInt32(target_node)));
   }
 
-  const auto deadline = std::chrono::system_clock::now() + kSegmentCopyDeadline;
+  std::chrono::system_clock::time_point deadline =
+      std::chrono::system_clock::now() + kSegmentCopyDeadline;
+  if (end) deadline = std::min(deadline, *end);
   const auto source_error = [&](const grpc::Status& status) {
     return absl::InternalError(absl::StrCat("GetSegment from node ", core::ToUInt32(source_node),
                                             " failed: ", status.error_message()));
   };
 
   proto::internal::GetSegmentRequest request;
-  request.set_segment_id(static_cast<uint64_t>(core::ToUInt32(segment_id)));
+  request.set_segment_id(core::ToUInt64(segment_id));
+  request.set_known_version(known_version);
   grpc::ClientContext source_context;
   source_context.set_deadline(deadline);
   auto source = source_client->GetSegment(&source_context, request);
@@ -178,8 +203,9 @@ absl::Status Coordinator::ReplicateSegmentData(core::SegmentId segment_id, core:
   if (!source->Read(&part)) {
     auto status = source->Finish();
     if (!status.ok()) return source_error(status);
-    return absl::NotFoundError("Segment data is empty on source node");
+    return absl::InternalError("Segment data is empty on source node");
   }
+  const bool only_changes = part.changes_after() != 0;
 
   proto::internal::ReplicateSegmentResponse response;
   grpc::ClientContext target_context;
@@ -212,11 +238,16 @@ absl::Status Coordinator::ReplicateSegmentData(core::SegmentId segment_id, core:
                                             " failed: ", status.error_message()));
   }
   if (!response.success()) {
-    return absl::InternalError(response.message());
+    if (!only_changes) return absl::InternalError(response.message());
+    // For example, the log of its copy is damaged. A whole copy replaces it.
+    common::Logger::Instance().Warn(
+        "Node {} does not take the changes of segment {} and gets the whole segment: {}",
+        core::ToUInt32(target_node), core::ToUInt64(segment_id), response.message());
+    return ReplicateSegmentData(segment_id, source_node, target_node, end);
   }
 
   common::Logger::Instance().Info("Replicated segment {} from node {} to node {}",
-                                  core::ToUInt32(segment_id), core::ToUInt32(source_node),
+                                  core::ToUInt64(segment_id), core::ToUInt32(source_node),
                                   core::ToUInt32(target_node));
   return absl::OkStatus();
 }

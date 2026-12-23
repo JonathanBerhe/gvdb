@@ -29,7 +29,7 @@ namespace gvdb::storage {
 namespace {
 
 // The last character is the version of the format.
-constexpr std::string_view kMark = "GVDBLOG3";
+constexpr std::string_view kMark = "GVDBLOG5";
 constexpr size_t kFrameBytes = sizeof(uint64_t) + sizeof(uint32_t);
 
 absl::Status FileError(std::string_view what, const std::string& path) {
@@ -72,6 +72,7 @@ std::string EncodeHeader(const SegmentLogHeader& header) {
   Write(out, header.metric);
   Write(out, header.index_type);
   Write(out, header.version);
+  Write(out, header.first_version);
   return std::move(out).str();
 }
 
@@ -85,64 +86,15 @@ absl::StatusOr<SegmentLogHeader> DecodeHeader(std::string payload) {
   header.metric = Read<core::MetricType>(in);
   header.index_type = Read<core::IndexType>(in);
   header.version = Read<uint64_t>(in);
+  header.first_version = Read<uint64_t>(in);
   if (!in || header.dimension == 0) return absl::DataLossError("the header is not valid");
   return header;
 }
 
-std::string EncodeChange(const SegmentChange& change) {
-  std::ostringstream out;
-  Write(out, change.kind);
-  Write(out, change.version);
-  Write(out, uint64_t{change.ids.size()});
-  out.write(reinterpret_cast<const char*>(change.ids.data()),
-            static_cast<std::streamsize>(change.ids.size_bytes()));
-
-  Write(out, uint64_t{change.vectors.size()});
-  for (const auto& vector : change.vectors) {
-    out.write(reinterpret_cast<const char*>(vector.data()),
-              static_cast<std::streamsize>(vector.byte_size()));
-  }
-
-  Write(out, uint64_t{change.metadata.size()});
-  for (const auto& metadata : change.metadata) core::MetadataSerializer::Serialize(metadata, out);
-
-  Write(out, uint64_t{change.sparse != nullptr ? change.sparse->size() : 0});
-  if (change.sparse != nullptr) {
-    for (const auto& [id, sparse] : *change.sparse) {
-      Write(out, id);
-      Write(out, uint64_t{sparse.nnz()});
-      for (const auto& [index, value] : sparse.entries()) {
-        Write(out, index);
-        Write(out, value);
-      }
-    }
-  }
-
-  Write(out, uint64_t{change.expiry != nullptr ? change.expiry->size() : 0});
-  if (change.expiry != nullptr) {
-    for (const auto& [id, expiry] : *change.expiry) {
-      Write(out, id);
-      Write(out, expiry);
-    }
-  }
-  return std::move(out).str();
-}
-
-// The data of a change that comes from a log.
-struct DecodedChange {
-  SegmentChangeKind kind = SegmentChangeKind::kAdd;
-  uint64_t version = 0;
-  std::vector<core::VectorId> ids;
-  std::vector<core::Vector> vectors;
-  std::vector<core::Metadata> metadata;
-  SparseVectorMap sparse;
-  ExpiryMap expiry;
-};
-
-absl::StatusOr<DecodedChange> DecodeChange(std::string payload, core::Dimension dimension) {
-  const size_t payload_bytes = payload.size();
-  std::istringstream in(std::move(payload));
-  DecodedChange change;
+// Reads the next change of a payload with `payload_bytes` bytes.
+absl::StatusOr<OwnedSegmentChange> DecodeChange(std::istream& in, size_t payload_bytes,
+                                                core::Dimension dimension) {
+  OwnedSegmentChange change;
   const auto kind = Read<uint8_t>(in);
   change.version = Read<uint64_t>(in);
 
@@ -185,13 +137,19 @@ absl::StatusOr<DecodedChange> DecodeChange(std::string payload, core::Dimension 
     change.expiry.emplace(id, Read<int64_t>(in));
   }
 
-  const auto fits = [&](size_t count) { return count == 0 || count == change.ids.size(); };
   if (!in || kind < std::to_underlying(SegmentChangeKind::kAdd) ||
-      kind > std::to_underlying(SegmentChangeKind::kSetMetadata) || !fits(change.vectors.size()) ||
-      !fits(change.metadata.size())) {
+      kind > std::to_underlying(SegmentChangeKind::kSetMetadata)) {
     return absl::DataLossError("a change is not valid");
   }
   change.kind = static_cast<SegmentChangeKind>(kind);
+  const bool has_vectors =
+      change.kind == SegmentChangeKind::kAdd || change.kind == SegmentChangeKind::kUpsert;
+  const bool needs_metadata = change.kind == SegmentChangeKind::kSetMetadata;
+  if (change.vectors.size() != (has_vectors ? change.ids.size() : 0) ||
+      (change.metadata.size() != change.ids.size() &&
+       (needs_metadata || !change.metadata.empty()))) {
+    return absl::DataLossError("a change does not have one value for each id");
+  }
   return change;
 }
 
@@ -243,6 +201,65 @@ absl::Status CutEnd(const std::string& path, uint64_t end) {
 }
 
 }  // namespace
+
+SegmentChange OwnedSegmentChange::View() const {
+  return {.kind = kind,
+          .ids = ids,
+          .vectors = vectors,
+          .metadata = metadata,
+          .sparse = &sparse,
+          .expiry = &expiry,
+          .version = version};
+}
+
+void EncodeChange(const SegmentChange& change, std::ostream& out) {
+  Write(out, change.kind);
+  Write(out, change.version);
+  Write(out, uint64_t{change.ids.size()});
+  out.write(reinterpret_cast<const char*>(change.ids.data()),
+            static_cast<std::streamsize>(change.ids.size_bytes()));
+
+  Write(out, uint64_t{change.vectors.size()});
+  for (const auto& vector : change.vectors) {
+    out.write(reinterpret_cast<const char*>(vector.data()),
+              static_cast<std::streamsize>(vector.byte_size()));
+  }
+
+  Write(out, uint64_t{change.metadata.size()});
+  for (const auto& metadata : change.metadata) core::MetadataSerializer::Serialize(metadata, out);
+
+  Write(out, uint64_t{change.sparse != nullptr ? change.sparse->size() : 0});
+  if (change.sparse != nullptr) {
+    for (const auto& [id, sparse] : *change.sparse) {
+      Write(out, id);
+      Write(out, uint64_t{sparse.nnz()});
+      for (const auto& [index, value] : sparse.entries()) {
+        Write(out, index);
+        Write(out, value);
+      }
+    }
+  }
+
+  Write(out, uint64_t{change.expiry != nullptr ? change.expiry->size() : 0});
+  if (change.expiry != nullptr) {
+    for (const auto& [id, expiry] : *change.expiry) {
+      Write(out, id);
+      Write(out, expiry);
+    }
+  }
+}
+
+absl::StatusOr<std::vector<OwnedSegmentChange>> DecodeChanges(std::string bytes,
+                                                              core::Dimension dimension) {
+  const size_t size = bytes.size();
+  std::istringstream in(std::move(bytes));
+  std::vector<OwnedSegmentChange> changes;
+  while (in.peek() != std::istringstream::traits_type::eof()) {
+    ASSIGN_OR_RETURN(auto change, DecodeChange(in, size, dimension));
+    changes.push_back(std::move(change));
+  }
+  return changes;
+}
 
 SegmentLog::SegmentLog(std::string path, int fd, uint64_t size)
     : path_(std::move(path)), fd_(fd), size_(size) {}
@@ -300,15 +317,11 @@ absl::StatusOr<std::shared_ptr<SegmentLog>> SegmentLog::Open(
 
     while (end < file_size && ReadRecord(in, file_size - end, payload)) {
       end += kFrameBytes + payload.size();
-      ASSIGN_OR_RETURN(const auto change, DecodeChange(std::move(payload), header.dimension));
-      log->CountChange(change.kind, end);
-      on_change({.kind = change.kind,
-                 .ids = change.ids,
-                 .vectors = change.vectors,
-                 .metadata = change.metadata,
-                 .sparse = &change.sparse,
-                 .expiry = &change.expiry,
-                 .version = change.version});
+      ASSIGN_OR_RETURN(const auto changes, DecodeChanges(std::move(payload), header.dimension));
+      for (const auto& change : changes) {
+        log->CountChange(change.kind, end);
+        on_change(change.View());
+      }
     }
   }
 
@@ -351,9 +364,11 @@ absl::Status SegmentLog::AppendRecord(const std::string& payload) {
   return absl::OkStatus();
 }
 
-absl::Status SegmentLog::Append(const SegmentChange& change) {
-  RETURN_IF_ERROR(AppendRecord(EncodeChange(change)));
-  CountChange(change.kind, size_);
+absl::Status SegmentLog::Append(std::span<const SegmentChange> changes) {
+  std::ostringstream payload;
+  for (const auto& change : changes) EncodeChange(change, payload);
+  RETURN_IF_ERROR(AppendRecord(std::move(payload).str()));
+  for (const auto& change : changes) CountChange(change.kind, size_);
   return absl::OkStatus();
 }
 

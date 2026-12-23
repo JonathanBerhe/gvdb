@@ -26,28 +26,11 @@ namespace gvdb::storage {
 
 namespace {
 
-// The first id that a store gives to its own segments in this run. A store
-// cannot always read the ids that it gave before: the disk can be new, or the
-// object store can be down. So the first id comes from the clock, and it is
-// higher than the ids of the runs before. The limit keeps one billion ids
-// free when the clock is wrong.
-uint32_t FirstSegmentIdOfThisRun() {
-  using std::chrono::seconds;
-  using std::chrono::system_clock;
-  constexpr auto kStart = std::chrono::sys_days{std::chrono::January / 1 / 2026};
-  const int64_t age = std::chrono::duration_cast<seconds>(system_clock::now() - kStart).count();
-  return core::kFirstStoreSegmentId +
-         static_cast<uint32_t>(std::clamp<int64_t>(age, 0, 1'000'000'000));
-}
-
-// The type, dimension and metric of the segment, with the default
-// parameters of the index type.
-core::IndexConfig DefaultIndexConfig(const Segment& segment) {
-  core::IndexConfig config;
-  config.index_type = segment.GetIndexType();
-  config.dimension = segment.GetDimension();
-  config.metric_type = segment.GetMetric();
-  return config;
+// An index of the given type for a sealed segment, with the default parameters
+// of the type. For AUTO, the number of vectors gives the type, as in the seal.
+core::IndexConfig IndexConfigOf(const Segment& segment, core::IndexType type) {
+  return core::ResolveAutoIndexConfig(type, segment.GetVectorCount(), segment.GetDimension(),
+                                      segment.GetMetric());
 }
 
 // Reads the index file of a segment into `index` and makes sure that the
@@ -60,12 +43,12 @@ absl::Status ReadIndexFile(const std::string& path, const Segment& segment,
   } catch (const std::exception& e) {
     return absl::DataLossError(e.what());
   }
-  if (index.GetVectorCount() != segment.GetVectorCount() ||
+  if (index.GetVectorCount() != segment.GetIndexedCount() ||
       index.GetDimension() != segment.GetDimension() ||
       index.GetMetricType() != segment.GetMetric()) {
     return absl::DataLossError(absl::StrCat(
         "the index has ", index.GetVectorCount(), " vectors of dimension ", index.GetDimension(),
-        ", the segment has ", segment.GetVectorCount(), " of dimension ", segment.GetDimension()));
+        ", the segment has ", segment.GetIndexedCount(), " of dimension ", segment.GetDimension()));
   }
   return absl::OkStatus();
 }
@@ -76,7 +59,6 @@ SegmentManager::SegmentManager(std::string base_path, core::IIndexFactory* index
                                size_t max_segment_size, GrowingSegments growing)
     : base_path_(std::move(base_path)),
       index_factory_(index_factory),
-      next_segment_id_(FirstSegmentIdOfThisRun()),
       max_segment_size_(max_segment_size),
       growing_(growing) {
   // Create base directory if it doesn't exist
@@ -182,7 +164,7 @@ absl::StatusOr<core::SegmentId> SegmentManager::CreateSegment(core::CollectionId
   std::unique_lock lock(mutex_);
 
   // Allocate segment ID
-  auto segment_id = AllocateSegmentId();
+  auto segment_id = Segment::NewId();
 
   // Create segment
   auto segment =
@@ -207,7 +189,7 @@ absl::Status SegmentManager::CreateSegmentWithId(core::SegmentId segment_id,
   // Check if segment already exists
   if (segments_.contains(segment_id)) {
     return absl::AlreadyExistsError(
-        absl::StrCat("Segment already exists: ", core::ToUInt32(segment_id)));
+        absl::StrCat("Segment already exists: ", core::ToUInt64(segment_id)));
   }
 
   // Create segment with provided ID
@@ -215,7 +197,6 @@ absl::Status SegmentManager::CreateSegmentWithId(core::SegmentId segment_id,
       std::make_unique<Segment>(segment_id, collection_id, dimension, metric, max_segment_size_);
   segment->index_type_ = index_type;
   RETURN_IF_ERROR(StartLog(*segment));
-  ReserveSegmentIdLocked(segment_id);
 
   // Store segment
   segments_[segment_id] = std::move(segment);
@@ -226,28 +207,18 @@ absl::Status SegmentManager::CreateSegmentWithId(core::SegmentId segment_id,
   common::Logger::Instance().Info(
       "Created segment {} for collection {} (dimension: {}, metric: {}, "
       "index: {})",
-      core::ToUInt32(segment_id), core::ToUInt32(collection_id), dimension,
+      core::ToUInt64(segment_id), core::ToUInt32(collection_id), dimension,
       static_cast<int>(metric), static_cast<int>(index_type));
 
   return absl::OkStatus();
 }
 
-std::shared_ptr<Segment> SegmentManager::GetSegment(core::SegmentId id) {
+absl::StatusOr<std::shared_ptr<Segment>> SegmentManager::GetSegment(core::SegmentId id) {
   std::shared_lock lock(mutex_);
 
   auto it = segments_.find(id);
   if (it == segments_.end()) {
-    return nullptr;
-  }
-  return it->second;
-}
-
-std::shared_ptr<const Segment> SegmentManager::GetSegment(core::SegmentId id) const {
-  std::shared_lock lock(mutex_);
-
-  auto it = segments_.find(id);
-  if (it == segments_.end()) {
-    return nullptr;
+    return absl::NotFoundError(absl::StrCat("Segment not found: ", core::ToUInt64(id)));
   }
   return it->second;
 }
@@ -260,7 +231,7 @@ absl::Status SegmentManager::SealSegment(core::SegmentId id,
     std::shared_lock lock(mutex_);
     auto it = segments_.find(id);
     if (it == segments_.end()) {
-      return absl::NotFoundError(absl::StrCat("Segment not found: ", core::ToUInt32(id)));
+      return absl::NotFoundError(absl::StrCat("Segment not found: ", core::ToUInt64(id)));
     }
     segment = it->second;
   }
@@ -272,32 +243,30 @@ absl::Status SegmentManager::SealSegment(core::SegmentId id,
   }
 
   // Seal segment (transfers ownership of index to segment)
-  return segment->Seal(index_result.value().release());
+  return segment->Seal(std::move(*index_result));
 }
 
 absl::Status SegmentManager::FlushSegment(core::SegmentId id) {
-  std::shared_lock lock(mutex_);
-
-  auto it = segments_.find(id);
-  if (it == segments_.end()) {
-    return absl::NotFoundError(absl::StrCat("Segment not found: ", core::ToUInt32(id)));
-  }
+  // The write of a large segment takes time, so it runs without the lock that
+  // the inserts and the searches need.
+  std::shared_lock files_lock(files_mutex_);
+  ASSIGN_OR_RETURN(const auto segment, GetSegment(id));
 
   std::string segment_path = GetSegmentPath(id);
   std::filesystem::create_directories(segment_path);
   RETURN_IF_ERROR(common::SyncDirectory(base_path_));
 
-  RETURN_IF_ERROR(it->second->Flush(base_path_));
-  it->second->DeleteLog();
-  return absl::OkStatus();
+  return segment->Flush(base_path_);
 }
 
 absl::Status SegmentManager::DropSegment(core::SegmentId id, bool delete_files) {
+  // A flush that ends after the drop would bring the files back.
+  std::scoped_lock files_lock(files_mutex_);
   std::unique_lock lock(mutex_);
 
   auto it = segments_.find(id);
   if (it == segments_.end()) {
-    return absl::NotFoundError(absl::StrCat("Segment not found: ", core::ToUInt32(id)));
+    return absl::NotFoundError(absl::StrCat("Segment not found: ", core::ToUInt64(id)));
   }
 
   // Get collection ID for cleanup
@@ -331,14 +300,14 @@ absl::Status SegmentManager::DropSegment(core::SegmentId id, bool delete_files) 
 void SegmentManager::LoadSavedIndex(Segment& segment) {
   const std::string path = GetSegmentPath(segment.GetId()) + "/index.faiss";
   std::error_code ec;
-  if (!index_factory_ || segment.GetVectorCount() == 0 || !std::filesystem::exists(path, ec)) {
+  if (!index_factory_ || segment.GetIndexedCount() == 0 || !std::filesystem::exists(path, ec)) {
     return;
   }
-  auto index = index_factory_->CreateIndex(DefaultIndexConfig(segment));
+  auto index = index_factory_->CreateIndex(IndexConfigOf(segment, segment.saved_index_type_));
   auto status = index.ok() ? ReadIndexFile(path, segment, **index) : index.status();
   if (!status.ok()) {
     common::Logger::Instance().Warn("Cannot use the saved index of segment {}, building it: {}",
-                                    core::ToUInt32(segment.GetId()), status.message());
+                                    core::ToUInt64(segment.GetId()), status.message());
     return;
   }
   // The state is the same as after a rebuild.
@@ -356,25 +325,16 @@ void SegmentManager::RebuildIndexIfMissing(Segment* segment) {
     return;
   }
 
-  auto index_result = index_factory_->CreateIndex(DefaultIndexConfig(*segment));
-  if (!index_result.ok()) {
-    common::Logger::Instance().Warn("Failed to create index for segment {}: {}",
-                                    core::ToUInt32(segment->GetId()),
-                                    index_result.status().message());
-    return;
-  }
-
-  // Seal rebuilds the index from the in-memory vectors. Temporarily set
-  // state to GROWING so Seal accepts it, then Seal restores SEALED.
-  segment->state_ = core::SegmentState::GROWING;
-  auto seal_status = segment->Seal(index_result.value().release());
-  if (!seal_status.ok()) {
-    common::Logger::Instance().Warn("Failed to rebuild index for segment {}: {}",
-                                    core::ToUInt32(segment->GetId()), seal_status.message());
+  auto index = index_factory_->CreateIndex(IndexConfigOf(*segment, segment->GetIndexType()));
+  const auto status = index.ok() ? segment->BuildMissingIndex(std::move(*index)) : index.status();
+  if (!status.ok()) {
+    common::Logger::Instance().Warn(
+        "Cannot build the index of segment {}, so each search scans its {} vectors: {}",
+        core::ToUInt64(segment->GetId()), segment->GetVectorCount(), status.message());
   }
 }
 
-absl::Status SegmentManager::LoadSegment(core::SegmentId id) {
+absl::StatusOr<std::shared_ptr<Segment>> SegmentManager::LoadSegment(core::SegmentId id) {
   // The folder of a segment has the flushed files or the log. It has both
   // when the process stopped after a flush and before the delete of the log.
   // The flushed files are complete then.
@@ -395,20 +355,19 @@ absl::Status SegmentManager::LoadSegment(core::SegmentId id) {
 
   // Check if already loaded
   if (segments_.contains(id)) {
-    return absl::AlreadyExistsError(absl::StrCat("Segment already loaded: ", core::ToUInt32(id)));
+    return absl::AlreadyExistsError(absl::StrCat("Segment already loaded: ", core::ToUInt64(id)));
   }
 
   auto collection_id = segment->GetCollectionId();
 
-  ReserveSegmentIdLocked(id);
-
   // Store segment
-  segments_[id] = std::move(segment);
+  std::shared_ptr<Segment> loaded = std::move(segment);
+  segments_[id] = loaded;
 
   // Add to collection mapping
   collection_segments_[collection_id].push_back(id);
 
-  return absl::OkStatus();
+  return loaded;
 }
 
 absl::Status SegmentManager::LoadAllSegments() {
@@ -433,7 +392,7 @@ absl::Status SegmentManager::LoadAllSegments() {
     }
 
     try {
-      uint32_t seg_id_raw = std::stoul(dir_name.substr(8));
+      uint64_t seg_id_raw = std::stoull(dir_name.substr(8));
       auto seg_id = static_cast<core::SegmentId>(seg_id_raw);
 
       // Skip if already loaded
@@ -442,7 +401,7 @@ absl::Status SegmentManager::LoadAllSegments() {
         if (segments_.contains(seg_id)) continue;
       }
 
-      auto status = LoadSegment(seg_id);
+      const auto status = LoadSegment(seg_id).status();
       if (status.ok()) {
         loaded++;
       } else {
@@ -469,7 +428,7 @@ absl::Status SegmentManager::AddReplicatedSegment(std::unique_ptr<Segment> segme
   const auto id = segment->GetId();
   return ReplaceSegment(std::move(segment), [&]() -> absl::Status {
     if (!segments_.contains(id)) return absl::OkStatus();
-    return absl::AlreadyExistsError(absl::StrCat("Segment already exists: ", core::ToUInt32(id)));
+    return absl::AlreadyExistsError(absl::StrCat("Segment already exists: ", core::ToUInt64(id)));
   });
 }
 
@@ -483,13 +442,15 @@ absl::Status SegmentManager::ReplaceSegment(std::unique_ptr<Segment> copy,
   const auto collection_id = segment->GetCollectionId();
 
   // Segments arriving from restore staging (SegmentExporter::Import) or a
-  // sealed-layout deserialization carry vectors but no live index; without a
-  // rebuild every search against them fails with "has no index".
+  // sealed-layout deserialization carry vectors but no live index.
   RebuildIndexIfMissing(segment.get());
+
+  // A restored segment has its files in the folder of the restore.
+  segment->ForgetFiles();
 
   // The log of a large segment takes time, so the store writes it without the
   // lock that the searches need.
-  std::scoped_lock install_lock(install_mutex_);
+  std::scoped_lock files_lock(files_mutex_);
   if (auto status = WriteLog(*segment); !status.ok()) {
     DiscardLog(*segment);
     return status;
@@ -500,7 +461,7 @@ absl::Status SegmentManager::ReplaceSegment(std::unique_ptr<Segment> copy,
     const auto activate = [&] { return ActivateLog(*segment); };
     auto status = check();
     if (status.ok()) {
-      status = old != segments_.end() ? old->second->HandOverLog(activate) : activate();
+      status = old != segments_.end() ? old->second->HandOverFolder(activate) : activate();
     }
     if (!status.ok()) {
       DiscardLog(*segment);
@@ -517,14 +478,13 @@ absl::Status SegmentManager::ReplaceSegment(std::unique_ptr<Segment> copy,
     if (old != segments_.end()) {
       old->second = segment;
     } else {
-      ReserveSegmentIdLocked(id);
       segments_[id] = segment;
       collection_segments_[collection_id].push_back(id);
     }
   }
 
   common::Logger::Instance().Info("Installed a copy of segment {} of collection {}",
-                                  core::ToUInt32(id), core::ToUInt32(collection_id));
+                                  core::ToUInt64(id), core::ToUInt32(collection_id));
   const auto log = segment->GetLog();
   return log != nullptr ? log->Sync() : absl::OkStatus();
 }
@@ -538,65 +498,20 @@ absl::Status SegmentManager::WriteVectors(core::SegmentId segment_id,
 
   auto it = segments_.find(segment_id);
   if (it == segments_.end()) {
-    return absl::NotFoundError(absl::StrCat("Segment not found: ", core::ToUInt32(segment_id)));
+    return absl::NotFoundError(absl::StrCat("Segment not found: ", core::ToUInt64(segment_id)));
   }
 
   return it->second->AddVectors(vectors, ids);
 }
 
-absl::StatusOr<core::SearchResult> SegmentManager::SearchCollection(
-    core::CollectionId collection_id, const core::Vector& query, int k) const {
+absl::Status SegmentManager::ChangeSegment(core::SegmentId id,
+                                           absl::FunctionRef<absl::Status(Segment&)> change) {
   std::shared_lock lock(mutex_);
-
-  // Get all segments for collection
-  auto coll_it = collection_segments_.find(collection_id);
-  if (coll_it == collection_segments_.end()) {
-    return absl::NotFoundError(
-        absl::StrCat("Collection not found: ", core::ToUInt32(collection_id)));
+  const auto it = segments_.find(id);
+  if (it == segments_.end()) {
+    return absl::NotFoundError(absl::StrCat("Segment not found: ", core::ToUInt64(id)));
   }
-
-  const auto& segment_ids = coll_it->second;
-  if (segment_ids.empty()) {
-    return core::SearchResult{};  // Empty result
-  }
-
-  // Search each segment and merge results
-  std::vector<core::SearchResultEntry> all_results;
-
-  for (const auto& segment_id : segment_ids) {
-    auto it = segments_.find(segment_id);
-    if (it == segments_.end()) {
-      continue;  // Skip missing segments
-    }
-
-    // Search sealed, flushed, and growing segments (for real-time queries)
-    // Skip only DROPPED segments
-    if (it->second->GetState() == core::SegmentState::DROPPED) {
-      continue;
-    }
-
-    auto search_result = it->second->Search(query, k);
-    if (search_result.ok()) {
-      all_results.insert(all_results.end(), search_result.value().entries.begin(),
-                         search_result.value().entries.end());
-    }
-  }
-
-  // Sort by distance and take top k
-  std::partial_sort(
-      all_results.begin(), all_results.begin() + std::min(k, static_cast<int>(all_results.size())),
-      all_results.end(), [](const core::SearchResultEntry& a, const core::SearchResultEntry& b) {
-        return a.distance < b.distance;
-      });
-
-  // Keep only top k
-  if (all_results.size() > static_cast<size_t>(k)) {
-    all_results.resize(k);
-  }
-
-  core::SearchResult result;
-  result.entries = std::move(all_results);
-  return result;
+  return change(*it->second);
 }
 
 // ========== Management ==========
@@ -635,11 +550,15 @@ std::vector<ISegmentStore::SegmentSummary> SegmentManager::ListSegments() const 
   std::vector<SegmentSummary> summaries;
   summaries.reserve(segments_.size());
   for (const auto& [id, segment] : segments_) {
-    summaries.push_back({.segment_id = id,
-                         .collection_id = segment->GetCollectionId(),
-                         .shard_index = segment->GetShardIndex(),
-                         .vectors = segment->GetVectorCount(),
-                         .version = segment->GetVersion()});
+    const auto state = segment->GetState();
+    summaries.push_back(
+        {.segment_id = id,
+         .collection_id = segment->GetCollectionId(),
+         .shard_index = segment->GetShardIndex(),
+         .vectors = segment->GetVectorCount(),
+         .version = segment->GetVersion(),
+         .first_version = segment->GetFirstVersion(),
+         .growing = state == core::SegmentState::GROWING || state == core::SegmentState::SEALING});
   }
   return summaries;
 }
@@ -653,7 +572,6 @@ void SegmentManager::Clear() {
   std::unique_lock lock(mutex_);
   segments_.clear();
   collection_segments_.clear();
-  next_segment_id_ = FirstSegmentIdOfThisRun();
 }
 
 // ========== Private Methods ==========
@@ -718,7 +636,7 @@ std::shared_ptr<Segment> SegmentManager::GetWritableSegment(core::CollectionId c
 
   common::Logger::Instance().Info(
       "Rotated: created new segment {} for collection {} shard {} (dim={}, metric={})",
-      core::ToUInt32(new_seg->GetId()), core::ToUInt32(collection_id), shard_index,
+      core::ToUInt64(new_seg->GetId()), core::ToUInt32(collection_id), shard_index,
       new_seg->GetDimension(), static_cast<int>(new_seg->GetMetric()));
 
   return new_seg;
@@ -730,7 +648,7 @@ std::unique_ptr<Segment> SegmentManager::MakeSegmentLocked(core::CollectionId co
   if (collection == collection_segments_.end() || collection->second.empty()) return nullptr;
   // Any segment of the collection has the configuration for the new one.
   const auto& model = *segments_.at(collection->second.front());
-  auto segment = std::make_unique<Segment>(AllocateSegmentId(), collection_id, model.GetDimension(),
+  auto segment = std::make_unique<Segment>(Segment::NewId(), collection_id, model.GetDimension(),
                                            model.GetMetric(), max_segment_size_);
   segment->shard_index_ = shard_index;
   segment->index_type_ = model.GetIndexType();
@@ -803,6 +721,62 @@ std::vector<core::SegmentId> SegmentManager::GetAllSegmentIds() const {
   return segments_ | std::views::keys | std::ranges::to<std::vector>();
 }
 
+std::vector<core::SegmentId> SegmentManager::SegmentsToRebuild() const {
+  std::vector<std::shared_ptr<Segment>> segments;
+  {
+    std::shared_lock lock(mutex_);
+    segments.reserve(segments_.size());
+    for (const auto& [id, segment] : segments_) segments.push_back(segment);
+  }
+  std::vector<core::SegmentId> old;
+  for (const auto& segment : segments) {
+    if (segment->NeedsRebuild()) old.push_back(segment->GetId());
+  }
+  return old;
+}
+
+absl::Status SegmentManager::RebuildSegment(core::SegmentId id) {
+  ASSIGN_OR_RETURN(const auto old, GetSegment(id));
+  if (!old->NeedsRebuild()) {
+    return absl::FailedPreconditionError(
+        absl::StrCat("Segment ", core::ToUInt64(id), " needs no rebuild"));
+  }
+  // Unavailable if someone reads the files. Then the build is not worth it.
+  const auto lock_files = [&]() -> absl::StatusOr<std::unique_lock<std::shared_mutex>> {
+    std::unique_lock lock(old->files_mutex_, std::try_to_lock);
+    if (lock.owns_lock()) return lock;
+    return absl::UnavailableError(
+        absl::StrCat("The files of segment ", core::ToUInt64(id), " are in use"));
+  };
+  RETURN_IF_ERROR(lock_files().status());
+
+  const std::shared_ptr<Segment> rebuilt = old->CopyCurrent();
+  RebuildIndexIfMissing(rebuilt.get());
+  if (old->HasIndex() && !rebuilt->HasIndex() && rebuilt->GetVectorCount() > 0) {
+    return absl::InternalError(
+        absl::StrCat("Cannot build a new index for segment ", core::ToUInt64(id)));
+  }
+
+  std::shared_lock files_lock(files_mutex_);
+  if (GetSegment(id).value_or(nullptr) != old) {
+    return absl::AbortedError(
+        absl::StrCat("Segment ", core::ToUInt64(id), " was dropped or replaced"));
+  }
+  ASSIGN_OR_RETURN(const auto old_files_lock, lock_files());
+  RETURN_IF_ERROR(rebuilt->ReplaceBaseFiles(*old));
+  {
+    // Each change holds this lock, so none can come between the last changes
+    // of the old segment and the install.
+    std::unique_lock lock(mutex_);
+    RETURN_IF_ERROR(rebuilt->TakeOver(*old));
+    segments_[id] = rebuilt;
+  }
+  common::Logger::Instance().Info("Rebuilt segment {}: {} vectors, {} before", core::ToUInt64(id),
+                                  rebuilt->GetIndexedCount(), old->GetIndexedCount());
+  const auto log = rebuilt->GetLog();
+  return log != nullptr ? log->Sync() : absl::OkStatus();
+}
+
 void SegmentManager::RunTTLSweepLoop(const std::atomic<bool>& shutdown) {
   common::Logger::Instance().Info("TTL sweep loop started");
   while (!shutdown.load(std::memory_order_relaxed)) {
@@ -813,38 +787,20 @@ void SegmentManager::RunTTLSweepLoop(const std::atomic<bool>& shutdown) {
 
     auto all_seg_ids = GetAllSegmentIds();
     for (auto seg_id : all_seg_ids) {
-      auto seg = GetSegment(seg_id);
-      if (!seg || seg->GetState() != core::SegmentState::GROWING) continue;
-      size_t swept = seg->SweepExpired();
+      const auto seg = GetSegment(seg_id);
+      if (!seg.ok() || (*seg)->GetState() != core::SegmentState::GROWING) continue;
+      size_t swept = (*seg)->SweepExpired();
       if (swept > 0) {
         common::Logger::Instance().Info("TTL sweep: deleted {} expired vectors from segment {}",
-                                        swept, core::ToUInt32(seg_id));
+                                        swept, core::ToUInt64(seg_id));
       }
     }
   }
   common::Logger::Instance().Info("TTL sweep loop stopped");
 }
 
-core::SegmentId SegmentManager::AllocateSegmentId() {
-  return core::MakeSegmentId(next_segment_id_++);
-}
-
-core::SegmentId SegmentManager::NewSegmentId() {
-  std::unique_lock lock(mutex_);
-  return AllocateSegmentId();
-}
-
-void SegmentManager::ReserveSegmentId(core::SegmentId id) {
-  std::unique_lock lock(mutex_);
-  ReserveSegmentIdLocked(id);
-}
-
-void SegmentManager::ReserveSegmentIdLocked(core::SegmentId id) {
-  next_segment_id_ = std::max(next_segment_id_, core::ToUInt32(id) + 1);
-}
-
 std::string SegmentManager::GetSegmentPath(core::SegmentId id) const {
-  return absl::StrCat(base_path_, "/segment_", core::ToUInt32(id));
+  return absl::StrCat(base_path_, "/segment_", core::ToUInt64(id));
 }
 
 }  // namespace gvdb::storage

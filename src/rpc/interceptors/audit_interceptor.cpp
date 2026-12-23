@@ -2,8 +2,9 @@
 // Licensed under the Apache License, Version 2.0
 
 #include "rpc/interceptors/audit_interceptor.h"
-#include "auth/audit_context.h"
 #include "auth/audit_logger.h"
+#include "auth/request_details.h"
+#include "rpc/interceptors/call_names.h"
 
 #include <spdlog/fmt/fmt.h>
 
@@ -21,59 +22,8 @@ bool EndsWith(const std::string& str, const std::string& suffix) {
 }
 
 bool IsPublicMethod(const std::string& method) {
-  return EndsWith(method, "/HealthCheck") || EndsWith(method, "/GetStats");
-}
-
-// Extract method name from full gRPC method string.
-// "/gvdb.VectorDBService/Insert" → "Insert"
-std::string ExtractMethodName(const std::string& full_method) {
-  auto pos = full_method.rfind('/');
-  if (pos != std::string::npos && pos + 1 < full_method.size()) {
-    return full_method.substr(pos + 1);
-  }
-  return full_method;
-}
-
-// Map gRPC status code to human-readable string
-const char* StatusCodeName(grpc::StatusCode code) {
-  switch (code) {
-    case grpc::StatusCode::OK:
-      return "OK";
-    case grpc::StatusCode::CANCELLED:
-      return "CANCELLED";
-    case grpc::StatusCode::UNKNOWN:
-      return "UNKNOWN";
-    case grpc::StatusCode::INVALID_ARGUMENT:
-      return "INVALID_ARGUMENT";
-    case grpc::StatusCode::DEADLINE_EXCEEDED:
-      return "DEADLINE_EXCEEDED";
-    case grpc::StatusCode::NOT_FOUND:
-      return "NOT_FOUND";
-    case grpc::StatusCode::ALREADY_EXISTS:
-      return "ALREADY_EXISTS";
-    case grpc::StatusCode::PERMISSION_DENIED:
-      return "PERMISSION_DENIED";
-    case grpc::StatusCode::RESOURCE_EXHAUSTED:
-      return "RESOURCE_EXHAUSTED";
-    case grpc::StatusCode::FAILED_PRECONDITION:
-      return "FAILED_PRECONDITION";
-    case grpc::StatusCode::ABORTED:
-      return "ABORTED";
-    case grpc::StatusCode::OUT_OF_RANGE:
-      return "OUT_OF_RANGE";
-    case grpc::StatusCode::UNIMPLEMENTED:
-      return "UNIMPLEMENTED";
-    case grpc::StatusCode::INTERNAL:
-      return "INTERNAL";
-    case grpc::StatusCode::UNAVAILABLE:
-      return "UNAVAILABLE";
-    case grpc::StatusCode::DATA_LOSS:
-      return "DATA_LOSS";
-    case grpc::StatusCode::UNAUTHENTICATED:
-      return "UNAUTHENTICATED";
-    default:
-      return "UNKNOWN";
-  }
+  return EndsWith(method, "/HealthCheck") || EndsWith(method, "/GetStats") ||
+         method.starts_with("/grpc.health.v1.Health/");
 }
 
 // Escape a string for safe JSON embedding (handles " and \)
@@ -127,7 +77,7 @@ void AuditInterceptor::Intercept(grpc::experimental::InterceptorBatchMethods* me
         api_key_ = val.substr(7);
       }
     }
-    auth::AuditContext::Clear();
+    auth::RequestDetails::Clear();
   }
 
   if (!is_public_ && auth::AuditLogger::IsEnabled() &&
@@ -139,9 +89,9 @@ void AuditInterceptor::Intercept(grpc::experimental::InterceptorBatchMethods* me
     auto send_status = methods->GetSendStatus();
     grpc::StatusCode code = send_status.error_code();
 
-    std::string operation = ExtractMethodName(std::string(info_->method()));
-    const auto& collection = auth::AuditContext::GetCollection();
-    int64_t item_count = auth::AuditContext::GetItemCount();
+    std::string operation = OperationName(info_->method());
+    const auto& collection = auth::RequestDetails::GetCollection();
+    int64_t item_count = auth::RequestDetails::GetItemCount();
 
     std::string json = fmt::format(
         R"({{"timestamp":"{}","api_key_id":"{}","operation":"{}","collection":"{}","status":"{}","grpc_code":{},"latency_ms":{},"item_count":{}}})",

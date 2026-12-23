@@ -1,8 +1,8 @@
 // Copyright 2026 jonathanberhe
 // Licensed under the Apache License, Version 2.0
 //
-// gvdb-single-node: every role in one process. Raft runs in single-node
-// mode, and the segment store and the service share one data folder.
+// gvdb-single-node: every role in one process, without a coordinator. The
+// segment store and the service share one data folder.
 
 #include <chrono>
 #include <memory>
@@ -13,26 +13,20 @@
 
 #include "absl/cleanup/cleanup.h"
 #include "absl/strings/str_cat.h"
-#include "cluster/coordinator/coordinator.h"
-#include "cluster/coordinator/node_registry.h"
-#include "cluster/datanode/shard_write_gate.h"
-#include "cluster/shard_manager.h"
 #include "common/collection_gauges.h"
 #include "common/logger.h"
 #include "common/metrics.h"
 #include "compute/query_cache.h"
 #include "compute/query_executor.h"
 #include "config/config.h"
-#include "consensus/raft_config.h"
-#include "consensus/raft_node.h"
 #include "core/status.h"
 #include "server/background_threads.h"
 #include "server/bootstrap.h"
 #include "server/builders.h"
-#include "server/cluster_steps.h"
 #include "server/flags.h"
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/vectordb_service.h"
+#include "storage/segment/index_builder.h"
 
 namespace gvdb {
 namespace {
@@ -65,31 +59,13 @@ absl::Status Run(const Args& args) {
   common::Logger::Instance().Info("Starting GVDB All-in-One Server");
   server::StartMetricsServer(config.server.metrics_port);
 
-  consensus::RaftConfig raft_config;
-  raft_config.node_id = node_id;
-  raft_config.single_node_mode = true;
-  raft_config.data_dir = data_dir + "/raft";
-  ASSIGN_OR_RETURN(std::unique_ptr<consensus::RaftNode> raft_node,
-                   server::StartRaft(raft_config, /*tls=*/nullptr));
-
   ASSIGN_OR_RETURN(
       server::SegmentStoreParts storage,
       server::BuildSegmentStore(config.storage, data_dir, server::ObjectStoreFailure::kStop));
   auto segment_store = storage.segment_store;
   auto query_executor = std::make_shared<compute::QueryExecutor>(
       *segment_store, nullptr, std::make_shared<compute::QueryCache>(10000));
-  server::SealFullSegmentsInline(segment_store);
-
-  // The coordinator restores the collection registry from the data folder.
-  // Without it, a restart orphans every collection, although the segments
-  // load.
-  auto coordinator = std::make_unique<cluster::Coordinator>(
-      std::make_shared<cluster::ShardManager>(16, cluster::ShardingStrategy::HASH),
-      std::make_shared<cluster::NodeRegistry>(std::chrono::seconds(30)),
-      cluster::CoordinatorOptions{.registry_dir = data_dir});
-  if (auto status = coordinator->LoadRegistry(); !status.ok()) {
-    return server::WithPrefix("Failed to load coordinator registry: ", status);
-  }
+  const auto index_builder = storage::IndexBuilder::Create(segment_store);
 
   server::InterceptorFactories interceptors;
   ASSIGN_OR_RETURN(auto rbac_store, server::AddAuthInterceptor(config.server.auth, interceptors));
@@ -101,9 +77,6 @@ absl::Status Run(const Args& args) {
                                                             .data_dir = data_dir,
                                                             .version = "single-node",
                                                             .node_id = node_id});
-  // The backup write fence. Single node has one shard, and the fence works
-  // the same way.
-  cluster::ShardWriteGate shard_write_gate;
 
   auto resolver = service::MakeLocalResolver(segment_store, data_dir);
   auto& collections = *resolver;
@@ -113,7 +86,7 @@ absl::Status Run(const Args& args) {
                                       .bulk_importer = server::MakeBulkImporter(storage, data_dir),
                                       .backup_manager = backup.backup,
                                       .restore_manager = backup.restore,
-                                      .shard_write_gate = &shard_write_gate});
+                                      .index_builder = index_builder});
 
   // The source reads the resolver of the service, so the cleanup removes it
   // before the service ends.
@@ -134,6 +107,7 @@ absl::Status Run(const Args& args) {
                                            *credentials, std::move(interceptors)));
 
   server::BackgroundThreads background(server::ShutdownFlag());
+  background.Start([index_builder] { index_builder->Run(server::ShutdownFlag()); });
   background.Start([segment_store] { segment_store->RunTTLSweepLoop(server::ShutdownFlag()); });
 
   server::PrintBanner(
@@ -148,7 +122,6 @@ absl::Status Run(const Args& args) {
 
   background.StopAndJoin();
   server::StopServing(*grpc_server);
-  (void)raft_node->Shutdown();
   return absl::OkStatus();
 }
 

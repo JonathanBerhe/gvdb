@@ -5,10 +5,9 @@
 // restart, and what it does with a log that a crash damaged.
 
 #include <doctest/doctest.h>
-#include <sys/resource.h>
 
 #include <algorithm>
-#include <csignal>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -21,10 +20,10 @@
 #include "common/file_util.h"
 #include "core/filter.h"
 #include "index/index_factory.h"
-#include "index/sparse_index.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_log.h"
 #include "storage/segment/segment_manager.h"
+#include "support/file_size_limit.h"
 #include "support/temp_dir.h"
 
 namespace gvdb::storage {
@@ -88,7 +87,7 @@ class LogFixture {
     return std::make_unique<SegmentManager>(path, &index_factory_, max_segment_size_);
   }
   static Segment& Find(SegmentManager& store) {
-    auto segment = store.GetSegment(kSegment);
+    auto segment = store.GetSegment(kSegment).value_or(nullptr);
     REQUIRE_NE(segment, nullptr);
     return *segment;
   }
@@ -167,11 +166,10 @@ TEST_CASE("A growing segment has every change again after a restart or a kill") 
   REQUIRE(filtered.ok());
   REQUIRE_EQ(filtered->entries.size(), 2);
   CHECK(filtered->entries[0].id == Id(5));
-  REQUIRE(loaded->BuildSparseIndex(std::make_unique<index::SparseIndex>()).ok());
-  auto hybrid = loaded->SearchHybrid(VectorOf(0), "", 1, 0.0F, 0.0F, "text", &sparse, 1.0F);
+  auto hybrid = loaded->SearchHybrid(nullptr, nullptr, &sparse, 1);
   REQUIRE(hybrid.ok());
-  REQUIRE_EQ(hybrid->entries.size(), 1);
-  CHECK(hybrid->entries[0].id == Id(5));
+  REQUIRE_EQ(hybrid->sparse.size(), 1);
+  CHECK(hybrid->sparse[0].id == Id(5));
 }
 
 TEST_CASE("An expiry time in the log belongs to its vector only") {
@@ -262,7 +260,7 @@ TEST_CASE("An empty segment and a rotated segment come back") {
 
   CHECK_EQ(f.Restart().GetVectorCount(), 4);
   CHECK_EQ(f.store().GetCollectionSegments(kCollection).size(), 2);
-  second = f.store().GetSegment(second_id);
+  second = f.store().GetSegment(second_id).value_or(nullptr);
   REQUIRE_NE(second, nullptr);
   CHECK_EQ(Values(*second, {5}), std::vector<float>{5});
   // The limit of the size still counts what is in the segment.
@@ -418,6 +416,28 @@ TEST_CASE("A start deletes the log of a segment that never got into the store") 
   CHECK_FALSE(fs::exists(f.segment_dir() / "wal.log.new"));
 }
 
+TEST_CASE("The version of a later change is greater") {
+  const std::chrono::system_clock::time_point now{std::chrono::days(20'000)};
+  const auto second = std::chrono::seconds(1);
+  const uint64_t version = Segment::NextVersion(0, now);
+  // Another node changes its copy in the same millisecond.
+  CHECK_NE(Segment::NextVersion(0, now), version);
+  CHECK_GT(Segment::NextVersion(0, now + second), version);
+  // The clock of the next node is behind.
+  const uint64_t next = Segment::NextVersion(version, now - second);
+  CHECK_GT(next, version);
+  CHECK_NE(Segment::NextVersion(version, now - second), next);
+
+  // A thousand changes in one millisecond stay near the clock.
+  uint64_t last = version;
+  for (int i = 0; i < 1000; ++i) {
+    const uint64_t after = Segment::NextVersion(last, now);
+    REQUIRE_GT(after, last);
+    last = after;
+  }
+  CHECK_LT(last, Segment::NextVersion(0, now + second));
+}
+
 TEST_CASE("Each change of a segment gives it a new version") {
   LogFixture f;
   CHECK_EQ(f.segment().GetVersion(), 0);
@@ -443,6 +463,32 @@ TEST_CASE("Each change of a segment gives it a new version") {
   CHECK_EQ(f.segment().GetVersion(), version);
 }
 
+TEST_CASE("A segment keeps the version of its first change") {
+  LogFixture f;
+  CHECK_EQ(f.segment().GetFirstVersion(), 0);
+  const uint64_t before = Segment::VersionAt(std::chrono::system_clock::now());
+  Add(f.segment(), 1);
+  const uint64_t first = f.segment().GetVersion();
+  CHECK_GE(first, before);
+  CHECK_EQ(f.segment().GetFirstVersion(), first);
+  CHECK_EQ(f.AfterKill().GetFirstVersion(), first);
+
+  // Also when nothing of the first change is left.
+  REQUIRE(f.segment().UpsertVectors({VectorOf(2)}, {Id(1)}, {}).ok());
+  CHECK_GT(f.segment().GetVersion(), first);
+  CHECK_EQ(f.segment().GetFirstVersion(), first);
+  const auto copy = Segment::DeserializeFromBytes(*f.segment().SerializeToBytes());
+  REQUIRE(copy.ok());
+  CHECK_EQ((*copy)->GetFirstVersion(), first);
+  // The store writes a new log for the copy.
+  REQUIRE(
+      f.store()
+          .ReplaceSegment(Segment::DeserializeFromBytes(*f.segment().SerializeToBytes()).value(),
+                          [] { return absl::OkStatus(); })
+          .ok());
+  CHECK_EQ(f.Restart().GetFirstVersion(), first);
+}
+
 TEST_CASE("Two copies of a segment have the same version after they delete expired vectors") {
   LogFixture f;
   Add(f.segment(), 1);
@@ -463,6 +509,8 @@ TEST_CASE("Two copies of a segment have the same version after they delete expir
 TEST_CASE("A flushed segment has its version after a restart") {
   LogFixture f;
   Add(f.segment(), 1);
+  const uint64_t first_version = f.segment().GetFirstVersion();
+  REQUIRE(f.segment().UpsertVectors({VectorOf(2)}, {Id(1)}, {}).ok());
   const uint64_t version = f.segment().GetVersion();
   core::IndexConfig config;
   config.index_type = core::IndexType::FLAT;
@@ -471,6 +519,7 @@ TEST_CASE("A flushed segment has its version after a restart") {
   REQUIRE(f.store().SealSegment(kSegment, config).ok());
   REQUIRE(f.store().FlushSegment(kSegment).ok());
   CHECK_EQ(f.Restart().GetVersion(), version);
+  CHECK_EQ(f.segment().GetFirstVersion(), first_version);
 }
 
 TEST_CASE("A copy of a growing segment has the same shard and index type") {
@@ -525,7 +574,7 @@ TEST_CASE("A copy of a growing segment is on disk before its first change") {
   }
   store = open();
   REQUIRE(store->LoadAllSegments().ok());
-  const auto loaded = store->GetSegment(core::MakeSegmentId(5));
+  const auto loaded = store->GetSegment(core::MakeSegmentId(5)).value_or(nullptr);
   REQUIRE_NE(loaded, nullptr);
   CHECK_EQ(loaded->GetVectorCount(), 3001);
   CHECK_EQ(Values(*loaded, {1, 1024, 1025, 3000, 4000}),
@@ -534,36 +583,13 @@ TEST_CASE("A copy of a growing segment is on disk before its first change") {
   CHECK(absl::IsNotFound(loaded->GetMetadata(Id(4000)).status()));
 }
 
-// Makes each write behind `bytes` in a file fail, like a full disk.
-class FileSizeLimit {
- public:
-  explicit FileSizeLimit(uint64_t bytes) : old_handler_(std::signal(SIGXFSZ, SIG_IGN)) {
-    REQUIRE_EQ(getrlimit(RLIMIT_FSIZE, &old_limit_), 0);
-    rlimit limit = old_limit_;
-    limit.rlim_cur = bytes;
-    REQUIRE_EQ(setrlimit(RLIMIT_FSIZE, &limit), 0);
-  }
-  FileSizeLimit(const FileSizeLimit&) = delete;
-  FileSizeLimit& operator=(const FileSizeLimit&) = delete;
-  FileSizeLimit(FileSizeLimit&&) = delete;
-  FileSizeLimit& operator=(FileSizeLimit&&) = delete;
-  ~FileSizeLimit() {
-    setrlimit(RLIMIT_FSIZE, &old_limit_);
-    std::signal(SIGXFSZ, old_handler_);
-  }
-
- private:
-  rlimit old_limit_{};
-  void (*old_handler_)(int);
-};
-
 TEST_CASE("A change that the log cannot take is not made") {
   LogFixture f;
   REQUIRE(f.segment().AddVectorsWithMetadata({VectorOf(1)}, {Id(1)}, {Color("red")}).ok());
   const auto size = fs::file_size(f.log_path());
   {
     // A part of the next record fits.
-    const FileSizeLimit limit(size + 20);
+    const test::FileSizeLimit limit(size + 20);
     CHECK(absl::IsInternal(f.segment().AddVectors({VectorOf(2)}, {Id(2)})));
     CHECK(absl::IsInternal(f.segment().UpsertVectors({VectorOf(9)}, {Id(1)}, {}).status()));
     CHECK(absl::IsInternal(f.segment().UpdateMetadata(Id(1), Color("blue"), false)));
@@ -584,7 +610,12 @@ TEST_CASE("A log does not grow without limit when the same vectors change") {
   constexpr core::Dimension kWide = 1024;
   constexpr uint64_t kVectors = 1000;
   constexpr uint64_t kRounds = 20;
-  const std::string log_path = (dir / "segment_1000/wal.log").string();
+  bool sealed = false;
+  bool flushed = false;
+  SUBCASE("a growing segment") {}
+  SUBCASE("a sealed segment that is not on the disk yet") { sealed = true; }
+  SUBCASE("a flushed segment") { sealed = flushed = true; }
+  const auto log_path = dir / "segment_1000" / (flushed ? "changes.log" : "wal.log");
 
   auto store = std::make_unique<SegmentManager>(dir.path().string(), &index_factory);
   REQUIRE(store
@@ -600,15 +631,24 @@ TEST_CASE("A log does not grow without limit when the same vectors change") {
   for (uint64_t round = 1; round <= kRounds; ++round) {
     const core::Vector vector(std::vector<float>(kWide, static_cast<float>(round)));
     const std::vector<core::Vector> vectors(kVectors, vector);
-    REQUIRE(store->GetSegment(kSegment)->UpsertVectors(vectors, ids, {}).ok());
+    REQUIRE(store->GetSegment(kSegment).value()->UpsertVectors(vectors, ids, {}).ok());
+    if (sealed && round == 1) {
+      core::IndexConfig flat;
+      flat.index_type = core::IndexType::FLAT;
+      flat.dimension = kWide;
+      REQUIRE(store->SealSegment(kSegment, flat).ok());
+      if (flushed) REQUIRE(store->FlushSegment(kSegment).ok());
+      continue;
+    }
     CHECK_LT(fs::file_size(log_path), SegmentLog::kMinRewriteBytes + 2 * round_bytes);
   }
-  // The log was rewritten at round 17: one round, and then the last three.
-  CHECK_LT(fs::file_size(log_path), 6 * round_bytes);
+  // The log was rewritten when it had 17 rounds: one round, and then the last
+  // ones.
+  CHECK_LT(fs::file_size(log_path), 4 * round_bytes + round_bytes / 2);
 
   store = std::make_unique<SegmentManager>(dir.path().string(), &index_factory);
   REQUIRE(store->LoadAllSegments().ok());
-  const auto loaded = store->GetSegment(kSegment);
+  const auto loaded = store->GetSegment(kSegment).value_or(nullptr);
   REQUIRE_NE(loaded, nullptr);
   CHECK_EQ(loaded->GetVectorCount(), kVectors);
   CHECK_EQ(Values(*loaded, {1, kVectors}), std::vector<float>{kRounds, kRounds});
@@ -633,6 +673,7 @@ TEST_CASE("One upsert does not write a large log again") {
     ids.reserve(kVectors);
     for (uint64_t i = 0; i < kVectors; ++i) ids.push_back(Id(next++));
     REQUIRE(store->GetSegment(kSegment)
+                .value()
                 ->AddVectors(std::vector<core::Vector>(kVectors, vector), ids)
                 .ok());
   }
@@ -640,11 +681,11 @@ TEST_CASE("One upsert does not write a large log again") {
   // Also a store that loads the log knows that all of it is in use.
   for (const uint64_t id : {1, 2}) {
     const auto size = fs::file_size(log_path);
-    REQUIRE(store->GetSegment(kSegment)->UpsertVectors({vector}, {Id(id)}, {}).ok());
+    REQUIRE(store->GetSegment(kSegment).value()->UpsertVectors({vector}, {Id(id)}, {}).ok());
     CHECK_GT(fs::file_size(log_path), size);
     store = std::make_unique<SegmentManager>(dir.path().string(), &index_factory);
     REQUIRE(store->LoadAllSegments().ok());
-    CHECK_EQ(store->GetSegment(kSegment)->GetVectorCount(), next - 1);
+    CHECK_EQ(store->GetSegment(kSegment).value()->GetVectorCount(), next - 1);
   }
 }
 

@@ -4,6 +4,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -759,6 +760,49 @@ TEST_CASE_FIXTURE(HybridSearchTest, "HybridSearchRanksTheCombinedMatchFirst") {
   }
 }
 
+// Two requests at the same time can name different text fields. Each one must
+// search its own field.
+TEST_CASE_FIXTURE(HybridSearchTest, "HybridSearchesOfTwoTextFieldsDoNotMix") {
+  constexpr const char* kTwoFields = "two_fields";
+  CreateCollection(kTwoFields, 4);
+  proto::InsertRequest insert;
+  insert.set_collection_name(kTwoFields);
+  for (uint64_t id = 1; id <= 40; ++id) {
+    auto* vector = insert.add_vectors();
+    vector->set_id(id);
+    SetProtoVector({1, 0, 0, 0}, vector->mutable_vector());
+    // Odd ids have the word in the title, and even ids have it in the body.
+    SetStringField(vector->mutable_metadata(), id % 2 == 1 ? "title" : "body", "shoes");
+  }
+  proto::InsertResponse inserted;
+  REQUIRE(Insert(insert, &inserted).ok());
+
+  std::atomic<int> wrong = 0;
+  const auto search = [&](const char* field, uint64_t remainder) {
+    for (int i = 0; i < 100; ++i) {
+      proto::HybridSearchRequest request;
+      request.set_collection_name(kTwoFields);
+      request.set_text_field(field);
+      request.set_text_query("shoes");
+      request.set_top_k(20);
+      proto::HybridSearchResponse response;
+      const bool right = HybridSearch(request, &response).ok() && response.results_size() == 20 &&
+                         std::ranges::all_of(response.results(), [&](const auto& result) {
+                           return result.id() % 2 == remainder;
+                         });
+      if (!right) ++wrong;
+    }
+  };
+  std::vector<std::thread> threads;
+  threads.reserve(8);
+  for (int i = 0; i < 4; ++i) {
+    threads.emplace_back(search, "title", 1);
+    threads.emplace_back(search, "body", 0);
+  }
+  for (auto& thread : threads) thread.join();
+  CHECK_EQ(wrong.load(), 0);
+}
+
 // A vector index whose searches fail. Every other call goes to a real index.
 class FailingSearchIndex : public core::IVectorIndex {
  public:
@@ -818,9 +862,9 @@ TEST_CASE_FIXTURE(HybridSearchTest, "HybridSearchReturnsTheErrorOfASegment") {
   flat.metric_type = core::MetricType::L2;
   auto inner = index_factory_->CreateIndex(flat);
   REQUIRE(inner.ok());
-  auto segment = segment_store_->GetSegment(segment_ids[0]);
+  auto segment = segment_store_->GetSegment(segment_ids[0]).value_or(nullptr);
   REQUIRE(segment != nullptr);
-  REQUIRE(segment->Seal(new FailingSearchIndex(std::move(*inner))).ok());
+  REQUIRE(segment->Seal(std::make_unique<FailingSearchIndex>(std::move(*inner))).ok());
 
   auto request = MakeRequest();
   SetProtoVector({1, 0, 0, 0}, request.mutable_query_vector());
@@ -897,8 +941,7 @@ TEST_CASE_FIXTURE(HybridSearchTest, "HybridSearchTextOnly") {
   }
 
   SUBCASE("text_field selects the metadata field to index") {
-    // There is no "title" field, so no document matches the text, and the
-    // text-only query gives no document a positive score.
+    // There is no "title" field, so no document matches the text.
     auto request = MakeRequest();
     request.set_text_field("title");
     request.set_text_query("hiking");
@@ -908,7 +951,7 @@ TEST_CASE_FIXTURE(HybridSearchTest, "HybridSearchTextOnly") {
     auto status = HybridSearch(request, &response);
     INFO(status.error_message());
     REQUIRE(status.ok());
-    for (const auto& r : response.results()) CHECK(r.distance() <= 0.0f);
+    CHECK_EQ(response.results_size(), 0);
   }
 }
 
@@ -944,6 +987,81 @@ TEST_CASE_FIXTURE(HybridSearchTest, "HybridSearchVectorOnly") {
   CHECK(search_response.results(0).distance() == doctest::Approx(0.0f));
   CHECK(search_response.results(1).distance() == doctest::Approx(std::sqrt(0.02f)).epsilon(1e-4));
   CHECK(search_response.results(2).distance() == doctest::Approx(std::sqrt(2.0f)).epsilon(1e-4));
+}
+
+// A collection of four shards has four segments. Vector `id` is (id, 0, 0, 0)
+// with the text "word<id>", and vectors 11 to 14 also have the word "rare".
+TEST_CASE_FIXTURE(HybridSearchTest, "A hybrid search ranks the vectors of all segments together") {
+  CreateCollection("sharded", 4, proto::CreateCollectionRequest::L2,
+                   proto::CreateCollectionRequest::FLAT, /*num_shards=*/4);
+  proto::InsertRequest insert;
+  insert.set_collection_name("sharded");
+  for (uint64_t id = 1; id <= 40; ++id) {
+    auto* vector = insert.add_vectors();
+    vector->set_id(id);
+    SetProtoVector({static_cast<float>(id), 0, 0, 0}, vector->mutable_vector());
+    SetStringField(vector->mutable_metadata(), "text",
+                   "word" + std::to_string(id) + (id > 10 && id < 15 ? " rare" : ""));
+    SetSparse({static_cast<uint32_t>(id % 2)}, {static_cast<float>(id)},
+              vector->mutable_sparse_vector());
+  }
+  proto::InsertResponse inserted;
+  REQUIRE(Insert(insert, &inserted).ok());
+
+  proto::HybridSearchRequest request;
+  request.set_collection_name("sharded");
+  request.set_return_metadata(true);
+  proto::HybridSearchResponse response;
+
+  SUBCASE("a vector-only search gives the results of a search") {
+    // Vectors 17, 21 and 25 are in the shard of 13.
+    SetProtoVector({13.2F, 0, 0, 0}, request.mutable_query_vector());
+    proto::SearchRequest search;
+    search.set_collection_name("sharded");
+    *search.mutable_query_vector() = request.query_vector();
+    for (const uint32_t top_k : {1U, 3U, 10U, 40U}) {
+      CAPTURE(top_k);
+      request.set_top_k(top_k);
+      search.set_top_k(top_k);
+      proto::SearchResponse nearest;
+      REQUIRE(Search(search, &nearest).ok());
+      REQUIRE(HybridSearch(request, &response).ok());
+      CHECK_EQ(Ids(response.results()), Ids(nearest.results()));
+      CheckScoresNonIncreasing(response.results());
+      response.Clear();
+    }
+  }
+
+  SUBCASE("a text-only search returns only matches") {
+    request.set_text_query("word13 rare");
+    request.set_top_k(10);
+    REQUIRE(HybridSearch(request, &response).ok());
+    const auto ids = Ids(response.results());
+    CHECK_EQ(std::set<uint64_t>(ids.begin(), ids.end()), std::set<uint64_t>{11, 12, 13, 14});
+    REQUIRE_FALSE(ids.empty());
+    CHECK_EQ(ids[0], 13);
+    for (const auto& result : response.results()) {
+      CHECK_GT(result.distance(), 0.0F);
+      CHECK_EQ(result.metadata().fields().at("text").string_value(),
+               "word" + std::to_string(result.id()) + " rare");
+    }
+  }
+
+  SUBCASE("a sparse-only search ranks by the dot product") {
+    SetSparse({1}, {1.0F}, request.mutable_sparse_query());
+    request.set_top_k(3);
+    REQUIRE(HybridSearch(request, &response).ok());
+    CHECK_EQ(Ids(response.results()), std::vector<uint64_t>{39, 37, 35});
+  }
+
+  SUBCASE("a query with weight 0 gives no result") {
+    SetProtoVector({1, 0, 0, 0}, request.mutable_query_vector());
+    request.set_vector_weight(0.0F);
+    request.set_text_query("word20");
+    request.set_top_k(10);
+    REQUIRE(HybridSearch(request, &response).ok());
+    CHECK_EQ(Ids(response.results()), std::vector<uint64_t>{20});
+  }
 }
 
 TEST_CASE_FIXTURE(HybridSearchTest, "HybridSearchWeightsDecideBetweenSignals") {
@@ -1635,7 +1753,7 @@ TEST_CASE_FIXTURE(SearchServiceTest, "EveryIndexTypeAndMetricCreatesInsertsAndSe
         segment_store_->GetCollectionSegments(core::MakeCollectionId(collection_id));
     REQUIRE_FALSE(segment_ids.empty());
     for (auto segment_id : segment_ids) {
-      const auto segment = segment_store_->GetSegment(segment_id);
+      const auto segment = segment_store_->GetSegment(segment_id).value_or(nullptr);
       REQUIRE(segment != nullptr);
       CHECK_EQ(segment->GetIndexType(), c.stored_index_type);
     }

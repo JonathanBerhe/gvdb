@@ -1,26 +1,32 @@
 // Copyright 2026 jonathanberhe
 // Licensed under the Apache License, Version 2.0
 //
-// The health check loop: draining, new and failed data nodes, and the
-// replication check.
+// The health check loop: failed nodes and the replication check. The other
+// checks are in drain.cpp, replication.cpp and leftover_segments.cpp.
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <mutex>
+#include <optional>
 #include <set>
+#include <shared_mutex>
 #include <thread>
+#include <utility>
 #include <vector>
 #include "cluster/coordinator/coordinator.h"
+#include "cluster/coordinator/registry.h"
 #include "common/logger.h"
 #include "common/metrics.h"
+#include "core/status.h"
 
 namespace gvdb::cluster {
 
 namespace {
 
-// The loop sleeps in steps of this length, so Shutdown() waits at most one
-// step instead of a whole interval.
-constexpr std::chrono::milliseconds kSleepStep{100};
+// A shard can stay without a primary for a long time. The log says so when the
+// node fails, and then about once a minute.
+constexpr uint64_t kPassesPerReport = 12;
 
 }  // namespace
 
@@ -37,27 +43,9 @@ void Coordinator::StopHealthCheckLoop() {
 }
 
 void Coordinator::HealthCheckLoop() {
-  bool recovered = false;
-  bool was_leader = true;  // Start() seeded the known data nodes.
-
   while (running_.load(std::memory_order_acquire)) {
     // Only the Raft leader acts. A follower waits for the next interval.
-    if (!IsLeader()) {
-      was_leader = false;
-    } else {
-      if (!was_leader) {
-        // Nodes that joined while this coordinator followed are not new to
-        // the cluster, so they must not start a rebalance.
-        SeedKnownDataNodes();
-        was_leader = true;
-      }
-      if (!recovered) {
-        // Recover any shards left in MIGRATING state from a prior crash.
-        RecoverMigratingShards();
-        recovered = true;
-      }
-      RunHealthCheckCycle();
-    }
+    if (CheckLeader().ok()) RunHealthCheckCycle();
 
     for (auto slept = std::chrono::milliseconds{0};
          slept < health_check_interval_ && running_.load(std::memory_order_acquire);
@@ -68,382 +56,250 @@ void Coordinator::HealthCheckLoop() {
 }
 
 void Coordinator::RunHealthCheckCycle() {
+  ShareNodeAddresses();
+
   // Check draining nodes BEFORE failure detection: a cleanly draining node
-  // that finishes migration will be unregistered here; if we ran failure
+  // that finishes migration has no shards any more; if we ran failure
   // detection first, a draining node whose heartbeat had just timed out
   // would be handled as a failure instead (less graceful).
   DetectDrainingNodes();
   DetectFailedNodes();
-  // Fire auto-rebalance if any new data node has joined since last cycle.
-  // Ordered after drain/failure so we don't rebalance
-  // onto nodes that are actively leaving.
-  DetectNewDataNodes();
   CheckReplication();
 
-  health_check_cycle_count_++;
-  if (health_check_cycle_count_ % kRepairIntervalCycles == 0 || next_repair_) {
-    CheckConsistency();
-  }
-}
-
-void Coordinator::DetectDrainingNodes() {
-  // Ask the registry for nodes that are actively draining (status = DRAINING
-  // AND heartbeat still fresh). Stale draining nodes are intentionally
-  // excluded: they will be handled as hard failures by DetectFailedNodes
-  // below. This also avoids wasted iteration over the long tail of never-
-  // pruned dead nodes that accumulate in NodeRegistry.
-  auto draining = node_registry_->GetDrainingNodes();
-  for (const auto& reg : draining) {
-    HandleDrainingNode(core::MakeNodeId(reg.info.node_id()));
-  }
-}
-
-std::set<core::NodeId> Coordinator::KnownDataNodesForTesting() const {
-  std::scoped_lock lock(known_nodes_mutex_);
-  return known_data_nodes_;
-}
-
-std::optional<Coordinator::LastAutoRebalance> Coordinator::GetLastAutoRebalance() const {
-  std::scoped_lock lock(rebalance_worker_mutex_);
-  return last_auto_rebalance_;
-}
-
-bool Coordinator::WaitForAutoRebalanceIdleForTesting(std::chrono::milliseconds timeout) {
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (!rebalance_in_flight_.load(std::memory_order_acquire)) return true;
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  return !rebalance_in_flight_.load(std::memory_order_acquire);
-}
-
-void Coordinator::DetectNewDataNodes() {
-  // Lock ordering: NodeRegistry's own shared_mutex is acquired inside this
-  // call and released before we take known_nodes_mutex_ below. Never hold
-  // known_nodes_mutex_ while calling back into NodeRegistry.
-  auto data_nodes =
-      node_registry_->GetHealthyNodesByType(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
-
-  std::vector<core::NodeId> newly_seen;
-  bool within_debounce = false;
-  {
-    std::scoped_lock lock(known_nodes_mutex_);
-    for (const auto& n : data_nodes) {
-      if (n.IsDraining()) continue;  // don't count departing nodes
-      auto id = core::MakeNodeId(n.info.node_id());
-      auto [it, inserted] = known_data_nodes_.insert(id);
-      if (inserted) newly_seen.push_back(id);
-    }
-
-    if (newly_seen.empty()) return;
-
-    // In single-node / in-process test mode there is no coordinator client
-    // to actually execute the rebalance. Tracking is done above so the
-    // baseline is correct if a client_factory_ is later wired in.
-    if (!client_factory_) return;
-
-    // Debounce: in a rolling restart scenario, several pods come up in
-    // quick succession. Only fire the rebalance once per debounce window
-    // regardless of how many nodes newly joined. The timestamp is read and
-    // written under the same mutex as known_data_nodes_.
-    const auto now = std::chrono::steady_clock::now();
-    if (last_auto_rebalance_at_ != std::chrono::steady_clock::time_point{} &&
-        now - last_auto_rebalance_at_ < auto_rebalance_config_.debounce) {
-      within_debounce = true;
-    } else {
-      last_auto_rebalance_at_ = now;
-    }
-  }
-
-  std::string ids_str;
-  for (size_t i = 0; i < newly_seen.size(); ++i) {
-    if (i > 0) ids_str += ",";
-    ids_str += std::to_string(core::ToUInt32(newly_seen[i]));
-  }
-
-  if (within_debounce) {
-    common::Logger::Instance().Info(
-        "Auto-rebalance: new data node(s) [{}] seen; skipping rebalance "
-        "(within debounce window)",
-        ids_str);
-    common::MetricsRegistry::Instance().IncAutoRebalanceDebounced();
-    return;
-  }
-
-  // Overlap guard: one rebalance thread at a time. If a worker is still
-  // running from a previous trigger, drop this one rather than spawn a
-  // concurrent rebalance that would double-count moves and log noise.
-  bool expected = false;
-  if (!rebalance_in_flight_.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-    common::Logger::Instance().Info(
-        "Auto-rebalance: previous worker still in flight; skipping "
-        "trigger for new node(s) [{}]",
-        ids_str);
-    common::MetricsRegistry::Instance().IncAutoRebalanceDebounced();
-    return;
-  }
-
-  common::Logger::Instance().Info(
-      "Auto-rebalance: new data node(s) [{}] joined; scheduling "
-      "ExecuteRebalancePlan",
-      ids_str);
-  common::MetricsRegistry::Instance().IncAutoRebalanceTriggered();
-
-  // Join any previous finished worker so we don't leak the thread handle.
-  // Then start a new one.
-  {
-    std::scoped_lock lock(rebalance_worker_mutex_);
-    if (rebalance_worker_ && rebalance_worker_->joinable()) {
-      rebalance_worker_->join();
-    }
-    rebalance_worker_ = std::make_unique<std::thread>([this]() {
-      auto result = ExecuteRebalancePlan(core::CollectionId(0));
-      LastAutoRebalance snapshot;
-      snapshot.completed_at = std::chrono::steady_clock::now();
-      // Capture wall time at completion so downstream readers (the
-      // operator's GVDBCluster.status.lastRebalance) don't have to
-      // reconstruct it from a monotonic clock: a conversion that breaks
-      // under NTP steps and silently drops data across process restarts.
-      snapshot.completed_unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                       std::chrono::system_clock::now().time_since_epoch())
-                                       .count();
-      if (result.ok()) {
-        snapshot.status = absl::OkStatus();
-        snapshot.moves = *result;
-        if (*result == 0) {
-          common::Logger::Instance().Debug(
-              "Auto-rebalance completed: 0 shards moved (already balanced)");
-        } else {
-          common::Logger::Instance().Info("Auto-rebalance completed: {} shards moved", *result);
-          common::MetricsRegistry::Instance().AddAutoRebalanceMovesCompleted(*result);
-        }
-      } else {
-        snapshot.status = result.status();
-        common::Logger::Instance().Warn("Auto-rebalance failed: {}", result.status().message());
-        common::MetricsRegistry::Instance().IncAutoRebalanceFailures();
-      }
-      {
-        std::scoped_lock inner(rebalance_worker_mutex_);
-        last_auto_rebalance_ = snapshot;
-      }
-      rebalance_in_flight_.store(false, std::memory_order_release);
-    });
-  }
-}
-
-void Coordinator::HandleDrainingNode(core::NodeId draining_node_id) {
-  auto shards = shard_manager_->GetShardsForNode(draining_node_id);
-  if (shards.empty()) {
-    // No shards left on this node: either already drained or the node
-    // never held any. Unregister once from ShardManager (idempotent, we
-    // tolerate the NotFound on subsequent cycles).
-    (void)shard_manager_->UnregisterNode(draining_node_id, /*graceful=*/true);
-    {
-      // Same pruning as the post-migration path: let a future rejoin
-      // be detected as a scale-up event.
-      std::scoped_lock lock(known_nodes_mutex_);
-      known_data_nodes_.erase(draining_node_id);
-    }
-    return;
-  }
-
-  for (const auto& shard_info : shards) {
-    auto primary_result = shard_manager_->GetPrimaryNode(shard_info.shard_id);
-    if (!primary_result.ok()) continue;
-    auto replicas_result = shard_manager_->GetReplicaNodes(shard_info.shard_id);
-    std::vector<core::NodeId> replicas;
-    if (replicas_result.ok()) replicas = *replicas_result;
-
-    if (*primary_result == draining_node_id) {
-      // Case 1: draining node is PRIMARY. Prefer promoting an existing
-      // routable replica (fast, no data movement).
-      core::NodeId new_primary = core::kInvalidNodeId;
-      for (const auto& r : replicas) {
-        if (r == draining_node_id) continue;
-        if (node_registry_->IsNodeRoutable(core::ToUInt32(r))) {
-          new_primary = r;
-          break;
-        }
-      }
-
-      if (new_primary == core::kInvalidNodeId) {
-        // No routable replica to promote. Leave this shard for the next
-        // cycle: either another node becomes routable or the draining
-        // node's heartbeat eventually times out and HandleFailedNode
-        // takes over with its own replica-promotion logic. Proactive
-        // segment replication to a fresh node is not done here: it needs
-        // the collection context to compute ShardSegmentId and bounded
-        // concurrency.
-        common::Logger::Instance().Warn(
-            "Drain: no routable replica for shard {} on draining node {}; "
-            "will retry next cycle",
-            core::ToUInt16(shard_info.shard_id), core::ToUInt32(draining_node_id));
-        continue;
-      }
-
-      // Primary swap goes through TransferPrimary so the draining node
-      // stops accepting writes the moment we commit, instead of writing
-      // to a node we've decided is going away.
-      auto status = TransferPrimary(shard_info.shard_id, draining_node_id, new_primary);
-      if (status.ok()) {
-        common::Logger::Instance().Info(
-            "Drain: promoted replica {} to primary for shard {} "
-            "(was on draining node {})",
-            core::ToUInt32(new_primary), core::ToUInt16(shard_info.shard_id),
-            core::ToUInt32(draining_node_id));
-      } else {
-        common::Logger::Instance().Warn(
-            "Drain: TransferPrimary failed for shard {} ({}); will retry next cycle",
-            core::ToUInt16(shard_info.shard_id), status.message());
-      }
-    } else {
-      // Case 2: draining node is a REPLICA. Primary still serves this
-      // shard, so we can drop the replica immediately.
-      auto status = shard_manager_->RemoveReplica(shard_info.shard_id, draining_node_id);
-      if (status.ok()) {
-        common::Logger::Instance().Info("Drain: removed draining node {} as replica of shard {}",
-                                        core::ToUInt32(draining_node_id),
-                                        core::ToUInt16(shard_info.shard_id));
-      }
-    }
-  }
-
-  // If all shards migrated, finalize by unregistering.
-  auto remaining = shard_manager_->GetShardsForNode(draining_node_id);
-  if (remaining.empty()) {
-    (void)shard_manager_->UnregisterNode(draining_node_id, /*graceful=*/true);
-    {
-      // Forget this node so a future rejoin (same id) is treated as a
-      // genuine scale-up event and auto-rebalance fires again.
-      std::scoped_lock lock(known_nodes_mutex_);
-      known_data_nodes_.erase(draining_node_id);
-    }
-    common::Logger::Instance().Info("Drain: node {} fully drained, unregistered from shard manager",
-                                    core::ToUInt32(draining_node_id));
-  }
+  const bool repair = ++health_check_cycle_count_ % kRepairIntervalCycles == 0;
+  if (repair || next_repair_) CheckConsistency();
+  if (repair) DeleteLeftoverSegments();
 }
 
 void Coordinator::CheckReplication() {
   if (!client_factory_) return;
-  bool assignments_changed = false;
-
-  for (const auto& shard : ReplicatedShards()) {
-    auto primary_result = shard_manager_->GetPrimaryNode(shard.shard_id);
-    if (!primary_result.ok() || *primary_result == core::kInvalidNodeId) continue;
-    const core::NodeId primary = *primary_result;
-    const auto replicas =
-        shard_manager_->GetReplicaNodes(shard.shard_id).value_or(std::vector<core::NodeId>{});
-    // The primary counts too.
-    if (replicas.size() + 1 >= shard.replication_factor) continue;
-
-    // Under-replicated: find a healthy node that does not have the shard.
-    const auto nodes = GetHealthyNodes(meta::NodeType::DATA_NODE);
-    const auto node = std::ranges::find_if(nodes, [&](const meta::NodeInfo& info) {
-      return info.node_id != primary && !std::ranges::contains(replicas, info.node_id);
-    });
-    if (node == nodes.end()) continue;
-
-    // One new replica for each shard in one check.
-    const auto copied = CopyShard(shard.collection_id, shard.shard_index, primary, node->node_id);
-    if (!copied.ok()) {
-      common::Logger::Instance().Error("Cannot copy shard {} of collection {} to node {}: {}",
-                                       shard.shard_index, core::ToUInt32(shard.collection_id),
-                                       core::ToUInt32(node->node_id), copied.status().message());
-      continue;
-    }
-    (void)shard_manager_->AddReplica(shard.shard_id, node->node_id);
-    assignments_changed = true;
-    common::Logger::Instance().Info("Auto-replicated shard {} of collection {} to node {}",
-                                    shard.shard_index, core::ToUInt32(shard.collection_id),
-                                    core::ToUInt32(node->node_id));
+  std::vector<std::pair<core::ShardId, size_t>> shards;
+  {
+    const std::shared_lock lock(collection_mutex_);
+    shards.assign_range(CopiesOfShards(collections_));
   }
-  if (assignments_changed) PersistRegistry();
+  if (last_replicated_) {
+    const auto next = std::ranges::upper_bound(shards, *last_replicated_, {},
+                                               &std::pair<core::ShardId, size_t>::first);
+    std::ranges::rotate(shards, next);
+  }
+
+  // The copies must not keep the other checks waiting. The next pass goes on.
+  const auto end = std::chrono::steady_clock::now() + repair_time_;
+  for (const auto& [shard_id, copies] : shards) {
+    if (!AddMissingReplica(shard_id, copies)) continue;
+    last_replicated_ = shard_id;
+    if (std::chrono::steady_clock::now() >= end) return;
+  }
+}
+
+bool Coordinator::AddMissingReplica(core::ShardId shard_id, size_t copies) {
+  const auto primary = shard_manager_->GetPrimaryNode(shard_id);
+  if (!primary.ok() || *primary == core::kInvalidNodeId) return false;
+  // Without its primary, the shard has no source for a copy.
+  if (!node_registry_->IsNodeHealthy(core::ToUInt32(*primary))) return false;
+  const auto replicas =
+      shard_manager_->GetReplicaNodes(shard_id).value_or(std::vector<core::NodeId>{});
+  // The primary counts too.
+  if (replicas.size() + 1 >= copies) return false;
+
+  // The node with the fewest shards. The rebalance also looks at their size.
+  auto nodes = RoutableDataNodes();
+  std::erase_if(nodes, [&](core::NodeId node) {
+    return node == *primary || std::ranges::contains(replicas, node);
+  });
+  if (nodes.empty()) return false;
+  const core::NodeId node = std::ranges::min(nodes, {}, [&](core::NodeId id) {
+    return std::pair(shard_manager_->GetShardsForNode(id).size(), id);
+  });
+  // The shard moves to another node. The next check looks at it again.
+  const std::unique_lock copy_lock(CopyMutex(shard_id), std::try_to_lock);
+  if (!copy_lock) return false;
+
+  const auto status =
+      CopyThenChange(shard_id, *primary, node, std::nullopt,
+                     [&](ShardManager& shard_map) { return shard_map.AddReplica(shard_id, node); });
+  if (status.ok()) {
+    common::Logger::Instance().Info("Node {} is a new replica of shard {}", core::ToUInt32(node),
+                                    core::ToUInt16(shard_id));
+  } else {
+    common::Logger::Instance().Error("Node {} is no replica of shard {}: {}", core::ToUInt32(node),
+                                     core::ToUInt16(shard_id), status.message());
+  }
+  return true;
 }
 
 void Coordinator::DetectFailedNodes() {
-  auto failed_ids = node_registry_->DetectFailedNodes();
-
-  for (uint32_t node_id : failed_ids) {
-    // The registry reports a node on every pass while it stays down. Handle
-    // it on the first pass only: later passes find nothing more to move.
-    RegisteredNode node;
-    if (!node_registry_->GetNode(node_id, &node) || node.missed_heartbeats != 1) continue;
-    common::Logger::Instance().Warn("Node {} failed (heartbeat timeout)", node_id);
-    HandleFailedNode(core::MakeNodeId(node_id));
+  for (const auto& node : node_registry_->DetectFailedNodes()) {
+    // The registry reports a node on every pass while it stays down. A
+    // failover can fail, or wait for a replica. So each pass tries again as
+    // long as the shard map names the node.
+    const auto id = core::MakeNodeId(node.node_id);
+    const bool has_shards = !shard_manager_->GetShardsForNode(id).empty();
+    if (node.drained && !has_shards) {
+      // It stopped on purpose and nobody misses it. When it starts again, its
+      // first heartbeat brings it back.
+      node_registry_->RemoveNode(node.node_id);
+      continue;
+    }
+    if (node.passes == 1 || has_shards) {
+      HandleFailedNode(id, node.passes % kPassesPerReport == 1);
+    }
   }
 }
 
-void Coordinator::HandleFailedNode(core::NodeId failed_node_id) {
-  // Get all shards assigned to the failed node
-  auto shards = shard_manager_->GetShardsForNode(failed_node_id);
+std::optional<Coordinator::Failover> Coordinator::PlanFailover(
+    const ShardInfo& shard, std::map<core::NodeId, std::optional<NodeSegments>>& nodes) {
+  auto replicas = shard.replica_nodes;
+  std::erase_if(replicas, [&](core::NodeId node) {
+    return !node_registry_->IsNodeHealthy(core::ToUInt32(node));
+  });
+  if (replicas.empty()) return std::nullopt;
+  Failover failover{.shard_id = shard.shard_id, .last_version = 0};
 
-  for (const auto& shard_info : shards) {
-    auto primary_result = shard_manager_->GetPrimaryNode(shard_info.shard_id);
-    if (!primary_result.ok()) continue;
+  std::map<core::CollectionId, uint32_t> collections;
+  {
+    const std::shared_lock lock(collection_mutex_);
+    collections = CollectionsOnShardLocked(shard.shard_id);
+  }
+  const auto in_shard = [&](const proto::internal::SegmentInfo& segment) {
+    const auto collection = collections.find(core::MakeCollectionId(segment.collection_id()));
+    return collection != collections.end() && collection->second == segment.shard_id();
+  };
 
-    if (*primary_result == failed_node_id) {
-      // This node was primary: try to promote a replica
-      auto replicas_result = shard_manager_->GetReplicaNodes(shard_info.shard_id);
-      if (!replicas_result.ok()) continue;
-      const auto& replicas = *replicas_result;
-
-      core::NodeId new_primary = core::kInvalidNodeId;
-      for (const auto& replica : replicas) {
-        if (replica != failed_node_id) {
-          // Check if replica is healthy
-          RegisteredNode node;
-          if (node_registry_->GetNode(core::ToUInt32(replica), &node) &&
-              node.info.status() == proto::internal::NodeStatus::NODE_STATUS_READY) {
-            new_primary = replica;
-            break;
-          }
-        }
+  // A repair that fails or that has no time left leaves an old copy on one
+  // replica only.
+  struct Latest {
+    uint64_t version = 0;
+    std::vector<core::NodeId> nodes{};
+  };
+  std::map<uint64_t, Latest> segments;
+  for (const auto node : replicas) {
+    if (!nodes.contains(node)) {
+      auto listed = SegmentsOnNode(node);
+      if (!listed.ok()) {
+        common::Logger::Instance().Warn("Cannot compare the data of replica {}: {}",
+                                        core::ToUInt32(node), listed.status().message());
       }
-
-      if (new_primary != core::kInvalidNodeId) {
-        // Failed-node promotion: pass kInvalidNodeId for old_node so
-        // TransferPrimary skips PausePrimary on the dead node (calling
-        // it would block forever on UNAVAILABLE) and just bumps the
-        // term on the new primary before committing.
-        auto status = TransferPrimary(shard_info.shard_id, core::kInvalidNodeId, new_primary);
-        if (status.ok()) {
-          common::Logger::Instance().Info(
-              "Promoted node {} to primary for shard {} (was on failed node {})",
-              core::ToUInt32(new_primary), core::ToUInt16(shard_info.shard_id),
-              core::ToUInt32(failed_node_id));
-        } else {
-          common::Logger::Instance().Warn(
-              "Failed-node promotion: TransferPrimary failed for shard {} ({}); "
-              "will retry next health-check cycle",
-              core::ToUInt16(shard_info.shard_id), status.message());
-        }
-      } else {
-        common::Logger::Instance().Error(
-            "No healthy replica available for shard {} (primary node {} failed)",
-            core::ToUInt16(shard_info.shard_id), core::ToUInt32(failed_node_id));
+      nodes[node] = listed.ok() ? std::optional(*std::move(listed)) : std::nullopt;
+    }
+    const auto& of_node = nodes[node];
+    if (!of_node) {
+      failover.last_version.reset();
+      continue;
+    }
+    for (const auto& [segment_id, segment] : *of_node) {
+      if (!in_shard(segment)) continue;
+      if (failover.last_version) {
+        failover.last_version = std::max(*failover.last_version, segment.version());
       }
+      auto& latest = segments[segment_id];
+      if (segment.version() > latest.version) latest = {.version = segment.version()};
+      if (segment.version() == latest.version) latest.nodes.push_back(node);
+    }
+  }
+  const auto up_to_date = [](const Latest& latest, core::NodeId node) {
+    return std::ranges::contains(latest.nodes, node);
+  };
+  failover.new_primary = std::ranges::max(replicas, {}, [&](core::NodeId node) {
+    const auto count = std::ranges::count_if(
+        segments, [&](const auto& segment) { return up_to_date(segment.second, node); });
+    // A shard on a node that drains must move again.
+    return std::pair(count, node_registry_->IsNodeRoutable(core::ToUInt32(node)));
+  });
+  const auto& of_primary = nodes[failover.new_primary];
+  for (const auto& [segment_id, latest] : segments) {
+    if (up_to_date(latest, failover.new_primary)) continue;
+    auto& newer = failover.newer_segments[segment_id];
+    newer.source = latest.nodes.front();
+    if (!of_primary) continue;
+    const auto old = of_primary->find(segment_id);
+    if (old != of_primary->end()) newer.known_version = KnownVersion(old->second);
+  }
+  return failover;
+}
+
+void Coordinator::CopyNewerSegments(const Failover& failover,
+                                    std::chrono::system_clock::time_point end) {
+  if (failover.newer_segments.empty()) return;
+  // Another copy of the shard can take long, and the shard needs a primary.
+  const std::unique_lock copy_lock(CopyMutex(failover.shard_id), std::try_to_lock);
+  for (const auto& [segment_id, newer] : failover.newer_segments) {
+    const auto status = copy_lock
+                            ? ReplicateSegmentData(core::MakeSegmentId(segment_id), newer.source,
+                                                   failover.new_primary, end, newer.known_version)
+                            : absl::AbortedError("another copy of the shard runs");
+    if (!status.ok()) {
+      common::Logger::Instance().Warn(
+          "Node {} becomes the primary of shard {} without the newest data of segment {}, which "
+          "node {} has: {}",
+          core::ToUInt32(failover.new_primary), core::ToUInt16(failover.shard_id), segment_id,
+          core::ToUInt32(newer.source), status.message());
+    }
+  }
+}
+
+void Coordinator::HandleFailedNode(core::NodeId failed_node_id, bool report) {
+  size_t shards_without_primary = 0;
+  std::vector<core::ShardId> lost_replicas;
+  std::vector<Failover> failovers;
+  std::map<core::NodeId, std::optional<NodeSegments>> replica_segments;
+  for (const auto& shard : shard_manager_->GetShardsForNode(failed_node_id)) {
+    if (shard.primary_node != failed_node_id) {
+      // The primary makes a new replica on another node (CheckReplication). If
+      // the primary is down too, this node can have the only other copy, and
+      // it becomes the primary when it comes back first.
+      if (node_registry_->IsNodeHealthy(core::ToUInt32(shard.primary_node))) {
+        lost_replicas.push_back(shard.shard_id);
+      }
+      continue;
+    }
+
+    if (auto failover = PlanFailover(shard, replica_segments)) {
+      failovers.push_back(*std::move(failover));
+    } else {
+      ++shards_without_primary;
     }
   }
 
-  // Remove failed node from shard manager. NOT_FOUND means that the shard
-  // manager did not know the node, so there is nothing to remove.
-  if (auto status = shard_manager_->UnregisterNode(failed_node_id, false);
-      absl::IsNotFound(status)) {
-    common::Logger::Instance().Debug("Failed node {} was not in the shard manager",
-                                     core::ToUInt32(failed_node_id));
-  } else if (!status.ok()) {
-    common::Logger::Instance().Warn("Could not remove failed node {} from the shard manager: {}",
-                                    core::ToUInt32(failed_node_id), status.message());
+  // The shards that need no copy do not wait for the others.
+  std::ranges::stable_sort(failovers, {},
+                           [](const Failover& failover) { return failover.newer_segments.size(); });
+  const auto end = std::chrono::system_clock::now() + kPausedCopyTime;
+  for (const auto& failover : failovers) {
+    CopyNewerSegments(failover, end);
+    const auto status =
+        ReplacePrimary(failover.shard_id, failover.new_primary, failover.last_version);
+    if (status.ok()) {
+      common::Logger::Instance().Info(
+          "Promoted node {} to primary for shard {} (was on failed node {})",
+          core::ToUInt32(failover.new_primary), core::ToUInt16(failover.shard_id),
+          core::ToUInt32(failed_node_id));
+    } else {
+      common::Logger::Instance().Warn(
+          "Failed-node promotion: shard {} gets no new primary ({}); "
+          "will retry next health-check cycle",
+          core::ToUInt16(failover.shard_id), status.message());
+    }
   }
-  {
-    // Same pruning as the drain path: allow a future rejoin to be detected
-    // as a scale-up event.
-    std::scoped_lock lock(known_nodes_mutex_);
-    known_data_nodes_.erase(failed_node_id);
+  if (shards_without_primary > 0 && report) {
+    common::Logger::Instance().Error(
+        "Node {} failed, and no healthy node has a replica for {} of its shards. They take no "
+        "writes",
+        core::ToUInt32(failed_node_id), shards_without_primary);
   }
-  common::Logger::Instance().Info("Removed failed node {} from shard manager",
-                                  core::ToUInt32(failed_node_id));
-  PersistRegistry();
+
+  if (lost_replicas.empty()) return;
+  const auto removed = ChangeShards([&](ShardManager& shard_map) {
+    for (const auto shard_id : lost_replicas) {
+      RETURN_IF_ERROR(shard_map.RemoveReplica(shard_id, failed_node_id));
+    }
+    return absl::OkStatus();
+  });
+  if (!removed.ok()) {
+    common::Logger::Instance().Warn("Node {} failed and stays in the shard map: {}",
+                                    core::ToUInt32(failed_node_id), removed.message());
+  }
 }
 
 }  // namespace gvdb::cluster

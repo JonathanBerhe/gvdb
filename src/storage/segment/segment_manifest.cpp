@@ -33,6 +33,7 @@ std::string EntryToJson(const ManifestEntry& e) {
      << ",\"shard_index\":" << e.shard_index << ",\"dimension\":" << e.dimension
      << ",\"metric\":" << e.metric << ",\"index_type\":" << e.index_type
      << ",\"vector_count\":" << e.vector_count << ",\"version\":" << e.version
+     << ",\"first_version\":" << e.first_version << ",\"base_version\":" << e.base_version
      << ",\"size_bytes\":" << e.size_bytes << ",\"uploaded_at\":\"" << EscapeJson(e.uploaded_at)
      << "\""
      << "}";
@@ -41,13 +42,16 @@ std::string EntryToJson(const ManifestEntry& e) {
 
 absl::StatusOr<ManifestEntry> ParseEntry(const std::string& json) {
   ManifestEntry e;
-  if (!ParseUint32(json, "segment_id", e.segment_id) ||
+  if (!ParseUint64(json, "segment_id", e.segment_id) ||
       !ParseUint32(json, "collection_id", e.collection_id) ||
       !ParseUint32(json, "shard_index", e.shard_index) ||
       !ParseInt32(json, "dimension", e.dimension) || !ParseInt32(json, "metric", e.metric) ||
       !ParseInt32(json, "index_type", e.index_type) ||
       !ParseUint64(json, "vector_count", e.vector_count) ||
-      !ParseUint64(json, "version", e.version) || !ParseUint64(json, "size_bytes", e.size_bytes)) {
+      !ParseUint64(json, "version", e.version) ||
+      !ParseUint64(json, "first_version", e.first_version) ||
+      !ParseUint64(json, "base_version", e.base_version) ||
+      !ParseUint64(json, "size_bytes", e.size_bytes)) {
     return absl::InvalidArgumentError("Failed to parse manifest entry");
   }
   ParseString(json, "uploaded_at", e.uploaded_at);  // optional
@@ -141,7 +145,7 @@ std::string SegmentManifest::AddEntry(const std::string& existing_json,
   return Serialize(entries);
 }
 
-std::string SegmentManifest::RemoveEntry(const std::string& existing_json, uint32_t segment_id) {
+std::string SegmentManifest::RemoveEntry(const std::string& existing_json, uint64_t segment_id) {
   auto result = Deserialize(existing_json);
   if (!result.ok()) return existing_json;
 

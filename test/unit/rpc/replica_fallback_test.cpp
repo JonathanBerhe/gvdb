@@ -153,6 +153,44 @@ TEST_CASE("CallWithReplicaFallback returns FAILED_PRECONDITION on empty options"
   CHECK(seq.dialed.empty());
 }
 
+// The time that each try gets when every candidate fails at once.
+std::vector<std::chrono::duration<double>> TryTimes(int candidates,
+                                                    std::chrono::milliseconds budget) {
+  RepeatedPtrField<RouteQueryNodeOption> options;
+  for (int i = 0; i < candidates; ++i) options.Add()->set_is_primary(i == 0);
+  std::vector<std::chrono::duration<double>> times;
+  CallWithReplicaFallback(
+      options, budget, "test_op", [&](grpc::ClientContext* context, const std::string&) {
+        times.emplace_back(context->deadline() - std::chrono::system_clock::now());
+        return grpc::Status(grpc::StatusCode::UNAVAILABLE, "down");
+      });
+  return times;
+}
+
+TEST_CASE("CallWithReplicaFallback limits a try only while another candidate waits") {
+  using std::chrono::seconds;
+  const auto check = [](std::chrono::duration<double> time, double expected) {
+    CHECK_LE(time.count(), expected);
+    CHECK_GT(time.count(), expected - 0.5);
+  };
+  // No other node can answer, so a slow read gets the whole budget.
+  const auto single = TryTimes(1, seconds(10));
+  REQUIRE_EQ(single.size(), 1);
+  check(single[0], 10);
+
+  const auto three = TryTimes(3, seconds(10));
+  REQUIRE_EQ(three.size(), 3);
+  check(three[0], 2);
+  check(three[1], 2);
+  check(three[2], 10);
+
+  // The candidates share a small budget.
+  const auto small = TryTimes(4, seconds(4));
+  REQUIRE_EQ(small.size(), 4);
+  check(small[0], 1);
+  check(small[3], 4);
+}
+
 TEST_CASE("IsTransientReplicaError flags only routing-relevant codes") {
   CHECK(IsTransientReplicaError(grpc::StatusCode::UNAVAILABLE));
   CHECK(IsTransientReplicaError(grpc::StatusCode::DEADLINE_EXCEEDED));

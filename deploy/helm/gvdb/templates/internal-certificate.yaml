@@ -72,8 +72,8 @@ spec:
     - key encipherment
     - server auth
     - client auth
-  # A process connects to a coordinator or a data node by the DNS name of
-  # its pod, and to the query nodes by the name of their Service.
+  # A process connects to a data node by the DNS name of its pod, to the query
+  # nodes by the name of their Service, and to the coordinators by both.
   dnsNames:
     {{- range $services }}
     - {{ . }}

@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <iosfwd>
 #include <memory>
 #include <span>
 #include <string>
@@ -35,7 +36,7 @@ enum class SegmentChangeKind : uint8_t {
   kSetMetadata = 4,
 };
 
-// One change of a growing segment. It refers to the data of the caller.
+// One change of a segment. It refers to the data of the caller.
 struct SegmentChange {
   SegmentChangeKind kind;
   std::span<const core::VectorId> ids;
@@ -50,6 +51,27 @@ struct SegmentChange {
   uint64_t version = 0;
 };
 
+// A change with its own data.
+struct OwnedSegmentChange {
+  SegmentChangeKind kind = SegmentChangeKind::kAdd;
+  uint64_t version = 0;
+  std::vector<core::VectorId> ids;
+  std::vector<core::Vector> vectors;
+  std::vector<core::Metadata> metadata;
+  SparseVectorMap sparse;
+  ExpiryMap expiry;
+
+  // The result refers to this object.
+  [[nodiscard]] SegmentChange View() const;
+};
+
+// Writes the bytes of a change to `out`. The bytes of several changes can
+// follow each other, in a record of a log or in a copy for another node.
+void EncodeChange(const SegmentChange& change, std::ostream& out);
+// Reads all changes in `bytes`. DataLoss when one of them is not valid.
+[[nodiscard]] absl::StatusOr<std::vector<OwnedSegmentChange>> DecodeChanges(
+    std::string bytes, core::Dimension dimension);
+
 // What a log says about its segment.
 struct SegmentLogHeader {
   core::SegmentId segment_id{};
@@ -60,6 +82,7 @@ struct SegmentLogHeader {
   core::IndexType index_type = core::IndexType::FLAT;
   // The version of the segment that the log starts with.
   uint64_t version = 0;
+  uint64_t first_version = 0;  // Segment::GetFirstVersion
 };
 
 // ============================================================================
@@ -71,7 +94,7 @@ struct SegmentLogHeader {
 //
 // The file starts with an 8-byte mark. Then it has records of the form
 // [length:8][crc32c:4][payload:length]. The first record is the header, each
-// other record is one change.
+// other record has the changes of one call of Append.
 //
 // When Append returns, the operating system has the record, so the end of the
 // process does not lose it. After Sync, the disk has it, so a power loss does
@@ -106,8 +129,9 @@ class SegmentLog {
   SegmentLog& operator=(SegmentLog&&) = delete;
   ~SegmentLog();
 
-  // Adds a change. If it fails, the log is the same as before.
-  [[nodiscard]] absl::Status Append(const SegmentChange& change);
+  // Adds changes in one record: after a crash, the log has all of them or none.
+  // If it fails, the log is the same as before.
+  [[nodiscard]] absl::Status Append(std::span<const SegmentChange> changes);
 
   // Puts all records on the disk. Does nothing when they are there already.
   [[nodiscard]] absl::Status Sync();
@@ -133,7 +157,7 @@ class SegmentLog {
 
   [[nodiscard]] absl::Status AppendRecord(const std::string& payload);
 
-  // Counts a change that ends at `size` for NeedsRewrite.
+  // Counts a change in a record that ends at `size` for NeedsRewrite.
   void CountChange(SegmentChangeKind kind, uint64_t size);
 
   std::string path_;

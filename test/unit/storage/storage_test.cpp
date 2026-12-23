@@ -8,9 +8,10 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
-#include <latch>
+#include <future>
 #include <memory>
 #include <numbers>
+#include <ranges>
 #include <set>
 #include <string>
 #include <thread>
@@ -22,15 +23,15 @@
 #include "core/type_names.h"
 #include "core/types.h"
 #include "core/vector.h"
-#include "index/bm25_index.h"
 #include "index/index_factory.h"
-#include "index/sparse_index.h"
 #include "index/turboquant/turboquant_index.h"
 #include "storage/segment/batch_splitter.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_manager.h"
+#include "support/failing_index_factory.h"
 #include "support/temp_dir.h"
 #include "support/vectors.h"
+#include "support/waiting_index.h"
 
 namespace {
 
@@ -46,7 +47,7 @@ std::unique_ptr<core::FilterNode> Filter(const std::string& expression) {
 
 // The ids of the ten nearest vectors in segment 1 of `store`.
 std::vector<core::VectorId> Search(storage::SegmentManager& store, const core::Vector& query) {
-  auto segment = store.GetSegment(core::MakeSegmentId(1));
+  auto segment = store.GetSegment(core::MakeSegmentId(1)).value_or(nullptr);
   REQUIRE_NE(segment, nullptr);
   auto result = segment->Search(query, 10);
   INFO(result.status().message());
@@ -67,22 +68,6 @@ void SetExpiry(storage::Segment& segment, core::VectorId id, int64_t expiry) {
                              {{core::ToUInt64(id), expiry}})
               .ok());
 }
-
-// An index whose build waits until the test lets it go on.
-class WaitingIndex : public index::turboquant::TurboQuantIndex {
- public:
-  using TurboQuantIndex::TurboQuantIndex;
-
-  absl::Status Build(const std::vector<core::Vector>& vectors,
-                     const std::vector<core::VectorId>& ids) override {
-    started.count_down();
-    go_on.wait();
-    return TurboQuantIndex::Build(vectors, ids);
-  }
-
-  std::latch started{1};
-  std::latch go_on{1};
-};
 
 // Test fixture for storage tests
 class StorageTest {
@@ -143,7 +128,7 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentSeal") {
   REQUIRE(index_result.ok());
 
   // Seal segment
-  auto seal_status = segment.Seal(index_result.value().release());
+  auto seal_status = segment.Seal(std::move(*index_result));
   INFO("Seal failed: " << seal_status.message());
   REQUIRE(seal_status.ok());
 
@@ -167,7 +152,7 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentSearch") {
 
   auto index_result = index_factory_->CreateIndex(config);
   REQUIRE(index_result.ok());
-  REQUIRE(segment.Seal(index_result.value().release()).ok());
+  REQUIRE(segment.Seal(std::move(*index_result)).ok());
 
   // Search
   auto query = CreateTestVector();
@@ -178,19 +163,59 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentSearch") {
   CHECK_LE(search_result.value().entries.size(), 10);
 }
 
-TEST_CASE_FIXTURE(StorageTest, "The vector count does not wait for an index build") {
+TEST_CASE_FIXTURE(StorageTest, "Readers do not wait for an index build") {
   storage::Segment segment(core::MakeSegmentId(1), collection_id_, dimension_, metric_);
-  REQUIRE(segment.AddVectors(CreateTestVectors(10), test::SequentialIds(10)).ok());
+  const auto vectors = CreateTestVectors(10);
+  const auto ids = CreateTestVectorIds(10);
+  REQUIRE(segment.AddVectors(vectors, ids).ok());
+  const auto finds_each_vector = [&] {
+    return std::ranges::all_of(std::views::iota(size_t{0}, vectors.size()), [&](size_t i) {
+      const auto found = segment.Search(vectors[i], 1);
+      return found.ok() && found->entries.size() == 1 && found->entries[0].id == ids[i];
+    });
+  };
 
-  auto owned = std::make_unique<WaitingIndex>(dimension_, metric_);
+  auto owned = std::make_unique<test::WaitingIndex>(dimension_, metric_);
   auto* index = owned.get();
-  std::thread seal([&] { CHECK(segment.Seal(owned.release()).ok()); });
+  std::thread seal([&] { CHECK(segment.Seal(std::move(owned)).ok()); });
   index->started.wait();
-  // With a lock here, the test hangs until its time limit.
+  // A reader that waits for the build hangs until the time limit of the test.
   CHECK_EQ(segment.GetVectorCount(), 10);
+  CHECK(finds_each_vector());
+  CHECK_FALSE(segment.HasIndex());
+  CHECK_EQ(segment.GetState(), core::SegmentState::SEALING);
+  // The build reads the vectors, so it takes no new ones.
+  CHECK_FALSE(segment.CanAcceptWrites());
+  CHECK(absl::IsFailedPrecondition(
+      segment.AddVectors(CreateTestVectors(1), CreateTestVectorIds(1, 11))));
+  const auto bytes = segment.SerializeToBytes();
+  REQUIRE(bytes.ok());
+  const auto copy = storage::Segment::DeserializeFromBytes(*bytes);
+  REQUIRE(copy.ok());
+  CHECK_EQ((*copy)->GetVectorCount(), 10);
+  CHECK_EQ((*copy)->GetState(), core::SegmentState::SEALED);
+  // After a failed build the segment needs its log again, and a flush deletes
+  // the log.
+  CHECK(absl::IsFailedPrecondition(segment.Flush(test_dir_)));
+
   index->go_on.count_down();
   seal.join();
+  CHECK_EQ(segment.GetState(), core::SegmentState::SEALED);
+  CHECK(segment.HasIndex());
   CHECK_EQ(segment.GetVectorCount(), 10);
+  CHECK(finds_each_vector());
+}
+
+TEST_CASE_FIXTURE(StorageTest, "A segment accepts writes again after a failed index build") {
+  storage::Segment segment(core::MakeSegmentId(1), collection_id_, dimension_, metric_);
+  REQUIRE(segment.AddVectors(CreateTestVectors(10), CreateTestVectorIds(10)).ok());
+  core::IndexConfig config;
+  config.dimension = dimension_;
+  config.metric_type = metric_;
+  test::FailingIndexFactory failing(/*create=*/true);
+  CHECK_FALSE(segment.Seal(failing.CreateIndex(config).value()).ok());
+  CHECK_EQ(segment.GetState(), core::SegmentState::GROWING);
+  CHECK(segment.AddVectors(CreateTestVectors(1), CreateTestVectorIds(1, 11)).ok());
 }
 
 TEST_CASE_FIXTURE(StorageTest, "SegmentCannotAddAfterSeal") {
@@ -209,7 +234,7 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentCannotAddAfterSeal") {
 
   auto index_result = index_factory_->CreateIndex(config);
   REQUIRE(index_result.ok());
-  REQUIRE(segment.Seal(index_result.value().release()).ok());
+  REQUIRE(segment.Seal(std::move(*index_result)).ok());
 
   // Try to add more vectors (should fail)
   auto more_vectors = CreateTestVectors(5);
@@ -242,7 +267,7 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentKeepsVectorsAfterSeal") {
 
   auto index_result = index_factory_->CreateIndex(config);
   REQUIRE(index_result.ok());
-  REQUIRE(segment.Seal(index_result.value().release()).ok());
+  REQUIRE(segment.Seal(std::move(*index_result)).ok());
 
   // CRITICAL TEST: Verify vectors are still readable after sealing
   // This proves Option 1 (in-memory) is active
@@ -387,7 +412,7 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentSearchWithFilterSealed") {
 
   auto index_result = index_factory_->CreateIndex(config);
   REQUIRE(index_result.ok());
-  REQUIRE(segment.Seal(index_result.value().release()).ok());
+  REQUIRE(segment.Seal(std::move(*index_result)).ok());
 
   // Search with filter after sealing
   auto query = CreateTestVector();
@@ -417,7 +442,7 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentSearchesRefuseAQueryOfAnotherDimension") 
     CHECK(absl::IsInvalidArgument(segment.SearchWithFilter(query, 2, *filter).status()));
     CHECK(absl::IsInvalidArgument(segment.SearchRange(query, 10.0F).status()));
     CHECK(absl::IsInvalidArgument(segment.SearchRangeWithFilter(query, 10.0F, *filter).status()));
-    CHECK(absl::IsInvalidArgument(segment.SearchHybrid(query, "a", 2).status()));
+    CHECK(absl::IsInvalidArgument(segment.SearchHybrid(&query, nullptr, nullptr, 2).status()));
   };
 
   SUBCASE("a growing segment") { check_every_search(); }
@@ -429,7 +454,7 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentSearchesRefuseAQueryOfAnotherDimension") 
     config.metric_type = core::MetricType::L2;
     auto index_result = index_factory_->CreateIndex(config);
     REQUIRE(index_result.ok());
-    REQUIRE(segment.Seal(index_result.value().release()).ok());
+    REQUIRE(segment.Seal(std::move(*index_result)).ok());
     check_every_search();
   }
 }
@@ -458,20 +483,20 @@ TEST_CASE_FIXTURE(StorageTest, "SealedSearchFindsTheFarMatchesOfASelectiveFilter
   config.metric_type = core::MetricType::L2;
   auto index_result = index_factory_->CreateIndex(config);
   REQUIRE(index_result.ok());
-  REQUIRE(segment.Seal(index_result.value().release()).ok());
+  REQUIRE(segment.Seal(std::move(*index_result)).ok());
 
   const core::Vector query(std::vector<float>{0.0F, 0.0F, 0.0F, 0.0F});
-  const auto ids_of = [](const core::SearchResult& result) {
+  const auto ids_of = [](const std::vector<core::SearchResultEntry>& entries) {
     std::vector<uint64_t> out;
-    out.reserve(result.entries.size());
-    for (const auto& e : result.entries) out.push_back(core::ToUInt64(e.id));
+    out.reserve(entries.size());
+    for (const auto& e : entries) out.push_back(core::ToUInt64(e.id));
     return out;
   };
 
   SUBCASE("a filter that only far vectors pass") {
     auto result = segment.SearchWithFilter(query, 5, *Filter("rare = 'yes'"));
     REQUIRE(result.ok());
-    CHECK_EQ(ids_of(*result), std::vector<uint64_t>{996, 997, 998, 999, 1000});
+    CHECK_EQ(ids_of(result->entries), std::vector<uint64_t>{996, 997, 998, 999, 1000});
   }
 
   SUBCASE("top_k above the number of matches returns every match") {
@@ -482,15 +507,15 @@ TEST_CASE_FIXTURE(StorageTest, "SealedSearchFindsTheFarMatchesOfASelectiveFilter
 
   SUBCASE("a hybrid search with a filter that only far vectors pass") {
     auto filter = Filter("rare = 'yes'");
-    auto result = segment.SearchHybrid(query, "", 5, 1.0F, 0.0F, "", nullptr, 0.0F, filter.get());
+    auto result = segment.SearchHybrid(&query, nullptr, nullptr, 5, filter.get());
     REQUIRE(result.ok());
-    CHECK_EQ(ids_of(*result), std::vector<uint64_t>{996, 997, 998, 999, 1000});
+    CHECK_EQ(ids_of(result->dense), std::vector<uint64_t>{996, 997, 998, 999, 1000});
   }
 
   SUBCASE("a search without a filter skips the expired nearest vectors") {
     auto result = segment.Search(query, 5);
     REQUIRE(result.ok());
-    CHECK_EQ(ids_of(*result), std::vector<uint64_t>{21, 22, 23, 24, 25});
+    CHECK_EQ(ids_of(result->entries), std::vector<uint64_t>{21, 22, 23, 24, 25});
   }
 }
 
@@ -876,32 +901,6 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentDeleteVectorsAllNotFound") {
   CHECK_EQ(segment.GetVectorCount(), 3);  // No vectors deleted
 }
 
-TEST_CASE_FIXTURE(StorageTest, "SegmentDeleteVectorsSealedState") {
-  auto segment_id = core::MakeSegmentId(1);
-  storage::Segment segment(segment_id, collection_id_, dimension_, metric_);
-
-  // Insert vectors
-  auto vectors = CreateTestVectors(3);
-  auto ids = CreateTestVectorIds(3);
-  REQUIRE(segment.AddVectors(vectors, ids).ok());
-
-  // Seal the segment
-  core::IndexConfig config;
-  config.index_type = core::IndexType::FLAT;
-  config.dimension = dimension_;
-  config.metric_type = metric_;
-
-  auto index_result = index_factory_->CreateIndex(config);
-  REQUIRE(index_result.ok());
-  REQUIRE(segment.Seal(index_result.value().release()).ok());
-
-  // Try to delete from sealed segment - should fail
-  auto result = segment.DeleteVectors({ids[0]});
-
-  CHECK_FALSE(result.ok());
-  CHECK_EQ(result.status().code(), absl::StatusCode::kFailedPrecondition);
-}
-
 // ============================================================================
 // UpdateMetadata Tests
 // ============================================================================
@@ -1010,35 +1009,6 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentUpdateMetadataNotFound") {
 
   CHECK_FALSE(status.ok());
   CHECK_EQ(status.code(), absl::StatusCode::kNotFound);
-}
-
-TEST_CASE_FIXTURE(StorageTest, "SegmentUpdateMetadataSealedState") {
-  auto segment_id = core::MakeSegmentId(1);
-  storage::Segment segment(segment_id, collection_id_, dimension_, metric_);
-
-  // Insert vector
-  auto vectors = CreateTestVectors(1);
-  auto ids = CreateTestVectorIds(1);
-  REQUIRE(segment.AddVectors(vectors, ids).ok());
-
-  // Seal the segment
-  core::IndexConfig config;
-  config.index_type = core::IndexType::FLAT;
-  config.dimension = dimension_;
-  config.metric_type = metric_;
-
-  auto index_result = index_factory_->CreateIndex(config);
-  REQUIRE(index_result.ok());
-  REQUIRE(segment.Seal(index_result.value().release()).ok());
-
-  // Try to update metadata in sealed segment
-  core::Metadata metadata;
-  metadata["price"] = core::MetadataValue(100.0);
-
-  auto status = segment.UpdateMetadata(ids[0], metadata, false);
-
-  CHECK_FALSE(status.ok());
-  CHECK_EQ(status.code(), absl::StatusCode::kFailedPrecondition);
 }
 
 // A filtered search on a growing segment takes its candidates from the scalar
@@ -1422,6 +1392,8 @@ TEST_CASE_FIXTURE(StorageTest, "A load reads the saved index and builds only a m
     REQUIRE(store.WriteVectors(id, CreateTestVectors(20), test::SequentialIds(20)).ok());
     REQUIRE(store.SealSegment(id, config).ok());
     REQUIRE(store.FlushSegment(id).ok());
+    // The index still has the vector that goes away.
+    REQUIRE(store.GetSegment(id).value()->DeleteVectors({core::MakeVectorId(1)}).ok());
   }
   REQUIRE_EQ(factory.builds, 1);
 
@@ -1430,16 +1402,186 @@ TEST_CASE_FIXTURE(StorageTest, "A load reads the saved index and builds only a m
     factory.builds = 0;
     if (!file_exists) {
       REQUIRE(std::filesystem::remove(std::filesystem::path(test_dir_) /
-                                      absl::StrCat("segment_", core::ToUInt32(id)) /
+                                      absl::StrCat("segment_", core::ToUInt64(id)) /
                                       "index.faiss"));
     }
     storage::SegmentManager store(test_dir_, &factory);
     REQUIRE(store.LoadAllSegments().ok());
     CHECK_EQ(factory.builds, file_exists ? 0 : 1);
-    auto segment = store.GetSegment(id);
+    auto segment = store.GetSegment(id).value_or(nullptr);
     REQUIRE_NE(segment, nullptr);
     CHECK(segment->HasIndex());
     CHECK(segment->GetState() == core::SegmentState::SEALED);
+    CHECK_EQ(segment->GetVectorCount(), 19);
+  }
+}
+
+TEST_CASE_FIXTURE(StorageTest, "A flush does not stop inserts, and a drop waits for it") {
+  constexpr auto kLimit = std::chrono::seconds(5);
+  const auto id = core::ShardSegmentId(collection_id_, 0);
+  auto owned =
+      std::make_unique<test::WaitingIndex>(dimension_, metric_, test::WaitingIndex::Step::kWrite);
+  auto* index = owned.get();
+  bool drop = false;
+  SUBCASE("a drop") { drop = true; }
+  SUBCASE("a new copy") {}
+  {
+    storage::SegmentManager store(test_dir_, index_factory_.get());
+    REQUIRE(store
+                .CreateSegmentWithId(id, collection_id_, dimension_, metric_,
+                                     core::IndexType::TURBOQUANT)
+                .ok());
+    REQUIRE(store.WriteVectors(id, CreateTestVectors(4), test::SequentialIds(4)).ok());
+    REQUIRE(store.GetSegment(id).value()->Seal(std::move(owned)).ok());
+    auto copy = std::make_unique<storage::Segment>(id, collection_id_, dimension_, metric_);
+    REQUIRE(copy->AddVectors(CreateTestVectors(2), test::SequentialIds(2)).ok());
+
+    auto flush = std::async(std::launch::async, [&] { return store.FlushSegment(id); });
+    index->started.wait();
+    auto insert = std::async(std::launch::async, [&] {
+      const auto segment = store.GetWritableSegment(collection_id_, 0, 0);
+      return segment != nullptr && segment->GetId() != id;
+    });
+    CHECK_EQ(insert.wait_for(kLimit), std::future_status::ready);
+    auto change = std::async(std::launch::async, [&] {
+      return drop ? store.DropSegment(id, true)
+                  : store.ReplaceSegment(std::move(copy), [] { return absl::OkStatus(); });
+    });
+    CHECK_EQ(change.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+    index->go_on.count_down();
+    CHECK(flush.get().ok());
+    CHECK(insert.get());
+    CHECK(change.get().ok());
+  }
+
+  // The files of the flush do not come back.
+  storage::SegmentManager store(test_dir_, index_factory_.get());
+  REQUIRE(store.LoadAllSegments().ok());
+  const auto segment = store.GetSegment(id).value_or(nullptr);
+  CHECK_EQ(segment == nullptr, drop);
+  if (segment != nullptr) CHECK_EQ(segment->GetVectorCount(), 2);
+}
+
+TEST_CASE_FIXTURE(StorageTest, "A sealed segment works without its index") {
+  constexpr size_t kVectors = 20;
+  const auto id = core::ShardSegmentId(collection_id_, 0);
+  const auto folder =
+      std::filesystem::path(test_dir_) / absl::StrCat("segment_", core::ToUInt64(id));
+  const auto vectors = CreateTestVectors(kVectors);
+  std::vector<core::Metadata> metadata(kVectors);
+  for (size_t i = 0; i < kVectors; ++i) metadata[i]["even"] = i % 2 == 0;
+  const auto even = core::FilterParser::parse("even = true");
+  REQUIRE(even.ok());
+  core::IndexConfig flat;
+  flat.index_type = core::IndexType::FLAT;
+  flat.dimension = dimension_;
+  flat.metric_type = metric_;
+
+  const auto results = [&](const storage::Segment& segment) {
+    std::vector<uint64_t> ids;
+    for (const auto& found : {segment.Search(vectors[4], 5), segment.SearchRange(vectors[4], 1e6F),
+                              segment.SearchWithFilter(vectors[4], 5, **even),
+                              segment.SearchRangeWithFilter(vectors[4], 1e6F, **even)}) {
+      INFO(found.status().message());
+      REQUIRE(found.ok());
+      REQUIRE_FALSE(found->entries.empty());
+      for (const auto& entry : found->entries) ids.push_back(core::ToUInt64(entry.id));
+    }
+    return ids;
+  };
+
+  std::vector<uint64_t> expected;
+  {
+    storage::SegmentManager store(test_dir_, index_factory_.get());
+    REQUIRE(
+        store.CreateSegmentWithId(id, collection_id_, dimension_, metric_, flat.index_type).ok());
+    const auto segment = store.GetSegment(id).value();
+    REQUIRE(segment->AddVectorsWithMetadata(vectors, CreateTestVectorIds(kVectors), metadata).ok());
+    REQUIRE(store.SealSegment(id, flat).ok());
+    REQUIRE(store.FlushSegment(id).ok());
+    expected = results(*segment);
+  }
+  std::filesystem::remove(folder / "index.faiss");
+
+  bool create = false;
+  bool copy = false;
+  SUBCASE("A load cannot create the index") {}
+  SUBCASE("A load cannot build the index") { create = true; }
+  SUBCASE("A copy cannot create the index") { copy = true; }
+  SUBCASE("A copy cannot build the index") { create = copy = true; }
+  test::FailingIndexFactory failing(create);
+  {
+    storage::SegmentManager store(test_dir_, &failing);
+    REQUIRE(store.LoadAllSegments().ok());
+    if (copy) {
+      const auto bytes = store.GetSegment(id).value()->SerializeToBytes();
+      REQUIRE(bytes.ok());
+      REQUIRE(store.DropSegment(id, /*delete_files=*/true).ok());
+      auto received = storage::Segment::DeserializeFromBytes(*bytes);
+      REQUIRE(received.ok());
+      REQUIRE(store.ReplaceSegment(std::move(*received), [] { return absl::OkStatus(); }).ok());
+      REQUIRE(store.FlushSegment(id).ok());
+    }
+    const auto segment = store.GetSegment(id).value_or(nullptr);
+    REQUIRE_NE(segment, nullptr);
+    CHECK_FALSE(segment->HasIndex());
+    CHECK_GE(segment->GetMemoryUsage(), kVectors * dimension_ * sizeof(float));
+    CHECK_EQ(results(*segment), expected);
+    // The segment has no log, so a restart loses a change of it.
+    const auto write = segment->AddVectors(CreateTestVectors(1), CreateTestVectorIds(1, 100));
+    CHECK_EQ(write.code(), absl::StatusCode::kFailedPrecondition);
+  }
+
+  // The next start of the node builds the index.
+  storage::SegmentManager store(test_dir_, index_factory_.get());
+  REQUIRE(store.LoadAllSegments().ok());
+  const auto segment = store.GetSegment(id).value_or(nullptr);
+  REQUIRE_NE(segment, nullptr);
+  CHECK(segment->HasIndex());
+  CHECK_EQ(segment->GetVectorCount(), kVectors);
+  CHECK_EQ(results(*segment), expected);
+}
+
+TEST_CASE_FIXTURE(StorageTest, "A flush without an index deletes the index of an older copy") {
+  constexpr size_t kVectors = 20;
+  const auto id = core::ShardSegmentId(collection_id_, 0);
+  core::IndexConfig config;
+  config.index_type = core::IndexType::TURBOQUANT;
+  config.dimension = dimension_;
+  config.metric_type = metric_;
+  const auto write_segment = [&](storage::SegmentManager& store,
+                                 const std::vector<core::Vector>& vectors) {
+    REQUIRE(
+        store.CreateSegmentWithId(id, collection_id_, dimension_, metric_, config.index_type).ok());
+    REQUIRE(store.WriteVectors(id, vectors, CreateTestVectorIds(kVectors)).ok());
+    REQUIRE(store.SealSegment(id, config).ok());
+  };
+  {
+    storage::SegmentManager store(test_dir_, index_factory_.get());
+    write_segment(store, CreateTestVectors(kVectors));
+    REQUIRE(store.FlushSegment(id).ok());
+  }
+  const auto vectors = CreateTestVectors(kVectors);
+  const test::ScopedTempDir other_dir{"gvdb_other_node"};
+  storage::SegmentManager other(other_dir.str(), index_factory_.get());
+  write_segment(other, vectors);
+  auto copy = storage::Segment::DeserializeFromBytes(
+      other.GetSegment(id).value()->SerializeToBytes().value());
+  REQUIRE(copy.ok());
+  {
+    test::FailingIndexFactory failing(/*create=*/false);
+    storage::SegmentManager store(test_dir_, &failing);
+    REQUIRE(store.ReplaceSegment(std::move(*copy), [] { return absl::OkStatus(); }).ok());
+    REQUIRE(store.FlushSegment(id).ok());
+  }
+
+  storage::SegmentManager store(test_dir_, index_factory_.get());
+  REQUIRE(store.LoadAllSegments().ok());
+  for (size_t i = 0; i < kVectors; ++i) {
+    const auto found = store.GetSegment(id).value()->Search(vectors[i], 1);
+    REQUIRE(found.ok());
+    REQUIRE_EQ(found->entries.size(), 1);
+    CHECK_EQ(core::ToUInt64(found->entries[0].id), i + 1);
   }
 }
 
@@ -1496,6 +1638,60 @@ TEST_CASE_FIXTURE(StorageTest, "A load gives the same results with a good and a 
   }
 }
 
+// Records the index types that a store asks for.
+class RecordingFactory : public core::IIndexFactory {
+ public:
+  absl::StatusOr<std::unique_ptr<core::IVectorIndex>> CreateIndex(
+      const core::IndexConfig& config) override {
+    requested.push_back(config.index_type);
+    return factory_.CreateIndex(config);
+  }
+
+  std::vector<core::IndexType> requested;
+
+ private:
+  index::IndexFactory factory_;
+};
+
+// Each segment of an AUTO collection gets the index type that fits its size,
+// also when an older segment of the collection came from the disk.
+TEST_CASE_FIXTURE(StorageTest, "A collection keeps the index type AUTO after a load") {
+  constexpr size_t kVectors = 20;
+  const auto id = core::ShardSegmentId(collection_id_, 0);
+  const auto vectors = CreateTestVectors(kVectors);
+  auto type = core::IndexType::FLAT;
+  SUBCASE("FLAT") {}
+  SUBCASE("HNSW") { type = core::IndexType::HNSW; }
+  {
+    storage::SegmentManager store(test_dir_, index_factory_.get());
+    REQUIRE(
+        store.CreateSegmentWithId(id, collection_id_, dimension_, metric_, core::IndexType::AUTO)
+            .ok());
+    REQUIRE(store.WriteVectors(id, vectors, CreateTestVectorIds(kVectors)).ok());
+    core::IndexConfig config;
+    config.index_type = type;
+    config.dimension = dimension_;
+    config.metric_type = metric_;
+    REQUIRE(store.SealSegment(id, config).ok());
+    REQUIRE(store.FlushSegment(id).ok());
+  }
+
+  RecordingFactory factory;
+  storage::SegmentManager store(test_dir_, &factory);
+  REQUIRE(store.LoadAllSegments().ok());
+  // A load that cannot use the saved index asks for a second one.
+  CHECK_EQ(factory.requested, std::vector{type});
+  const auto loaded = store.GetSegment(id).value_or(nullptr);
+  REQUIRE_NE(loaded, nullptr);
+  CHECK(loaded->HasIndex());
+  CHECK_EQ(loaded->GetIndexType(), core::IndexType::AUTO);
+
+  const auto next = store.GetWritableSegment(collection_id_, 0, 0);
+  REQUIRE_NE(next, nullptr);
+  CHECK_NE(next->GetId(), id);
+  CHECK_EQ(next->GetIndexType(), core::IndexType::AUTO);
+}
+
 // A flush and a load keep the sparse vectors and the TTL expiry times. Before
 // the fix, Load returned the segment without them: an expired vector came
 // back, and a sparse search found nothing.
@@ -1516,7 +1712,7 @@ TEST_CASE_FIXTURE(StorageTest, "FlushAndLoadKeepSparseVectorsAndExpiry") {
   // Vector 3 expired ten seconds ago.
   const std::unordered_map<uint64_t, int64_t> expiry = {
       {3, storage::Segment::NowEpochSeconds() - 10}};
-  auto segment = sm->GetSegment(seg_id);
+  auto segment = sm->GetSegment(seg_id).value_or(nullptr);
   REQUIRE_NE(segment, nullptr);
   const std::vector<core::Metadata> metadata(3);
   auto added = segment->AddVectorsWithSparse(vectors, ids, metadata, sparse, expiry);
@@ -1542,14 +1738,12 @@ TEST_CASE_FIXTURE(StorageTest, "FlushAndLoadKeepSparseVectorsAndExpiry") {
   CHECK_EQ(found.not_found_ids[0], core::MakeVectorId(3));
 
   // The sparse vectors survive: a sparse-only search finds vector 2.
-  REQUIRE((*loaded)->BuildSparseIndex(std::make_unique<index::SparseIndex>()).ok());
   const core::SparseVector query({{7, 1.0F}});
-  auto result = (*loaded)->SearchHybrid(core::ZeroVector(4), "", 5, /*vector_weight=*/0.0F,
-                                        /*text_weight=*/0.0F, "text", &query,
-                                        /*sparse_weight=*/1.0F);
+  auto result = (*loaded)->SearchHybrid(nullptr, nullptr, &query, 5);
   REQUIRE(result.ok());
-  REQUIRE_FALSE(result->entries.empty());
-  CHECK_EQ(result->entries[0].id, core::MakeVectorId(2));
+  CHECK(result->dense.empty());
+  REQUIRE_FALSE(result->sparse.empty());
+  CHECK_EQ(result->sparse[0].id, core::MakeVectorId(2));
 }
 
 // Hybrid search skips expired vectors in each of its searches, as Search
@@ -1570,15 +1764,15 @@ TEST_CASE_FIXTURE(StorageTest, "SearchHybridSkipsExpiredVectors") {
               .AddVectorsWithMetadata(vectors, ids, metadata,
                                       {{3, storage::Segment::NowEpochSeconds() - 10}})
               .ok());
-  REQUIRE(segment.BuildTextIndex(std::make_unique<index::BM25Index>(), "text").ok());
 
   // The query vector is vector 3, and the text matches every vector.
-  auto result =
-      segment.SearchHybrid(core::Vector(std::vector<float>{3.0F, 0.0F, 0.0F, 0.0F}), "shoes", 5);
+  const core::Vector query(std::vector<float>{3.0F, 0.0F, 0.0F, 0.0F});
+  const storage::Segment::TextQuery text{.field = "text", .text = "shoes"};
+  auto result = segment.SearchHybrid(&query, &text, nullptr, 5);
   REQUIRE(result.ok());
-  REQUIRE_FALSE(result->entries.empty());
-  for (const auto& entry : result->entries) {
-    CHECK_NE(entry.id, core::MakeVectorId(3));
+  for (const auto& list : {result->dense, result->text}) {
+    CHECK_EQ(list.size(), 2);
+    for (const auto& entry : list) CHECK_NE(entry.id, core::MakeVectorId(3));
   }
 }
 
@@ -1731,7 +1925,7 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentRangeSearchSealed") {
   config.metric_type = metric_;
   auto index_result = index_factory_->CreateIndex(config);
   REQUIRE(index_result.ok());
-  REQUIRE(segment.Seal(index_result->release()).ok());
+  REQUIRE(segment.Seal(std::move(*index_result)).ok());
 
   core::Vector query({0.0f, 0.0f, 0.0f, 0.0f});
   auto result = segment.SearchRange(query, 2.0f);
@@ -2111,7 +2305,7 @@ TEST_CASE_FIXTURE(RotationTest, "GetWritableSegment_RotatesOnExhaustion") {
   // Fill segment to near capacity (60 * 16 = 960 bytes, capacity is 1024)
   auto vecs = MakeVectors(60);
   auto ids = MakeIds(60);
-  auto seg = manager_->GetSegment(original_id);
+  auto seg = manager_->GetSegment(original_id).value_or(nullptr);
   REQUIRE(seg != nullptr);
   REQUIRE(seg->AddVectors(vecs, ids).ok());
 
@@ -2150,7 +2344,7 @@ TEST_CASE_FIXTURE(RotationTest, "SealCallback_InvokedOnRotation") {
   // Fill the segment completely (64 vectors * 16 bytes = 1024 = max)
   auto vecs = MakeVectors(64);
   auto ids = MakeIds(64);
-  auto seg = manager_->GetSegment(original_id);
+  auto seg = manager_->GetSegment(original_id).value();
   REQUIRE(seg->AddVectors(vecs, ids).ok());
 
   // Segment is now full: CanAcceptWrites = false (memory >= max)
@@ -2179,7 +2373,7 @@ TEST_CASE_FIXTURE(RotationTest, "RotationPreservesCollectionMapping") {
   // Fill collection 1's segment completely
   auto vecs = MakeVectors(64);
   auto ids = MakeIds(64);
-  auto s1 = manager_->GetSegment(*seg1);
+  auto s1 = manager_->GetSegment(*seg1).value();
   REQUIRE(s1->AddVectors(vecs, ids).ok());
 
   // Rotate collection 1: should not affect collection 2
@@ -2277,27 +2471,55 @@ TEST_CASE_FIXTURE(RotationTest, "A rotated segment never takes the id of a shard
   REQUIRE(manager_->LoadAllSegments().ok());
   auto rotated = manager_->GetWritableSegment(collection_id_, 0, 0);
   REQUIRE(rotated != nullptr);
-  CHECK_GE(core::ToUInt32(rotated->GetId()), core::kFirstStoreSegmentId);
+  CHECK_GE(core::ToUInt64(rotated->GetId()), core::kFirstStoreSegmentId);
 
   // The second shard of collection 2 moves to this node.
   CHECK(create(second_shard, other).ok());
 }
 
-TEST_CASE_FIXTURE(RotationTest, "A new segment gets an id above every reserved id") {
-  const auto first = manager_->CreateSegment(collection_id_, dimension_, metric_);
-  REQUIRE(first.ok());
-  const auto reserved = core::MakeSegmentId(core::ToUInt32(*first) + 100);
+// Two data nodes start at the same time and copy their segments to each other.
+TEST_CASE_FIXTURE(RotationTest, "Two stores never give the same id to a new segment") {
+  const test::ScopedTempDir other_dir{"gvdb_other_node"};
+  storage::SegmentManager other(other_dir.str(), index_factory_.get(), kTinyMaxSize);
+  std::set<core::SegmentId> ids;
+  constexpr size_t kSegments = 50;
+  for (size_t i = 0; i < kSegments; ++i) {
+    for (auto* store : {manager_.get(), &other}) {
+      const auto id = store->CreateSegment(collection_id_, dimension_, metric_);
+      REQUIRE(id.ok());
+      CHECK_GE(core::ToUInt64(*id), core::kFirstStoreSegmentId);
+      ids.insert(*id);
+    }
+  }
+  CHECK_EQ(ids.size(), 2 * kSegments);
+}
 
-  manager_->ReserveSegmentId(reserved);
-  const auto second = manager_->CreateSegment(collection_id_, dimension_, metric_);
-  REQUIRE(second.ok());
-  CHECK_GT(core::ToUInt32(*second), core::ToUInt32(reserved));
+// The single node builds the index in the write that finds the segment full.
+TEST_CASE_FIXTURE(RotationTest, "Only one write waits for the index build of a full segment") {
+  const auto full = *manager_->CreateSegment(collection_id_, dimension_, metric_);
+  REQUIRE(manager_->WriteVectors(full, MakeVectors(64), MakeIds(64)).ok());
+  auto owned = std::make_unique<test::WaitingIndex>(dimension_, metric_);
+  auto* index = owned.get();
+  int seals = 0;
+  manager_->SetSealCallback([&](core::SegmentId id, core::IndexType) {
+    ++seals;
+    CHECK(manager_->GetSegment(id).value()->Seal(std::move(owned)).ok());
+  });
+  std::shared_ptr<storage::Segment> of_first;
+  std::thread first([&] { of_first = manager_->GetWritableSegment(collection_id_, 0, 16); });
+  index->started.wait();
 
-  // The id of a shard changes nothing.
-  manager_->ReserveSegmentId(core::ShardSegmentId(collection_id_, 0));
-  const auto third = manager_->CreateSegment(collection_id_, dimension_, metric_);
-  REQUIRE(third.ok());
-  CHECK_EQ(core::ToUInt32(*third), core::ToUInt32(*second) + 1);
+  // A write that waits for the build hangs until the time limit of the test.
+  const auto next = manager_->GetWritableSegment(collection_id_, 0, 16);
+  REQUIRE(next != nullptr);
+  CHECK(next->GetId() != full);
+  // The full segment accepts writes again if its build fails.
+  CHECK(std::ranges::all_of(manager_->ListSegments(),
+                            &storage::ISegmentStore::SegmentSummary::growing));
+  index->go_on.count_down();
+  first.join();
+  CHECK_EQ(of_first, next);
+  CHECK_EQ(seals, 1);
 }
 
 TEST_CASE_FIXTURE(RotationTest, "SetSealCallback_ThreadSafe") {
@@ -2307,7 +2529,7 @@ TEST_CASE_FIXTURE(RotationTest, "SetSealCallback_ThreadSafe") {
   // Fill segment to trigger rotation path in GetWritableSegment
   auto vecs = MakeVectors(64);
   auto ids = MakeIds(64);
-  auto seg = manager_->GetSegment(*seg_result);
+  auto seg = manager_->GetSegment(*seg_result).value();
   REQUIRE(seg->AddVectors(vecs, ids).ok());
 
   std::atomic<bool> done{false};
@@ -2348,7 +2570,7 @@ TEST_CASE_FIXTURE(RotationTest, "SealCallback_ModifiesMap_NoInvalidation") {
   // Fill segment completely (64 * 16 = 1024 = max)
   auto vecs = MakeVectors(64);
   auto ids = MakeIds(64);
-  auto seg = manager_->GetSegment(*seg_result);
+  auto seg = manager_->GetSegment(*seg_result).value();
   REQUIRE(seg->AddVectors(vecs, ids).ok());
 
   // GetWritableSegment triggers rotation → callback → CreateSegment.
@@ -2451,7 +2673,7 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentTTL_RangeSearch") {
     config.metric_type = core::MetricType::L2;
     auto index_result = index_factory_->CreateIndex(config);
     REQUIRE(index_result.ok());
-    REQUIRE(segment.Seal(index_result.value().release()).ok());
+    REQUIRE(segment.Seal(std::move(*index_result)).ok());
   }
 
   const core::Vector query(std::vector<float>{0.0F, 0.0F, 0.0F, 0.0F});

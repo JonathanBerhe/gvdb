@@ -35,7 +35,7 @@ exec /usr/local/bin/gvdb-query-node \
 `,
 		svcName, cluster.Namespace, domain, QueryNodeGRPCPort,
 		QueryNodeGRPCPort,
-		CoordinatorAddress(cluster),
+		CoordinatorDNSURI(cluster),
 	)
 }
 

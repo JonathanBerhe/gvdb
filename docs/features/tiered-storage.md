@@ -38,10 +38,11 @@ graph LR
 ```
 
 - `TieredSegmentManager` composes the local `SegmentManager` + `IObjectStore` + an LRU `SegmentCache`.
-- **Sealed** segments upload asynchronously after local flush.
+- **Sealed** segments upload asynchronously after local flush. When the server stops after a `SIGTERM` or `SIGINT`, it first finishes the uploads in its queue. If the process ends before that, the next start uploads the rest.
+- **Changes** of an uploaded segment (deletes, replaced vectors, metadata updates) are on the local disk first. The server uploads them after 30 seconds as one small file, `changes.log`, and does not upload the vectors and the index again. A node that loses its disk before this upload loses these changes. If the server [builds the segment again](persistence.md) because many of its vectors are old, it uploads all files of the new segment.
 - **Growing** segments are on the local disk only, in their [write-ahead log](persistence.md#write-ahead-log).
-- **Reads** hit local disk first; on miss, the segment downloads to the cache.
-- A **manifest** in the bucket lists every segment for fast startup discovery (no `ListObjects` scan). A restart uploads only the local segments that the manifest does not list.
+- **Reads** hit local disk first; on miss, the segment downloads to the cache. A request that needs a segment that does not download fails, see [Cache behaviour](#cache-behaviour).
+- A **manifest** in the bucket lists every segment for fast startup discovery (no `ListObjects` scan). A restart uploads only the local segments that the manifest does not list, and the changes that are not in the object store yet.
 - In a cluster, each data node writes below its own folder, `<prefix>/node-<node id>/`, so all data nodes can share one bucket and one prefix. A data node that gets a new disk finds its segments again when it keeps its node ID.
 
 ## Enable at build time
@@ -122,6 +123,8 @@ Object store settings live in a nested `object_store` block under `storage` in t
 
     The `bucket` field is interpreted as the root directory. The backend reserves a `.gvdb-tmp/` subdirectory for atomic writes; do **not** put application data there. Use this for dev, CI, single-node deployments, and NFS-mounted cold tiers where standing up MinIO would be overkill.
 
+    Several nodes can use the same directory. A write that a crash stops leaves a file in `.gvdb-tmp/`. A node deletes such files at its start when they are older than one day.
+
 ## Enable via Helm
 
 The chart renders the `storage.object_store` block from the `objectStore` values section and starts the config-consuming workloads with `--config`:
@@ -199,9 +202,11 @@ GVDB_TEST_GCS_ENDPOINT=http://localhost:4443 ctest --preset gcs \
 
 ## Cache behaviour
 
-The local cache is an **LRU** with a configurable size. On miss, GVDB blocks until the segment is downloaded, then serves reads from the cached copy.
+The local cache is an **LRU** with a configurable size. On miss, GVDB blocks until the segment is downloaded, then serves reads from the cached copy. Requests that need the same segment wait for one download.
 
-Evictions are background; in-flight queries are never interrupted.
+When a new segment does not fit, GVDB evicts the segments that were not read for the longest time. In-flight queries are never interrupted. A segment with changes stays on the local disk until the object store has them. A search of a collection that is larger than the cache still covers every segment, but it downloads the evicted ones again.
+
+If a segment does not download, for example during an outage of the object store, GVDB does not answer without it. A search, a read or a write that needs the segment fails with `UNAVAILABLE`, and a backup of its shard fails. In a cluster, the proxy then sends the read to another replica of the shard. The next request tries the download again.
 
 ## See also
 

@@ -2,12 +2,21 @@
 // Licensed under the Apache License, Version 2.0
 
 #include <doctest/doctest.h>
+
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
 #include "cluster/coordinator/raft_peer_client.h"
 #include "consensus/raft_node.h"
 #include "consensus/timestamp_oracle.h"
 #include "core/types.h"
 #include "support/cluster_tls.h"
 #include "support/temp_dir.h"
+#include "support/wait.h"
 
 namespace {
 
@@ -71,42 +80,28 @@ TEST_CASE("ParseRaftPeerSpec") {
   }
 }
 
-TEST_CASE("PrepareRaftPeerList") {
+TEST_CASE("ParseRaftPeers") {
   const std::vector<std::string> three = {"1:host1:8300", "2:host2:8300", "3:host3:8300"};
   struct Row {
     const char* name;
     int self_id;
     std::vector<std::string> peers;
-    size_t persisted_size;
     bool ok;
-    bool needs_seed;    // checked only when ok
     size_t peer_count;  // checked only when ok
   };
   const std::vector<Row> rows = {
-      {"self present, fresh config", 2, three, 1, true, true, 3},
-      {"self missing from the declared peers", 99, three, 1, false, false, 0},
-      {"duplicate peer ids",
-       1,
-       {"1:host1:8300", "1:host2:8300", "3:host3:8300"},
-       1,
-       false,
-       false,
-       0},
-      {"parser error", 1, {"bogus"}, 1, false, false, 0},
-      // A restart: the persisted cluster config already has 3 servers.
-      {"no seed when the persisted size is above 1", 2, three, 3, true, false, 3},
-      {"seed when the persisted size is 0 (corruption)", 1, three, 0, true, true, 3},
-      // Single-node mode: without declared peers the self check is skipped.
-      {"empty peers", 1, {}, 1, true, true, 0},
+      {"self present", 2, three, true, 3},
+      {"self missing from the declared peers", 99, three, false, 0},
+      {"duplicate peer ids", 1, {"1:host1:8300", "1:host2:8300", "3:host3:8300"}, false, 0},
+      {"parser error", 1, {"bogus"}, false, 0},
+      // A group of one node needs no declared peers.
+      {"empty peers", 1, {}, true, 0},
   };
   for (const Row& row : rows) {
     CAPTURE(row.name);
-    auto plan = PrepareRaftPeerList(row.self_id, row.peers, row.persisted_size);
-    REQUIRE_EQ(plan.ok(), row.ok);
-    if (row.ok) {
-      CHECK_EQ(plan->needs_seed, row.needs_seed);
-      CHECK_EQ(plan->peers.size(), row.peer_count);
-    }
+    auto peers = ParseRaftPeers(row.self_id, row.peers);
+    REQUIRE_EQ(peers.ok(), row.ok);
+    if (row.ok) CHECK_EQ(peers->size(), row.peer_count);
   }
 }
 
@@ -114,23 +109,27 @@ TEST_CASE("PrepareRaftPeerList") {
 // RaftNode Tests
 // ============================================================================
 
+// A Raft group with one node.
 class RaftNodeTest {
  public:
-  RaftNodeTest() {
+  RaftNodeTest() { Create(); }
+
+  void Create() {
     RaftConfig config;
     config.node_id = 1;
-    config.single_node_mode = true;
     config.data_dir = (data_dir_ / "raft").string();
-
-    auto created = RaftNode::Create(config);
+    auto created = RaftNode::Create(config, cluster::MakeRaftTls(test::ClusterTls()));
     REQUIRE(created.ok());
     node_ = std::move(*created);
   }
 
-  ~RaftNodeTest() {
-    if (node_ && node_->IsRunning()) {
-      node_->Shutdown().IgnoreError();
-    }
+  // Starts the node and waits until it leads. Returns its term.
+  uint64_t Lead() {
+    REQUIRE(node_->Start().ok());
+    REQUIRE(test::WaitFor([&] { return node_->IsLeader(); }, std::chrono::seconds(10)));
+    const auto term = node_->LeaderTerm();
+    REQUIRE(term.has_value());
+    return *term;
   }
 
   // Declared first, so the folder is removed after the node.
@@ -150,12 +149,51 @@ TEST_CASE_FIXTURE(RaftNodeTest, "StartShutdown") {
   CHECK_FALSE(node_->IsRunning());
 }
 
-TEST_CASE_FIXTURE(RaftNodeTest, "LeadershipSingleNode") {
-  REQUIRE(node_->Start().ok());
-
-  // In single-node mode, should immediately be leader
-  CHECK(node_->IsLeader());
+TEST_CASE_FIXTURE(RaftNodeTest, "The only node of a group leads it") {
+  CHECK_FALSE(node_->LeaderTerm().has_value());
+  const uint64_t term = Lead();
+  CHECK_GT(term, 0);
+  CHECK_EQ(node_->GetCurrentTerm(), term);
   CHECK_EQ(node_->GetLeaderId(), 1);
+  const auto members = node_->GetClusterMembership();
+  REQUIRE_EQ(members.size(), 1);
+  CHECK_EQ(members[0].node_id, 1);
+}
+
+TEST_CASE_FIXTURE(RaftNodeTest, "The document of a group stays after a restart") {
+  const uint64_t term = Lead();
+  CHECK_EQ(node_->Read(term).value(), "");
+  CHECK(node_->Write(term, "first").ok());
+  CHECK(node_->Write(term, "second").ok());
+  CHECK_EQ(node_->Read(term).value(), "second");
+
+  // The document of an older leader is in the log and not in a snapshot.
+  REQUIRE(node_->Shutdown().ok());
+  Create();
+  const uint64_t next_term = Lead();
+  CHECK_GT(next_term, term);
+  CHECK_EQ(node_->Read(next_term).value(), "second");
+}
+
+TEST_CASE_FIXTURE(RaftNodeTest, "The document stays after Raft deletes the old log entries") {
+  const uint64_t term = Lead();
+  // Raft makes a snapshot every 100 entries and keeps the last 100 entries.
+  for (int i = 0; i < 350; ++i) REQUIRE(node_->Write(term, "document " + std::to_string(i)).ok());
+  REQUIRE(node_->Shutdown().ok());
+  CHECK(std::filesystem::exists(data_dir_ / "raft" / "snapshot"));
+
+  Create();
+  CHECK_EQ(node_->Read(Lead()).value(), "document 349");
+}
+
+TEST_CASE_FIXTURE(RaftNodeTest, "Only the leader of the term changes the document") {
+  CHECK_EQ(node_->Write(1, "too early").code(), absl::StatusCode::kUnavailable);
+  const uint64_t term = Lead();
+  REQUIRE(node_->Write(term, "document").ok());
+  CHECK_EQ(node_->Write(term + 1, "other").code(), absl::StatusCode::kUnavailable);
+  CHECK_EQ(node_->Read(term + 1).status().code(), absl::StatusCode::kUnavailable);
+  CHECK_EQ(node_->Write(term, "").code(), absl::StatusCode::kInvalidArgument);
+  CHECK_EQ(node_->Read(term).value(), "document");
 }
 
 TEST_CASE_FIXTURE(RaftNodeTest, "TimestampOracleAccess") {
@@ -174,12 +212,11 @@ TEST_CASE("RaftNode Start fails when coordinator gRPC peers are set without a pe
   gvdb::test::ScopedTempDir dir("raft_no_peer_client");
   RaftConfig config;
   config.node_id = 1;
-  config.single_node_mode = false;
   config.peers = {"1:127.0.0.1:1"};
   config.coordinator_grpc_peers = {"127.0.0.1:1"};
   config.data_dir = dir.str();
 
-  auto node = RaftNode::Create(config, nullptr, cluster::MakeRaftTls(gvdb::test::ClusterTls()));
+  auto node = RaftNode::Create(config, cluster::MakeRaftTls(gvdb::test::ClusterTls()));
   REQUIRE(node.ok());
   auto status = (*node)->Start();
   CHECK_EQ(status.code(), absl::StatusCode::kInvalidArgument);
@@ -187,30 +224,28 @@ TEST_CASE("RaftNode Start fails when coordinator gRPC peers are set without a pe
 }
 
 TEST_CASE("RaftNode::Create refuses an election timeout that is not above the heartbeat interval") {
+  const RaftTls tls = cluster::MakeRaftTls(gvdb::test::ClusterTls());
   RaftConfig config;
   config.node_id = 1;
-  config.single_node_mode = true;
-  CHECK(RaftNode::Create(config).ok());
+  CHECK(RaftNode::Create(config, tls).ok());
   config.heartbeat_interval_ms = config.election_timeout_ms;
-  CHECK_EQ(RaftNode::Create(config).status().code(), absl::StatusCode::kInvalidArgument);
+  CHECK_EQ(RaftNode::Create(config, tls).status().code(), absl::StatusCode::kInvalidArgument);
   config.heartbeat_interval_ms = 0;
-  CHECK_EQ(RaftNode::Create(config).status().code(), absl::StatusCode::kInvalidArgument);
+  CHECK_EQ(RaftNode::Create(config, tls).status().code(), absl::StatusCode::kInvalidArgument);
 }
 
-TEST_CASE("RaftNode::Create refuses a multi-node config without TLS") {
+TEST_CASE("RaftNode::Create refuses a node without TLS or without an id") {
+  const RaftTls tls = cluster::MakeRaftTls(gvdb::test::ClusterTls());
   RaftConfig config;
   config.node_id = 1;
-  config.single_node_mode = false;
-  config.peers = {"1:127.0.0.1:1"};
 
-  auto no_tls = RaftNode::Create(config);
-  CHECK_EQ(no_tls.status().code(), absl::StatusCode::kInvalidArgument);
+  CHECK_EQ(RaftNode::Create(config, {}).status().code(), absl::StatusCode::kInvalidArgument);
   auto server_only = RaftNode::Create(
-      config, nullptr,
-      {.new_server_context = cluster::MakeRaftTls(gvdb::test::ClusterTls()).new_server_context,
-       .new_client_context = nullptr});
+      config, {.new_server_context = tls.new_server_context, .new_client_context = nullptr});
   CHECK_EQ(server_only.status().code(), absl::StatusCode::kInvalidArgument);
-  CHECK(RaftNode::Create(config, nullptr, cluster::MakeRaftTls(gvdb::test::ClusterTls())).ok());
+  CHECK(RaftNode::Create(config, tls).ok());
+  config.node_id = 0;
+  CHECK_EQ(RaftNode::Create(config, tls).status().code(), absl::StatusCode::kInvalidArgument);
 }
 
 }  // namespace

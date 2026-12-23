@@ -44,6 +44,9 @@ enum NodeStatus {
 // The vectors that a data node holds as the primary, by collection ID.
 message VectorCounts {
   map<uint32, uint64> by_collection = 1;
+  // The highest ID of a collection that has a segment on the node, also as a
+  // replica. 0 without a segment.
+  uint32 highest_collection_id = 2;
 }
 
 message NodeInfo {
@@ -84,15 +87,6 @@ message GetShardAssignmentsResponse {
   repeated ShardAssignment assignments = 1;
 }
 
-message RebalanceShardsRequest {
-  uint32 collection_id = 1;  // 0 means all collections
-}
-
-message RebalanceShardsResponse {
-  uint32 shards_moved = 1;
-  string message = 2;
-}
-
 // ============================================================================
 // Segment Replication
 // ============================================================================
@@ -102,9 +96,14 @@ message SegmentInfo {
   uint32 collection_id = 2;
   uint32 shard_id = 3;
   uint64 vector_count = 4;
-  // Each change of the content gives the segment a new random version, and a
-  // copy has the version of its source. 0 means that there was no change yet.
+  // Each change of the content gives the segment a greater version, and a copy
+  // has the version of its source. 0 means that there was no change yet.
   uint64 version = 9;
+  // The version of the first change, in every copy. The segment has no data
+  // from before it.
+  uint64 first_version = 10;
+  // The segment takes new vectors, so it has no index yet.
+  bool growing = 11;
 
   reserved 5 to 8;
   reserved "size_bytes", "is_sealed", "created_at", "sealed_at";
@@ -116,6 +115,9 @@ message SegmentPart {
   SegmentInfo segment_info = 1;  // Only in the first part
   uint64 total_bytes = 2;        // The size of all data, only in the first part
   bytes data = 3;                // The next bytes of the segment
+  // If it is not 0, the data has only the changes after this version, for a
+  // copy that has this version. Only in the first part.
+  uint64 changes_after = 4;
 }
 
 message ReplicateSegmentResponse {
@@ -125,6 +127,10 @@ message ReplicateSegmentResponse {
 
 message GetSegmentRequest {
   uint64 segment_id = 1;
+  // The version of the copy that the data is for, if this copy takes no new
+  // vectors. The node can then send only the changes after it. 0 asks for the
+  // whole segment.
+  uint64 known_version = 2;
 }
 
 message ListSegmentsRequest {
@@ -276,6 +282,23 @@ message ExecuteShardQueryResponse {
   reserved "query_time_ms", "vectors_scanned";
 }
 
+message ExecuteHybridShardQueryRequest {
+  uint32 collection_id = 1;
+  uint32 shard_id = 2;
+  // The request of the client. Its collection name has no effect here.
+  gvdb.proto.HybridSearchRequest query = 3;
+}
+
+// The best candidates of the shard for each query, without metadata. The
+// caller collects the candidates of all shards and then fuses the ranks.
+message ExecuteHybridShardQueryResponse {
+  repeated SearchResult dense = 1;   // distance: the lowest is the best
+  repeated SearchResult text = 2;    // distance: the BM25 score, the highest is the best
+  repeated SearchResult sparse = 3;  // distance: the dot product, the highest is the best
+  // The metadata of the candidates by id, when the request asks for it.
+  map<uint64, gvdb.proto.Metadata> metadata = 4;
+}
+
 // ============================================================================
 // Heartbeat and Health Monitoring
 // ============================================================================
@@ -299,7 +322,12 @@ message HeartbeatResponse {
   // node touches (either as primary or as replica). Steady-state
   // sync channel for the data-node's PrimaryTermTracker. Backward-
   // compatible: pre-1.x data-nodes ignore this field.
+  // Only the leader of the coordinators fills this field.
   repeated ShardPrimaryAssignment shard_primaries = 5;
+
+  // The gRPC addresses of the other coordinators, from the leader. The node
+  // sends its heartbeats to them too. So a new leader knows the nodes at once.
+  repeated string other_coordinators = 6;
 
   reserved 2 to 4;
   reserved "timestamp", "assigned_shards", "should_rebalance";
@@ -309,18 +337,34 @@ message GetClusterHealthRequest {}
 
 message GetClusterHealthResponse {
   repeated NodeInfo nodes = 1;
-  uint32 total_shards = 2;
+  uint32 total_shards = 2;  // the shards that a collection uses
+
+  // The shards with their primary and all their replicas on data nodes that are
+  // available and do not drain. When this is total_shards, no shard needs a
+  // node that drains, so such a node can stop.
   uint32 healthy_shards = 3;
   string cluster_status = 5;  // "healthy", "degraded", "critical"
 
-  // Unix-ms timestamp of the most recently completed auto-rebalance. Zero
-  // when no rebalance has happened on this coordinator's watch (roadmap
-  // 0b.6.E). Sourced from Coordinator::GetLastAutoRebalance().
+  // When the last rebalance that moved a shard ended, in Unix milliseconds.
+  // 0 when no shard moved since the start of this coordinator.
   int64 last_rebalance_unix_ms = 6;
+
+  // The nodes of the last SetDrainingNodes. The shard counts take them into
+  // account. The status in `nodes` is what each node says about itself.
+  repeated uint32 draining_node_ids = 7;
 
   reserved 4;
   reserved "degraded_shards";
 }
+
+// Replaces the set of the data nodes that must give their shards to other data
+// nodes, for example before somebody removes them. They get no new shards while
+// they are in the set, also after a restart. An empty set ends every drain.
+message SetDrainingNodesRequest {
+  repeated uint32 node_ids = 1;
+}
+
+message SetDrainingNodesResponse {}
 
 // ============================================================================
 // Leader info (All Nodes → Coordinator; operator → Coordinator)
@@ -453,13 +497,18 @@ message TransferLeadershipResponse {
 // the write-path primary-term gate provides.
 //
 // The orchestrator (Coordinator::TransferPrimary) runs:
-//   1. PausePrimary(A, shard, new_term, B) — A stops accepting writes
-//      for `shard`. Writes from a stale-routing proxy now bounce with
-//      ABORTED and the proxy retries via fresh RouteQuery.
-//   2. PreparePromote(B, shard, new_term) — B records itself as primary
+//   1. Copy the shard from A to B while A takes writes.
+//   2. PausePrimary(A, shard, new_term, B): A stops accepting writes
+//      for `shard` and waits for the running ones. Writes from a
+//      stale-routing proxy now bounce with ABORTED and the proxy retries
+//      via fresh RouteQuery.
+//   3. Copy to B what changed since the first copy.
+//   4. PreparePromote(B, shard, new_term): B records itself as primary
 //      at the bumped term so it accepts writes the moment the proxy
 //      learns the new routing.
-//   3. Commit in ShardManager — RouteQuery now returns B@new_term.
+//   5. Commit in ShardManager: RouteQuery now returns B@new_term.
+// When a step after the pause fails, A stays the primary: it gets a
+// PreparePromote at new_term.
 //
 // Both RPCs are idempotent so the coordinator's reconcile loop can
 // replay them after a transient failure without corrupting state.
@@ -495,6 +544,9 @@ message PreparePromoteRequest {
 message PreparePromoteResponse {
   bool success = 1;
   string message = 2;
+  // By the clock of the node: no segment that it starts as the primary has a
+  // lower first_version.
+  uint64 first_version = 3;
 }
 
 // ============================================================================
@@ -562,39 +614,6 @@ message RestoreShardResponse {
   uint32 segments_restored = 3;
 }
 
-// Per-shard write fence. Toggled by the coordinator around the
-// BackupShard call so SEALED segment file mtimes and GROWING segment
-// contents are stable for the duration of the upload. Writes that
-// arrive during a freeze return RESOURCE_EXHAUSTED so clients retry.
-//
-// The freeze auto-expires after lease_ms even if UnfreezeWrites is
-// never called — this caps the blast radius of a coordinator crash
-// mid-backup. The coordinator extends the lease by re-calling
-// FreezeWrites with the same fence_token if the upload exceeds it.
-message FreezeWritesRequest {
-  uint32 shard_id = 1;
-  // Opaque token chosen by the coordinator. UnfreezeWrites must present
-  // the same token, so a stale (e.g. retried) Unfreeze cannot drop a
-  // newer freeze.
-  string fence_token = 2;
-  int64 lease_ms = 3;
-}
-
-message FreezeWritesResponse {
-  bool success = 1;
-  string message = 2;
-}
-
-message UnfreezeWritesRequest {
-  uint32 shard_id = 1;
-  string fence_token = 2;
-}
-
-message UnfreezeWritesResponse {
-  bool success = 1;
-  string message = 2;
-}
-
 // ============================================================================
 // InternalService - Node-to-Node Communication
 // ============================================================================
@@ -602,7 +621,6 @@ message UnfreezeWritesResponse {
 service InternalService {
   // Shard management (Coordinator → Data/Query Nodes)
   rpc GetShardAssignments(GetShardAssignmentsRequest) returns (GetShardAssignmentsResponse);
-  rpc RebalanceShards(RebalanceShardsRequest) returns (RebalanceShardsResponse);
 
   // Segment replication (Coordinator → Data Nodes). The coordinator reads the
   // parts of a segment from one data node and writes them to another one.
@@ -620,10 +638,14 @@ service InternalService {
   // Query routing and execution (Proxy → Query Nodes)
   rpc RouteQuery(RouteQueryRequest) returns (RouteQueryResponse);
   rpc ExecuteShardQuery(ExecuteShardQueryRequest) returns (ExecuteShardQueryResponse);
+  rpc ExecuteHybridShardQuery(ExecuteHybridShardQueryRequest) returns (ExecuteHybridShardQueryResponse);
 
   // Health monitoring (All Nodes → Coordinator)
   rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
   rpc GetClusterHealth(GetClusterHealthRequest) returns (GetClusterHealthResponse);
+
+  // Drain before a data node stops (Operator → Coordinator)
+  rpc SetDrainingNodes(SetDrainingNodesRequest) returns (SetDrainingNodesResponse);
 
   // Leader info (Operator → Coordinator; roadmap 0b.6.D)
   rpc GetLeaderInfo(GetLeaderInfoRequest) returns (GetLeaderInfoResponse);
@@ -646,10 +668,7 @@ service InternalService {
   // Backup and restore orchestration (Coordinator → Data Node).
   // BackupShard / RestoreShard execute the per-shard half of a backup
   // or restore against the data-node's local segment store and the
-  // configured IObjectStore. FreezeWrites / UnfreezeWrites bracket the
-  // BackupShard call so segment contents are stable for the upload.
+  // configured IObjectStore.
   rpc BackupShard(BackupShardRequest) returns (BackupShardResponse);
   rpc RestoreShard(RestoreShardRequest) returns (RestoreShardResponse);
-  rpc FreezeWrites(FreezeWritesRequest) returns (FreezeWritesResponse);
-  rpc UnfreezeWrites(UnfreezeWritesRequest) returns (UnfreezeWritesResponse);
 }

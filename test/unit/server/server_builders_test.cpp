@@ -7,7 +7,9 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <memory>
 #include <string>
+#include <utility>
 
 #include "config/config.h"
 #include "core/config.h"
@@ -66,7 +68,7 @@ TEST_CASE("Data nodes that share a bucket keep their segments apart") {
   const auto count_after_disk_loss = [&](const std::string& node) -> size_t {
     auto parts = build(node, node + "-new-disk");
     REQUIRE(parts.ok());
-    const auto segment = parts->segment_store->GetSegment(shard);
+    const auto segment = parts->segment_store->GetSegment(shard).value_or(nullptr);
     return segment == nullptr ? 0 : segment->GetVectorCount();
   };
   CHECK_EQ(count_after_disk_loss("node-101"), 10);

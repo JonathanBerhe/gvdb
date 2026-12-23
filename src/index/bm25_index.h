@@ -9,20 +9,22 @@
 #include <unordered_map>
 #include <vector>
 
-#include "index/text_index.h"
+#include "core/status.h"
+#include "core/types.h"
 
 namespace gvdb::index {
 
 // BM25 (Okapi BM25) full-text search index.
 // Implements the standard BM25 scoring formula with inverted index.
-class BM25Index : public ITextIndex {
+class BM25Index {
  public:
   explicit BM25Index(float k1 = 1.2f, float b = 0.75f);
-  ~BM25Index() override = default;
 
-  absl::Status AddDocument(core::VectorId id, const std::string& text) override;
+  // Add a document to the index
+  absl::Status AddDocument(core::VectorId id, const std::string& text);
 
-  [[nodiscard]] absl::StatusOr<core::SearchResult> Search(const std::string& query, int k) override;
+  // Search for documents matching the query (higher score = better)
+  [[nodiscard]] absl::StatusOr<core::SearchResult> Search(const std::string& query, int k) const;
 
  private:
   struct Posting {

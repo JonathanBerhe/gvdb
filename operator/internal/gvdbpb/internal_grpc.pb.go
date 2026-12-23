@@ -22,29 +22,28 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	InternalService_GetShardAssignments_FullMethodName   = "/gvdb.proto.internal.InternalService/GetShardAssignments"
-	InternalService_RebalanceShards_FullMethodName       = "/gvdb.proto.internal.InternalService/RebalanceShards"
-	InternalService_ReplicateSegment_FullMethodName      = "/gvdb.proto.internal.InternalService/ReplicateSegment"
-	InternalService_GetSegment_FullMethodName            = "/gvdb.proto.internal.InternalService/GetSegment"
-	InternalService_ListSegments_FullMethodName          = "/gvdb.proto.internal.InternalService/ListSegments"
-	InternalService_DeleteSegment_FullMethodName         = "/gvdb.proto.internal.InternalService/DeleteSegment"
-	InternalService_CreateSegment_FullMethodName         = "/gvdb.proto.internal.InternalService/CreateSegment"
-	InternalService_GetCollectionMetadata_FullMethodName = "/gvdb.proto.internal.InternalService/GetCollectionMetadata"
-	InternalService_RouteQuery_FullMethodName            = "/gvdb.proto.internal.InternalService/RouteQuery"
-	InternalService_ExecuteShardQuery_FullMethodName     = "/gvdb.proto.internal.InternalService/ExecuteShardQuery"
-	InternalService_Heartbeat_FullMethodName             = "/gvdb.proto.internal.InternalService/Heartbeat"
-	InternalService_GetClusterHealth_FullMethodName      = "/gvdb.proto.internal.InternalService/GetClusterHealth"
-	InternalService_GetLeaderInfo_FullMethodName         = "/gvdb.proto.internal.InternalService/GetLeaderInfo"
-	InternalService_JoinCluster_FullMethodName           = "/gvdb.proto.internal.InternalService/JoinCluster"
-	InternalService_RemovePeer_FullMethodName            = "/gvdb.proto.internal.InternalService/RemovePeer"
-	InternalService_GetRaftMembership_FullMethodName     = "/gvdb.proto.internal.InternalService/GetRaftMembership"
-	InternalService_TransferLeadership_FullMethodName    = "/gvdb.proto.internal.InternalService/TransferLeadership"
-	InternalService_PausePrimary_FullMethodName          = "/gvdb.proto.internal.InternalService/PausePrimary"
-	InternalService_PreparePromote_FullMethodName        = "/gvdb.proto.internal.InternalService/PreparePromote"
-	InternalService_BackupShard_FullMethodName           = "/gvdb.proto.internal.InternalService/BackupShard"
-	InternalService_RestoreShard_FullMethodName          = "/gvdb.proto.internal.InternalService/RestoreShard"
-	InternalService_FreezeWrites_FullMethodName          = "/gvdb.proto.internal.InternalService/FreezeWrites"
-	InternalService_UnfreezeWrites_FullMethodName        = "/gvdb.proto.internal.InternalService/UnfreezeWrites"
+	InternalService_GetShardAssignments_FullMethodName     = "/gvdb.proto.internal.InternalService/GetShardAssignments"
+	InternalService_ReplicateSegment_FullMethodName        = "/gvdb.proto.internal.InternalService/ReplicateSegment"
+	InternalService_GetSegment_FullMethodName              = "/gvdb.proto.internal.InternalService/GetSegment"
+	InternalService_ListSegments_FullMethodName            = "/gvdb.proto.internal.InternalService/ListSegments"
+	InternalService_DeleteSegment_FullMethodName           = "/gvdb.proto.internal.InternalService/DeleteSegment"
+	InternalService_CreateSegment_FullMethodName           = "/gvdb.proto.internal.InternalService/CreateSegment"
+	InternalService_GetCollectionMetadata_FullMethodName   = "/gvdb.proto.internal.InternalService/GetCollectionMetadata"
+	InternalService_RouteQuery_FullMethodName              = "/gvdb.proto.internal.InternalService/RouteQuery"
+	InternalService_ExecuteShardQuery_FullMethodName       = "/gvdb.proto.internal.InternalService/ExecuteShardQuery"
+	InternalService_ExecuteHybridShardQuery_FullMethodName = "/gvdb.proto.internal.InternalService/ExecuteHybridShardQuery"
+	InternalService_Heartbeat_FullMethodName               = "/gvdb.proto.internal.InternalService/Heartbeat"
+	InternalService_GetClusterHealth_FullMethodName        = "/gvdb.proto.internal.InternalService/GetClusterHealth"
+	InternalService_SetDrainingNodes_FullMethodName        = "/gvdb.proto.internal.InternalService/SetDrainingNodes"
+	InternalService_GetLeaderInfo_FullMethodName           = "/gvdb.proto.internal.InternalService/GetLeaderInfo"
+	InternalService_JoinCluster_FullMethodName             = "/gvdb.proto.internal.InternalService/JoinCluster"
+	InternalService_RemovePeer_FullMethodName              = "/gvdb.proto.internal.InternalService/RemovePeer"
+	InternalService_GetRaftMembership_FullMethodName       = "/gvdb.proto.internal.InternalService/GetRaftMembership"
+	InternalService_TransferLeadership_FullMethodName      = "/gvdb.proto.internal.InternalService/TransferLeadership"
+	InternalService_PausePrimary_FullMethodName            = "/gvdb.proto.internal.InternalService/PausePrimary"
+	InternalService_PreparePromote_FullMethodName          = "/gvdb.proto.internal.InternalService/PreparePromote"
+	InternalService_BackupShard_FullMethodName             = "/gvdb.proto.internal.InternalService/BackupShard"
+	InternalService_RestoreShard_FullMethodName            = "/gvdb.proto.internal.InternalService/RestoreShard"
 )
 
 // InternalServiceClient is the client API for InternalService service.
@@ -53,7 +52,6 @@ const (
 type InternalServiceClient interface {
 	// Shard management (Coordinator → Data/Query Nodes)
 	GetShardAssignments(ctx context.Context, in *GetShardAssignmentsRequest, opts ...grpc.CallOption) (*GetShardAssignmentsResponse, error)
-	RebalanceShards(ctx context.Context, in *RebalanceShardsRequest, opts ...grpc.CallOption) (*RebalanceShardsResponse, error)
 	// Segment replication (Coordinator → Data Nodes). The coordinator reads the
 	// parts of a segment from one data node and writes them to another one.
 	ReplicateSegment(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[SegmentPart, ReplicateSegmentResponse], error)
@@ -67,9 +65,12 @@ type InternalServiceClient interface {
 	// Query routing and execution (Proxy → Query Nodes)
 	RouteQuery(ctx context.Context, in *RouteQueryRequest, opts ...grpc.CallOption) (*RouteQueryResponse, error)
 	ExecuteShardQuery(ctx context.Context, in *ExecuteShardQueryRequest, opts ...grpc.CallOption) (*ExecuteShardQueryResponse, error)
+	ExecuteHybridShardQuery(ctx context.Context, in *ExecuteHybridShardQueryRequest, opts ...grpc.CallOption) (*ExecuteHybridShardQueryResponse, error)
 	// Health monitoring (All Nodes → Coordinator)
 	Heartbeat(ctx context.Context, in *HeartbeatRequest, opts ...grpc.CallOption) (*HeartbeatResponse, error)
 	GetClusterHealth(ctx context.Context, in *GetClusterHealthRequest, opts ...grpc.CallOption) (*GetClusterHealthResponse, error)
+	// Drain before a data node stops (Operator → Coordinator)
+	SetDrainingNodes(ctx context.Context, in *SetDrainingNodesRequest, opts ...grpc.CallOption) (*SetDrainingNodesResponse, error)
 	// Leader info (Operator → Coordinator; roadmap 0b.6.D)
 	GetLeaderInfo(ctx context.Context, in *GetLeaderInfoRequest, opts ...grpc.CallOption) (*GetLeaderInfoResponse, error)
 	// Raft membership changes (Coordinator → Coordinator; roadmap 1.7b)
@@ -87,12 +88,9 @@ type InternalServiceClient interface {
 	// Backup and restore orchestration (Coordinator → Data Node).
 	// BackupShard / RestoreShard execute the per-shard half of a backup
 	// or restore against the data-node's local segment store and the
-	// configured IObjectStore. FreezeWrites / UnfreezeWrites bracket the
-	// BackupShard call so segment contents are stable for the upload.
+	// configured IObjectStore.
 	BackupShard(ctx context.Context, in *BackupShardRequest, opts ...grpc.CallOption) (*BackupShardResponse, error)
 	RestoreShard(ctx context.Context, in *RestoreShardRequest, opts ...grpc.CallOption) (*RestoreShardResponse, error)
-	FreezeWrites(ctx context.Context, in *FreezeWritesRequest, opts ...grpc.CallOption) (*FreezeWritesResponse, error)
-	UnfreezeWrites(ctx context.Context, in *UnfreezeWritesRequest, opts ...grpc.CallOption) (*UnfreezeWritesResponse, error)
 }
 
 type internalServiceClient struct {
@@ -107,16 +105,6 @@ func (c *internalServiceClient) GetShardAssignments(ctx context.Context, in *Get
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetShardAssignmentsResponse)
 	err := c.cc.Invoke(ctx, InternalService_GetShardAssignments_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *internalServiceClient) RebalanceShards(ctx context.Context, in *RebalanceShardsRequest, opts ...grpc.CallOption) (*RebalanceShardsResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(RebalanceShardsResponse)
-	err := c.cc.Invoke(ctx, InternalService_RebalanceShards_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -215,6 +203,16 @@ func (c *internalServiceClient) ExecuteShardQuery(ctx context.Context, in *Execu
 	return out, nil
 }
 
+func (c *internalServiceClient) ExecuteHybridShardQuery(ctx context.Context, in *ExecuteHybridShardQueryRequest, opts ...grpc.CallOption) (*ExecuteHybridShardQueryResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ExecuteHybridShardQueryResponse)
+	err := c.cc.Invoke(ctx, InternalService_ExecuteHybridShardQuery_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *internalServiceClient) Heartbeat(ctx context.Context, in *HeartbeatRequest, opts ...grpc.CallOption) (*HeartbeatResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(HeartbeatResponse)
@@ -229,6 +227,16 @@ func (c *internalServiceClient) GetClusterHealth(ctx context.Context, in *GetClu
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetClusterHealthResponse)
 	err := c.cc.Invoke(ctx, InternalService_GetClusterHealth_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *internalServiceClient) SetDrainingNodes(ctx context.Context, in *SetDrainingNodesRequest, opts ...grpc.CallOption) (*SetDrainingNodesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetDrainingNodesResponse)
+	err := c.cc.Invoke(ctx, InternalService_SetDrainingNodes_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -325,33 +333,12 @@ func (c *internalServiceClient) RestoreShard(ctx context.Context, in *RestoreSha
 	return out, nil
 }
 
-func (c *internalServiceClient) FreezeWrites(ctx context.Context, in *FreezeWritesRequest, opts ...grpc.CallOption) (*FreezeWritesResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(FreezeWritesResponse)
-	err := c.cc.Invoke(ctx, InternalService_FreezeWrites_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *internalServiceClient) UnfreezeWrites(ctx context.Context, in *UnfreezeWritesRequest, opts ...grpc.CallOption) (*UnfreezeWritesResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(UnfreezeWritesResponse)
-	err := c.cc.Invoke(ctx, InternalService_UnfreezeWrites_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 // InternalServiceServer is the server API for InternalService service.
 // All implementations must embed UnimplementedInternalServiceServer
 // for forward compatibility.
 type InternalServiceServer interface {
 	// Shard management (Coordinator → Data/Query Nodes)
 	GetShardAssignments(context.Context, *GetShardAssignmentsRequest) (*GetShardAssignmentsResponse, error)
-	RebalanceShards(context.Context, *RebalanceShardsRequest) (*RebalanceShardsResponse, error)
 	// Segment replication (Coordinator → Data Nodes). The coordinator reads the
 	// parts of a segment from one data node and writes them to another one.
 	ReplicateSegment(grpc.ClientStreamingServer[SegmentPart, ReplicateSegmentResponse]) error
@@ -365,9 +352,12 @@ type InternalServiceServer interface {
 	// Query routing and execution (Proxy → Query Nodes)
 	RouteQuery(context.Context, *RouteQueryRequest) (*RouteQueryResponse, error)
 	ExecuteShardQuery(context.Context, *ExecuteShardQueryRequest) (*ExecuteShardQueryResponse, error)
+	ExecuteHybridShardQuery(context.Context, *ExecuteHybridShardQueryRequest) (*ExecuteHybridShardQueryResponse, error)
 	// Health monitoring (All Nodes → Coordinator)
 	Heartbeat(context.Context, *HeartbeatRequest) (*HeartbeatResponse, error)
 	GetClusterHealth(context.Context, *GetClusterHealthRequest) (*GetClusterHealthResponse, error)
+	// Drain before a data node stops (Operator → Coordinator)
+	SetDrainingNodes(context.Context, *SetDrainingNodesRequest) (*SetDrainingNodesResponse, error)
 	// Leader info (Operator → Coordinator; roadmap 0b.6.D)
 	GetLeaderInfo(context.Context, *GetLeaderInfoRequest) (*GetLeaderInfoResponse, error)
 	// Raft membership changes (Coordinator → Coordinator; roadmap 1.7b)
@@ -385,12 +375,9 @@ type InternalServiceServer interface {
 	// Backup and restore orchestration (Coordinator → Data Node).
 	// BackupShard / RestoreShard execute the per-shard half of a backup
 	// or restore against the data-node's local segment store and the
-	// configured IObjectStore. FreezeWrites / UnfreezeWrites bracket the
-	// BackupShard call so segment contents are stable for the upload.
+	// configured IObjectStore.
 	BackupShard(context.Context, *BackupShardRequest) (*BackupShardResponse, error)
 	RestoreShard(context.Context, *RestoreShardRequest) (*RestoreShardResponse, error)
-	FreezeWrites(context.Context, *FreezeWritesRequest) (*FreezeWritesResponse, error)
-	UnfreezeWrites(context.Context, *UnfreezeWritesRequest) (*UnfreezeWritesResponse, error)
 	mustEmbedUnimplementedInternalServiceServer()
 }
 
@@ -403,9 +390,6 @@ type UnimplementedInternalServiceServer struct{}
 
 func (UnimplementedInternalServiceServer) GetShardAssignments(context.Context, *GetShardAssignmentsRequest) (*GetShardAssignmentsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetShardAssignments not implemented")
-}
-func (UnimplementedInternalServiceServer) RebalanceShards(context.Context, *RebalanceShardsRequest) (*RebalanceShardsResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method RebalanceShards not implemented")
 }
 func (UnimplementedInternalServiceServer) ReplicateSegment(grpc.ClientStreamingServer[SegmentPart, ReplicateSegmentResponse]) error {
 	return status.Error(codes.Unimplemented, "method ReplicateSegment not implemented")
@@ -431,11 +415,17 @@ func (UnimplementedInternalServiceServer) RouteQuery(context.Context, *RouteQuer
 func (UnimplementedInternalServiceServer) ExecuteShardQuery(context.Context, *ExecuteShardQueryRequest) (*ExecuteShardQueryResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ExecuteShardQuery not implemented")
 }
+func (UnimplementedInternalServiceServer) ExecuteHybridShardQuery(context.Context, *ExecuteHybridShardQueryRequest) (*ExecuteHybridShardQueryResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ExecuteHybridShardQuery not implemented")
+}
 func (UnimplementedInternalServiceServer) Heartbeat(context.Context, *HeartbeatRequest) (*HeartbeatResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Heartbeat not implemented")
 }
 func (UnimplementedInternalServiceServer) GetClusterHealth(context.Context, *GetClusterHealthRequest) (*GetClusterHealthResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetClusterHealth not implemented")
+}
+func (UnimplementedInternalServiceServer) SetDrainingNodes(context.Context, *SetDrainingNodesRequest) (*SetDrainingNodesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetDrainingNodes not implemented")
 }
 func (UnimplementedInternalServiceServer) GetLeaderInfo(context.Context, *GetLeaderInfoRequest) (*GetLeaderInfoResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetLeaderInfo not implemented")
@@ -463,12 +453,6 @@ func (UnimplementedInternalServiceServer) BackupShard(context.Context, *BackupSh
 }
 func (UnimplementedInternalServiceServer) RestoreShard(context.Context, *RestoreShardRequest) (*RestoreShardResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RestoreShard not implemented")
-}
-func (UnimplementedInternalServiceServer) FreezeWrites(context.Context, *FreezeWritesRequest) (*FreezeWritesResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method FreezeWrites not implemented")
-}
-func (UnimplementedInternalServiceServer) UnfreezeWrites(context.Context, *UnfreezeWritesRequest) (*UnfreezeWritesResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method UnfreezeWrites not implemented")
 }
 func (UnimplementedInternalServiceServer) mustEmbedUnimplementedInternalServiceServer() {}
 func (UnimplementedInternalServiceServer) testEmbeddedByValue()                         {}
@@ -505,24 +489,6 @@ func _InternalService_GetShardAssignments_Handler(srv interface{}, ctx context.C
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(InternalServiceServer).GetShardAssignments(ctx, req.(*GetShardAssignmentsRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _InternalService_RebalanceShards_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(RebalanceShardsRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(InternalServiceServer).RebalanceShards(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: InternalService_RebalanceShards_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(InternalServiceServer).RebalanceShards(ctx, req.(*RebalanceShardsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -653,6 +619,24 @@ func _InternalService_ExecuteShardQuery_Handler(srv interface{}, ctx context.Con
 	return interceptor(ctx, in, info, handler)
 }
 
+func _InternalService_ExecuteHybridShardQuery_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ExecuteHybridShardQueryRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(InternalServiceServer).ExecuteHybridShardQuery(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: InternalService_ExecuteHybridShardQuery_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(InternalServiceServer).ExecuteHybridShardQuery(ctx, req.(*ExecuteHybridShardQueryRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _InternalService_Heartbeat_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(HeartbeatRequest)
 	if err := dec(in); err != nil {
@@ -685,6 +669,24 @@ func _InternalService_GetClusterHealth_Handler(srv interface{}, ctx context.Cont
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(InternalServiceServer).GetClusterHealth(ctx, req.(*GetClusterHealthRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _InternalService_SetDrainingNodes_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetDrainingNodesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(InternalServiceServer).SetDrainingNodes(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: InternalService_SetDrainingNodes_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(InternalServiceServer).SetDrainingNodes(ctx, req.(*SetDrainingNodesRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -851,42 +853,6 @@ func _InternalService_RestoreShard_Handler(srv interface{}, ctx context.Context,
 	return interceptor(ctx, in, info, handler)
 }
 
-func _InternalService_FreezeWrites_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(FreezeWritesRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(InternalServiceServer).FreezeWrites(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: InternalService_FreezeWrites_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(InternalServiceServer).FreezeWrites(ctx, req.(*FreezeWritesRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _InternalService_UnfreezeWrites_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(UnfreezeWritesRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(InternalServiceServer).UnfreezeWrites(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: InternalService_UnfreezeWrites_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(InternalServiceServer).UnfreezeWrites(ctx, req.(*UnfreezeWritesRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 // InternalService_ServiceDesc is the grpc.ServiceDesc for InternalService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -897,10 +863,6 @@ var InternalService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetShardAssignments",
 			Handler:    _InternalService_GetShardAssignments_Handler,
-		},
-		{
-			MethodName: "RebalanceShards",
-			Handler:    _InternalService_RebalanceShards_Handler,
 		},
 		{
 			MethodName: "ListSegments",
@@ -927,12 +889,20 @@ var InternalService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _InternalService_ExecuteShardQuery_Handler,
 		},
 		{
+			MethodName: "ExecuteHybridShardQuery",
+			Handler:    _InternalService_ExecuteHybridShardQuery_Handler,
+		},
+		{
 			MethodName: "Heartbeat",
 			Handler:    _InternalService_Heartbeat_Handler,
 		},
 		{
 			MethodName: "GetClusterHealth",
 			Handler:    _InternalService_GetClusterHealth_Handler,
+		},
+		{
+			MethodName: "SetDrainingNodes",
+			Handler:    _InternalService_SetDrainingNodes_Handler,
 		},
 		{
 			MethodName: "GetLeaderInfo",
@@ -969,14 +939,6 @@ var InternalService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RestoreShard",
 			Handler:    _InternalService_RestoreShard_Handler,
-		},
-		{
-			MethodName: "FreezeWrites",
-			Handler:    _InternalService_FreezeWrites_Handler,
-		},
-		{
-			MethodName: "UnfreezeWrites",
-			Handler:    _InternalService_UnfreezeWrites_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

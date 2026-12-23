@@ -158,8 +158,9 @@ type DataNodeSpec struct {
 	// +optional
 	Replicas int32 `json:"replicas,omitempty"`
 
-	// terminationGracePeriodSeconds is the drain window for DRAINING heartbeat
-	// + shard migration before the pod is SIGKILLed.
+	// terminationGracePeriodSeconds is the time between SIGTERM and SIGKILL.
+	// In this time the data node gives its shards to the other data nodes.
+	// Large shards need a higher value.
 	// +kubebuilder:default:=60
 	// +optional
 	TerminationGracePeriodSeconds int64 `json:"terminationGracePeriodSeconds,omitempty"`
@@ -434,9 +435,8 @@ const (
 	// (roadmap 0b.6.C).
 	ConditionCoordinatorRolloutReady = "CoordinatorRolloutReady"
 	// ConditionDataNodeRolloutReady: true when the data-node StatefulSet is
-	// stable. False while the reconciler is managing a pod-by-pod,
-	// drain-aware rollout gated on cluster health, rebalance quiescence,
-	// and per-shard replica safety.
+	// stable. False while the data nodes restart one by one. Each one gives its
+	// shards to the others first.
 	ConditionDataNodeRolloutReady = "DataNodeRolloutReady"
 	// ConditionQueryNodeRolloutReady: true when the query-node StatefulSet
 	// is stable. False while the reconciler is managing a pod-by-pod
@@ -457,12 +457,10 @@ const (
 	// pod being scaled away before calling RemovePeer. Roadmap 1.8.
 	ConditionCoordinatorScaleReady = "CoordinatorScaleReady"
 	// ConditionDataNodeScaleReady: true when the data-node StatefulSet's
-	// spec.replicas matches spec.dataNode.replicas and every shard has a
-	// ready replica on a surviving ordinal. False while the operator is
-	// holding back a scale-down because a shrink would orphan a shard
-	// (pending rebalance) or has detected a permanent RF=1 pin to a pod
-	// being scaled away. The scale reconciler is the sole writer of
-	// spec.replicas on the data-node StatefulSet. Roadmap 1.8.c.
+	// spec.replicas matches spec.dataNode.replicas. False while the number of
+	// pods changes, or while the data nodes that go away give their shards to
+	// the others. The scale reconciler is the sole writer of spec.replicas on
+	// the data-node StatefulSet.
 	ConditionDataNodeScaleReady = "DataNodeScaleReady"
 )
 

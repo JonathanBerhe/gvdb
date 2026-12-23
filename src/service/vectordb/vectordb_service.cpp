@@ -26,13 +26,16 @@ VectorDBService::VectorDBService(std::shared_ptr<storage::ISegmentStore> segment
       guard_(std::move(options.rbac_store)),
       locator_(segment_store_, *resolver_),
       write_path_(segment_store_, query_executor_, *resolver_, locator_,
-                  options.primary_term_tracker, options.shard_write_gate),
+                  options.primary_term_tracker,
+                  options.backup_manager ? &options.backup_manager->WriteGate() : nullptr,
+                  std::move(options.index_builder)),
       read_path_(segment_store_, query_executor_, *resolver_, locator_,
                  std::move(options.fan_out_tls)),
       admin_(*resolver_, query_executor_),
-      backup_(*resolver_, segment_store_, guard_, std::move(options.backup_manager),
-              std::move(options.restore_manager), /*coordinator=*/nullptr),
-      import_(*resolver_, guard_, query_executor_, std::move(options.bulk_importer)) {
+      backup_(*resolver_, segment_store_, query_executor_, guard_,
+              std::move(options.backup_manager), std::move(options.restore_manager),
+              /*coordinator=*/nullptr),
+      import_(*resolver_, guard_, write_path_, query_executor_, std::move(options.bulk_importer)) {
   common::Logger::Instance().Info(
       "VectorDBService initialized (RBAC {}, BulkImport {}, Backup {}, Restore {})",
       guard_.enabled() ? "enabled" : "disabled", import_.enabled() ? "enabled" : "disabled",

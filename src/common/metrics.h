@@ -3,14 +3,17 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "common/collection_gauges.h"
 #include "prometheus/counter.h"
 #include "prometheus/exposer.h"
 #include "prometheus/gauge.h"
 #include "prometheus/histogram.h"
+#include "prometheus/metric_family.h"
 #include "prometheus/registry.h"
 
 namespace gvdb::common {
@@ -19,9 +22,9 @@ namespace gvdb::common {
  * @brief Singleton metrics registry for Prometheus integration
  *
  * Provides centralized metrics collection for:
- * - Request counters (inserts, searches, errors)
- * - Latency histograms
- * - System gauges (memory, vector count)
+ * - Requests of the client API (count, time, items)
+ * - System gauges (vectors, uploads, index builds)
+ * - Rebalances and reads from replicas
  *
  * Exposes metrics on HTTP endpoint (default :9090/metrics)
  */
@@ -47,69 +50,35 @@ class MetricsRegistry {
    */
   void StopMetricsServer();
 
+  /**
+   * @brief The metrics that a scrape of the endpoint returns now
+   */
+  [[nodiscard]] std::vector<prometheus::MetricFamily> Collect() const;
+
   // ============================================================================
-  // Insert Metrics
+  // Request Metrics
   // ============================================================================
 
   /**
-   * @brief Record an insert request
-   * @param collection_name Collection being inserted into
-   * @param success Whether the insert succeeded
-   * @param vector_count Number of vectors inserted
+   * @brief One finished call of the client API
    */
-  void RecordInsert(const std::string& collection_name, bool success, size_t vector_count);
+  struct Request {
+    std::string operation;   // Name of the call, for example "Insert"
+    std::string collection;  // Empty when the call names no collection
+    std::string status;      // Name of its gRPC status code
+    double duration_seconds = 0.0;
+    int64_t item_count = 0;  // Vectors or IDs in the call, 0 when it has none
+  };
 
   /**
-   * @brief Record insert latency
-   * @param collection_name Collection being inserted into
-   * @param duration_seconds Insert duration in seconds
+   * @brief Count a call, its time and its items
    */
-  void RecordInsertLatency(const std::string& collection_name, double duration_seconds);
+  void RecordRequest(const Request& request);
 
   /**
-   * @brief Record batch size for insert operation
-   * @param batch_size Number of vectors in batch
+   * @brief Add to the counter of vectors that inserts and upserts wrote
    */
-  void RecordBatchSize(size_t batch_size);
-
-  // ============================================================================
-  // Search Metrics
-  // ============================================================================
-
-  /**
-   * @brief Record a search request
-   * @param collection_name Collection being searched
-   * @param success Whether the search succeeded
-   */
-  void RecordSearch(const std::string& collection_name, bool success);
-
-  /**
-   * @brief Record search latency
-   * @param collection_name Collection being searched
-   * @param duration_seconds Search duration in seconds
-   */
-  void RecordSearchLatency(const std::string& collection_name, double duration_seconds);
-
-  // ============================================================================
-  // Get Metrics
-  // ============================================================================
-
-  void RecordGet(const std::string& collection_name, bool success);
-  void RecordGetLatency(const std::string& collection_name, double duration_seconds);
-
-  // ============================================================================
-  // Delete Metrics
-  // ============================================================================
-
-  void RecordDelete(const std::string& collection_name, bool success);
-  void RecordDeleteLatency(const std::string& collection_name, double duration_seconds);
-
-  // ============================================================================
-  // UpdateMetadata Metrics
-  // ============================================================================
-
-  void RecordUpdateMetadata(const std::string& collection_name, bool success);
-  void RecordUpdateMetadataLatency(const std::string& collection_name, double duration_seconds);
+  void AddVectorsWritten(const std::string& collection_name, uint64_t count);
 
   // ============================================================================
   // System Metrics
@@ -129,36 +98,28 @@ class MetricsRegistry {
    */
   void SetPendingFailedUploads(uint64_t count);
 
+  /**
+   * @brief Update the gauge of full segments that wait for their index, with
+   *        the one that the server builds now. When writes come faster than the
+   *        index builds, it grows, and searches become slower.
+   * @param count Number of segments that wait
+   */
+  void SetPendingIndexBuilds(uint64_t count);
+
   // ============================================================================
-  // Auto-Rebalance Metrics
+  // Rebalance Metrics
   // ============================================================================
 
   /**
-   * @brief Increment the counter for auto-rebalance attempts that passed
-   *        the new-node + debounce + overlap-guard checks and scheduled a
-   *        worker thread.
+   * @brief Add to the counter of shards that moved to another data node, for the
+   *        balance or because their node stops.
    */
-  void IncAutoRebalanceTriggered();
+  void AddRebalanceMoves(uint64_t moves);
 
   /**
-   * @brief Increment the counter for auto-rebalance attempts that were
-   *        suppressed because the debounce window had not elapsed or a
-   *        prior worker was still in flight.
+   * @brief Increment the counter of rebalances that ended with an error.
    */
-  void IncAutoRebalanceDebounced();
-
-  /**
-   * @brief Add to the counter of shard moves successfully completed by
-   *        auto-rebalance. One successful ExecuteRebalancePlan may move
-   *        multiple shards.
-   */
-  void AddAutoRebalanceMovesCompleted(uint64_t moves);
-
-  /**
-   * @brief Increment the counter of auto-rebalance workers that returned
-   *        a non-OK status.
-   */
-  void IncAutoRebalanceFailures();
+  void IncRebalanceFailures();
 
   // ============================================================================
   // Read Replica Fallback Metrics
@@ -205,32 +166,19 @@ class MetricsRegistry {
   std::shared_ptr<CollectionGauges> collection_gauges_ = std::make_shared<CollectionGauges>();
   std::unique_ptr<prometheus::Exposer> exposer_;
 
-  // Request counters
-  prometheus::Family<prometheus::Counter>* insert_requests_total_;
-  prometheus::Family<prometheus::Counter>* insert_vectors_total_;
-  prometheus::Family<prometheus::Counter>* search_requests_total_;
-  prometheus::Family<prometheus::Counter>* get_requests_total_;
-  prometheus::Family<prometheus::Counter>* delete_requests_total_;
-  prometheus::Family<prometheus::Counter>* update_metadata_requests_total_;
-
-  // Latency histograms (in seconds)
-  prometheus::Family<prometheus::Histogram>* insert_duration_seconds_;
-  prometheus::Family<prometheus::Histogram>* search_duration_seconds_;
-  prometheus::Family<prometheus::Histogram>* get_duration_seconds_;
-  prometheus::Family<prometheus::Histogram>* delete_duration_seconds_;
-  prometheus::Family<prometheus::Histogram>* update_metadata_duration_seconds_;
-
-  // Batch size histogram
-  prometheus::Family<prometheus::Histogram>* insert_batch_size_;
+  // Requests of the client API
+  prometheus::Family<prometheus::Counter>* requests_total_;
+  prometheus::Family<prometheus::Histogram>* request_duration_seconds_;
+  prometheus::Family<prometheus::Histogram>* request_items_;
+  prometheus::Family<prometheus::Counter>* vectors_written_total_;
 
   // System gauges
   prometheus::Family<prometheus::Gauge>* tiered_upload_failed_pending_;
+  prometheus::Family<prometheus::Gauge>* index_builds_pending_;
 
   // Auto-rebalance counters
-  prometheus::Family<prometheus::Counter>* auto_rebalance_triggered_;
-  prometheus::Family<prometheus::Counter>* auto_rebalance_debounced_;
-  prometheus::Family<prometheus::Counter>* auto_rebalance_moves_completed_;
-  prometheus::Family<prometheus::Counter>* auto_rebalance_failures_;
+  prometheus::Family<prometheus::Counter>* rebalance_moves_;
+  prometheus::Family<prometheus::Counter>* rebalance_failures_;
 
   // Read replica-fallback observability: how often the proxy / query-node
   // had to skip past an unreachable target, and how often the entire
@@ -238,33 +186,6 @@ class MetricsRegistry {
   prometheus::Family<prometheus::Counter>* read_replica_fallback_total_;
   prometheus::Family<prometheus::Counter>* read_exhausted_replicas_total_;
   prometheus::Family<prometheus::Histogram>* read_attempts_;
-};
-
-/**
- * @brief RAII timer for automatic latency recording
- *
- * Usage:
- *   {
- *     MetricsTimer timer(MetricsRegistry::Instance(), "insert", "my_collection");
- *     // ... perform operation ...
- *   } // Timer records latency on destruction
- */
-class MetricsTimer {
- public:
-  enum class OperationType { INSERT, SEARCH, GET, DELETE, UPDATE_METADATA };
-
-  MetricsTimer(MetricsRegistry& registry, OperationType type, std::string collection_name);
-  ~MetricsTimer();
-
-  // Delete copy/move
-  MetricsTimer(const MetricsTimer&) = delete;
-  MetricsTimer& operator=(const MetricsTimer&) = delete;
-
- private:
-  MetricsRegistry& registry_;
-  OperationType type_;
-  std::string collection_name_;
-  std::chrono::steady_clock::time_point start_;
 };
 
 }  // namespace gvdb::common

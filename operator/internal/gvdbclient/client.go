@@ -17,6 +17,7 @@ package gvdbclient
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -224,8 +225,7 @@ type LeaderInfo struct {
 	// current leader (useful for debugging, not used by the state machine).
 	IsLeaderSelf bool
 	// CurrentTerm is the Raft term the responding coordinator believes is
-	// current. 0 when the coordinator hasn't exposed it (single-node mode
-	// or pre-start). The rollout state machine records this in a STS
+	// current. 0 before the start of Raft. The rollout state machine records this in a STS
 	// annotation and refuses to advance partition when the term has
 	// changed since the previous reconcile — the belt-and-braces check
 	// that complements the mere "leader present" gate.
@@ -254,41 +254,36 @@ func (c *CoordinatorClient) FetchLeaderInfo(ctx context.Context) (LeaderInfo, er
 	}, nil
 }
 
-// NodeHealth is the reconciler-relevant subset of NodeInfo. The data-node
-// rollout state machine cross-references this against ShardAssignment.node_ids
-// to decide whether a remaining replica is actually a safe failover target:
-// src/cluster/coordinator/health_checks.cpp only promotes replicas that are NODE_STATUS_READY.
+// NodeHealth is the reconciler-relevant subset of NodeInfo.
 type NodeHealth struct {
 	NodeID uint32
 	// Ready is true when the coordinator last heartbeat-observed this node as
-	// NODE_STATUS_READY. Other statuses (STARTING, DEGRADED, DOWN,
-	// DRAINING) are all "not safe to treat as a failover replica."
+	// NODE_STATUS_READY. A node that stops says NODE_STATUS_DRAINING.
 	Ready bool
 	// IsDataNode is true when NodeInfo.node_type == NODE_TYPE_DATA_NODE.
-	// Callers that reason about data-node-specific invariants (e.g. the
-	// rollout's replica-safety gate) filter on this rather than on node-id
-	// ranges — node-id conventions are coupled to the render layer and
-	// could drift, but node_type is authoritative.
 	IsDataNode bool
 }
 
 // ClusterHealth is the reconciler-relevant subset of GetClusterHealthResponse.
+// The zero value means that no coordinator answered.
 type ClusterHealth struct {
 	ClusterStatus       string
 	LastRebalanceUnixMs int64
-	// TotalShards is the number of shards the coordinator is tracking across
-	// all collections. Zero means "cluster has no data yet" — the data-node
-	// rollout gate short-circuits in that case to avoid bootstrap deadlock.
-	TotalShards uint32
-	// HealthyShards counts shards with primary + all replicas reachable. When
-	// HealthyShards < TotalShards the rollout gate holds: a migration is
-	// either in flight or a replica is down.
+	// TotalShards counts the shards that a collection uses. HealthyShards
+	// counts the ones with their primary and all their replicas on data nodes
+	// that are available and do not drain.
+	TotalShards   uint32
 	HealthyShards uint32
-	// Nodes is the per-node health snapshot used by the Gate C replica-safety
-	// check. Every entry keys by NodeID; a replica whose NodeID is missing or
-	// not Ready is ignored when counting healthy failover candidates.
+	// DrainingNodeIDs has the sorted IDs of the last SetDrainingNodes. The shard
+	// counts take them into account.
+	DrainingNodeIDs []uint32
+	// Nodes has the nodes that send heartbeats.
 	Nodes []NodeHealth
 }
+
+// AllShardsHealthy reports whether no shard needs a node that is down or
+// drains.
+func (h ClusterHealth) AllShardsHealthy() bool { return h.HealthyShards == h.TotalShards }
 
 // FetchClusterHealth returns coordinator-reported cluster health, including
 // the last-rebalance timestamp used to populate status.lastRebalance.
@@ -312,40 +307,20 @@ func (c *CoordinatorClient) FetchClusterHealth(ctx context.Context) (ClusterHeal
 		LastRebalanceUnixMs: resp.GetLastRebalanceUnixMs(),
 		TotalShards:         resp.GetTotalShards(),
 		HealthyShards:       resp.GetHealthyShards(),
+		DrainingNodeIDs:     slices.Sorted(slices.Values(resp.GetDrainingNodeIds())),
 		Nodes:               nodes,
 	}, nil
 }
 
-// ShardAssignment is the reconciler-relevant subset of proto.ShardAssignment.
-// The data-node rollout's Gate C reads this to verify that dropping the next
-// pod to be drained still leaves every shard with a healthy replica elsewhere.
-type ShardAssignment struct {
-	ShardID       uint32
-	PrimaryNodeID uint32
-	NodeIDs       []uint32
-}
-
-// FetchShardAssignments returns the cluster-wide shard layout (collection_id=0
-// means "all collections" per GetShardAssignmentsRequest in proto/internal.proto). Safety check for the
-// data-node rollout gate: len(node_ids \ {target, non-ready}) >= 1 per shard.
-func (c *CoordinatorClient) FetchShardAssignments(ctx context.Context) ([]ShardAssignment, error) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+// SetDrainingNodes replaces the set of the data nodes that must give their
+// shards to other data nodes. Leader-only: another coordinator returns an error.
+func (c *CoordinatorClient) SetDrainingNodes(ctx context.Context, nodeIDs []uint32) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	resp, err := c.stub.GetShardAssignments(ctx, &pb.GetShardAssignmentsRequest{CollectionId: 0})
-	if err != nil {
-		return nil, fmt.Errorf("get shard assignments: %w", err)
+	if _, err := c.stub.SetDrainingNodes(ctx, &pb.SetDrainingNodesRequest{NodeIds: nodeIDs}); err != nil {
+		return fmt.Errorf("set draining nodes: %w", err)
 	}
-	assignments := make([]ShardAssignment, 0, len(resp.GetAssignments()))
-	for _, a := range resp.GetAssignments() {
-		nodeIDs := make([]uint32, len(a.GetNodeIds()))
-		copy(nodeIDs, a.GetNodeIds())
-		assignments = append(assignments, ShardAssignment{
-			ShardID:       a.GetShardId(),
-			PrimaryNodeID: a.GetPrimaryNodeId(),
-			NodeIDs:       nodeIDs,
-		})
-	}
-	return assignments, nil
+	return nil
 }
 
 // RaftMember is the reconciler-relevant subset of proto.RaftMember.
@@ -426,26 +401,6 @@ func (c *CoordinatorClient) RemovePeer(ctx context.Context, nodeID uint32) (int3
 		return resp.GetCurrentLeaderId(), fmt.Errorf("remove peer denied: %s", resp.GetMessage())
 	}
 	return resp.GetCurrentLeaderId(), nil
-}
-
-// RebalanceShards asks the coordinator to re-plan shard placement.
-// Fire-and-forget in effect: the RPC returns immediately with the number
-// of shards the coordinator enqueued for migration (via
-// ExecuteRebalancePlan); actual moves run asynchronously on the
-// coordinator and complete later (bounded concurrency, see
-// src/cluster/coordinator/coordinator.h kMaxMovesPerCycle).
-//
-// collectionID=0 means "all collections" per proto/internal.proto.
-// Used by the data-node scale reconciler (roadmap 1.8.c) to drain
-// shards off ordinals being scaled out.
-func (c *CoordinatorClient) RebalanceShards(ctx context.Context, collectionID uint32) (uint32, error) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	resp, err := c.stub.RebalanceShards(ctx, &pb.RebalanceShardsRequest{CollectionId: collectionID})
-	if err != nil {
-		return 0, fmt.Errorf("rebalance shards: %w", err)
-	}
-	return resp.GetShardsMoved(), nil
 }
 
 // Close releases the underlying gRPC connection.
