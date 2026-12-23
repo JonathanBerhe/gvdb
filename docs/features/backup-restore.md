@@ -68,8 +68,12 @@ target:
 
 ## Operator-driven flow (GVDBBackup / GVDBRestore)
 
-The recommended path. The operator handles dialing, polling, and status
-plumbing.
+The operator handles dialing, polling, and status plumbing.
+
+The operator calls the proxy of a `GVDBCluster`. Such a cluster has no
+settings for an object store yet, so only a local target works, and only with
+one coordinator and one data node. See [Backup a collection](../operations/deploy-operator.md#backup-a-collection).
+The examples with `s3` below need a server with an object store.
 
 ```yaml
 apiVersion: gvdb.io/v1alpha1
@@ -200,8 +204,8 @@ collection.
 - **Crash-safety across coordinator restart is best-effort.** The
   multi-shard job state lives in the memory of the leading coordinator; if
   it stops, or if another coordinator becomes the leader mid-backup, the
-  operator marks the CR
-  `Failed` (status RPC returns NotFound) and the backup is retried.
+  operator marks the CR `Failed` (status RPC returns NotFound). It does not
+  start the backup again. Create a new `GVDBBackup` for that.
   Partial uploads under the target prefix are cleaned up on failure.
 
 ## Non-goals (today)

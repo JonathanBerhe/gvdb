@@ -95,6 +95,7 @@ func waitForDataNode(cluster *gvdbv1alpha1.GVDBCluster, opts Options) corev1.Con
 		Name:            "wait-for-data-node",
 		Image:           ImageRef(cluster, opts),
 		ImagePullPolicy: imagePullPolicy(cluster),
+		SecurityContext: cluster.Spec.Security.ContainerSecurityContext,
 		Command:         []string{"sh", "-c"},
 		Args: []string{fmt.Sprintf(`echo "Waiting for data node..."
 until nc -z %s %d; do

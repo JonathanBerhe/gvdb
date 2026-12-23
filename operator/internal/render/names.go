@@ -61,6 +61,15 @@ const (
 // a rolling restart of the dependent workload.
 const ConfigHashAnnotation = "gvdb.io/config-hash"
 
+// DefaultImageRepository is the published server image. Same value as the CRD
+// default of spec.image.repository and as deploy/helm/gvdb/values.yaml.
+const DefaultImageRepository = "ghcr.io/jonathanberhe/gvdb"
+
+// LocalBackupDir is the only folder that a backup with a local target can use.
+// It is a folder on the "data" volume of the coordinators and the data nodes,
+// so a backup stays when a pod restarts.
+const LocalBackupDir = "/data/gvdb/backups"
+
 // Default replica counts mirror deploy/helm/gvdb/values.yaml. They kick in
 // when the CR leaves the field unset (CRD Minimum=1 + default:=N guard the
 // K8s API path; these guard the Go call path used by tests and the
@@ -126,7 +135,7 @@ func ConfigMapName(cluster *gvdbv1alpha1.GVDBCluster) string {
 func ImageRef(cluster *gvdbv1alpha1.GVDBCluster, opts Options) string {
 	repo := cluster.Spec.Image.Repository
 	if repo == "" {
-		repo = "gvdb"
+		repo = DefaultImageRepository
 	}
 	tag := cluster.Spec.Image.Tag
 	if tag == "" {
@@ -146,6 +155,17 @@ func ClusterDomain(cluster *gvdbv1alpha1.GVDBCluster) string {
 		return "cluster.local"
 	}
 	return cluster.Spec.ClusterDomain
+}
+
+// ProxyAddress returns the host and port of the proxy Service. The operator
+// calls the client API there.
+func ProxyAddress(cluster *gvdbv1alpha1.GVDBCluster) string {
+	return fmt.Sprintf("%s.%s.svc.%s:%d",
+		WorkloadName(cluster, ProxyComponent),
+		cluster.Namespace,
+		ClusterDomain(cluster),
+		proxyServicePort(cluster),
+	)
 }
 
 // podFQDN builds "<pod>.<svc>.<ns>.svc.<domain>".

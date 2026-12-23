@@ -53,9 +53,6 @@ metadata:
   name: production
   namespace: gvdb
 spec:
-  image:
-    repository: ghcr.io/jonathanberhe/gvdb
-    tag: "0.34.0"
   coordinator:
     replicas: 3                  # Raft HA quorum
     storage:
@@ -80,6 +77,8 @@ spec:
 kubectl create namespace gvdb
 kubectl apply -f gvdb-cluster.yaml
 ```
+
+Without `spec.image`, the cluster runs `ghcr.io/jonathanberhe/gvdb` in the version of the operator. An upgrade of the operator then also upgrades the cluster, with the [rolling upgrade](#rolling-upgrade) below. To choose the version yourself, set `spec.image.tag`.
 
 ### Internal certificate
 
@@ -143,7 +142,7 @@ kubectl get svc -n gvdb production-proxy
 
 ```bash
 kubectl patch gvdbcluster production -n gvdb --type=merge \
-  -p '{"spec":{"image":{"tag":"0.35.0"}}}'
+  -p '{"spec":{"image":{"tag":"<version>"}}}'
 ```
 
 The operator walks each StatefulSet partition by partition, gated by:
@@ -195,6 +194,10 @@ Scale-up: new pods auto-join the Raft cluster via `JoinCluster` RPC. Scale-down:
 
 ### Backup a collection
 
+!!! warning "Limits of backups with the operator"
+    - **S3:** `spec.target.s3` does not work on a cluster of the operator. The `GVDBCluster` resource has no settings for an object store, so the backup fails with the reason `StartBackupFailed`. The [Helm chart](deploy-helm.md) has these settings (`objectStore`).
+    - **Local:** `spec.target.local` works on a cluster with one coordinator and one data node. Each pod writes its part of the backup to its own volume, so another pod cannot read it for a restore. The backup is lost when you delete the volumes of the cluster.
+
 ```yaml title="gvdb-backup.yaml"
 apiVersion: gvdb.io/v1alpha1
 kind: GVDBBackup
@@ -206,9 +209,8 @@ spec:
     name: production
   collection: products
   target:
-    s3:
-      bucket: gvdb-backups
-      prefix: prod
+    local:
+      path: /data/gvdb/backups
 ```
 
 ```bash
@@ -216,7 +218,7 @@ kubectl apply -f gvdb-backup.yaml
 kubectl get gvdbbackup products-nightly -n gvdb -w
 ```
 
-For PVC-backed backups (`target.local.path`) the data-node pods must be configured with `storage.local_backup_dir` covering that path. See [Backup and restore](../features/backup-restore.md) for the full data-flow.
+The path must be `/data/gvdb/backups` or a folder in it. The operator keeps this folder on the data volumes of the coordinators and the data nodes, so a backup stays when a pod restarts. See [Backup and restore](../features/backup-restore.md) for the full data-flow.
 
 ### Restore from a backup
 
@@ -239,7 +241,7 @@ spec:
   mode: NewCollection
 ```
 
-For DR across clusters, omit `fromBackupRef` and point at the source directly with `target.s3` + `backupID` instead.
+Create the `GVDBRestore` after the `GVDBBackup` has the phase `Completed`. A restore that starts earlier fails and does not start again.
 
 ```bash
 kubectl apply -f gvdb-restore.yaml
@@ -259,9 +261,8 @@ helm uninstall gvdb-operator -n gvdb-operator-system
 
 - A pause-reconciliation annotation for break-glass manual changes
 - `HorizontalPodAutoscaler` wiring for proxy / query-node
-- GCS / Azure object-store backends for backup destinations (S3 / MinIO and PVC-local only today)
-
-See [`CLOUD_NATIVE.md`](https://github.com/JonathanBerhe/gvdb/blob/main/CLOUD_NATIVE.md) for the in-flight roadmap.
+- Object-store settings in `GVDBCluster`, which backups to S3 and [tiered storage](../features/tiered-storage.md) need
+- Backups to GCS or Azure
 
 ## See also
 

@@ -976,6 +976,50 @@ jobs:
         if: steps.filter.outputs.operator == 'false' && steps.filter.outputs.gvdb-chart == 'false'
         run: echo "No operator or gvdb chart changes, skipping"
 
+  # The operator in a kind cluster, with real server pods: create a cluster,
+  # back up and restore a collection. The server is the image of the last
+  # release, because a build of the image takes too long here. A pull request
+  # that also changes the server can need a newer one, so the job skips it.
+  test-operator-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: test-operator
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Check for operator and server changes
+        uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          filters: |
+            operator:
+              - 'operator/**'
+              - '.github/workflows/ci.yml'
+            server:
+              - 'src/**'
+              - 'proto/**'
+
+      - name: Set up Go
+        if: steps.filter.outputs.operator == 'true' && steps.filter.outputs.server == 'false'
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.25'
+          cache-dependency-path: operator/go.sum
+
+      # kind and kubectl come with the runner image.
+      - name: End-to-end tests
+        if: steps.filter.outputs.operator == 'true' && steps.filter.outputs.server == 'false'
+        run: |
+          docker pull ghcr.io/jonathanberhe/gvdb:latest
+          docker tag ghcr.io/jonathanberhe/gvdb:latest gvdb:latest
+          make -C operator test-e2e
+
+      - name: Skip notice
+        if: steps.filter.outputs.operator == 'false' || steps.filter.outputs.server == 'true'
+        run: echo "No operator changes, or server changes too, skipping"
+
   # The checked-in protobuf stubs (Python SDK, operator, UI gateway) must match
   # proto/*.proto. The job generates them again with the pinned generators and
   # fails on any difference.

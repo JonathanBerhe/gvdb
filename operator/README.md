@@ -1,136 +1,72 @@
-# gvdb-operator
-// TODO(user): Add simple overview of use/purpose
+# GVDB operator
 
-## Description
-// TODO(user): An in-depth paragraph about your project and overview of use
+The operator runs GVDB clusters on Kubernetes. You describe a cluster in one
+`GVDBCluster` resource, and the operator creates the pods, volumes, services
+and certificates for it. It keeps them in line with the resource: when you
+change the version or the number of nodes, it restarts, adds or removes pods in
+an order that keeps the data available.
 
-## Getting Started
+| Resource | What the operator does |
+|---|---|
+| `GVDBCluster` | Runs a cluster: coordinators, data nodes, query nodes and the proxy |
+| `GVDBBackup` | Copies one collection of a cluster to a backup target, once |
+| `GVDBRestore` | Loads a backup into a collection, once |
 
-### Prerequisites
-- go version v1.24.6+
-- docker version 17.03+.
-- kubectl version v1.11.3+.
-- Access to a Kubernetes v1.11.3+ cluster.
-- cert-manager in that cluster. The operator issues the internal certificate of each GVDBCluster with it.
+To install and use it, read
+[Deploy with the Operator](../docs/operations/deploy-operator.md). This file is
+for work on the operator itself.
 
-### To Deploy on the cluster
-**Build and push your image to the location specified by `IMG`:**
+## Layout
+
+| Path | Contents |
+|---|---|
+| `api/v1alpha1/` | The Go types of the three resources |
+| `internal/render/` | Turns a `GVDBCluster` into Kubernetes objects, the same ones as `deploy/helm/gvdb` |
+| `internal/controller/` | The reconcilers: rollout, scale, drain, backup and restore |
+| `internal/gvdbclient/` | The gRPC client for the proxy and the coordinators |
+| `config/` | Generated CRDs and roles, kustomize files, samples |
+| `../deploy/helm/gvdb-operator/` | The Helm chart, with copies of the generated CRDs and role |
+
+## Build and test
+
+You need Go 1.25. `make help` lists all targets.
 
 ```sh
-make docker-build docker-push IMG=<some-registry>/gvdb-operator:tag
+make build        # the binary
+make test         # unit tests, and the reconcilers against a real API server (envtest)
 ```
 
-**NOTE:** This image ought to be published in the personal registry you specified.
-And it is required to have access to pull the image from the working environment.
-Make sure you have the proper permission to the registry if the above commands don’t work.
+After a change to `api/` or to a `+kubebuilder:rbac` marker, run
+`make manifests generate` and commit the result. CI fails when a generated file
+is old.
 
-**Install the CRDs into the cluster:**
+### End-to-end tests
+
+They need Docker, [kind](https://kind.sigs.k8s.io) and kubectl. They start a kind
+cluster, install cert-manager and the operator, create a `GVDBCluster`, and back
+up and restore a collection. The server image must be on the machine as
+`gvdb:latest`:
 
 ```sh
-make install
+docker pull ghcr.io/jonathanberhe/gvdb:latest   # or `make docker-build` in the repository root
+docker tag ghcr.io/jonathanberhe/gvdb:latest gvdb:latest
+make test-e2e
 ```
 
-**Deploy the Manager to the cluster with the image specified by `IMG`:**
+Without that image, the backup test is skipped.
+
+## Run your own build in a cluster
+
+cert-manager must run in the cluster first.
 
 ```sh
-make deploy IMG=<some-registry>/gvdb-operator:tag
-```
+make docker-build docker-push IMG=<registry>/gvdb-operator:<tag>
+make deploy IMG=<registry>/gvdb-operator:<tag>   # CRDs, role and Deployment
+kubectl apply -k config/samples/                 # a small cluster
 
-> **NOTE**: If you encounter RBAC errors, you may need to grant yourself cluster-admin
-privileges or be logged in as admin.
-
-**Create instances of your solution**
-You can apply the samples (examples) from the config/sample:
-
-```sh
-kubectl apply -k config/samples/
-```
-
->**NOTE**: Ensure that the samples has default values to test it out.
-
-### To Uninstall
-**Delete the instances (CRs) from the cluster:**
-
-```sh
 kubectl delete -k config/samples/
-```
-
-**Delete the APIs(CRDs) from the cluster:**
-
-```sh
-make uninstall
-```
-
-**UnDeploy the controller from the cluster:**
-
-```sh
 make undeploy
 ```
 
-## Project Distribution
-
-Following the options to release and provide this solution to the users.
-
-### By providing a bundle with all YAML files
-
-1. Build the installer for the image built and published in the registry:
-
-```sh
-make build-installer IMG=<some-registry>/gvdb-operator:tag
-```
-
-**NOTE:** The makefile target mentioned above generates an 'install.yaml'
-file in the dist directory. This file contains all the resources built
-with Kustomize, which are necessary to install this project without its
-dependencies.
-
-2. Using the installer
-
-Users can just run 'kubectl apply -f <URL for YAML BUNDLE>' to install
-the project, i.e.:
-
-```sh
-kubectl apply -f https://raw.githubusercontent.com/<org>/gvdb-operator/<tag or branch>/dist/install.yaml
-```
-
-### By providing a Helm Chart
-
-1. Build the chart using the optional helm plugin
-
-```sh
-kubebuilder edit --plugins=helm/v2-alpha
-```
-
-2. See that a chart was generated under 'dist/chart', and users
-can obtain this solution from there.
-
-**NOTE:** If you change the project, you need to update the Helm Chart
-using the same command above to sync the latest changes. Furthermore,
-if you create webhooks, you need to use the above command with
-the '--force' flag and manually ensure that any custom configuration
-previously added to 'dist/chart/values.yaml' or 'dist/chart/manager/manager.yaml'
-is manually re-applied afterwards.
-
-## Contributing
-// TODO(user): Add detailed information on how you would like others to contribute to this project
-
-**NOTE:** Run `make help` for more information on all potential `make` targets
-
-More information can be found via the [Kubebuilder Documentation](https://book.kubebuilder.io/introduction.html)
-
-## License
-
-Copyright 2026 GVDB.
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-
+`make deploy` writes the image into `config/manager/kustomization.yaml`. Do not
+commit that change.

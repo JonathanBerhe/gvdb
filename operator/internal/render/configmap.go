@@ -36,12 +36,10 @@ func ConfigMap(cluster *gvdbv1alpha1.GVDBCluster) *corev1.ConfigMap {
 	fmt.Fprintf(&b, "  max_concurrent_streams: %d\n", server.MaxConcurrentStreams)
 	fmt.Fprintf(&b, "storage:\n")
 	fmt.Fprintf(&b, "  segment_max_size_mb: %d\n", storage.SegmentMaxSizeMb)
-	// Default LocalBackupTarget allowlist: a subdirectory of the data
-	// PVC so GVDBBackup CRs with a local target work out of the box. A
-	// production deployment should mount a dedicated PVC and override
-	// this via a future CRD field; the current value keeps the
-	// happy-path operator-driven backup useable on a fresh cluster.
-	fmt.Fprintf(&b, "  local_backup_dir: \"/data/gvdb/backups\"\n")
+	// The coordinators and the data nodes mount this folder from their data
+	// volume (localBackupVolumeMount), so GVDBBackup CRs with a local target
+	// work on a fresh cluster.
+	fmt.Fprintf(&b, "  local_backup_dir: %q\n", LocalBackupDir)
 	fmt.Fprintf(&b, "logging:\n")
 	fmt.Fprintf(&b, "  level: %q\n", logging.Level)
 	fmt.Fprintf(&b, "  console_enabled: %t\n", *logging.ConsoleEnabled)

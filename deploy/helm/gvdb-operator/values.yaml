@@ -38,14 +38,3 @@ securityContext:
 affinity: {}
 tolerations: []
 nodeSelector: {}
-
-# Install the GVDBCluster CRD as part of this chart. Set to false when CRDs
-# are managed out-of-band (e.g. via ArgoCD) so Helm doesn't re-create them.
-crd:
-  install: true
-
-# When true, the chart creates a sample GVDBCluster after the operator is
-# ready. Useful for kind / dev clusters; leave false for production installs.
-sampleCluster:
-  enabled: false
-  namespace: ""

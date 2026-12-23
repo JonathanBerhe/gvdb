@@ -779,8 +779,9 @@ spec:
                     - Never
                     type: string
                   repository:
-                    default: gvdb
-                    description: repository is the image repository, e.g. "ghcr.io/jonathanberhe/gvdb".
+                    default: ghcr.io/jonathanberhe/gvdb
+                    description: repository is the image repository. The default is
+                      the published image.
                     type: string
                   tag:
                     description: |-
@@ -991,10 +992,12 @@ spec:
                         type: integer
                       type:
                         default: ClusterIP
-                        description: type is the Service type ("ClusterIP" or "NodePort").
+                        description: type is the Service type ("ClusterIP", "NodePort"
+                          or "LoadBalancer").
                         enum:
                         - ClusterIP
                         - NodePort
+                        - LoadBalancer
                         type: string
                     type: object
                   serviceAccount:

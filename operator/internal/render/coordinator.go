@@ -95,6 +95,7 @@ func CoordinatorStatefulSet(cluster *gvdbv1alpha1.GVDBCluster, opts Options) *ap
 			},
 			VolumeMounts: []corev1.VolumeMount{
 				{Name: "data", MountPath: "/data/gvdb/coordinator"},
+				localBackupVolumeMount(),
 				{Name: "config", MountPath: "/etc/gvdb"},
 				internalTLSVolumeMount(),
 			},

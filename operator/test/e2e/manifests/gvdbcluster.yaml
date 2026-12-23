@@ -3,11 +3,8 @@
 # be loaded into the kind cluster (the test's BeforeAll does this from
 # the host's `gvdb:latest`).
 #
-# `storage.local_backup_dir` is set via the cluster's ConfigMap so the
-# data-node accepts a LocalBackupTarget pointing at /var/lib/gvdb/backups.
-# The data-node mounts a PVC there; the operator-rendered StatefulSet
-# already provisions per-pod data PVCs and the path lives under the
-# data dir.
+# The operator sets `storage.local_backup_dir` to /data/gvdb/backups, a folder
+# on the data volume of each coordinator and data node.
 apiVersion: gvdb.io/v1alpha1
 kind: GVDBCluster
 metadata:
