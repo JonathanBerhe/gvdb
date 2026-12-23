@@ -44,6 +44,9 @@ enum NodeStatus {
 // The vectors that a data node holds as the primary, by collection ID.
 message VectorCounts {
   map<uint32, uint64> by_collection = 1;
+  // The highest ID of a collection that has a segment on the node, also as a
+  // replica. 0 without a segment.
+  uint32 highest_collection_id = 2;
 }
 
 message NodeInfo {

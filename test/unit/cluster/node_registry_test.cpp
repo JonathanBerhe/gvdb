@@ -391,6 +391,16 @@ TEST_CASE_FIXTURE(NodeRegistryTest, "UpdateNode keeps the vector counts of the l
   CHECK(node.info.vector_counts().by_collection().empty());
 }
 
+TEST_CASE_FIXTURE(NodeRegistryTest, "The registry knows the highest collection ID of all nodes") {
+  CHECK_EQ(registry_.HighestCollectionId(), 0);
+  for (const auto& [node, collection] : {std::pair{1U, 4U}, std::pair{2U, 9U}, std::pair{3U, 0U}}) {
+    auto info = MakeNodeInfo(node, proto::internal::NODE_TYPE_DATA_NODE);
+    info.mutable_vector_counts()->set_highest_collection_id(collection);
+    registry_.UpdateNode(info);
+  }
+  CHECK_EQ(registry_.HighestCollectionId(), 9);
+}
+
 // 17. IsRoutable requires both healthy heartbeat AND non-draining status.
 TEST_CASE_FIXTURE(NodeRegistryTest, "IsRoutableRequiresHealthyAndNotDraining") {
   registry_.UpdateNode(MakeNodeInfo(1, proto::internal::NODE_TYPE_DATA_NODE));
