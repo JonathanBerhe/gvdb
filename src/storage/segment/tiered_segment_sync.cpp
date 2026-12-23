@@ -70,12 +70,17 @@ bool TieredSegmentManager::IsUploaded(core::SegmentId id) const {
   return it != remote_segments_.end() && !it->second.changed;
 }
 
-void TieredSegmentManager::UploadChanges(core::SegmentId id, uint64_t version) {
+void TieredSegmentManager::UploadChanges(const Segment& segment) {
+  const auto id = segment.GetId();
   {
     std::unique_lock lock(remote_mutex_);
     const auto it = remote_segments_.find(core::ToUInt64(id));
     // The first upload of the segment did not end yet. It sees the change.
-    if (it == remote_segments_.end() || it->second.version == version) return;
+    if (it == remote_segments_.end()) return;
+    if (it->second.version == segment.GetVersion() &&
+        it->second.base_version == segment.GetBaseVersion()) {
+      return;
+    }
     it->second.changed = true;
   }
   const std::scoped_lock lock(upload_mutex_);
@@ -120,12 +125,25 @@ absl::Status TieredSegmentManager::UploadSegmentToS3(core::SegmentId id) {
     has_base = it != remote_segments_.end() && it->second.base_version == base_version;
   }
 
-  // Upload each file. Only the changes are new after the first upload.
+  const auto changes_copy = absl::StrCat(seg_path, "/changes.upload");
+  const absl::Cleanup remove_copy = [&] {
+    std::error_code ec;
+    std::filesystem::remove(changes_copy, ec);
+  };
+  ASSIGN_OR_RETURN(const auto files, seg->KeepFiles(changes_copy));
+
+  // The object store can have the files of an older base. Its index must not be
+  // there with the new vectors, also when this upload stops in the middle.
+  if (!has_base) {
+    RETURN_IF_ERROR(DeleteObjectIfExists(MakeS3Key(col_id, seg_key, kIndexFile)));
+  }
+  // Upload each file. Only the changes are new after the upload of the base.
   for (const auto filename : kSegmentFiles) {
     if (IsDropping(seg_key)) return dropped();
     auto s3_key = MakeS3Key(col_id, seg_key, filename);
     if (filename == kChangesFile) {
-      RETURN_IF_ERROR(UploadChangesFile(*seg, seg_path, s3_key));
+      RETURN_IF_ERROR(files.has_changes ? object_store_->PutObjectFromFile(s3_key, changes_copy)
+                                        : DeleteObjectIfExists(s3_key));
       continue;
     }
     if (has_base) continue;
@@ -180,19 +198,7 @@ absl::Status TieredSegmentManager::UploadSegmentToS3(core::SegmentId id) {
   return absl::OkStatus();
 }
 
-absl::Status TieredSegmentManager::UploadChangesFile(const Segment& segment,
-                                                     const std::string& segment_path,
-                                                     const std::string& key) {
-  // The file can grow during its upload, so the object store gets a copy.
-  const auto copy_path = absl::StrCat(segment_path, "/changes.upload");
-  const absl::Cleanup remove_copy = [&] {
-    std::error_code ec;
-    std::filesystem::remove(copy_path, ec);
-  };
-  ASSIGN_OR_RETURN(const bool has_changes, segment.CopyChanges(copy_path));
-  if (has_changes) return object_store_->PutObjectFromFile(key, copy_path);
-
-  // The object store can have the changes of an older copy of the segment.
+absl::Status TieredSegmentManager::DeleteObjectIfExists(const std::string& key) {
   auto status = object_store_->DeleteObject(key);
   return absl::IsNotFound(status) ? absl::OkStatus() : status;
 }
@@ -366,7 +372,7 @@ absl::StatusOr<std::shared_ptr<Segment>> TieredSegmentManager::LoadRemoteSegment
                                        absl::StrCat(download_path, "/", filename));
     // The local store builds a missing index again, and a segment without
     // changes has no changes.log.
-    if (absl::IsNotFound(status) && (filename == "index.faiss" || filename == kChangesFile)) {
+    if (absl::IsNotFound(status) && (filename == kIndexFile || filename == kChangesFile)) {
       continue;
     }
     RETURN_IF_ERROR(status);

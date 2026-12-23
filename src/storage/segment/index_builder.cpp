@@ -163,9 +163,35 @@ bool IndexBuilder::BuildNext() {
   return true;
 }
 
-void IndexBuilder::Run(const std::atomic<bool>& stop) {
+bool IndexBuilder::RebuildSegments(const std::atomic<bool>& stop) {
+  bool succeeded = true;
+  for (const auto id : store_->SegmentsToRebuild()) {
+    if (stop.load() || PendingCount() > 0) break;
+    const auto status = store_->RebuildSegment(id);
+    if (status.ok()) continue;
+    if (absl::IsNotFound(status) || absl::IsAborted(status) || absl::IsUnavailable(status) ||
+        absl::IsFailedPrecondition(status)) {
+      common::Logger::Instance().Info("Segment {} is not rebuilt now: {}", core::ToUInt64(id),
+                                      status.message());
+      continue;
+    }
+    common::Logger::Instance().Error("Failed to rebuild segment {}: {}", core::ToUInt64(id),
+                                     status.message());
+    succeeded = false;
+  }
+  return succeeded;
+}
+
+void IndexBuilder::Run(const std::atomic<bool>& stop, std::chrono::milliseconds rebuild_interval) {
+  using Clock = std::chrono::steady_clock;
+  auto next_rebuild = Clock::now() + rebuild_interval;
   while (!stop.load()) {
     if (BuildNext()) continue;
+    if (Clock::now() >= next_rebuild) {
+      const bool succeeded = RebuildSegments(stop);
+      next_rebuild = Clock::now() + rebuild_interval * (succeeded ? 1 : kRebuildRetryIntervals);
+      continue;
+    }
     std::unique_lock lock(mutex_);
     // A new task wakes the loop at once. The stop flag has no notification
     // (common/stop_wait.h), so the wait ends after kStopCheckInterval at most.

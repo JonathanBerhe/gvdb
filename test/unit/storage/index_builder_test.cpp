@@ -341,4 +341,67 @@ TEST_CASE_FIXTURE(IndexBuilderTest, "The metrics show how many segments wait for
   CHECK_EQ(exported(), 0);
 }
 
+TEST_CASE_FIXTURE(IndexBuilderTest, "The builder rebuilds segments with many old vectors") {
+  // The segment has 10 vectors, and `deleted` of them are deleted.
+  const auto changed_segment = [&](size_t deleted) {
+    const auto first_id = next_id_;
+    const auto id = Growing(10);
+    core::IndexConfig flat;
+    flat.index_type = core::IndexType::FLAT;
+    flat.dimension = kDimension;
+    REQUIRE(store_->SealSegment(id, flat).ok());
+    REQUIRE(store_->FlushSegment(id).ok());
+    REQUIRE(
+        store_->GetSegment(id).value()->DeleteVectors(test::SequentialIds(deleted, first_id)).ok());
+    return id;
+  };
+  const auto indexed = [&](core::SegmentId id) {
+    return store_->GetSegment(id).value()->GetIndexedCount();
+  };
+  const auto few = changed_segment(2);
+  const auto many = changed_segment(3);
+  const auto more = changed_segment(5);
+  std::atomic<bool> stop{false};
+
+  SUBCASE("when it has time") {
+    CHECK(builder_->RebuildSegments(stop));
+    CHECK_EQ(indexed(few), 10);
+    CHECK_EQ(indexed(many), 7);
+    CHECK_EQ(indexed(more), 5);
+  }
+  SUBCASE("not when a segment waits for its index") {
+    builder_->Schedule(Growing(10), core::IndexType::FLAT);
+    CHECK(builder_->RebuildSegments(stop));
+    CHECK_EQ(indexed(many), 10);
+    CHECK_EQ(indexed(more), 10);
+  }
+  SUBCASE("not when the program stops") {
+    stop = true;
+    CHECK(builder_->RebuildSegments(stop));
+    CHECK_EQ(indexed(many), 10);
+    CHECK_EQ(indexed(more), 10);
+  }
+  SUBCASE("a segment that is in use does not count as an error") {
+    const auto files =
+        store_->GetSegment(many).value()->KeepFiles((test_dir_ / "changes_copy.log").string());
+    REQUIRE(files.ok());
+    CHECK(builder_->RebuildSegments(stop));
+    CHECK_EQ(indexed(many), 10);
+    CHECK_EQ(indexed(more), 5);
+  }
+  SUBCASE("a segment that fails does not stop the others") {
+    std::filesystem::create_directories(
+        test_dir_ / ("segment_" + std::to_string(core::ToUInt64(many))) / "vectors.bin.tmp");
+    CHECK_FALSE(builder_->RebuildSegments(stop));
+    CHECK_EQ(indexed(many), 10);
+    CHECK_EQ(indexed(more), 5);
+  }
+  SUBCASE("without a call") {
+    std::thread run([&] { builder_->Run(stop, std::chrono::milliseconds(1)); });
+    CHECK(test::WaitFor([&] { return indexed(many) == 7 && indexed(more) == 5; }));
+    stop = true;
+    run.join();
+  }
+}
+
 }  // namespace

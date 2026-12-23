@@ -55,7 +55,7 @@ class SegmentExporter {
   // The files that Segment::Flush wrote to
   // <flushed_segments_root>/segment_<id>/. The segment is sealed. NotFound
   // when the folder has no complete flush. `changes` is the file from
-  // Segment::CopyChanges, for a segment that has changes.
+  // Segment::KeepFiles, for a segment that has changes.
   [[nodiscard]] static absl::StatusOr<SegmentExport> ExportFlushed(
       const Segment& segment, const std::filesystem::path& flushed_segments_root,
       const std::optional<std::filesystem::path>& changes);

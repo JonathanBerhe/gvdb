@@ -5,6 +5,7 @@
 gvdb_add_test(storage_tests DISCOVER
   SOURCES
     sealed_segment_test.cpp
+    segment_rebuild_test.cpp
     storage_test.cpp
     object_store_test.cpp
     segment_cache_test.cpp

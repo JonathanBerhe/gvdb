@@ -168,7 +168,7 @@ absl::Status Segment::CommitUnlocked(SegmentChange change) {
 }
 
 const Segment* Segment::PartWithUnlocked(core::VectorId id) const {
-  if (positions_.contains(id) && !hidden_.contains(id)) return this;
+  if (positions_.contains(id) && !changed_.contains(id)) return this;
   if (patch_ != nullptr && patch_->positions_.contains(id)) return patch_.get();
   return nullptr;
 }
@@ -212,10 +212,9 @@ void Segment::ApplyUnlocked(const SegmentChange& change) {
 
 void Segment::PatchUnlocked(const SegmentChange& change) {
   for (const auto& id : change.ids) {
+    const bool first_change = changed_.insert_or_assign(id, change.version).second;
     const auto positions = positions_.find(id);
-    if (positions != positions_.end() && hidden_.insert(id).second) {
-      hidden_count_ += positions->second.size();
-    }
+    if (first_change && positions != positions_.end()) hidden_count_ += positions->second.size();
   }
   if (patch_ == nullptr && !change.vectors.empty()) {
     patch_ = std::make_unique<Segment>(id_, collection_id_, dimension_, metric_,
@@ -227,17 +226,21 @@ void Segment::PatchUnlocked(const SegmentChange& change) {
 }
 
 void Segment::MergePatchUnlocked() {
-  if (hidden_.empty()) return;
-  RemoveUnlocked(std::vector<core::VectorId>(hidden_.begin(), hidden_.end()));
-  hidden_.clear();
+  if (changed_.empty()) return;
+  std::vector<core::VectorId> changed;
+  changed.reserve(changed_.size());
+  for (const auto& [id, version] : changed_) changed.push_back(id);
+  RemoveUnlocked(changed);
+  changed_.clear();
   hidden_count_ = 0;
   if (const auto patch = std::move(patch_); patch != nullptr) {
     patch
-        ->VisitVectorsUnlocked(SegmentChangeKind::kUpsert,
-                               [&](const SegmentChange& change) {
-                                 InsertUnlocked(change);
-                                 return absl::OkStatus();
-                               })
+        ->VisitVectorsUnlocked(
+            SegmentChangeKind::kUpsert, [](core::VectorId) { return false; },
+            [&](const SegmentChange& change) {
+              InsertUnlocked(change);
+              return absl::OkStatus();
+            })
         .IgnoreError();
   }
   hybrid_indexes_.Clear();
@@ -450,18 +453,21 @@ void Segment::EraseSparseUnlocked(uint64_t id) {
 
 // ========== TTL ==========
 
+std::vector<core::VectorId> Segment::ExpiredUnlocked() const {
+  const int64_t now = NowEpochSeconds();
+  std::vector<core::VectorId> expired;
+  for (const auto& [vid, expiry] : expiry_map_) {
+    const auto id = core::MakeVectorId(vid);
+    if (now >= expiry && positions_.contains(id)) expired.push_back(id);
+  }
+  return expired;
+}
+
 size_t Segment::SweepExpired() {
   std::unique_lock lock(mutex_);
   if (state_ != core::SegmentState::GROWING) return 0;
 
-  int64_t now = NowEpochSeconds();
-
-  std::vector<core::VectorId> to_delete;
-  for (const auto& [vid, expiry] : expiry_map_) {
-    const auto id = core::MakeVectorId(vid);
-    if (now >= expiry && positions_.contains(id)) to_delete.push_back(id);
-  }
-
+  const auto to_delete = ExpiredUnlocked();
   if (to_delete.empty()) return 0;
 
   // The other copies of the segment sweep the same vectors, so the version
@@ -581,11 +587,11 @@ absl::Status Segment::BuildIndex(std::unique_ptr<core::IVectorIndex> index) {
 
 std::vector<core::VectorId> Segment::GetAllVectorIds() const {
   std::shared_lock lock(mutex_);
-  if (hidden_.empty()) return vector_ids_;
+  if (changed_.empty()) return vector_ids_;
   std::vector<core::VectorId> ids;
   ids.reserve(vector_count_);
   std::ranges::copy_if(vector_ids_, std::back_inserter(ids),
-                       [&](core::VectorId id) { return !hidden_.contains(id); });
+                       [&](core::VectorId id) { return !changed_.contains(id); });
   if (patch_ != nullptr) std::ranges::copy(patch_->vector_ids_, std::back_inserter(ids));
   return ids;
 }
@@ -601,6 +607,10 @@ void Segment::SetCollectionIdForRestore(core::CollectionId collection_id) {
   version_ = NextVersion(version_, std::chrono::system_clock::now());
   first_version_ = version_.load();
   base_version_ = version_.load();
+  if (changed_.empty()) return;
+  // The changes are newer than the base.
+  version_ = NextVersion(version_, std::chrono::system_clock::now());
+  for (auto& [id, version] : changed_) version = version_;
 }
 
 void Segment::SetSegmentIdForRestore(core::SegmentId segment_id) {

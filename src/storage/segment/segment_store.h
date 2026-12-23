@@ -160,6 +160,20 @@ class ISegmentStore {
   [[nodiscard]] virtual absl::Status AddSegments(
       std::vector<std::unique_ptr<Segment>> segments) = 0;
 
+  // ========== Rebuild ==========
+
+  // The segments in this process that need a rebuild, see
+  // Segment::NeedsRebuild.
+  [[nodiscard]] virtual std::vector<core::SegmentId> SegmentsToRebuild() const = 0;
+
+  // Replaces a flushed segment and its files with a segment that has the
+  // current vectors only, and builds a new index for it. Searches and changes go
+  // on during the build. The version of the segment stays the same. After an
+  // error, the store still has the old segment: Unavailable when a backup or an
+  // upload reads its files, Aborted when it was dropped or replaced during the
+  // build, FailedPrecondition when it needs no rebuild.
+  [[nodiscard]] virtual absl::Status RebuildSegment(core::SegmentId id) = 0;
+
   // Run TTL sweep loop: blocks until shutdown. Sweeps expired vectors from
   // GROWING segments at periodic interval.
   virtual void RunTTLSweepLoop(const std::atomic<bool>& shutdown) = 0;
