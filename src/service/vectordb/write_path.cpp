@@ -52,13 +52,22 @@ WritePath::WritePath(std::shared_ptr<storage::ISegmentStore> segment_store,
                      std::shared_ptr<compute::QueryExecutor> query_executor,
                      ICollectionResolver& resolver, SegmentLocator& locator,
                      cluster::PrimaryTermTracker* primary_term_tracker,
-                     storage::ShardWriteGate* shard_write_gate)
+                     storage::ShardWriteGate* shard_write_gate,
+                     std::shared_ptr<storage::IndexBuilder> index_builder)
     : segment_store_(std::move(segment_store)),
       query_executor_(std::move(query_executor)),
       resolver_(resolver),
       locator_(locator),
       primary_term_tracker_(primary_term_tracker),
-      shard_write_gate_(shard_write_gate) {}
+      shard_write_gate_(shard_write_gate),
+      index_builder_(std::move(index_builder)) {}
+
+void WritePath::WaitForIndexBuilds(const std::string& collection_name, size_t bytes) const {
+  if (index_builder_ == nullptr) return;
+  // The handler returns its own error for an unknown collection.
+  const auto collection_id = resolver_.GetCollectionId(collection_name);
+  if (collection_id.ok()) index_builder_->PaceWrite(*collection_id, bytes);
+}
 
 grpc::Status WritePath::BeginWrite(const rpc::PrimaryTermFromHeader& header,
                                    const std::string& collection_name,
@@ -156,6 +165,7 @@ grpc::Status WritePath::BeginWriteToShard(const rpc::PrimaryTermFromHeader& head
 grpc::Status WritePath::Insert(const rpc::PrimaryTermFromHeader& header,
                                const proto::InsertRequest& request, size_t* inserted) {
   RETURN_IF_ERROR(CheckRequest(request));
+  WaitForIndexBuilds(request.collection_name(), request.ByteSizeLong());
 
   RunningWrites running;
   RETURN_IF_ERROR(

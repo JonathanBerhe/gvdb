@@ -18,6 +18,7 @@
 #include "service/vectordb/segment_locator.h"
 #include "service/vectordb/write_path.h"
 #include "storage/import/bulk_importer.h"
+#include "storage/segment/index_builder.h"
 #include "storage/segment/segment_store.h"
 #include "vectordb.grpc.pb.h"
 
@@ -51,6 +52,9 @@ struct VectorDBServiceOptions {
   // when this node is not the primary of the shard at the term of the
   // request. Null skips the check (single node, query node, tests).
   cluster::PrimaryTermTracker* primary_term_tracker = nullptr;
+  // Builds the indexes of the segments that the writes fill. Inserts and
+  // upserts wait when it is far behind. Null turns off this wait.
+  std::shared_ptr<storage::IndexBuilder> index_builder = nullptr;
   // The mutual TLS of the fan-out of a search to the data nodes of the
   // shards. Only a query node sets it, because it holds no segments. A data
   // node and a single node search only their own segments.

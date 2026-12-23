@@ -9,6 +9,7 @@
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
@@ -20,6 +21,7 @@
 #include "storage/segment/segment_cache.h"
 #include "storage/segment/segment_manager.h"
 #include "storage/segment/tiered_segment_manager.h"
+#include "support/held_index_builder.h"
 #include "support/temp_dir.h"
 #include "support/vectors.h"
 #include "support/wait.h"
@@ -185,9 +187,13 @@ TEST_CASE_FIXTURE(IndexBuilderTest, "A write that fills a segment does not wait 
 TEST_CASE_FIXTURE(IndexBuilderTest, "A failed build does not stop the next one") {
   const auto bad = Growing(50, /*dimension=*/100);
   const auto good = Growing(50);
+  const auto dropped = Growing(50);
   builder_->Schedule(core::MakeSegmentId(999), core::IndexType::FLAT);
+  CHECK_EQ(builder_->PendingCount(), 0);
+  builder_->Schedule(dropped, core::IndexType::FLAT);
   builder_->Schedule(bad, core::IndexType::IVF_PQ);
   builder_->Schedule(good, core::IndexType::FLAT);
+  REQUIRE(store_->DropSegment(dropped, true).ok());
   while (builder_->BuildNext()) {
   }
   CHECK_EQ(builder_->PendingCount(), 0);
@@ -246,6 +252,50 @@ TEST_CASE_FIXTURE(IndexBuilderTest, "The builder and the store can end in any or
   const std::weak_ptr<storage::ISegmentStore> weak_store = store_;
   store_.reset();
   CHECK(weak_store.expired());
+}
+
+bool EndsSoon(const std::future<void>& write) {
+  return write.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+}
+
+bool StillWaits(const std::future<void>& write) {
+  return write.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout;
+}
+
+TEST_CASE("Writes wait when many segments of their collection wait for an index") {
+  const auto collection = core::MakeCollectionId(1);
+  const auto write = [](const test::HeldIndexBuilder& builder, core::CollectionId id) {
+    return std::async(std::launch::async, [&builder, id] {
+      // The first write has no turn before it.
+      builder.Get()->PaceWrite(id, test::kHugeWrite);
+      builder.Get()->PaceWrite(id, test::kHugeWrite);
+    });
+  };
+
+  test::HeldIndexBuilder few(collection, IndexBuilder::kSlowWritesFrom - 1);
+  CHECK(EndsSoon(write(few, collection)));
+
+  test::HeldIndexBuilder many(collection);
+  const auto waiting = write(many, collection);
+  CHECK(StillWaits(waiting));
+  CHECK(EndsSoon(write(many, core::MakeCollectionId(2))));
+  // The end of one build leaves fewer segments than the limit.
+  many.Release();
+  CHECK(EndsSoon(waiting));
+}
+
+TEST_CASE("No write waits for a builder that stopped") {
+  const auto collection = core::MakeCollectionId(1);
+  test::HeldIndexBuilder builder(collection, IndexBuilder::kSlowWritesFrom + 1);
+  builder.Get()->PaceWrite(collection, test::kHugeWrite);
+  const auto waiting = std::async(std::launch::async,
+                                  [&] { builder.Get()->PaceWrite(collection, test::kHugeWrite); });
+  CHECK(StillWaits(waiting));
+  builder.Stop();
+  CHECK(EndsSoon(waiting));
+  CHECK_EQ(builder.Get()->PendingCount(), IndexBuilder::kSlowWritesFrom);
+  CHECK(EndsSoon(std::async(std::launch::async,
+                            [&] { builder.Get()->PaceWrite(collection, test::kHugeWrite); })));
 }
 
 // The program joins the loops after the shutdown flag is set. Each loop ends

@@ -22,6 +22,7 @@
 #include "service/vectordb/collection_resolver.h"
 #include "service/vectordb/segment_locator.h"
 #include "storage/backup/shard_write_gate.h"
+#include "storage/segment/index_builder.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_store.h"
 #include "vectordb.pb.h"
@@ -39,14 +40,15 @@ namespace gvdb::service {
 // request. A search after the write then does not get a result that the
 // cache kept from before the write.
 //
-// The resolver and the locator must outlive the write path. The tracker and
-// the gate of the backups are optional.
+// The resolver and the locator must outlive the write path. The tracker, the
+// gate of the backups and the index builder are optional.
 class WritePath {
  public:
   WritePath(std::shared_ptr<storage::ISegmentStore> segment_store,
             std::shared_ptr<compute::QueryExecutor> query_executor, ICollectionResolver& resolver,
             SegmentLocator& locator, cluster::PrimaryTermTracker* primary_term_tracker,
-            storage::ShardWriteGate* shard_write_gate);
+            storage::ShardWriteGate* shard_write_gate,
+            std::shared_ptr<storage::IndexBuilder> index_builder);
 
   // The running writes of a request, one for each shard that it writes to. A
   // backup and a primary swap wait for them. They must end on the thread of
@@ -56,6 +58,11 @@ class WritePath {
     cluster::PrimaryTermTracker::RunningWrite for_swap;
   };
   using RunningWrites = std::vector<RunningWrite>;
+
+  // Waits when the index builds of the collection are far behind the writes
+  // (IndexBuilder::PaceWrite). A write of new vectors calls this before
+  // BeginWrite, because a backup and a primary swap wait for running writes.
+  void WaitForIndexBuilds(const std::string& collection_name, size_t bytes) const;
 
   // The gate of one write to the vectors `ids`. It checks the shard of every
   // id, with the hash that the proxy uses (core::ShardIndexForVector). The
@@ -87,7 +94,7 @@ class WritePath {
                                              uint32_t num_shards, RunningWrites* running) const;
 
   // Writes an Insert request, or one message of a StreamInsert. It runs
-  // CheckRequest (request_checks.h) and BeginWrite for the vectors.
+  // CheckRequest (request_checks.h), WaitForIndexBuilds and BeginWrite.
   // Then it groups the vectors by shard, splits each shard batch into ranges
   // that fit an empty segment, and writes each range to a writable segment
   // of the collection, with metadata, sparse vectors and TTL. Sets
@@ -140,6 +147,7 @@ class WritePath {
   SegmentLocator& locator_;
   cluster::PrimaryTermTracker* primary_term_tracker_;
   storage::ShardWriteGate* shard_write_gate_;
+  std::shared_ptr<storage::IndexBuilder> index_builder_;
 
   // Upserts of one collection run one after another (the name picks the
   // mutex). Otherwise two upserts of the same new id can both find no copy,

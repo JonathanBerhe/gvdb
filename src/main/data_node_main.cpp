@@ -96,7 +96,8 @@ absl::Status Run(const Args& args) {
       service::VectorDBServiceOptions{.bulk_importer = std::move(bulk_importer),
                                       .backup_manager = backup.backup,
                                       .restore_manager = backup.restore,
-                                      .primary_term_tracker = tracker});
+                                      .primary_term_tracker = tracker,
+                                      .index_builder = index_builder});
 
   server::InterceptorFactories interceptors;
   server::AddAuditInterceptor(config.logging.audit, interceptors);

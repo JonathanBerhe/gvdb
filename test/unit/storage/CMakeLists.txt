@@ -15,6 +15,7 @@ gvdb_add_test(storage_tests DISCOVER
     backup_manifest_test.cpp
     backup_manager_test.cpp
     index_builder_test.cpp
+    write_pace_test.cpp
     shard_write_gate_test.cpp
     hybrid_indexes_test.cpp
   DEPS gvdb::storage gvdb::index gvdb::config gvdb::common gvdb::core
