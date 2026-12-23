@@ -3,6 +3,7 @@
 //
 // gvdb-query-node: serves reads from a segment cache in its data folder.
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <utility>
@@ -75,7 +76,7 @@ absl::Status Run(const Args& args) {
   server::WaitForShutdown();
 
   // Tell the coordinator that this node stops on purpose.
-  if (heartbeat) heartbeat->Drain();
+  if (heartbeat) heartbeat->Drain(std::chrono::seconds(5));
   heartbeat.reset();
   server::StopServing(*grpc_server);
   return absl::OkStatus();

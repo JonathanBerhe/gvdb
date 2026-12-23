@@ -77,10 +77,12 @@ struct DrainWait {
   std::chrono::milliseconds give_up{10000};
 };
 
-// Waits until the coordinator moved every shard off `node_id`. Returns whether
-// it did. A data node calls it at shutdown, while its gRPC server and its
-// heartbeats still run, because the other data nodes copy the shards from it.
-bool WaitForDrainCompletion(const std::string& coordinators, int node_id, const DrainWait& wait,
-                            const rpc::InternalTls& tls);
+// Tells the coordinator that the node drains, and waits until every shard is
+// off it. Returns whether this is so. A data node calls it at shutdown, while
+// its gRPC server and its heartbeats still run, because the other data nodes
+// copy the shards from it. Both steps together take `wait.timeout` at most. If
+// this is zero, the node only tells the coordinator, for a second at most.
+bool DrainNode(cluster::HeartbeatSender& heartbeat, const std::string& coordinators, int node_id,
+               const DrainWait& wait, const rpc::InternalTls& tls);
 
 }  // namespace gvdb::server

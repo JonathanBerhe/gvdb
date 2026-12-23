@@ -22,7 +22,6 @@ constexpr std::chrono::seconds kOtherTimeout{1};
 // The time between two heartbeats. A coordinator that just started knows no
 // node for this time, and it can already be the leader.
 constexpr std::chrono::seconds kInterval{2};
-constexpr std::chrono::milliseconds kSleepStep{100};
 
 }  // namespace
 
@@ -49,7 +48,12 @@ void HeartbeatSender::Start() {
 }
 
 void HeartbeatSender::Stop() {
-  stop_ = true;
+  {
+    const std::scoped_lock lock(mutex_);
+    stop_ = true;
+    if (running_ != nullptr) running_->TryCancel();
+  }
+  changed_.notify_all();
   if (thread_ && thread_->joinable()) {
     thread_->join();
     common::Logger::Instance().Info("Heartbeat thread stopped");
@@ -57,13 +61,18 @@ void HeartbeatSender::Stop() {
 }
 
 bool HeartbeatSender::SendHeartbeat() {
-  const std::scoped_lock lock(send_mutex_);
+  bool draining = false;
+  {
+    const std::scoped_lock lock(mutex_);
+    draining = draining_;
+    send_now_ = false;
+  }
   proto::internal::HeartbeatRequest request;
   auto* node_info = request.mutable_node_info();
   node_info->set_node_id(node_id_);
   node_info->set_node_type(node_type_);
-  node_info->set_status(draining_ ? proto::internal::NodeStatus::NODE_STATUS_DRAINING
-                                  : proto::internal::NodeStatus::NODE_STATUS_READY);
+  node_info->set_status(draining ? proto::internal::NodeStatus::NODE_STATUS_DRAINING
+                                 : proto::internal::NodeStatus::NODE_STATUS_READY);
   node_info->set_grpc_address(grpc_address_);
   if (segment_store_ && primary_term_tracker_ != nullptr) {
     *node_info->mutable_vector_counts() =
@@ -71,14 +80,33 @@ bool HeartbeatSender::SendHeartbeat() {
   }
   const bool acknowledged = SendToLeader(request);
   SendToOthers(request);
+  if (acknowledged && draining) {
+    const std::scoped_lock lock(mutex_);
+    drain_acknowledged_ = true;
+    changed_.notify_all();
+  }
   return acknowledged;
 }
 
-bool HeartbeatSender::SendToLeader(const proto::internal::HeartbeatRequest& request) {
+grpc::Status HeartbeatSender::Send(Stub& stub, const proto::internal::HeartbeatRequest& request,
+                                   std::chrono::seconds timeout,
+                                   proto::internal::HeartbeatResponse* response) {
   grpc::ClientContext context;
-  context.set_deadline(std::chrono::system_clock::now() + kLeaderTimeout);
+  context.set_deadline(std::chrono::system_clock::now() + timeout);
+  {
+    const std::scoped_lock lock(mutex_);
+    if (stop_) return grpc::Status(grpc::StatusCode::CANCELLED, "the heartbeats end");
+    running_ = &context;
+  }
+  auto status = stub.Heartbeat(&context, request, response);
+  const std::scoped_lock lock(mutex_);
+  running_ = nullptr;
+  return status;
+}
+
+bool HeartbeatSender::SendToLeader(const proto::internal::HeartbeatRequest& request) {
   proto::internal::HeartbeatResponse response;
-  const auto status = leader_->Heartbeat(&context, request, &response);
+  const auto status = Send(*leader_, request, kLeaderTimeout, &response);
   if (!status.ok() || !response.acknowledged()) {
     common::Logger::Instance().Warn("Heartbeat failed: {}", status.error_message());
     return false;
@@ -124,27 +152,24 @@ bool HeartbeatSender::SendToLeader(const proto::internal::HeartbeatRequest& requ
 
 void HeartbeatSender::SendToOthers(const proto::internal::HeartbeatRequest& request) {
   for (const auto& [address, stub] : others_) {
-    grpc::ClientContext context;
-    context.set_deadline(std::chrono::system_clock::now() + kOtherTimeout);
     // Only the answer of the leader counts.
     proto::internal::HeartbeatResponse response;
-    if (const auto status = stub->Heartbeat(&context, request, &response); !status.ok()) {
+    if (const auto status = Send(*stub, request, kOtherTimeout, &response); !status.ok()) {
       common::Logger::Instance().Debug("Heartbeat to the coordinator {} failed: {}", address,
                                        status.error_message());
     }
   }
 }
 
-bool HeartbeatSender::Drain() {
-  {
-    const std::scoped_lock lock(send_mutex_);
-    draining_ = true;
-  }
-  bool acknowledged = SendHeartbeat();
-  if (!acknowledged) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    acknowledged = SendHeartbeat();
-  }
+bool HeartbeatSender::Drain(std::chrono::milliseconds limit) {
+  std::unique_lock lock(mutex_);
+  draining_ = true;
+  send_now_ = true;
+  changed_.notify_all();
+  // A heartbeat that runs says "ready". It ends before the next one starts, so
+  // that the coordinator does not get it after one that says "draining".
+  const bool acknowledged = changed_.wait_for(lock, limit, [this] { return drain_acknowledged_; });
+  lock.unlock();
   if (acknowledged) {
     common::Logger::Instance().Info("Drain heartbeat acknowledged (node_id={})", node_id_);
   } else {
@@ -156,18 +181,16 @@ bool HeartbeatSender::Drain() {
 void HeartbeatSender::SendLoop() {
   common::Logger::Instance().Info("Heartbeat sender started (coordinators={})", coordinators_);
 
-  while (!stop_.load()) {
+  while (true) {
     try {
       SendHeartbeat();
     } catch (const std::exception& e) {
       common::Logger::Instance().Error("Heartbeat error: {}", e.what());
     }
 
-    // Short steps, so that Stop() does not wait.
-    const auto end = std::chrono::steady_clock::now() + kInterval;
-    while (std::chrono::steady_clock::now() < end && !stop_.load()) {
-      std::this_thread::sleep_for(kSleepStep);
-    }
+    std::unique_lock lock(mutex_);
+    changed_.wait_for(lock, kInterval, [this] { return stop_ || send_now_; });
+    if (stop_) break;
   }
 
   common::Logger::Instance().Info("Heartbeat sender stopped");
