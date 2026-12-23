@@ -10,6 +10,7 @@
 
 #define DOCTEST_CONFIG_IMPLEMENT
 #include <doctest/doctest.h>
+#include <Metal/Metal.hpp>
 
 #include <cmath>
 #include <cstdint>
@@ -328,6 +329,22 @@ TEST_CASE("Metal: a short or foreign index file gives an error status") {
 // ============================================================================
 // Non-Metal fallback
 // ============================================================================
+
+TEST_CASE("Metal: a destroyed index frees its GPU memory") {
+  MTL::Device* device = index::metal::MetalCompute::Instance().GetDevice();
+  const auto vectors = RandomVectors(1000, 256);
+  const auto ids = SequentialIds(1000);
+  const auto build_and_destroy = [&] {
+    index::metal::MetalFlatIndex idx(256, core::MetricType::L2);
+    REQUIRE(idx.Build(vectors, ids).ok());
+  };
+  build_and_destroy();
+  const auto before = device->currentAllocatedSize();
+  for (int i = 0; i < 10; ++i) {
+    build_and_destroy();
+  }
+  CHECK(device->currentAllocatedSize() <= before);
+}
 
 int main(int argc, char** argv) {
   if (!index::metal::MetalCompute::IsAvailable()) {
