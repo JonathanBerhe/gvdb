@@ -31,9 +31,9 @@ absl::Status Segment::Flush(const std::string& base_path) {
 
   // A copy from another node keeps the state FLUSHED, but it is not on the
   // disk of this node.
-  if (state_ == core::SegmentState::GROWING) {
+  if (state_ == core::SegmentState::GROWING || state_ == core::SegmentState::SEALING) {
     return absl::FailedPreconditionError(
-        absl::StrCat("Cannot flush the growing segment ", core::ToUInt64(id_)));
+        absl::StrCat("Cannot flush segment ", core::ToUInt64(id_), ", because it is not sealed"));
   }
 
   // Segment directory (must be created by SegmentManager before calling Flush)
@@ -253,7 +253,10 @@ void Segment::WriteBytes(std::ostream& ss) const {
   uint32_t dim = dimension_;
   auto metric = static_cast<int32_t>(metric_);
   auto index_type = static_cast<int32_t>(index_type_);
-  auto state = static_cast<int32_t>(state_);
+  // The reader of the bytes has no index build that runs. For it, the segment
+  // is a sealed one without an index.
+  auto state = static_cast<int32_t>(
+      state_ == core::SegmentState::SEALING ? core::SegmentState::SEALED : state_);
   const uint64_t version = version_.load();
 
   ss << kBytesMagic;

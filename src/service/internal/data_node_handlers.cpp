@@ -105,6 +105,7 @@ absl::Status InternalService::InstallCopy(std::unique_ptr<storage::Segment> segm
   const auto id = segment->GetId();
   const auto collection_id = segment->GetCollectionId();
   const uint32_t shard = segment->GetShardIndex();
+  const bool growing = segment->GetState() == core::SegmentState::GROWING;
   RETURN_IF_ERROR(segment_store_->ReplaceSegment(std::move(segment), [&]() -> absl::Status {
     // A primary can have writes that the sender of the copy does not have.
     if (primary_term_tracker_ == nullptr || !primary_term_tracker_->Get(shard).is_primary) {
@@ -119,11 +120,10 @@ absl::Status InternalService::InstallCopy(std::unique_ptr<storage::Segment> segm
 
   // A growing segment has its log on disk. A sealed one is in memory only
   // until its flush.
-  const auto installed = segment_store_->GetSegment(id);
-  if (absl::IsNotFound(installed.status())) return absl::OkStatus();
-  if (!installed.ok()) return installed.status();
-  if ((*installed)->GetState() == core::SegmentState::GROWING) return absl::OkStatus();
-  return segment_store_->FlushSegment(id);
+  if (growing) return absl::OkStatus();
+  const auto flushed = segment_store_->FlushSegment(id);
+  // The collection can be gone since the install.
+  return absl::IsNotFound(flushed) ? absl::OkStatus() : flushed;
 }
 
 grpc::Status InternalService::GetSegment(grpc::ServerContext* /*context*/,

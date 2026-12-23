@@ -99,12 +99,14 @@ inline IndexType ResolveAutoIndexType(IndexType type, size_t vector_count) {
   return IndexType::IVF_TURBOQUANT;
 }
 
-// Segment states in the storage lifecycle
+// Segment states in the storage lifecycle. The byte format of a segment holds
+// these numbers, so a new state goes last.
 enum class SegmentState {
   GROWING,  // Accepting new vectors
   SEALED,   // Read-only, optimized for queries
   FLUSHED,  // Persisted to storage
-  DROPPED   // Marked for deletion
+  DROPPED,  // Marked for deletion
+  SEALING   // Between GROWING and SEALED: read-only, and the index build runs
 };
 
 // Search result entry containing a vector ID and its distance

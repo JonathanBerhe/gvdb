@@ -314,6 +314,38 @@ TEST_SUITE("RestoreManager") {
     CHECK_EQ(WaitForBackup(backups, *backup), BackupState::FAILED);
   }
 
+  // The index build of a full segment runs, or the flush after it.
+  TEST_CASE_FIXTURE(BackupFixture, "A backup has a sealed segment that is not on the disk yet") {
+    const auto segment = SeedGrowingSegment(3);
+    core::IndexConfig flat;
+    flat.index_type = index_type;
+    flat.dimension = dimension;
+    REQUIRE(store->SealSegment(segment, flat).ok());
+    BackupManager backups(MakeBackupOptions());
+    const auto backup =
+        backups.StartBackupLocal("c", collection_id, dimension, metric, index_type,
+                                 /*num_shards=*/1, MakeS3Target("p"), store, "bk-sealed");
+    REQUIRE(backup.ok());
+    REQUIRE_EQ(WaitForBackup(backups, *backup), BackupState::COMPLETED);
+
+    const auto target = core::MakeCollectionId(5);
+    auto restored = std::make_shared<SegmentManager>(test_dir + "/restored", factory.get());
+    RestoreManager restores(MakeRestoreOptions());
+    REQUIRE(
+        restores
+            .RunShardRestore(MakeS3Target("p"), "bk-sealed", target, core::MakeShardId(0), restored)
+            .ok());
+    const auto found = restored->SearchCollection(target,
+                                                  store->GetSegment(segment)
+                                                      .value()
+                                                      ->GetVectors({core::MakeVectorId(2)}, false)
+                                                      .found_vectors.front(),
+                                                  /*k=*/10);
+    REQUIRE(found.ok());
+    REQUIRE_EQ(found->entries.size(), 3);
+    CHECK_EQ(core::ToUInt64(found->entries.front().id), 2);
+  }
+
   TEST_CASE_FIXTURE(BackupFixture, "A restore keeps a segment of the target that does not load") {
     SeedGrowingSegment(3);
     BackupManager backups(MakeBackupOptions());
