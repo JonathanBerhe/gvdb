@@ -220,11 +220,23 @@ class BackupManager {
   };
   [[nodiscard]] absl::StatusOr<ResolvedTarget> ResolveTarget(const BackupTarget& target);
 
-  // Every segment of the shard. A segment that a write can still change comes
-  // with its snapshot in `folder`. The other ones have no value, because the
-  // writes do not have to wait for them.
-  using ShardSegments = std::map<core::SegmentId, std::optional<SegmentExport>>;
-  [[nodiscard]] absl::StatusOr<ShardSegments> SnapshotGrowingSegments(
+  // The part of a segment that the next write can change. A flushed segment has
+  // a copy of its changes, when it has some. The rest of its files stay the
+  // same, so the writes do not have to wait for them. Any other segment has a
+  // snapshot.
+  struct ChangingPart {
+    uint64_t vector_count = 0;
+    std::optional<SegmentExport> snapshot{};
+    std::optional<std::filesystem::path> changes{};
+  };
+  // Writes the files of the part to `folder`.
+  [[nodiscard]] static absl::StatusOr<ChangingPart> CopyChangingPart(
+      const Segment& segment, const std::filesystem::path& folder);
+
+  // Every segment of the shard, all from the same moment. A segment that is
+  // only in object storage has no value, because its load takes time.
+  using ShardSegments = std::map<core::SegmentId, std::optional<ChangingPart>>;
+  [[nodiscard]] absl::StatusOr<ShardSegments> CopyChangingParts(
       core::CollectionId collection_id, core::ShardId shard_id, ISegmentStore& segment_store,
       const std::filesystem::path& folder);
 

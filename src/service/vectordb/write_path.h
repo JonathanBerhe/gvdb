@@ -155,10 +155,13 @@ class WritePath {
   storage::ShardWriteGate* shard_write_gate_;
   std::shared_ptr<storage::IndexBuilder> index_builder_;
 
-  // Upserts of one collection run one after another (the name picks the
-  // mutex). Otherwise two upserts of the same new id can both find no copy,
-  // and each one adds its own.
-  std::array<std::mutex, 16> upsert_mutexes_;
+  // Upserts, deletes and metadata updates of one collection run one after
+  // another (the name picks the mutex). Otherwise two upserts of the same new
+  // id can both find no copy, and each one adds its own.
+  std::array<std::mutex, 16> change_mutexes_;
+  std::mutex& ChangeMutex(const std::string& collection_name) {
+    return change_mutexes_[std::hash<std::string>{}(collection_name) % change_mutexes_.size()];
+  }
 };
 
 }  // namespace gvdb::service

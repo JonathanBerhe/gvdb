@@ -10,8 +10,8 @@ GROWING  →  SEALING  →  SEALED  →  FLUSHED
 
 | State | Description |
 |-------|-------------|
-| `GROWING` | Accepts writes. In memory, with a write-ahead log on disk. |
-| `SEALING` | No more changes. The index build runs, and searches scan the vectors. |
+| `GROWING` | Accepts new vectors. In memory, with a write-ahead log on disk. |
+| `SEALING` | No new vectors. The index build runs, and searches scan the vectors. |
 | `SEALED` | Index built, in memory. Queryable. |
 | `FLUSHED` | Persisted to disk (and optionally [tiered storage](tiered-storage.md)). |
 
@@ -25,7 +25,9 @@ When the server stops, it ends the build that runs. The other full segments get 
 
 Search, range search and hybrid search look in every segment of the collection: the sealed segments and the growing segment that replaced them. On a data node, a shard query looks in every segment of its shard.
 
-Only a `GROWING` segment can change. An upsert, a delete or a metadata update of a vector in a sealed or flushed segment fails with `FAILED_PRECONDITION`. An upsert that fails this way writes nothing of its request.
+Only a `GROWING` segment takes new vectors. In every state, you can delete a vector of the segment, replace it with an upsert, and update its metadata.
+
+The index of a sealed segment does not change. The segment keeps a list of the deleted and replaced vectors, and searches skip them. It keeps the new values next to the index, and searches scan them. Thus a sealed segment with many new values has slower searches. The old vectors stay in memory and in the files of the segment.
 
 ## Write-ahead log
 
@@ -37,21 +39,23 @@ Each growing segment has a log file, `<data-dir>/segments/segment_<id>/wal.log`.
 - If the same vectors change many times, the log becomes larger than the segment. When a log is larger than 64 MB and doubled in size, the server writes it again from the current content of the segment.
 - A flush saves the segment and then deletes its log.
 
-The log is on the local disk only, also with [tiered storage](tiered-storage.md). A node that loses its local disk loses its growing segments.
+A flushed segment that changes has the file `changes.log` next to its other files. It holds only the changes after the seal, and the rules above are the same for it. A flush of a segment that already has such changes writes this file too.
+
+The write-ahead log is on the local disk only, also with [tiered storage](tiered-storage.md). A node that loses its local disk loses its growing segments. The object store gets the changes of a flushed segment after about 30 seconds.
 
 ## Recovery on startup
 
 A single node or a data node does these steps before it accepts traffic:
 
-1. For each flushed segment, load the vectors and the saved index (`index.faiss`).
+1. For each flushed segment, load the vectors, the saved index (`index.faiss`) and the later changes (`changes.log`).
 2. For each growing segment, make the segment again from its log. The segment then accepts writes again.
 3. With tiered storage, read the manifest of the segments in object storage.
 
 If the index file is missing, is damaged or does not fit the vectors, the node builds the index again from the vectors. If a file exists but the node cannot use it, the log of the server has a warning with the reason.
 
-If the node cannot build the index, the segment stays closed for changes, and each search scans its vectors. The results are correct, but the search is slower. The log of the server has a warning, and the next start of the node builds the index again. The same rule applies to a copy from another node and to a restored segment.
+If the node cannot build the index, the segment takes no new vectors, and each search scans its vectors. The results are correct, but the search is slower. The log of the server has a warning, and the next start of the node builds the index again. The same rule applies to a copy from another node and to a restored segment.
 
-A crash can cut the last record of a write-ahead log. The node then uses all records before it, writes a warning, and moves the rest of the file to `wal.log.cut`.
+A crash can cut the last record of a write-ahead log. The node then uses all records before it, writes a warning, and moves the rest of the file to `wal.log.cut` or `changes.log.cut`.
 
 ## Replication
 

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -22,10 +23,11 @@ namespace gvdb::storage {
 // A segment has one of two layouts in a backup:
 //   - The files of a flush: metadata.txt, vectors.bin and, for a segment with
 //     an index, index.faiss. `ExportFlushed` finds them on the disk of the
-//     node and copies nothing.
+//     node and copies nothing. A segment with changes after its seal also has
+//     changes.log.
 //   - A snapshot: growing.bin with the bytes of Segment::SerializeToBytes, and
 //     a metadata.txt for people. `Snapshot` writes these files, for a segment
-//     that a write can still change and for one whose flush did not run yet.
+//     whose flush did not run yet.
 //
 // `Import` makes a segment from the files of either layout. It keeps the
 // segment ID and the collection ID. RestoreManager changes them when the
@@ -33,7 +35,8 @@ namespace gvdb::storage {
 
 struct SegmentExportFile {
   // Display name of the file as it appears in the backup manifest:
-  // one of "metadata.txt", "vectors.bin", "index.faiss", "growing.bin".
+  // one of "metadata.txt", "vectors.bin", "index.faiss", "changes.log",
+  // "growing.bin".
   std::string name;
   // Absolute path on this host to read the file from for upload.
   std::filesystem::path source_path;
@@ -51,9 +54,11 @@ class SegmentExporter {
  public:
   // The files that Segment::Flush wrote to
   // <flushed_segments_root>/segment_<id>/. The segment is sealed. NotFound
-  // when the folder has no complete flush.
+  // when the folder has no complete flush. `changes` is the file from
+  // Segment::CopyChanges, for a segment that has changes.
   [[nodiscard]] static absl::StatusOr<SegmentExport> ExportFlushed(
-      const Segment& segment, const std::filesystem::path& flushed_segments_root);
+      const Segment& segment, const std::filesystem::path& flushed_segments_root,
+      const std::optional<std::filesystem::path>& changes);
 
   // Writes the content that the segment has now to <folder>/segment_<id>/.
   [[nodiscard]] static absl::StatusOr<SegmentExport> Snapshot(const Segment& segment,

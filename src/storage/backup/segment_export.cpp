@@ -18,6 +18,7 @@ namespace {
 constexpr const char* kMetadataFile = "metadata.txt";
 constexpr const char* kVectorsFile = "vectors.bin";
 constexpr const char* kIndexFile = "index.faiss";
+constexpr const char* kChangesFile = "changes.log";
 constexpr const char* kGrowingFile = "growing.bin";
 
 std::filesystem::path SegmentFolder(const std::filesystem::path& root, const Segment& segment) {
@@ -55,7 +56,8 @@ std::string RenderSnapshotMetadata(const Segment& segment, bool growing) {
 // ============================================================================
 
 absl::StatusOr<SegmentExport> SegmentExporter::ExportFlushed(
-    const Segment& segment, const std::filesystem::path& flushed_segments_root) {
+    const Segment& segment, const std::filesystem::path& flushed_segments_root,
+    const std::optional<std::filesystem::path>& changes) {
   SegmentExport out{.vector_count = segment.GetVectorCount()};
   const auto folder = SegmentFolder(flushed_segments_root, segment);
   // A flush writes metadata.txt last, so the other files are complete when it
@@ -66,6 +68,7 @@ absl::StatusOr<SegmentExport> SegmentExporter::ExportFlushed(
   if (std::filesystem::exists(folder / kIndexFile, ec)) {
     RETURN_IF_ERROR(AddFile(out, kIndexFile, folder / kIndexFile));
   }
+  if (changes) RETURN_IF_ERROR(AddFile(out, kChangesFile, *changes));
   return out;
 }
 
