@@ -12,7 +12,6 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
-#include <string>
 #include <vector>
 
 #include "absl/status/statusor.h"
@@ -29,12 +28,10 @@ namespace gvdb::service {
 struct HybridQuery {
   // The queries that the request has. At least one has a weight above 0.
   std::optional<core::Vector> dense{};
-  std::string text{};
+  std::optional<storage::Segment::TextQuery> text{};
   std::optional<core::SparseVector> sparse{};
   core::HybridWeights weights{};
 
-  // The metadata field that the text query searches.
-  std::string text_field{};
   // Null when the request has no filter.
   std::unique_ptr<core::FilterNode> filter{};
   size_t top_k = 0;

@@ -24,8 +24,7 @@
 #include "core/status.h"
 #include "core/types.h"
 #include "core/vector.h"
-#include "index/sparse_index.h"
-#include "index/text_index.h"
+#include "storage/segment/hybrid_indexes.h"
 #include "storage/segment/scalar_index.h"
 #include "storage/segment/segment_log.h"
 
@@ -106,13 +105,19 @@ class Segment {
   [[nodiscard]] absl::StatusOr<core::SearchResult> SearchWithFilter(
       const core::Vector& query, int k, const core::FilterNode& filter) const;
 
+  // The words to look for in the string values of a metadata field.
+  struct TextQuery {
+    std::string field;
+    std::string text;
+  };
+
   // The candidates of this segment for each query of a hybrid search, at most
-  // `count` per query and the best first (core/rank_fusion.h). A null vector
-  // or an empty text gives none. The text query needs BuildTextIndex before,
-  // and the sparse query needs BuildSparseIndex. An expired vector is never a
-  // candidate, and with a `filter`, only a vector that matches it is one.
+  // `count` per query and the best first (core/rank_fusion.h). A null query
+  // gives none. An expired vector is never a candidate, and with a `filter`,
+  // only a vector that matches it is one. The first text query of a field and
+  // the first sparse query after a change of the segment build an index.
   [[nodiscard]] absl::StatusOr<core::HybridCandidates> SearchHybrid(
-      const core::Vector* dense_query, const std::string& text_query,
+      const core::Vector* dense_query, const TextQuery* text_query,
       const core::SparseVector* sparse_query, size_t count,
       const core::FilterNode* filter = nullptr) const;
 
@@ -144,13 +149,6 @@ class Segment {
   [[nodiscard]] absl::StatusOr<core::Metadata> GetMetadata(core::VectorId id) const;
 
   // ========== State Management ==========
-
-  // Build a BM25 text index from a metadata field across all vectors in this segment
-  absl::Status BuildTextIndex(std::unique_ptr<index::ITextIndex> text_index,
-                              const std::string& text_field = "text");
-
-  // Build sparse index from stored sparse vectors
-  absl::Status BuildSparseIndex(std::unique_ptr<index::SparseIndex> sparse_index);
 
   // TTL: sweep expired vectors from GROWING segment (returns count deleted)
   size_t SweepExpired();
@@ -308,12 +306,10 @@ class Segment {
   // Index (for SEALED state)
   std::unique_ptr<core::IVectorIndex> index_;
 
-  // Text index for BM25 hybrid search (built during seal from metadata text fields)
-  std::unique_ptr<index::ITextIndex> text_index_;
-
-  // Sparse index and storage for sparse vector hybrid search
-  std::unique_ptr<index::SparseIndex> sparse_index_;
   std::unordered_map<uint64_t, core::SparseVector> sparse_vectors_;
+
+  // Made by the searches that need them. Every change drops them.
+  mutable HybridIndexes hybrid_indexes_;
 
   // TTL: maps VectorId → Unix epoch expiry time (seconds)
   std::unordered_map<uint64_t, int64_t> expiry_map_;

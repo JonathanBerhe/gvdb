@@ -147,6 +147,7 @@ absl::Status Segment::CommitUnlocked(SegmentChange change) {
 }
 
 void Segment::ApplyUnlocked(const SegmentChange& change) {
+  hybrid_indexes_.Clear();
   switch (change.kind) {
     case SegmentChangeKind::kAdd:
       if (!change.metadata.empty()) memory_usage_ += change.ids.size() * kMetadataBytesEstimate;

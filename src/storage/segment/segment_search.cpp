@@ -1,15 +1,13 @@
 // Copyright 2026 jonathanberhe
 // Licensed under the Apache License, Version 2.0
 //
-// Segment searches: brute force, filtered, range and hybrid (text and
-// sparse), and the text and sparse indexes they use.
+// Segment searches: brute force, filtered, range and hybrid.
 
 #include <algorithm>
 #include <mutex>
 #include <utility>
 #include "absl/functional/function_ref.h"
 #include "absl/strings/str_cat.h"
-#include "common/logger.h"
 #include "core/filter.h"
 #include "core/status.h"
 #include "storage/segment/segment.h"
@@ -133,22 +131,6 @@ absl::StatusOr<core::SearchResult> Segment::Search(const core::Vector& query, in
       [this, now](uint64_t id) { return !IsExpired(id, now); });
   if (result.ok()) SetExpiryUnlocked(*result);
   return result;
-}
-
-// ========== Build Sparse Index ==========
-
-absl::Status Segment::BuildSparseIndex(std::unique_ptr<index::SparseIndex> sparse_index) {
-  std::unique_lock lock(mutex_);
-  if (!sparse_index) {
-    return absl::InvalidArgumentError("Sparse index pointer is null");
-  }
-
-  for (const auto& [id_val, sparse] : sparse_vectors_) {
-    RETURN_IF_ERROR(sparse_index->AddVector(core::MakeVectorId(id_val), sparse));
-  }
-
-  sparse_index_ = std::move(sparse_index);
-  return absl::OkStatus();
 }
 
 // ========== Range Search ==========
@@ -325,7 +307,7 @@ absl::StatusOr<core::SearchResult> Segment::SearchWithFilter(const core::Vector&
 }
 
 absl::StatusOr<core::HybridCandidates> Segment::SearchHybrid(const core::Vector* dense_query,
-                                                             const std::string& text_query,
+                                                             const TextQuery* text_query,
                                                              const core::SparseVector* sparse_query,
                                                              size_t count,
                                                              const core::FilterNode* filter) const {
@@ -356,46 +338,23 @@ absl::StatusOr<core::HybridCandidates> Segment::SearchHybrid(const core::Vector*
                      }));
     candidates.dense = std::move(found.entries);
   }
-  if (text_index_ && !text_query.empty()) {
-    ASSIGN_OR_RETURN(auto found,
-                     search([&](int fetch) { return text_index_->Search(text_query, fetch); }));
-    candidates.text = std::move(found.entries);
+  if (text_query != nullptr) {
+    ASSIGN_OR_RETURN(const auto* text_index,
+                     hybrid_indexes_.Text(text_query->field, metadata_map_));
+    if (text_index != nullptr) {
+      ASSIGN_OR_RETURN(auto found, search([&](int fetch) {
+                         return text_index->Search(text_query->text, fetch);
+                       }));
+      candidates.text = std::move(found.entries);
+    }
   }
-  if (sparse_index_ && sparse_query != nullptr) {
-    ASSIGN_OR_RETURN(
-        auto found, search([&](int fetch) { return sparse_index_->Search(*sparse_query, fetch); }));
+  if (sparse_query != nullptr) {
+    ASSIGN_OR_RETURN(const auto* sparse_index, hybrid_indexes_.Sparse(sparse_vectors_));
+    ASSIGN_OR_RETURN(auto found,
+                     search([&](int fetch) { return sparse_index->Search(*sparse_query, fetch); }));
     candidates.sparse = std::move(found.entries);
   }
   return candidates;
-}
-
-absl::Status Segment::BuildTextIndex(std::unique_ptr<index::ITextIndex> text_index,
-                                     const std::string& text_field) {
-  std::unique_lock lock(mutex_);
-
-  if (!text_index) {
-    return absl::InvalidArgumentError("Text index pointer is null");
-  }
-
-  // Build from metadata: extract the text field from each vector's metadata
-  size_t indexed = 0;
-  for (const auto& [id_val, metadata] : metadata_map_) {
-    auto it = metadata.find(text_field);
-    if (it != metadata.end()) {
-      // Check if the value is a string
-      if (auto* str_val = std::get_if<std::string>(&it->second)) {
-        RETURN_IF_ERROR(text_index->AddDocument(core::MakeVectorId(id_val), *str_val));
-        indexed++;
-      }
-    }
-  }
-
-  text_index_ = std::move(text_index);
-
-  common::Logger::Instance().Info("Built text index for segment {} ({} documents from '{}' field)",
-                                  core::ToUInt32(id_), indexed, text_field);
-
-  return absl::OkStatus();
 }
 
 }  // namespace gvdb::storage

@@ -24,7 +24,8 @@ class SparseIndex {
   absl::Status AddVector(core::VectorId id, const core::SparseVector& sparse);
 
   // Search for top-k vectors by dot product with query (higher = better)
-  [[nodiscard]] absl::StatusOr<core::SearchResult> Search(const core::SparseVector& query, int k);
+  [[nodiscard]] absl::StatusOr<core::SearchResult> Search(const core::SparseVector& query,
+                                                          int k) const;
 
  private:
   struct Posting {
