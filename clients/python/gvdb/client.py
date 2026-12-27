@@ -10,6 +10,23 @@ import grpc
 from gvdb.pb import vectordb_pb2 as pb
 from gvdb.pb import vectordb_pb2_grpc as pb_grpc
 
+METRICS = {
+    "l2": pb.CreateCollectionRequest.L2,
+    "ip": pb.CreateCollectionRequest.INNER_PRODUCT,
+    "cosine": pb.CreateCollectionRequest.COSINE,
+}
+
+INDEX_TYPES = {
+    "flat": pb.CreateCollectionRequest.FLAT,
+    "hnsw": pb.CreateCollectionRequest.HNSW,
+    "ivf_flat": pb.CreateCollectionRequest.IVF_FLAT,
+    "ivf_pq": pb.CreateCollectionRequest.IVF_PQ,
+    "ivf_sq": pb.CreateCollectionRequest.IVF_SQ,
+    "turboquant": pb.CreateCollectionRequest.TURBOQUANT,
+    "ivf_turboquant": pb.CreateCollectionRequest.IVF_TURBOQUANT,
+    "auto": pb.CreateCollectionRequest.AUTO,
+}
+
 
 @dataclass
 class SearchResult:
@@ -195,27 +212,12 @@ class GVDBClient:
         ``replication_factor`` is how many data nodes have a copy of each
         shard. 0 uses the server default, 1. Only a cluster can have more.
         """
-        metric_map = {
-            "l2": pb.CreateCollectionRequest.L2,
-            "ip": pb.CreateCollectionRequest.INNER_PRODUCT,
-            "cosine": pb.CreateCollectionRequest.COSINE,
-        }
-        index_map = {
-            "flat": pb.CreateCollectionRequest.FLAT,
-            "hnsw": pb.CreateCollectionRequest.HNSW,
-            "ivf_flat": pb.CreateCollectionRequest.IVF_FLAT,
-            "ivf_pq": pb.CreateCollectionRequest.IVF_PQ,
-            "ivf_sq": pb.CreateCollectionRequest.IVF_SQ,
-            "turboquant": pb.CreateCollectionRequest.TURBOQUANT,
-            "ivf_turboquant": pb.CreateCollectionRequest.IVF_TURBOQUANT,
-            "auto": pb.CreateCollectionRequest.AUTO,
-        }
         resp = self._stub.CreateCollection(
             pb.CreateCollectionRequest(
                 collection_name=name,
                 dimension=dimension,
-                metric=metric_map[metric.lower()],
-                index_type=index_map[index_type.lower()],
+                metric=METRICS[metric.lower()],
+                index_type=INDEX_TYPES[index_type.lower()],
                 num_shards=num_shards,
                 replication_factor=replication_factor,
             ),
