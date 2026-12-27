@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.40.0](https://github.com/JonathanBerhe/gvdb/compare/v0.39.1...v0.40.0) (2026-12-27)
+
+
+### Features
+
+* **sdk:** add the gvdb command to the Python package ([#348](https://github.com/JonathanBerhe/gvdb/issues/348)) ([3811037](https://github.com/JonathanBerhe/gvdb/commit/3811037906b6361cde0a3e3761c59041f5823a7c))
+
+
+### Bug Fixes
+
+* **build:** build with GCC 14 and refuse an older GCC ([#349](https://github.com/JonathanBerhe/gvdb/issues/349)) ([3f802d1](https://github.com/JonathanBerhe/gvdb/commit/3f802d1656d9d45c11a63f5de3860c25383efb5d))
+
 ## [0.39.1](https://github.com/JonathanBerhe/gvdb/compare/v0.39.0...v0.39.1) (2026-12-23)
 
 
