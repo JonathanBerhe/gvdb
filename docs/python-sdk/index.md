@@ -69,6 +69,7 @@ client.close()
 ## Next
 
 - [Client API](client.md) — every method and its parameters
+- [Command line](cli.md) — the `gvdb` command
 - [Bulk import](bulk-import.md) — Parquet, NumPy, pandas, CSV, h5ad
 - [Examples](examples.md) — runnable scripts
 

@@ -89,7 +89,7 @@ make build-release   # release build, in build/release
 | `src/` | The C++ source. One folder per module, with each header next to its source file |
 | `proto/` | The gRPC API (`vectordb.proto`) and the internal cluster API (`internal.proto`) |
 | `test/` | Unit tests per module, integration tests and benchmarks. See [test/README.md](test/README.md) |
-| `clients/python/` | The Python SDK |
+| `clients/python/` | The Python SDK and the `gvdb` command |
 | `operator/` | The Kubernetes operator, in Go |
 | `deploy/` | The Dockerfile, the Helm charts, the kind configuration and the monitoring stack |
 | `docs/` | The documentation site |

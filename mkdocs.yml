@@ -115,6 +115,7 @@ nav:
   - Python SDK:
       - Overview: python-sdk/index.md
       - Client API: python-sdk/client.md
+      - Command Line: python-sdk/cli.md
       - Bulk Import: python-sdk/bulk-import.md
       - Examples: python-sdk/examples.md
   - Rust SDK:

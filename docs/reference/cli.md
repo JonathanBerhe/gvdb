@@ -1,6 +1,8 @@
 # CLI reference
 
-This page lists the flags of each GVDB program. The flag tables in [`src/main`](https://github.com/JonathanBerhe/gvdb/tree/main/src/main) are the source of this page. Run `<program> --help` to see the flags of the version that you have.
+This page lists the flags of each GVDB server program. For the `gvdb` command that works with a running server, see [Command line](../python-sdk/cli.md).
+
+The flag tables in [`src/main`](https://github.com/JonathanBerhe/gvdb/tree/main/src/main) are the source of this page. Run `<program> --help` to see the flags of the version that you have.
 
 Each program exits with 0 after `--help` or `-h`. An unknown flag, or a flag without its value, prints the usage text and exits with 1. A list flag takes comma-separated values, and each use of the flag adds its values to the list.
 
