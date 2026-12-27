@@ -26,6 +26,9 @@ import-all = [
     "tqdm>=4.60",
 ]
 
+[project.scripts]
+gvdb = "gvdb.cli:main"
+
 [project.urls]
 Homepage = "https://github.com/JonathanBerhe/gvdb"
 Repository = "https://github.com/JonathanBerhe/gvdb"

@@ -49,6 +49,18 @@ client.drop_collection("my_vectors")
 client.close()
 ```
 
+## Command Line
+
+The package installs `gvdb`, a command for everyday operations on a running server:
+
+```bash
+gvdb create docs --dimension 3
+echo '{"id": 1, "vector": [0.1, 0.2, 0.3], "metadata": {"color": "red"}}' | gvdb upsert docs -
+gvdb search docs '[0.1, 0.2, 0.3]' --filter "color = 'red'"
+```
+
+Set `GVDB_ADDRESS` and `GVDB_API_KEY`, or pass `--address`, `--api-key` and `--tls`. Run `gvdb --help` to see all commands.
+
 ## Bulk Import
 
 Import vectors from common ML formats. Auto-creates collections, supports resume via upsert idempotency, and shows progress bars (with `tqdm`).
