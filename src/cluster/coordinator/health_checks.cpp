@@ -76,7 +76,8 @@ void Coordinator::CheckReplication() {
   std::vector<std::pair<core::ShardId, size_t>> shards;
   {
     const std::shared_lock lock(collection_mutex_);
-    shards.assign_range(CopiesOfShards(collections_));
+    const auto copies = CopiesOfShards(collections_);
+    shards.assign(copies.begin(), copies.end());
   }
   if (last_replicated_) {
     const auto next = std::ranges::upper_bound(shards, *last_replicated_, {},

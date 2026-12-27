@@ -11,6 +11,15 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Without this check, an older GCC fails only after it compiled most of the
+# dependencies.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 14)
+  message(FATAL_ERROR
+    "GVDB needs GCC 14 or later, because its C++23 code uses <print> and "
+    "std::ranges::to. This is GCC ${CMAKE_CXX_COMPILER_VERSION}. On Ubuntu 24.04, "
+    "install g++-14 and set CC=gcc-14 and CXX=g++-14.")
+endif()
+
 # Sanitizers must instrument the dependencies too (gRPC and RocksDB run
 # their own threads), so these flags apply to every target configured
 # after this point.
