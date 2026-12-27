@@ -192,19 +192,23 @@ TurboQuantCodec::TurboQuantCodec(core::Dimension dimension, int bit_width, bool 
   qjl_bytes_ = use_qjl_ ? (static_cast<size_t>(qjl_dim_) + 7) / 8 : 0;
   scale_ = std::sqrt(static_cast<float>(padded_dim_));
 
-  // Generate deterministic random signs for primary WHT
+  // Generate deterministic random signs for primary WHT. An index file keeps
+  // only the seed, so every build must get the same signs from it. The result
+  // of std::uniform_int_distribution depends on the standard library: libc++,
+  // which the released programs use, takes the lowest bit, and libstdc++ the
+  // highest one.
   std::mt19937_64 rng(seed_);
-  std::uniform_int_distribution<int> dist(0, 1);
+  const auto random_sign = [&rng] { return static_cast<int8_t>((rng() & 1) != 0 ? 1 : -1); };
   wht_signs_.resize(padded_dim_);
   for (int i = 0; i < padded_dim_; i++) {
-    wht_signs_[i] = dist(rng) ? 1 : -1;
+    wht_signs_[i] = random_sign();
   }
 
   // Generate separate random signs for QJL WHT
   if (use_qjl_) {
     qjl_wht_signs_.resize(padded_dim_);
     for (int i = 0; i < padded_dim_; i++) {
-      qjl_wht_signs_[i] = dist(rng) ? 1 : -1;
+      qjl_wht_signs_[i] = random_sign();
     }
   }
 }
