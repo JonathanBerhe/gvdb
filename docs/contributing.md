@@ -81,6 +81,7 @@ The C++ code follows these conventions:
   - `std::jthread`: each thread owner joins its threads in a set order, and an implicit join at member destruction depends on the order of the members. A server program starts its background loops through `server::BackgroundThreads`, which sets the shutdown flag and joins the loops on any exit, also after an exception.
   - `std::unreachable`: the enum switches can see values that come from disk or the network.
   - `std::byteswap`: the on-disk formats copy host-order bytes, and every supported host is little-endian.
+  - `assign_range`, `insert_range` and the other range members of the containers: GCC 14, which also builds the `dev` preset, does not ship them.
   - `mdspan`, `generator` and `stacktrace`.
 - The layout follows `.clang-format`: Google style with a limit of 100 columns. `make format` applies it with clang-format 22.1.8 from PyPI, which `uvx` downloads on first use.
 - `.clang-tidy` enables the `bugprone`, `performance` and `modernize` checks, `readability-container-contains` and the naming check, minus the checks that it lists with a reason. `test/.clang-tidy` turns off two more checks for the tests. A `NOLINT` comment names the check and gives the reason, for example `// NOLINT(readability-identifier-naming): NuRaft name.`

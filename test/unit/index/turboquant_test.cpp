@@ -11,6 +11,7 @@
 
 #include "core/vector.h"
 #include "index/index_factory.h"
+#include "index/turboquant/turboquant_codec.h"
 #include "support/temp_dir.h"
 #include "support/vectors.h"
 
@@ -64,6 +65,21 @@ TEST_CASE("TurboQuantFactory - CreateFromConfig") {
   auto index = std::move(result.value());
   CHECK_EQ(index->GetDimension(), 64);
   CHECK_EQ(index->GetIndexType(), core::IndexType::TURBOQUANT);
+}
+
+// An index file keeps only the seed of the signs. Other signs give wrong
+// distances for the indexes that are already on disk.
+TEST_CASE("TurboQuantCodec - The signs of a seed never change") {
+  constexpr int kDim = 16;
+  const turboquant::TurboQuantCodec codec(kDim, 8, /*use_qjl=*/false);
+  std::vector<int> signs;
+  for (int i = 0; i < kDim; ++i) {
+    // The first output of the transform is the sum of the inputs with their signs.
+    std::vector<float> unit(kDim, 0.0F);
+    unit[i] = 1.0F;
+    signs.push_back(codec.PreprocessQuery(unit.data(), kDim).rotated_scaled[0] > 0 ? 1 : -1);
+  }
+  CHECK_EQ(signs, std::vector<int>{-1, -1, -1, -1, 1, -1, -1, -1, -1, 1, 1, -1, -1, -1, 1, -1});
 }
 
 TEST_CASE("TurboQuantFactory - InvalidDimension") {

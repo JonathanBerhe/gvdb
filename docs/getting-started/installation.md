@@ -56,7 +56,7 @@ For development or to target a platform without a prebuilt image.
 **Prerequisites:**
 
 - CMake 3.28+ and Ninja
-- Linux: Clang 22 with libc++, from apt.llvm.org. `tools/ci/install-llvm.sh` installs it on Ubuntu or Debian. CI, the container image and the `ci`, `release-linux` and `cuda` presets use it. The `dev` preset uses the default compiler, so GCC 13 also works for local builds.
+- Linux: Clang 22 with libc++, from apt.llvm.org. `tools/ci/install-llvm.sh` installs it on Ubuntu or Debian. CI, the container image and the `ci`, `release-linux` and `cuda` presets use it. The `dev` preset uses the default compiler or the one in `CC` and `CXX`, and GCC 14 also works for local builds. GCC 13, the default of Ubuntu 24.04, is too old: install `g++-14` and run `CC=gcc-14 CXX=g++-14 make build`.
 - macOS: Apple clang from Xcode, plus Homebrew `libomp` and `zlib` (`brew install libomp zlib`)
 - Python 3.8+ (for proto generation)
 

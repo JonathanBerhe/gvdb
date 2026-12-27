@@ -2273,8 +2273,12 @@ TEST_CASE_FIXTURE(DrainTest, "A data node drains by request and goes on after it
   // It uses the same shards and needs no replica.
   Create("last", 1, 4);
   // A mock does not list the copies that it gets, so each one has them before.
-  for (const uint32_t id : {2U, 3U}) Mock(id).stored->insert_range(*Mock(1).stored);
-  Mock(3).stored->insert_range(*Mock(2).stored);
+  const auto copy = [this](uint32_t from, uint32_t to) {
+    Mock(to).stored->insert(Mock(from).stored->begin(), Mock(from).stored->end());
+  };
+  copy(1, 2);
+  copy(1, 3);
+  copy(2, 3);
   coordinator_->RunHealthCheckCycle();
   const auto node = core::MakeNodeId(1);
   auto health = coordinator_->GetShardHealth();

@@ -71,7 +71,7 @@ To try the chart on your machine, `make deploy` builds the image, creates a kind
 You need:
 
 - CMake 3.28 or later and Ninja.
-- On Linux: Clang 22 with libc++ from apt.llvm.org. `tools/ci/install-llvm.sh` installs it on Ubuntu or Debian. The `dev` preset also builds with GCC 13.
+- On Linux: Clang 22 with libc++ from apt.llvm.org. `tools/ci/install-llvm.sh` installs it on Ubuntu or Debian. The `dev` preset also builds with GCC 14: `CC=gcc-14 CXX=g++-14 make build`. GCC 13, the default of Ubuntu 24.04, is too old.
 - On macOS: Apple clang from Xcode, and `libomp` and `zlib` from Homebrew.
 
 CMake downloads the other dependencies. The Makefile calls the presets in `CMakePresets.json`:
