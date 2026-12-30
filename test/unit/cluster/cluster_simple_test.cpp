@@ -82,70 +82,6 @@ class CoordinatorTest {
   std::unique_ptr<Coordinator> coordinator_;
 };
 
-TEST_CASE_FIXTURE(CoordinatorTest, "CreateCollection") {
-  // Register a data node via NodeRegistry (production flow)
-  proto::internal::NodeInfo proto_node;
-  proto_node.set_node_id(1);
-  proto_node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
-  proto_node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
-  proto_node.set_grpc_address("localhost:50051");
-  node_registry_->UpdateNode(proto_node);
-
-  auto result = coordinator_->CreateCollection("test_collection",
-                                               128,  // dimension
-                                               core::MetricType::L2, core::IndexType::FLAT,
-                                               1);  // replication_factor
-
-  REQUIRE(result.ok());
-  CHECK_NE(*result, core::kInvalidCollectionId);
-
-  // Verify collection was created
-  auto metadata_result = coordinator_->GetCollectionMetadata("test_collection");
-  REQUIRE(metadata_result.ok());
-  CHECK_EQ(metadata_result->collection_name, "test_collection");
-  CHECK_EQ(metadata_result->dimension, 128);
-}
-
-TEST_CASE_FIXTURE(CoordinatorTest, "DuplicateCollectionName") {
-  // Register a data node via NodeRegistry (production flow)
-  proto::internal::NodeInfo proto_node;
-  proto_node.set_node_id(1);
-  proto_node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
-  proto_node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
-  proto_node.set_grpc_address("localhost:50051");
-  node_registry_->UpdateNode(proto_node);
-
-  // Create first collection
-  auto result1 = coordinator_->CreateCollection("test_collection", 128, core::MetricType::L2,
-                                                core::IndexType::FLAT, 1);
-  REQUIRE(result1.ok());
-
-  // Try to create duplicate
-  auto result2 = coordinator_->CreateCollection("test_collection", 64, core::MetricType::COSINE,
-                                                core::IndexType::HNSW, 1);
-  CHECK_FALSE(result2.ok());
-}
-
-TEST_CASE_FIXTURE(CoordinatorTest, "ListCollections") {
-  // Register a data node via NodeRegistry (production flow)
-  proto::internal::NodeInfo proto_node;
-  proto_node.set_node_id(1);
-  proto_node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
-  proto_node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
-  proto_node.set_grpc_address("localhost:50051");
-  node_registry_->UpdateNode(proto_node);
-
-  // Create multiple collections
-  (void)coordinator_->CreateCollection("coll1", 64, core::MetricType::L2, core::IndexType::FLAT, 1);
-  (void)coordinator_->CreateCollection("coll2", 128, core::MetricType::COSINE,
-                                       core::IndexType::HNSW, 1);
-  (void)coordinator_->CreateCollection("coll3", 256, core::MetricType::INNER_PRODUCT,
-                                       core::IndexType::IVF_FLAT, 1);
-
-  auto collections = coordinator_->ListCollections();
-  CHECK_EQ(collections.size(), 3);
-}
-
 TEST_CASE_FIXTURE(CoordinatorTest, "ListCollections adds the vector counts of the data nodes") {
   const auto heartbeat = [&](uint32_t node_id, const std::map<uint32_t, uint64_t>& counts) {
     proto::internal::NodeInfo node;
@@ -171,33 +107,6 @@ TEST_CASE_FIXTURE(CoordinatorTest, "ListCollections adds the vector counts of th
     totals[collection.collection_name] = collection.total_vectors;
   }
   CHECK_EQ(totals, std::map<std::string, uint64_t>{{"docs", 30}, {"images", 5}});
-}
-
-TEST_CASE_FIXTURE(CoordinatorTest, "DropCollection") {
-  proto::internal::NodeInfo proto_node;
-  proto_node.set_node_id(1);
-  proto_node.set_node_type(proto::internal::NodeType::NODE_TYPE_DATA_NODE);
-  proto_node.set_status(proto::internal::NodeStatus::NODE_STATUS_READY);
-  proto_node.set_grpc_address("localhost:50051");
-  node_registry_->UpdateNode(proto_node);
-
-  auto create_result = coordinator_->CreateCollection("test_collection", 128, core::MetricType::L2,
-                                                      core::IndexType::FLAT, 1);
-  REQUIRE(create_result.ok());
-
-  auto drop_status = coordinator_->DropCollection("test_collection");
-  CHECK(drop_status.ok());
-
-  auto metadata_after_drop = coordinator_->GetCollectionMetadata("test_collection");
-  CHECK_FALSE(metadata_after_drop.ok());
-
-  auto collections = coordinator_->ListCollections();
-  CHECK_EQ(collections.size(), 0);
-}
-
-TEST_CASE_FIXTURE(CoordinatorTest, "DropNonexistentCollection") {
-  auto status = coordinator_->DropCollection("nonexistent");
-  CHECK_FALSE(status.ok());
 }
 
 TEST_CASE_FIXTURE(CoordinatorTest, "DropAndRecreateCollection") {

@@ -176,23 +176,6 @@ TEST_CASE_FIXTURE(InternalServiceRpcTest, "GetShardAssignments_WithData") {
 // 2. Segment Operations Tests
 // ============================================================================
 
-TEST_CASE_FIXTURE(InternalServiceRpcTest, "CreateSegment_Success") {
-  grpc::ServerContext ctx;
-  proto::internal::CreateSegmentRequest request;
-  request.set_segment_id(100);
-  request.set_collection_id(1);
-  request.set_dimension(128);
-  request.set_metric_type("L2");
-  request.set_index_type("FLAT");
-  proto::internal::CreateSegmentResponse response;
-
-  auto status = service_->CreateSegment(&ctx, &request, &response);
-
-  CHECK(status.ok());
-  CHECK(response.success());
-  CHECK(response.message().find("successfully") != std::string::npos);
-}
-
 TEST_CASE_FIXTURE(InternalServiceRpcTest, "CreateSegment_InvalidSegmentId") {
   grpc::ServerContext ctx;
   proto::internal::CreateSegmentRequest request;

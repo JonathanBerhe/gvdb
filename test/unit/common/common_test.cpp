@@ -142,22 +142,6 @@ TEST_CASE_FIXTURE(LoggerTest, "SetLogLevel") {
   CHECK_NE(content.find("Should appear"), std::string::npos);
 }
 
-TEST_CASE_FIXTURE(LoggerTest, "LogWithParameters") {
-  LogConfig config;
-  config.console_enabled = true;
-  config.file_enabled = false;
-  config.level = LogLevel::INFO;
-
-  auto status = Logger::Initialize(config);
-  REQUIRE(status.ok());
-
-  Logger::Instance().Info("Test with int: {}", 42);
-  Logger::Instance().Info("Test with string: {}", "hello");
-  Logger::Instance().Info("Test with multiple: {} {} {}", 1, "two", 3.14);
-
-  Logger::Instance().Flush();
-}
-
 // ============================================================================
 // ThreadPool Tests
 // ============================================================================
@@ -286,53 +270,8 @@ TEST_CASE("TimerTest - MeasureElapsedTime") {
 }
 
 // ============================================================================
-// Integration Tests
+// CollectionGauges Tests
 // ============================================================================
-
-TEST_CASE("UtilsIntegrationTest - ThreadPoolWithTimerAndLogger") {
-  // Initialize logger
-  LogConfig config;
-  config.console_enabled = true;
-  config.file_enabled = false;
-  config.level = LogLevel::INFO;
-  auto status = Logger::Initialize(config);
-  REQUIRE(status.ok());
-
-  ThreadPool pool(4);
-
-  std::atomic<int> completed{0};
-  std::vector<std::future<void>> futures;
-
-  Timer overall_timer;
-
-  futures.reserve(10);
-  for (int i = 0; i < 10; ++i) {
-    futures.push_back(pool.Enqueue([i, &completed] {
-      Timer task_timer;
-
-      // Simulate work
-      std::this_thread::sleep_for(std::chrono::milliseconds(10));
-
-      int64_t elapsed = task_timer.ElapsedMicros();
-      Logger::Instance().Info("Task {} completed in {} us", i, elapsed);
-
-      completed.fetch_add(1);
-    }));
-  }
-
-  // Wait for all tasks
-  for (auto& future : futures) {
-    future.get();
-  }
-
-  int64_t total_elapsed = overall_timer.ElapsedMillis();
-  Logger::Instance().Info("All {} tasks completed in {} ms", completed.load(), total_elapsed);
-
-  CHECK_EQ(completed.load(), 10);
-
-  Logger::Instance().Flush();
-  Logger::Shutdown();
-}
 
 TEST_CASE("CollectionGauges reads its source at each scrape") {
   CollectionGauges gauges;

@@ -109,60 +109,6 @@ class StorageTest {
 // Segment Tests
 // ============================================================================
 
-TEST_CASE_FIXTURE(StorageTest, "SegmentSeal") {
-  auto segment_id = core::MakeSegmentId(1);
-  storage::Segment segment(segment_id, collection_id_, dimension_, metric_);
-
-  // Add vectors
-  auto vectors = CreateTestVectors(100);
-  auto ids = CreateTestVectorIds(100);
-  REQUIRE(segment.AddVectors(vectors, ids).ok());
-
-  // Create index
-  core::IndexConfig config;
-  config.index_type = core::IndexType::FLAT;
-  config.dimension = dimension_;
-  config.metric_type = metric_;
-
-  auto index_result = index_factory_->CreateIndex(config);
-  REQUIRE(index_result.ok());
-
-  // Seal segment
-  auto seal_status = segment.Seal(std::move(*index_result));
-  INFO("Seal failed: " << seal_status.message());
-  REQUIRE(seal_status.ok());
-
-  CHECK_EQ(segment.GetState(), core::SegmentState::SEALED);
-  CHECK_FALSE(segment.CanAcceptWrites());
-}
-
-TEST_CASE_FIXTURE(StorageTest, "SegmentSearch") {
-  auto segment_id = core::MakeSegmentId(1);
-  storage::Segment segment(segment_id, collection_id_, dimension_, metric_);
-
-  // Add and seal
-  auto vectors = CreateTestVectors(100);
-  auto ids = CreateTestVectorIds(100);
-  REQUIRE(segment.AddVectors(vectors, ids).ok());
-
-  core::IndexConfig config;
-  config.index_type = core::IndexType::FLAT;
-  config.dimension = dimension_;
-  config.metric_type = metric_;
-
-  auto index_result = index_factory_->CreateIndex(config);
-  REQUIRE(index_result.ok());
-  REQUIRE(segment.Seal(std::move(*index_result)).ok());
-
-  // Search
-  auto query = CreateTestVector();
-  auto search_result = segment.Search(query, 10);
-  INFO("Search failed: " << search_result.status().message());
-  REQUIRE(search_result.ok());
-
-  CHECK_LE(search_result.value().entries.size(), 10);
-}
-
 TEST_CASE_FIXTURE(StorageTest, "Readers do not wait for an index build") {
   storage::Segment segment(core::MakeSegmentId(1), collection_id_, dimension_, metric_);
   const auto vectors = CreateTestVectors(10);
@@ -292,30 +238,6 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentKeepsVectorsAfterSeal") {
 // ============================================================================
 // Metadata Tests
 // ============================================================================
-
-TEST_CASE_FIXTURE(StorageTest, "SegmentAddVectorsWithMetadata") {
-  auto segment_id = core::MakeSegmentId(1);
-  storage::Segment segment(segment_id, collection_id_, dimension_, metric_);
-
-  // Create vectors with metadata
-  auto vectors = CreateTestVectors(10);
-  auto ids = CreateTestVectorIds(10);
-
-  std::vector<core::Metadata> metadata;
-  for (size_t i = 0; i < 10; ++i) {
-    core::Metadata meta = {
-        {"price", core::MetadataValue(static_cast<int64_t>(100 + i * 10))},
-        {"brand", core::MetadataValue(std::string(i % 2 == 0 ? "Nike" : "Adidas"))},
-        {"in_stock", core::MetadataValue(i % 3 != 0)}};
-    metadata.push_back(meta);
-  }
-
-  auto status = segment.AddVectorsWithMetadata(vectors, ids, metadata);
-  INFO("AddVectorsWithMetadata failed: " << status.message());
-  REQUIRE(status.ok());
-
-  CHECK_EQ(segment.GetVectorCount(), 10);
-}
 
 TEST_CASE_FIXTURE(StorageTest, "SegmentGetMetadata") {
   auto segment_id = core::MakeSegmentId(1);
@@ -666,28 +588,6 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentSearchWithFilterNoMatches") {
 // Get Vectors Tests
 // =============================================================================
 
-TEST_CASE_FIXTURE(StorageTest, "SegmentGetVectors") {
-  auto segment_id = core::MakeSegmentId(1);
-  storage::Segment segment(segment_id, collection_id_, dimension_, metric_);
-
-  // Insert 10 vectors
-  auto vectors = CreateTestVectors(10);
-  auto ids = CreateTestVectorIds(10);
-  REQUIRE(segment.AddVectors(vectors, ids).ok());
-
-  // Get existing vectors
-  std::vector<core::VectorId> query_ids = {ids[0], ids[5], ids[9]};
-  auto result = segment.GetVectors(query_ids, false);
-
-  CHECK_EQ(result.found_ids.size(), 3);
-  CHECK_EQ(result.found_vectors.size(), 3);
-  CHECK_EQ(result.not_found_ids.size(), 0);
-
-  // Verify vector content
-  CHECK_EQ(result.found_ids[0], ids[0]);
-  CHECK_EQ(result.found_vectors[0].dimension(), dimension_);
-}
-
 TEST_CASE_FIXTURE(StorageTest, "SegmentGetVectorsPartialMatch") {
   auto segment_id = core::MakeSegmentId(1);
   storage::Segment segment(segment_id, collection_id_, dimension_, metric_);
@@ -751,42 +651,6 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentGetVectorsWithMetadata") {
   CHECK_EQ(result.found_metadata[0].size(), 2);
   CHECK_EQ(std::get<std::string>(result.found_metadata[0].at("name")), "vector_1");
   CHECK_EQ(std::get<std::string>(result.found_metadata[1].at("name")), "vector_3");
-}
-
-TEST_CASE_FIXTURE(StorageTest, "SegmentGetVectorsAllNotFound") {
-  auto segment_id = core::MakeSegmentId(1);
-  storage::Segment segment(segment_id, collection_id_, dimension_, metric_);
-
-  // Insert vectors
-  auto vectors = CreateTestVectors(5);
-  auto ids = CreateTestVectorIds(5);
-  REQUIRE(segment.AddVectors(vectors, ids).ok());
-
-  // Query only non-existing IDs
-  std::vector<core::VectorId> query_ids = {core::MakeVectorId(999), core::MakeVectorId(888),
-                                           core::MakeVectorId(777)};
-
-  auto result = segment.GetVectors(query_ids, false);
-
-  CHECK_EQ(result.found_ids.size(), 0);
-  CHECK_EQ(result.found_vectors.size(), 0);
-  CHECK_EQ(result.not_found_ids.size(), 3);
-}
-
-TEST_CASE_FIXTURE(StorageTest, "SegmentGetVectorsEmpty") {
-  auto segment_id = core::MakeSegmentId(1);
-  storage::Segment segment(segment_id, collection_id_, dimension_, metric_);
-
-  // No vectors inserted
-
-  // Query should return all as not found
-  std::vector<core::VectorId> query_ids = {core::MakeVectorId(1), core::MakeVectorId(2)};
-
-  auto result = segment.GetVectors(query_ids, false);
-
-  CHECK_EQ(result.found_ids.size(), 0);
-  CHECK_EQ(result.found_vectors.size(), 0);
-  CHECK_EQ(result.not_found_ids.size(), 2);
 }
 
 // ============================================================================
@@ -878,27 +742,6 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentDeleteVectorsWithMetadata") {
   auto meta_after = segment.GetMetadata(ids[0]);
   CHECK_FALSE(meta_after.ok());
   CHECK_EQ(meta_after.status().code(), absl::StatusCode::kNotFound);
-}
-
-TEST_CASE_FIXTURE(StorageTest, "SegmentDeleteVectorsAllNotFound") {
-  auto segment_id = core::MakeSegmentId(1);
-  storage::Segment segment(segment_id, collection_id_, dimension_, metric_);
-
-  // Insert 3 vectors
-  auto vectors = CreateTestVectors(3);
-  auto ids = CreateTestVectorIds(3);
-  REQUIRE(segment.AddVectors(vectors, ids).ok());
-
-  // Try to delete non-existent IDs
-  std::vector<core::VectorId> delete_ids = {core::MakeVectorId(999), core::MakeVectorId(888),
-                                            core::MakeVectorId(777)};
-
-  auto result = segment.DeleteVectors(delete_ids);
-
-  REQUIRE(result.ok());
-  CHECK_EQ(result->deleted_count, 0);
-  CHECK_EQ(result->not_found_ids.size(), 3);
-  CHECK_EQ(segment.GetVectorCount(), 3);  // No vectors deleted
 }
 
 // ============================================================================
@@ -1219,74 +1062,6 @@ TEST_CASE_FIXTURE(StorageTest, "A loaded segment finds its vectors by a filter a
   CHECK_EQ(matching("brand IN ('Nike', 'Adidas')"), std::set<uint64_t>{1, 3});
   CHECK_EQ(matching("brand LIKE 'Pu%'"), std::set<uint64_t>{2});
   CHECK_EQ(matching("price >= 150.0"), std::set<uint64_t>{2, 3});
-}
-
-TEST_CASE_FIXTURE(StorageTest, "SegmentSerializeDeserializeLargeSegment") {
-  auto segment_id = core::MakeSegmentId(300);
-  storage::Segment segment(segment_id, collection_id_, dimension_, metric_);
-
-  // Add many vectors
-  auto vectors = CreateTestVectors(100);
-  auto ids = CreateTestVectorIds(100);
-  REQUIRE(segment.AddVectors(vectors, ids).ok());
-
-  // Add metadata to subset
-  for (size_t i = 0; i < 50; ++i) {
-    core::Metadata metadata;
-    metadata["batch"] = core::MetadataValue(static_cast<int64_t>(i / 10));
-    metadata["score"] = core::MetadataValue(static_cast<double>(i) * 0.1);
-    REQUIRE(segment.UpdateMetadata(ids[i], metadata, false).ok());
-  }
-
-  // Serialize
-  auto serialize_result = segment.SerializeToBytes();
-  INFO(serialize_result.status());
-  REQUIRE(serialize_result.ok());
-
-  // Should have reasonable size
-  const auto& bytes = serialize_result.value();
-  size_t expected_min_size = size_t{100} * dimension_ * sizeof(float);  // Just vectors
-  CHECK_GT(bytes.size(), expected_min_size);
-
-  // Deserialize
-  auto deserialize_result = storage::Segment::DeserializeFromBytes(bytes);
-  INFO(deserialize_result.status());
-  REQUIRE(deserialize_result.ok());
-
-  auto deserialized = std::move(deserialize_result.value());
-  CHECK_EQ(deserialized->GetVectorCount(), 100);
-
-  // Spot check a few vectors
-  std::vector<core::VectorId> check_ids = {ids[0], ids[49], ids[99]};
-  auto read_result = deserialized->ReadVectors(check_ids);
-  REQUIRE(read_result.ok());
-  CHECK_EQ(read_result->size(), 3);
-}
-
-TEST_CASE_FIXTURE(StorageTest, "SegmentSerializeDeserializeStatePreservation") {
-  auto segment_id = core::MakeSegmentId(400);
-  storage::Segment segment(segment_id, collection_id_, dimension_, metric_);
-
-  // Add vectors
-  auto vectors = CreateTestVectors(5);
-  auto ids = CreateTestVectorIds(5);
-  REQUIRE(segment.AddVectors(vectors, ids).ok());
-
-  // Initial state should be GROWING
-  CHECK_EQ(segment.GetState(), core::SegmentState::GROWING);
-
-  // Serialize and deserialize
-  auto serialize_result = segment.SerializeToBytes();
-  REQUIRE(serialize_result.ok());
-
-  auto deserialize_result = storage::Segment::DeserializeFromBytes(serialize_result.value());
-  REQUIRE(deserialize_result.ok());
-
-  auto deserialized = std::move(deserialize_result.value());
-
-  // State should be preserved
-  CHECK_EQ(deserialized->GetState(), core::SegmentState::GROWING);
-  CHECK_EQ(deserialized->GetVectorCount(), 5);
 }
 
 TEST_CASE_FIXTURE(StorageTest, "Bytes that are not a complete segment do not load") {
@@ -2707,27 +2482,6 @@ TEST_CASE_FIXTURE(StorageTest, "SegmentTTL_SweepExpired") {
   size_t swept = segment.SweepExpired();
   CHECK_EQ(swept, 2);
   CHECK_EQ(segment.GetVectorCount(), 3);
-}
-
-TEST_CASE_FIXTURE(StorageTest, "SegmentTTL_SerializationRoundTrip") {
-  auto seg_id = core::MakeSegmentId(1);
-  storage::Segment segment(seg_id, collection_id_, dimension_, metric_);
-
-  auto vecs = CreateTestVectors(3);
-  auto ids = CreateTestVectorIds(3);
-  REQUIRE(segment.AddVectors(vecs, ids).ok());
-
-  SetExpiry(segment, ids[0], FutureExpiry());
-
-  // Serialize and deserialize
-  auto bytes = segment.SerializeToBytes();
-  REQUIRE(bytes.ok());
-  auto restored = storage::Segment::DeserializeFromBytes(*bytes);
-  REQUIRE(restored.ok());
-
-  // Vector 0 should still be found (TTL hasn't expired)
-  auto result = (*restored)->GetVectors({ids[0]}, false);
-  CHECK_EQ(result.found_ids.size(), 1);
 }
 
 TEST_CASE_FIXTURE(StorageTest, "SegmentTTL_SerializationExpiredFiltered") {

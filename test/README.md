@@ -66,7 +66,7 @@ C++ / doctest. Most files start in-process gRPC servers to test multi-component 
 | File | Covers |
 |------|--------|
 | `raft_auto_join_test.cpp` | Multi-node Raft: bootstrap, join, scale down, leadership transfer |
-| `distributed_data_node_test.cpp` | Coordinator to data node: create, insert, search, replicate, failover |
+| `distributed_data_node_test.cpp` | Coordinator to data node: create, drop, replicate, failover |
 | `segment_replication_integration_test.cpp` | Cross-node segment replication, read repair |
 | `proxy_integration_test.cpp` | Full flow through proxy |
 | `backup_restore_integration_test.cpp` | Backup and restore over gRPC |

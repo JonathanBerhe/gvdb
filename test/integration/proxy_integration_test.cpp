@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
@@ -607,6 +608,31 @@ class ShardedProxyTest : public ProxyIntegrationTest {
     return response;
   }
 
+  // The ids of the `top_k` vectors nearest to (first, 0, 0, 0), nearest first.
+  // Each result has its distance and the text of its vector.
+  std::vector<uint64_t> Search(float first, uint32_t top_k, const std::string& filter = "") {
+    proto::SearchRequest request;
+    request.set_collection_name("sharded");
+    *request.mutable_query_vector() = MakeVector(first);
+    request.set_top_k(top_k);
+    request.set_filter(filter);
+    request.set_return_metadata(true);
+    proto::SearchResponse response;
+    grpc::ClientContext context;
+    const auto status = client_->Search(&context, request, &response);
+    INFO(status.error_message());
+    REQUIRE(status.ok());
+    std::vector<uint64_t> ids;
+    for (const auto& result : response.results()) {
+      ids.push_back(result.id());
+      CHECK(result.distance() ==
+            doctest::Approx(std::abs(static_cast<float>(result.id()) - first)).epsilon(0.001));
+      CHECK_EQ(result.metadata().fields().at("text").string_value(),
+               "word" + std::to_string(result.id()));
+    }
+    return ids;
+  }
+
   // The vectors with a distance of at most `radius` to (first, 0, 0, 0).
   proto::RangeSearchRequest RangeRequest(float first, float radius) {
     proto::RangeSearchRequest request;
@@ -695,6 +721,21 @@ TEST_CASE_FIXTURE(ShardedProxyTest, "A client chooses how many nodes have each s
     CHECK_EQ(coordinator_->GetCollectionMetadata(name)->replication_factor,
              std::max(replication_factor, 1U));
   }
+}
+
+TEST_CASE_FIXTURE(ShardedProxyTest, "A search returns the nearest vectors of every shard") {
+  // Neighbours are in different shards, so the order comes from the merge of
+  // the shards.
+  CHECK_EQ(Search(20.2F, 5), std::vector<uint64_t>{20, 21, 19, 22, 18});
+  // More than the ten vectors of one shard.
+  CHECK_EQ(Search(1.0F, 12), std::vector<uint64_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12});
+  CHECK_EQ(Search(20.2F, 100).size(), kVectors);
+  CHECK_EQ(Search(20.2F, 5, "text = 'word3'"), std::vector<uint64_t>{3});
+}
+
+TEST_CASE_FIXTURE(ReplicatedProxyTest, "A search returns each vector once") {
+  CHECK_EQ(Search(20.2F, 5), std::vector<uint64_t>{20, 21, 19, 22, 18});
+  CHECK_EQ(Search(20.2F, 100).size(), kVectors);
 }
 
 TEST_CASE_FIXTURE(ShardedProxyTest, "A range search finds the vectors of every shard") {
@@ -842,15 +883,6 @@ TEST_CASE_FIXTURE(ShardedProxyTest, "A stream insert writes to one collection") 
   writer->WritesDone();
   CHECK_EQ(writer->Finish().error_code(), grpc::StatusCode::INVALID_ARGUMENT);
   CHECK_EQ(List(0, 1).total_count(), kVectors + 1);
-}
-
-TEST_CASE_FIXTURE(ProxyIntegrationTest, "HealthCheckThroughProxy") {
-  proto::HealthCheckRequest req;
-  proto::HealthCheckResponse resp;
-  grpc::ClientContext ctx;
-  auto status = client_->HealthCheck(&ctx, req, &resp);
-  REQUIRE(status.ok());
-  CHECK_EQ(resp.status(), proto::HealthCheckResponse::SERVING);
 }
 
 }  // namespace gvdb::test

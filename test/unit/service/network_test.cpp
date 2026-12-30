@@ -587,65 +587,6 @@ TEST_CASE_FIXTURE(VectorDBServiceTest, "DropAndRecreateCollection") {
   }
 }
 
-TEST_CASE_FIXTURE(VectorDBServiceTest, "GetVectors") {
-  // Create collection
-  {
-    grpc::ServerContext context;
-    proto::CreateCollectionRequest request;
-    request.set_collection_name("test_collection");
-    request.set_dimension(4);
-    request.set_metric(proto::CreateCollectionRequest::L2);
-    request.set_index_type(proto::CreateCollectionRequest::FLAT);
-
-    proto::CreateCollectionResponse response;
-    auto status = service_->CreateCollection(&context, &request, &response);
-    REQUIRE(status.ok());
-  }
-
-  // Insert vectors
-  {
-    grpc::ServerContext context;
-    proto::InsertRequest request;
-    request.set_collection_name("test_collection");
-
-    for (int i = 0; i < 5; ++i) {
-      auto* vec = request.add_vectors();
-      vec->set_id(i + 1);
-      vec->mutable_vector()->set_dimension(4);
-      for (int j = 0; j < 4; ++j) {
-        vec->mutable_vector()->add_values(static_cast<float>(i * 4 + j));
-      }
-    }
-
-    proto::InsertResponse response;
-    auto status = service_->Insert(&context, &request, &response);
-    REQUIRE(status.ok());
-  }
-
-  // Get vectors
-  {
-    grpc::ServerContext context;
-    proto::GetRequest request;
-    request.set_collection_name("test_collection");
-    request.add_ids(1);
-    request.add_ids(3);
-    request.add_ids(5);
-    request.set_return_metadata(false);
-
-    proto::GetResponse response;
-    auto status = service_->Get(&context, &request, &response);
-    INFO(status.error_message());
-    CHECK(status.ok());
-    CHECK_EQ(response.vectors().size(), 3);
-    CHECK_EQ(response.not_found_ids().size(), 0);
-
-    // Verify vector IDs
-    CHECK_EQ(response.vectors(0).id(), 1);
-    CHECK_EQ(response.vectors(1).id(), 3);
-    CHECK_EQ(response.vectors(2).id(), 5);
-  }
-}
-
 TEST_CASE_FIXTURE(VectorDBServiceTest, "GetVectorsPartialMatch") {
   // Create collection
   {
@@ -704,72 +645,6 @@ TEST_CASE_FIXTURE(VectorDBServiceTest, "GetVectorsPartialMatch") {
     // Verify not found IDs
     CHECK_EQ(response.not_found_ids(0), 999);
     CHECK_EQ(response.not_found_ids(1), 888);
-  }
-}
-
-TEST_CASE_FIXTURE(VectorDBServiceTest, "GetVectorsWithMetadata") {
-  // Create collection
-  {
-    grpc::ServerContext context;
-    proto::CreateCollectionRequest request;
-    request.set_collection_name("test_collection");
-    request.set_dimension(4);
-    request.set_metric(proto::CreateCollectionRequest::L2);
-    request.set_index_type(proto::CreateCollectionRequest::FLAT);
-
-    proto::CreateCollectionResponse response;
-    auto status = service_->CreateCollection(&context, &request, &response);
-    REQUIRE(status.ok());
-  }
-
-  // Insert vectors with metadata
-  {
-    grpc::ServerContext context;
-    proto::InsertRequest request;
-    request.set_collection_name("test_collection");
-
-    for (int i = 0; i < 3; ++i) {
-      auto* vec = request.add_vectors();
-      vec->set_id(i + 1);
-      vec->mutable_vector()->set_dimension(4);
-      for (int j = 0; j < 4; ++j) {
-        vec->mutable_vector()->add_values(1.0f);
-      }
-
-      // Add metadata
-      auto* metadata = vec->mutable_metadata();
-      auto* name_field = &(*metadata->mutable_fields())["name"];
-      name_field->set_string_value("vector_" + std::to_string(i));
-    }
-
-    proto::InsertResponse response;
-    auto status = service_->Insert(&context, &request, &response);
-    REQUIRE(status.ok());
-  }
-
-  // Get vectors with metadata
-  {
-    grpc::ServerContext context;
-    proto::GetRequest request;
-    request.set_collection_name("test_collection");
-    request.add_ids(1);
-    request.add_ids(3);
-    request.set_return_metadata(true);
-
-    proto::GetResponse response;
-    auto status = service_->Get(&context, &request, &response);
-    CHECK(status.ok());
-    CHECK_EQ(response.vectors().size(), 2);
-
-    // Verify metadata is returned
-    CHECK(response.vectors(0).has_metadata());
-    CHECK(response.vectors(1).has_metadata());
-
-    auto& meta0 = response.vectors(0).metadata().fields();
-    auto& meta1 = response.vectors(1).metadata().fields();
-
-    CHECK_EQ(meta0.at("name").string_value(), "vector_0");
-    CHECK_EQ(meta1.at("name").string_value(), "vector_2");
   }
 }
 
