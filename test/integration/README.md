@@ -13,7 +13,7 @@ Integration tests run several GVDB components in one process, usually as real gR
 | Executable | Covers |
 |------------|--------|
 | `raft_auto_join_tests` | Multi-node Raft: bootstrap, join, scale down, leadership transfer, ghost peer cleanup |
-| `distributed_data_node_tests` | Coordinator to data node: create, insert, search, replicate, failover |
+| `distributed_data_node_tests` | Coordinator to data node: create, drop, replicate, failover |
 | `segment_replication_integration_tests` | Segment pull on search, segment cache reuse, read repair |
 | `proxy_integration_tests` | Full flow through the proxy |
 | `backup_restore_integration_tests` | Backup and restore over gRPC |

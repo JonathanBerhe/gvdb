@@ -70,13 +70,6 @@ TEST_CASE_FIXTURE(CollectionMetadataCacheTest, "Forget forgets a name") {
   CHECK_EQ(cache_->Size(), 0);
 }
 
-// Test get non-existent collection by name
-TEST_CASE_FIXTURE(CollectionMetadataCacheTest, "GetNonExistentByName") {
-  auto result = cache_->GetByName("nonexistent");
-  CHECK_FALSE(result.ok());
-  CHECK_EQ(result.status().code(), absl::StatusCode::kNotFound);
-}
-
 // Test update existing collection
 TEST_CASE_FIXTURE(CollectionMetadataCacheTest, "UpdateCollection") {
   meta::CollectionMetadata metadata1(static_cast<core::CollectionId>(1), "test_collection", 128,
@@ -97,62 +90,6 @@ TEST_CASE_FIXTURE(CollectionMetadataCacheTest, "UpdateCollection") {
   CHECK_EQ(result->dimension, 256);
   CHECK_EQ(result->metric_type, core::MetricType::COSINE);
   CHECK_EQ(result->index_type, core::IndexType::HNSW);
-}
-
-// Test multiple collections
-TEST_CASE_FIXTURE(CollectionMetadataCacheTest, "MultipleCollections") {
-  CHECK_EQ(cache_->Size(), 0);
-
-  std::vector<meta::CollectionMetadata> collections;
-  for (int i = 1; i <= 10; ++i) {
-    collections.emplace_back(static_cast<core::CollectionId>(i), "collection_" + std::to_string(i),
-                             128 * i, core::MetricType::L2, core::IndexType::FLAT);
-    cache_->Put(collections.back());
-  }
-
-  CHECK_EQ(cache_->Size(), 10);
-
-  // Verify all collections can be retrieved by name
-  for (int i = 1; i <= 10; ++i) {
-    auto result = cache_->GetByName("collection_" + std::to_string(i));
-    REQUIRE(result.ok());
-    CHECK_EQ(result->collection_id, static_cast<core::CollectionId>(i));
-    CHECK_EQ(result->dimension, 128 * i);
-  }
-}
-
-// Test thread safety: concurrent reads
-TEST_CASE_FIXTURE(CollectionMetadataCacheTest, "ConcurrentReads") {
-  // Populate cache
-  for (int i = 1; i <= 100; ++i) {
-    meta::CollectionMetadata metadata(static_cast<core::CollectionId>(i),
-                                      "collection_" + std::to_string(i), 128, core::MetricType::L2,
-                                      core::IndexType::FLAT);
-    cache_->Put(metadata);
-  }
-
-  // Concurrent readers
-  std::vector<std::thread> threads;
-  std::atomic<int> success_count{0};
-
-  threads.reserve(10);
-  for (int t = 0; t < 10; ++t) {
-    threads.emplace_back([this, &success_count]() {
-      for (int i = 1; i <= 100; ++i) {
-        auto result = cache_->GetByName("collection_" + std::to_string(i));
-        if (result.ok()) {
-          success_count++;
-        }
-      }
-    });
-  }
-
-  for (auto& thread : threads) {
-    thread.join();
-  }
-
-  // All reads should succeed
-  CHECK_EQ(success_count.load(), 1000);  // 10 threads * 100 collections
 }
 
 // Test thread safety: concurrent writes

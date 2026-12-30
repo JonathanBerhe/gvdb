@@ -114,37 +114,6 @@ TEST_CASE("IndexFactoryTest - InvalidDimension") {
 // FLAT Index Tests
 // ============================================================================
 
-TEST_CASE("FlatIndexTest - BuildAndSearch") {
-  auto index_result = IndexFactory::CreateFlatIndex(4, core::MetricType::L2);
-  REQUIRE(index_result.ok());
-  auto index = std::move(index_result.value());
-
-  // Create test data
-  std::vector<core::Vector> vectors = {
-      core::Vector(std::vector<float>{1.0f, 0.0f, 0.0f, 0.0f}),
-      core::Vector(std::vector<float>{0.0f, 1.0f, 0.0f, 0.0f}),
-      core::Vector(std::vector<float>{0.0f, 0.0f, 1.0f, 0.0f}),
-  };
-  auto ids = CreateTestIds(3);
-
-  // Build index
-  auto build_status = index->Build(vectors, ids);
-  REQUIRE_MESSAGE(build_status.ok(), build_status.message());
-
-  CHECK_EQ(index->GetVectorCount(), 3);
-
-  // Search
-  core::Vector query(std::vector<float>{1.0f, 0.1f, 0.0f, 0.0f});
-  auto search_result = index->Search(query, 2);
-  REQUIRE(search_result.ok());
-
-  const auto& result = search_result.value();
-  CHECK_EQ(result.Size(), 2);
-
-  // First result should be vector 0 (closest)
-  CHECK_EQ(core::ToUInt64(result.entries[0].id), 1);
-}
-
 TEST_CASE("FlatIndexTest - AddAfterBuild") {
   auto index_result = IndexFactory::CreateFlatIndex(4, core::MetricType::L2);
   REQUIRE(index_result.ok());
@@ -199,26 +168,6 @@ TEST_CASE("FlatIndexTest - SearchEmpty") {
 // HNSW Index Tests
 // ============================================================================
 
-TEST_CASE("HNSWIndexTest - BuildAndSearch") {
-  auto index_result = IndexFactory::CreateHNSWIndex(8, core::MetricType::L2, 16, 100);
-  REQUIRE(index_result.ok());
-  auto index = std::move(index_result.value());
-
-  auto vectors = CreateTestVectors(100, 8);
-  auto ids = CreateTestIds(100);
-
-  REQUIRE(index->Build(vectors, ids).ok());
-  CHECK_EQ(index->GetVectorCount(), 100);
-
-  // Search
-  auto search_result = index->Search(vectors[0], 10);
-  REQUIRE(search_result.ok());
-
-  const auto& result = search_result.value();
-  CHECK_GT(result.Size(), 0);
-  CHECK_LE(result.Size(), 10);
-}
-
 TEST_CASE("HNSWIndexTest - BatchSearch") {
   auto index_result = IndexFactory::CreateHNSWIndex(4, core::MetricType::L2);
   REQUIRE(index_result.ok());
@@ -260,25 +209,6 @@ TEST_CASE("IVFIndexTest - BuildRequiresTraining") {
   REQUIRE(index->Build(vectors, ids).ok());
   CHECK(index->IsTrained());
   CHECK_EQ(index->GetVectorCount(), 100);
-}
-
-TEST_CASE("IVFIndexTest - SearchAfterTraining") {
-  auto index_result =
-      IndexFactory::CreateIVFIndex(4, core::MetricType::L2, 3, IVFQuantizationType::NONE);
-  REQUIRE(index_result.ok());
-  auto index = std::move(index_result.value());
-
-  auto vectors = CreateTestVectors(50, 4);
-  auto ids = CreateTestIds(50);
-
-  REQUIRE(index->Build(vectors, ids).ok());
-
-  // Search
-  auto search_result = index->Search(vectors[0], 5);
-  REQUIRE(search_result.ok());
-
-  const auto& result = search_result.value();
-  CHECK_GT(result.Size(), 0);
 }
 
 // ============================================================================

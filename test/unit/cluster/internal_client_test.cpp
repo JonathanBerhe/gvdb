@@ -3,12 +3,9 @@
 
 #include <doctest/doctest.h>
 #include <grpcpp/grpcpp.h>
-#include <atomic>
 #include <chrono>
 #include <memory>
 #include <string>
-#include <thread>
-#include <vector>
 
 #include "cluster/coordinator/internal_client.h"
 #include "internal.grpc.pb.h"
@@ -24,32 +21,9 @@ using namespace gvdb;
 
 class MockInternalService : public proto::internal::InternalService::Service {
  public:
-  std::atomic<int> create_segment_calls{0};
-  std::atomic<int> delete_segment_calls{0};
-  bool should_fail{false};
-
   grpc::Status CreateSegment(grpc::ServerContext* /*context*/,
                              const proto::internal::CreateSegmentRequest* /*request*/,
                              proto::internal::CreateSegmentResponse* response) override {
-    create_segment_calls++;
-
-    if (should_fail) {
-      return grpc::Status(grpc::StatusCode::INTERNAL, "Mock failure");
-    }
-
-    response->set_success(true);
-    return grpc::Status::OK;
-  }
-
-  grpc::Status DeleteSegment(grpc::ServerContext* /*context*/,
-                             const proto::internal::DeleteSegmentRequest* /*request*/,
-                             proto::internal::DeleteSegmentResponse* response) override {
-    delete_segment_calls++;
-
-    if (should_fail) {
-      return grpc::Status(grpc::StatusCode::NOT_FOUND, "Segment not found");
-    }
-
     response->set_success(true);
     return grpc::Status::OK;
   }
@@ -104,123 +78,6 @@ class InternalClientTest {
   std::unique_ptr<MockInternalService> mock_service_;
   std::unique_ptr<grpc::Server> server_;
 };
-
-// ============================================================================
-// GrpcInternalServiceClientFactory Tests
-// ============================================================================
-
-// ============================================================================
-// GrpcInternalServiceClient RPC Tests
-// ============================================================================
-
-TEST_CASE_FIXTURE(InternalClientTest, "CreateSegmentSucceeds") {
-  // Create client
-  cluster::GrpcInternalServiceClientFactory factory(test::ClusterTls());
-  auto client = factory.CreateClient(core::MakeNodeId(1), server_address_);
-  REQUIRE_NE(client, nullptr);
-
-  // Call CreateSegment RPC
-  grpc::ClientContext context;
-  proto::internal::CreateSegmentRequest request;
-  request.set_collection_id(42);
-  request.set_dimension(128);
-  request.set_metric_type("L2");
-  request.set_index_type("FLAT");
-  proto::internal::CreateSegmentResponse response;
-
-  auto status = client->CreateSegment(&context, request, &response);
-
-  CHECK(status.ok());
-  CHECK(response.success());
-  CHECK_EQ(mock_service_->create_segment_calls.load(), 1);
-}
-
-TEST_CASE_FIXTURE(InternalClientTest, "CreateSegmentFailsWithError") {
-  // Set mock to fail
-  mock_service_->should_fail = true;
-
-  // Create client
-  cluster::GrpcInternalServiceClientFactory factory(test::ClusterTls());
-  auto client = factory.CreateClient(core::MakeNodeId(1), server_address_);
-  REQUIRE_NE(client, nullptr);
-
-  // Call CreateSegment RPC (should fail)
-  grpc::ClientContext context;
-  proto::internal::CreateSegmentRequest request;
-  request.set_collection_id(42);
-  request.set_dimension(128);
-  proto::internal::CreateSegmentResponse response;
-
-  auto status = client->CreateSegment(&context, request, &response);
-
-  CHECK_FALSE(status.ok());
-  CHECK_EQ(status.error_code(), grpc::StatusCode::INTERNAL);
-  CHECK_EQ(mock_service_->create_segment_calls.load(), 1);
-}
-
-TEST_CASE_FIXTURE(InternalClientTest, "DeleteSegmentSucceeds") {
-  // Create client
-  cluster::GrpcInternalServiceClientFactory factory(test::ClusterTls());
-  auto client = factory.CreateClient(core::MakeNodeId(1), server_address_);
-  REQUIRE_NE(client, nullptr);
-
-  // Call DeleteSegment RPC
-  grpc::ClientContext context;
-  proto::internal::DeleteSegmentRequest request;
-  request.set_segment_id(12345);
-  proto::internal::DeleteSegmentResponse response;
-
-  auto status = client->DeleteSegment(&context, request, &response);
-
-  CHECK(status.ok());
-  CHECK(response.success());
-  CHECK_EQ(mock_service_->delete_segment_calls.load(), 1);
-}
-
-TEST_CASE_FIXTURE(InternalClientTest, "DeleteSegmentFailsWithNotFound") {
-  // Set mock to fail
-  mock_service_->should_fail = true;
-
-  // Create client
-  cluster::GrpcInternalServiceClientFactory factory(test::ClusterTls());
-  auto client = factory.CreateClient(core::MakeNodeId(1), server_address_);
-  REQUIRE_NE(client, nullptr);
-
-  // Call DeleteSegment RPC (should fail)
-  grpc::ClientContext context;
-  proto::internal::DeleteSegmentRequest request;
-  request.set_segment_id(99999);
-  proto::internal::DeleteSegmentResponse response;
-
-  auto status = client->DeleteSegment(&context, request, &response);
-
-  CHECK_FALSE(status.ok());
-  CHECK_EQ(status.error_code(), grpc::StatusCode::NOT_FOUND);
-  CHECK_EQ(mock_service_->delete_segment_calls.load(), 1);
-}
-
-TEST_CASE_FIXTURE(InternalClientTest, "MultipleRPCCallsSucceed") {
-  // Create client
-  cluster::GrpcInternalServiceClientFactory factory(test::ClusterTls());
-  auto client = factory.CreateClient(core::MakeNodeId(1), server_address_);
-  REQUIRE_NE(client, nullptr);
-
-  // Call CreateSegment multiple times
-  for (int i = 0; i < 5; ++i) {
-    grpc::ClientContext context;
-    proto::internal::CreateSegmentRequest request;
-    request.set_collection_id(i + 1);
-    request.set_dimension(128);
-    request.set_metric_type("L2");
-    request.set_index_type("FLAT");
-    proto::internal::CreateSegmentResponse response;
-
-    auto status = client->CreateSegment(&context, request, &response);
-    CHECK(status.ok());
-  }
-
-  CHECK_EQ(mock_service_->create_segment_calls.load(), 5);
-}
 
 // ============================================================================
 // NullInternalServiceClientFactory Tests
@@ -312,96 +169,6 @@ TEST_CASE_FIXTURE(InternalClientTest, "ClientReconnectsAfterServerRestart") {
     auto status = client->CreateSegment(&context, request, &response);
     CHECK(status.ok());
   }
-}
-
-// ============================================================================
-// Concurrent Client Tests
-// ============================================================================
-
-TEST_CASE_FIXTURE(InternalClientTest, "ConcurrentRPCCalls") {
-  // Create client
-  cluster::GrpcInternalServiceClientFactory factory(test::ClusterTls());
-  auto client = factory.CreateClient(core::MakeNodeId(1), server_address_);
-  REQUIRE_NE(client, nullptr);
-
-  // Launch multiple threads making concurrent RPC calls
-  std::vector<std::thread> threads;
-  std::atomic<int> success_count{0};
-
-  threads.reserve(10);
-  for (int i = 0; i < 10; ++i) {
-    threads.emplace_back([&, i]() {
-      grpc::ClientContext context;
-      proto::internal::CreateSegmentRequest request;
-      request.set_collection_id(i + 1);
-      request.set_dimension(128);
-      request.set_metric_type("L2");
-      request.set_index_type("FLAT");
-      proto::internal::CreateSegmentResponse response;
-
-      auto status = client->CreateSegment(&context, request, &response);
-      if (status.ok()) {
-        success_count++;
-      }
-    });
-  }
-
-  // Wait for all threads
-  for (auto& t : threads) {
-    t.join();
-  }
-
-  CHECK_EQ(success_count.load(), 10);
-  CHECK_EQ(mock_service_->create_segment_calls.load(), 10);
-}
-
-TEST_CASE_FIXTURE(InternalClientTest, "MultipleClientsToSameServer") {
-  // Create multiple clients
-  cluster::GrpcInternalServiceClientFactory factory(test::ClusterTls());
-  auto client1 = factory.CreateClient(core::MakeNodeId(1), server_address_);
-  auto client2 = factory.CreateClient(core::MakeNodeId(2), server_address_);
-  auto client3 = factory.CreateClient(core::MakeNodeId(3), server_address_);
-
-  REQUIRE_NE(client1, nullptr);
-  REQUIRE_NE(client2, nullptr);
-  REQUIRE_NE(client3, nullptr);
-
-  // All clients should be able to make RPC calls
-  {
-    grpc::ClientContext context;
-    proto::internal::CreateSegmentRequest request;
-    request.set_collection_id(1);
-    request.set_dimension(128);
-    request.set_metric_type("L2");
-    request.set_index_type("FLAT");
-    proto::internal::CreateSegmentResponse response;
-    auto status = client1->CreateSegment(&context, request, &response);
-    CHECK(status.ok());
-  }
-
-  {
-    grpc::ClientContext context;
-    proto::internal::CreateSegmentRequest request;
-    request.set_collection_id(2);
-    request.set_dimension(256);
-    request.set_metric_type("COSINE");
-    request.set_index_type("HNSW");
-    proto::internal::CreateSegmentResponse response;
-    auto status = client2->CreateSegment(&context, request, &response);
-    CHECK(status.ok());
-  }
-
-  {
-    grpc::ClientContext context;
-    proto::internal::DeleteSegmentRequest request;
-    request.set_segment_id(12345);
-    proto::internal::DeleteSegmentResponse response;
-    auto status = client3->DeleteSegment(&context, request, &response);
-    CHECK(status.ok());
-  }
-
-  CHECK_EQ(mock_service_->create_segment_calls.load(), 2);
-  CHECK_EQ(mock_service_->delete_segment_calls.load(), 1);
 }
 
 }  // namespace

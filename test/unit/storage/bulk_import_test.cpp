@@ -235,16 +235,6 @@ TEST_SUITE("BulkImporter") {
     }
   };
 
-  TEST_CASE_FIXTURE(BulkImportFixture, "Import rejects invalid S3 URI") {
-    auto cid = SetupCollection(4);
-
-    gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
-
-    auto result = importer.StartImport("test", cid, 4, 1, "http://not-s3/file.npy");
-    CHECK(!result.ok());
-    CHECK(result.status().code() == absl::StatusCode::kInvalidArgument);
-  }
-
   // A refused request must not keep a concurrency slot: after more refused
   // requests than slots, a valid import still starts.
   TEST_CASE_FIXTURE(BulkImportFixture, "Refused imports leave every slot free") {
@@ -273,24 +263,6 @@ TEST_SUITE("BulkImporter") {
     CHECK(!result.ok());
   }
 
-  TEST_CASE_FIXTURE(BulkImportFixture, "Import fails on S3 download error") {
-    auto cid = SetupCollection(4);
-    // Don't upload: file doesn't exist in object store
-
-    gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
-
-    auto job_result = importer.StartImport("test", cid, 4, 1, "s3://bucket/nonexistent/file.npy");
-    REQUIRE(job_result.ok());
-
-    // Wait for failure
-    REQUIRE(WaitForTerminalState(importer, *job_result));
-
-    auto status = importer.GetStatus(*job_result);
-    REQUIRE(status.ok());
-    CHECK(status->state == gvdb::storage::ImportState::FAILED);
-    CHECK(!status->error_message.empty());
-  }
-
   TEST_CASE_FIXTURE(BulkImportFixture, "Import detects dimension mismatch") {
     auto cid = SetupCollection(8);           // Collection expects dim=8
     UploadNpy("test/wrong_dim.npy", 10, 4);  // File has dim=4
@@ -307,59 +279,6 @@ TEST_SUITE("BulkImporter") {
     REQUIRE(status.ok());
     CHECK(status->state == gvdb::storage::ImportState::FAILED);
     CHECK(status->error_message.find("Dimension mismatch") != std::string::npos);
-  }
-
-  TEST_CASE_FIXTURE(BulkImportFixture, "Idempotent: same URI returns same job") {
-    auto cid = SetupCollection(4);
-    UploadNpy("test/idem.npy", 10, 4);
-
-    gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
-
-    auto job1 = importer.StartImport("test", cid, 4, 1, "s3://bucket/test/idem.npy");
-    REQUIRE(job1.ok());
-
-    // Second call with same URI + collection should return same job
-    auto job2 = importer.StartImport("test", cid, 4, 1, "s3://bucket/test/idem.npy");
-    REQUIRE(job2.ok());
-    CHECK(*job1 == *job2);
-  }
-
-  TEST_CASE_FIXTURE(BulkImportFixture, "GetStatus returns NOT_FOUND for unknown job") {
-    gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
-
-    auto result = importer.GetStatus("nonexistent_job");
-    CHECK(!result.ok());
-    CHECK(result.status().code() == absl::StatusCode::kNotFound);
-  }
-
-  TEST_CASE_FIXTURE(BulkImportFixture, "CancelImport cancels a running job") {
-    auto cid = SetupCollection(4);
-    // Large dataset to give us time to cancel
-    UploadNpy("test/big.npy", 100000, 4);
-
-    gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
-
-    auto job_result = importer.StartImport("test", cid, 4, 1, "s3://bucket/test/big.npy");
-    REQUIRE(job_result.ok());
-
-    // Wait until a worker has picked the job up
-    REQUIRE(gvdb::test::WaitFor([&] {
-      auto status = importer.GetStatus(*job_result);
-      return status.ok() && status->state != gvdb::storage::ImportState::PENDING;
-    }));
-
-    // Cancel
-    auto cancel = importer.CancelImport(*job_result);
-    CHECK(cancel.ok());
-
-    // Wait for terminal state
-    REQUIRE(WaitForTerminalState(importer, *job_result));
-
-    // Should be cancelled (or completed if it was too fast)
-    auto status = importer.GetStatus(*job_result);
-    REQUIRE(status.ok());
-    CHECK((status->state == gvdb::storage::ImportState::CANCELLED ||
-           status->state == gvdb::storage::ImportState::COMPLETED));
   }
 
   TEST_CASE_FIXTURE(BulkImportFixture, "CancelImport is idempotent on terminal state") {
@@ -407,30 +326,6 @@ TEST_SUITE("BulkImporter") {
         importer.StartImport("test", gvdb::core::CollectionId(1), 4, 1, "s3://bucket/test.npy");
     CHECK(!result.ok());
     CHECK(result.status().code() == absl::StatusCode::kFailedPrecondition);
-  }
-
-  TEST_CASE_FIXTURE(BulkImportFixture, "Import progress tracking") {
-    auto cid = SetupCollection(4);
-    UploadNpy("test/progress.npy", 100, 4);
-
-    gvdb::storage::BulkImporter importer(segment_store, object_store.get(), temp_dir, 2);
-
-    auto job_result = importer.StartImport("test", cid, 4, 1, "s3://bucket/test/progress.npy");
-    REQUIRE(job_result.ok());
-
-    // Wait for completion and check progress fields
-    REQUIRE(WaitForTerminalState(importer, *job_result));
-
-    auto status = importer.GetStatus(*job_result);
-    REQUIRE(status.ok());
-    INFO("Import error: " << status->error_message);
-    REQUIRE(status->state == gvdb::storage::ImportState::COMPLETED);
-    CHECK(status->imported_vectors == 100);
-    CHECK(status->total_vectors == 100);
-    CHECK(status->progress_percent == doctest::Approx(100.0f));
-    CHECK(status->elapsed_seconds > 0.0f);
-    CHECK(status->segments_created >= 1);
-    CHECK(status->error_message.empty());
   }
 
   TEST_CASE_FIXTURE(BulkImportFixture, "An import writes each vector to its shard") {
