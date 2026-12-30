@@ -35,6 +35,11 @@
           "path": "clients/rust/Cargo.toml"
         },
         {
+          "type": "toml",
+          "path": "clients/rust/Cargo.lock",
+          "jsonpath": "$.package[?(@.name.value=='gvdb-client')].version"
+        },
+        {
           "type": "generic",
           "path": "deploy/helm/gvdb-operator/Chart.yaml"
         }

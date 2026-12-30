@@ -7,11 +7,10 @@ GVDB supports two bulk loading paths in Rust:
 
 ## Client-side importers
 
-Enable optional Cargo features in `Cargo.toml`:
+Add the crate with the optional Cargo features:
 
-```toml
-[dependencies]
-gvdb = { path = "clients/rust", features = ["import"] }
+```bash
+cargo add gvdb-client --features import
 ```
 
 | Feature | Dependencies | Method |

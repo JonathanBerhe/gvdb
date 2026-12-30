@@ -1,21 +1,20 @@
-# gvdb
+# gvdb-client
 
 Rust client for the [GVDB](https://github.com/JonathanBerhe/gvdb) distributed vector database.
 
 ## Requirements
 
 - Rust 1.85 or newer (edition 2024)
-- `protoc` on `PATH` when building from this repository
+- `protoc` (the Protocol Buffers compiler) on `PATH`, because the build generates the gRPC code
 
 ## Install
 
-Add the crate to `Cargo.toml`:
-
-```toml
-[dependencies]
-gvdb = { path = "clients/rust" }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```bash
+cargo add gvdb-client
+cargo add tokio --features macros,rt-multi-thread
 ```
+
+The crate is `gvdb-client` and its library is `gvdb`, so your code imports `gvdb`.
 
 Enable optional Cargo features for client-side file importers:
 
@@ -29,7 +28,7 @@ Enable optional Cargo features for client-side file importers:
 
 ```rust
 use gvdb::{
-    ClientConfig, CreateCollectionOptions, GvdbClient, HybridSearchOptions, IndexType, Metadata,
+    ClientConfig, CreateCollectionOptions, HybridSearchOptions, IndexType, Metadata,
     MetadataValue, Metric, SearchOptions, VectorRecord,
 };
 

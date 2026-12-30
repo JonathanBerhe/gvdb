@@ -5,17 +5,16 @@ Official async Rust client for GVDB. The crate supports collection management, C
 ## Requirements
 
 - Rust 1.85 or newer (edition 2024)
-- `protoc` on `PATH` when building from this repository
+- `protoc` (the Protocol Buffers compiler) on `PATH`, because the build generates the gRPC code
 
 ## Install
 
-Add the crate to `Cargo.toml`:
-
-```toml
-[dependencies]
-gvdb = { path = "clients/rust" }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+```bash
+cargo add gvdb-client
+cargo add tokio --features macros,rt-multi-thread
 ```
+
+The crate is `gvdb-client` and its library is `gvdb`, so your code imports `gvdb`.
 
 See [client API](client.md) for the full method list and [bulk import](bulk-import.md) for loading large datasets.
 
