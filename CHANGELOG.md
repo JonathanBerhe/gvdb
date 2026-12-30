@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.41.0](https://github.com/JonathanBerhe/gvdb/compare/v0.40.0...v0.41.0) (2026-12-30)
+
+
+### Features
+
+* **rust-sdk:** publish the crate as gvdb-client ([#352](https://github.com/JonathanBerhe/gvdb/issues/352)) ([a1b86fd](https://github.com/JonathanBerhe/gvdb/commit/a1b86fd5eab27d0f63df4335f8f7b6b375a91003))
+
 ## [0.40.0](https://github.com/JonathanBerhe/gvdb/compare/v0.39.1...v0.40.0) (2026-12-27)
 
 
