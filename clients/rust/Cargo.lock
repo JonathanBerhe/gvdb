@@ -440,8 +440,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "gvdb"
-version = "0.38.0"
+name = "gvdb-client"
+version = "0.40.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",

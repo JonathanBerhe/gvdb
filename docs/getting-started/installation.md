@@ -97,6 +97,15 @@ pip install gvdb[import-all]    # everything including h5ad for scRNA-seq
 
 See [Python SDK overview](../python-sdk/index.md).
 
+## Rust SDK
+
+```bash
+cargo add gvdb-client                      # base client
+cargo add gvdb-client --features import    # with CSV/Parquet bulk import
+```
+
+The build needs `protoc`. See [Rust SDK overview](../rust-sdk/index.md).
+
 ## Next steps
 
 - [Quickstart](quickstart.md): insert and search your first vectors

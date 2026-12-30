@@ -629,6 +629,12 @@ jobs:
         if: steps.filter.outputs.rust == 'true'
         run: make test-rust-sdk PRESET=ci
 
+      # Builds the crate from the files that a release publishes, and fails
+      # when Cargo.lock does not match Cargo.toml.
+      - name: Package Rust SDK
+        if: steps.filter.outputs.rust == 'true'
+        run: cd clients/rust && cargo package --locked
+
       - name: Skip notice
         if: steps.filter.outputs.rust == 'false'
         run: echo "No Rust SDK changes, skipping"

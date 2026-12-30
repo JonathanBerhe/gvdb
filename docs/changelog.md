@@ -10,7 +10,7 @@ For the canonical, full-history changelog, see [`CHANGELOG.md`](https://github.c
   - Docker image to `ghcr.io/jonathanberhe/gvdb`
   - Helm chart to `oci://ghcr.io/jonathanberhe/charts/gvdb`
   - Python SDK to PyPI
-  - Java connectors to GitHub Packages
+  - Rust SDK to crates.io
 
 ## Versioning
 

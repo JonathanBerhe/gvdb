@@ -1,6 +1,6 @@
 # GVDB
 
-GVDB is a distributed vector database written in C++. It stores embeddings and finds the vectors that are nearest to a query vector. Applications use it for semantic search, recommendations and retrieval-augmented generation (RAG). Clients connect over gRPC, and the [Python SDK](clients/python) is the supported client.
+GVDB is a distributed vector database written in C++. It stores embeddings and finds the vectors that are nearest to a query vector. Applications use it for semantic search, recommendations and retrieval-augmented generation (RAG). Clients connect over gRPC, and the supported clients are the [Python SDK](clients/python) and the [Rust SDK](clients/rust).
 
 Documentation: [jonathanberhe.github.io/gvdb](https://jonathanberhe.github.io/gvdb/)
 
@@ -90,6 +90,7 @@ make build-release   # release build, in build/release
 | `proto/` | The gRPC API (`vectordb.proto`) and the internal cluster API (`internal.proto`) |
 | `test/` | Unit tests per module, integration tests and benchmarks. See [test/README.md](test/README.md) |
 | `clients/python/` | The Python SDK and the `gvdb` command |
+| `clients/rust/` | The Rust SDK, published as the `gvdb-client` crate |
 | `operator/` | The Kubernetes operator, in Go |
 | `deploy/` | The Dockerfile, the Helm charts, the kind configuration and the monitoring stack |
 | `docs/` | The documentation site |

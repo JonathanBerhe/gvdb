@@ -1,11 +1,17 @@
 [package]
-name = "gvdb"
+name = "gvdb-client"
 version = "0.40.0" # x-release-please-version
 edition = "2024"
 description = "Rust client for GVDB distributed vector database"
 license = "Apache-2.0"
 repository = "https://github.com/JonathanBerhe/gvdb"
 readme = "README.md"
+keywords = ["vector-database", "embeddings", "search", "grpc"]
+categories = ["database", "api-bindings"]
+
+# The crate name `gvdb` on crates.io belongs to another project.
+[lib]
+name = "gvdb"
 
 [features]
 default = []
